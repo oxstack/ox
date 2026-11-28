@@ -161,6 +161,15 @@ impl Store {
                 .values()
                 .any(|(_, p)| matches!(p,super::Pending::Access(t) if t==id))
     }
+    /// Whether the host advertised choosing the mode of the next conversation.
+    /// The scope advertises `access` beside `start`; a local store can always
+    /// choose one for its own draft.
+    pub fn can_change_next_access(&self) -> bool {
+        match self.remote() {
+            Some(remote) => remote.scope_caps.iter().any(|cap| cap == "access"),
+            None => self.can_send(None),
+        }
+    }
     pub fn set_access(&mut self, id: &str, preset: crate::codex::access::Access) -> io::Result<()> {
         if self.remote().is_some() {
             return self.forward(crate::actions::Action::SetAccess(id.into(), preset));

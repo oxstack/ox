@@ -1258,6 +1258,22 @@ mod local_command_tests {
     }
 
     #[test]
+    fn only_a_scope_that_advertises_access_offers_the_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let state = |capabilities: Vec<String>| Change::State {
+            connection: "ready".into(),
+            capabilities,
+            detail: serde_json::json!({}),
+        };
+        store.apply_change(state(vec!["start".into()])).unwrap();
+        assert!(!store.can_change_next_access());
+        store
+            .apply_change(state(vec!["start".into(), "access".into()]))
+            .unwrap();
+        assert!(store.can_change_next_access());
+    }
+
+    #[test]
     fn a_parked_composer_restores_new_and_existing_conversation_drafts() {
         let (mut old, _) = counting_replica();
         old.edit(None, "new conversation".into());

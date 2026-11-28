@@ -26,6 +26,11 @@ on the host without shipping the host service or PTY implementation.
    would refuse stays visible with the reason. A fork opens as the new
    conversation, an archive returns every client to its session list, and a
    message draft is still in the composer when the sheet closes.
+6. Open **Permissions** to change the open session's mode, or the mode the
+   next conversation starts in where the host offers it. The list is the
+   runtime's own modes, modes above an inherited worker ceiling are omitted,
+   and **Apply** sends one host request. This picker changes a mode only; it
+   does not add or revoke a standing YOLO grant for workers.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,

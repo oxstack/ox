@@ -30,6 +30,7 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+mod access_picker;
 mod session_actions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub(crate) struct Mobile {
     question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
+    access_picker: access_picker::AccessPicker,
     _subscriptions: Vec<Subscription>,
     client: Option<PairedClient>,
     origin: String,
@@ -159,6 +161,7 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
+            access_picker: access_picker::AccessPicker::default(),
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
@@ -226,7 +229,8 @@ impl Mobile {
                 if self
                     .session_actions
                     .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner()) =>
             {
                 ComposerOwner::Hidden
             }
@@ -349,6 +353,7 @@ impl Mobile {
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
         self.session_actions.navigate();
+        self.access_picker.navigate();
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -503,6 +508,15 @@ impl Mobile {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
                                     app.continue_new_conversation();
+                                }
+                                let owner = app.owner().map(str::to_owned);
+                                let scope = app.scope.clone();
+                                if let Some(session) = app.session.as_ref() {
+                                    app.access_picker.reconcile(
+                                        &session.store,
+                                        scope.as_ref(),
+                                        owner.as_deref(),
+                                    );
                                 }
                                 app.refresh_conversation(window, cx);
                                 cx.notify();
@@ -1093,9 +1107,15 @@ impl Mobile {
                     )
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
+                    })
+                    .when_some(self.access_picker_button(cx), |row, permissions| {
+                        row.child(permissions)
                     }),
             )
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
             .child(self.connection(cx))
