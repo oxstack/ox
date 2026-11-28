@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, Scope, Server},
-    runtime::Route,
+    runtime::{Route, Runtime},
 };
 use serde::Serialize;
 use std::{
@@ -148,10 +148,12 @@ impl Access {
     }
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
     fn reachable(&self, app: &App, scope: &Scope) -> bool {
-        // Any catalog alias may run on either runtime, starred or not, and the Hello can
-        // predate model discovery (no routes at all), so a new scope for an API route needs
-        // no listed route: the host validates the provider and alias at launch. Subscription
-        // routes still have to be listed.
+        // OpenCode routes are available only to desktop on the execution host.
+        if scope.route.runtime == Runtime::OpenCode {
+            return false;
+        }
+        // The Hello can predate API model discovery. The host validates the provider and
+        // alias for a new API scope at launch. Subscription routes still have to be listed.
         (self.projects.contains(&scope.project)
             && (self.routes.contains(&scope.route) || scope.route.is_api()))
             || app.discovered.lock().unwrap().contains(scope)
@@ -561,6 +563,10 @@ mod tests {
         };
         let mut other = scope.clone();
         other.project = "/other".into();
+        let readiness = Client::LocalOpenCodeAvailable {
+            project: scope.project.clone(),
+        };
+        assert!(!a.permit(&app, &readiness));
         assert!(a.permit(&app, &Client::Hello { version: VERSION }));
         let hello = Server::Hello {
             version: VERSION,
@@ -570,6 +576,20 @@ mod tests {
             host: None,
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        assert!(!a.permit(&app, &readiness));
+        let opencode = Client::Subscribe {
+            scope: Some(Scope {
+                project: scope.project.clone(),
+                route: Route {
+                    runtime: Runtime::OpenCode,
+                    billing: ox_desk_core::runtime::Billing::Api("local/model".into()),
+                },
+            }),
+            after: None,
+            terminal: false,
+        };
+        assert!(!a.permit(&app, &opencode));
+        assert!(a.invalid(&app, &opencode).is_some());
         assert!(!a.permit(
             &app,
             &Client::Subscribe {
