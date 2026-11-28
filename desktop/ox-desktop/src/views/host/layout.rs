@@ -272,16 +272,27 @@ impl Host {
     }
 
     pub(super) fn remember_layout(&mut self, window: &Window, cx: &App) {
+        if self
+            .pending_opencode
+            .contains(&self.panes[self.active].entity_id())
+        {
+            return;
+        }
         let bounds = window.window_bounds().get_bounds().size;
+        let active = self.panes[..self.active]
+            .iter()
+            .filter(|pane| !self.pending_opencode.contains(&pane.entity_id()))
+            .count();
         let saved = Layout {
             width: f32::from(bounds.width).round() as u32,
             height: f32::from(bounds.height).round() as u32,
             sidebar_width: self.sidebar_width,
             sidebar_hidden: !self.sidebar_visible,
-            active: self.active,
+            active,
             panes: self
                 .panes
                 .iter()
+                .filter(|pane| !self.pending_opencode.contains(&pane.entity_id()))
                 .map(|p| {
                     let p = p.read(cx);
                     let route = p
