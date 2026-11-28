@@ -33,3 +33,22 @@ The host does not read either value from the environment. It does not follow a
 symlink, refuses a FIFO without blocking, and reads no more than 4096 bytes. A
 missing file produces no configuration. The loader returns a fixed diagnostic
 for a malformed or unsafe file and keeps the file contents private.
+
+## Native push enrollment state
+
+The enrollment store keeps `mobile-push-enrollment.json` in the same state directory. It
+holds one enrollment per already-paired device: the relay installation id, the
+push provider, the routing token while the registration is live, an operation
+generation and any pending registration or revocation. The file is mode `0600`
+in the private state directory, at most 256 KiB, and holds at most 32 devices.
+
+A registration or rotation is pending, and no delivery is enabled, until the
+relay confirms it. A local revocation takes effect immediately, removes the
+routing token and keeps a tombstone until the relay confirms the revocation;
+that confirmation removes the tombstone and frees its slot, so a later
+enrollment gets a fresh installation id. A confirmation must match both the
+installation id and the generation, and the delivery integration uses one operation
+at a time per installation.
+
+The file contains provider routing tokens. Protect the state directory and its
+backups as credentials. Diagnostics never include a token or the file path.
