@@ -510,6 +510,7 @@ impl Mobile {
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
+                self.refresh_conversation(window, cx);
                 self.open_terminal(window, cx);
                 return;
             }

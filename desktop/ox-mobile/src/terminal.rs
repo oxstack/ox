@@ -74,6 +74,7 @@ impl Terminal {
             InputState::new(window, cx)
                 .placeholder("Command")
                 .input_action(TextInputAction::Send)
+                .masked(true)
         });
         let subscription =
             cx.subscribe_in(
@@ -83,7 +84,12 @@ impl Terminal {
                     InputEvent::Focus => gpui_mobile::show_keyboard(),
                     InputEvent::Blur => gpui_mobile::hide_keyboard(),
                     InputEvent::PressEnter { .. } => this.send_line(input, window, cx),
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        if input.read(cx).value().is_empty() {
+                            this.sync_command_mask(window, cx);
+                        }
+                        cx.notify();
+                    }
                 },
             );
         let mut terminal = Self {
@@ -115,8 +121,7 @@ impl Terminal {
         self.review = None;
         self.screen.clear();
         self.echo = None;
-        self.command
-            .update(cx, |input, cx| input.set_masked(false, window, cx));
+        self.clear_command(window, cx);
         self.error = None;
         self.phase = Phase::Connecting;
         self.follow = true;
@@ -189,8 +194,7 @@ impl Terminal {
                     && self.echo != Some(echo)
                 {
                     self.echo = Some(echo);
-                    self.command
-                        .update(cx, |input, cx| input.set_masked(!echo, window, cx));
+                    self.sync_command_mask(window, cx);
                 }
             }
             Event::Error { error } => {
@@ -207,6 +211,22 @@ impl Terminal {
             Event::Unknown(_) => {}
         }
         cx.notify();
+    }
+
+    fn sync_command_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_echo = self.echo == Some(true);
+        // A remote program can restore echo while the phone still has an
+        // unsent secret. Keep the current mask until the field becomes empty.
+        if !can_echo || self.command.read(cx).value().is_empty() {
+            self.command
+                .update(cx, |input, cx| input.set_masked(!can_echo, window, cx));
+        }
+    }
+
+    fn clear_command(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.sync_command_mask(window, cx);
     }
 
     /// The host closed the socket without an exit or error frame.
@@ -257,7 +277,7 @@ impl Terminal {
         line.push('\r');
         match operator.keys(&line) {
             Ok(()) => {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+                self.clear_command(window, cx);
                 self.error = None;
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -277,8 +297,7 @@ impl Terminal {
             self.error = Some(error.to_string());
         }
         // Ctrl-C cancels the line the shell is reading, so drop it here too.
-        self.command
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_command(window, cx);
         self.command.read(cx).focus_handle(cx).focus(window, cx);
         gpui_mobile::show_keyboard();
         cx.notify();
