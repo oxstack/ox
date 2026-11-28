@@ -13,24 +13,13 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
+mod chrome;
 mod component;
 mod page_url;
 
 use component::{Component, Installed};
 const LOCAL_HOSTS: &str = "localhost,127.0.0.1,[::1]";
 const INSTALL_HINT: &str = "fix: ox browser install";
-const DOWNLOAD_ENV: &[&str] = &[
-    "SSL_CERT_FILE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
-
 const USAGE: &str = "\
 Verify a local app with a shared browser session.
 
@@ -46,8 +35,8 @@ Usage: ox browser [--session NAME] [--allow-host HOST] <command>
   screenshot FILE.png             Save a screenshot to the given path
   close                           Close the browser session
 
-Install requires a stable release and binary published at least 24 hours ago.
-Use install --allow-fresh for an urgent stable release. Open sessions keep
+Managed downloads require a stable release and artifact at least 24 hours old.
+Use install --allow-fresh to skip the wait. Open sessions keep
 their component until closed.
 
 Run commands from the same Git worktree or, outside Git, the same directory.
@@ -253,15 +242,23 @@ fn system_browser() -> Result<Option<PathBuf>, RelayError> {
         );
     }
     if cfg!(target_os = "macos") {
-        let path = "Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-        let system = Path::new("/").join(path);
-        return Ok([
-            Some(system),
-            absolute_env("HOME").map(|home| home.join(path)),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|path| is_executable(path)));
+        let home = absolute_env("HOME");
+        let applications = [
+            "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Applications/Chromium.app/Contents/MacOS/Chromium",
+            "Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        ];
+        return Ok(applications
+            .into_iter()
+            .flat_map(|path| {
+                [
+                    Some(Path::new("/").join(path)),
+                    home.as_ref().map(|home| home.join(path)),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .find(|path| is_executable(path)));
     }
     let Some(path) = env::var_os("PATH") else {
         return Ok(None);
@@ -278,6 +275,13 @@ fn system_browser() -> Result<Option<PathBuf>, RelayError> {
             .map(|name| dir.join(name))
         })
         .find(|path| is_executable(path)))
+}
+
+fn installed_browser(root: &Path) -> Result<Option<PathBuf>, RelayError> {
+    match system_browser()? {
+        Some(browser) => Ok(Some(browser)),
+        None => chrome::cached(root),
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -470,16 +474,16 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     let Some(installed) = Installed::load(&root)? else {
         return component_unavailable(&action);
     };
-    let (component, sockets) =
+    let (component, sockets, starting) =
         match active_component(&root, &states, &session, installed.legacy.as_ref())? {
-            Some(active) => active,
+            Some((component, sockets)) => (component, sockets, false),
             None if !private_executable(&installed.current.path(&root))? => {
                 return component_unavailable(&action);
             }
             None if opening => {
                 let sockets = socket_dir(&root, &installed.current, true)?
                     .ok_or("The OX Browser socket directory became unavailable.")?;
-                (installed.current, sockets)
+                (installed.current, sockets, true)
             }
             None => {
                 return match action {
@@ -505,12 +509,19 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         &domains,
         "--content-boundaries",
     ]);
-    if opening && let Some(browser) = system_browser()? {
-        command.arg("--executable-path").arg(
-            browser
-                .to_str()
-                .ok_or("The Chromium executable path must be UTF-8.")?,
-        );
+    if opening {
+        let browser = if starting {
+            installed_browser(&root)?
+        } else {
+            system_browser()?
+        };
+        if let Some(browser) = browser {
+            command.arg("--executable-path").arg(
+                browser
+                    .to_str()
+                    .ok_or("The Chromium executable path must be UTF-8.")?,
+            );
+        }
     }
     match action {
         Action::Open(url) => {

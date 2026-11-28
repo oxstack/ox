@@ -3,8 +3,8 @@
 mod local;
 
 use super::{
-    DOWNLOAD_ENV, INSTALL_HINT, LOCAL_HOSTS, child_command, exit_code, private_executable,
-    read_private_file, write_private_file,
+    INSTALL_HINT, LOCAL_HOSTS, child_command, chrome, private_executable, read_private_file,
+    write_private_file,
 };
 use crate::provider::RelayError;
 use chrono::{DateTime, Utc};
@@ -232,8 +232,9 @@ fn select_release(
     Err("No stable agent-browser release and matching platform binary have been published for at least 24 hours.".into())
 }
 
-fn download_client() -> Result<reqwest::Client, RelayError> {
-    let mut builder = crate::update::release_client_builder();
+pub(super) fn download_client(
+    mut builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, RelayError> {
     // Honor the system CA bundle on managed networks.
     if let Some(pem) = env::var_os("SSL_CERT_FILE").filter(|value| !value.is_empty()) {
         for certificate in reqwest::Certificate::from_pem_bundle(&fs::read(pem)?)? {
@@ -452,7 +453,10 @@ async fn check_contract(
 
 pub(super) async fn install(root: &Path, allow_fresh: bool) -> Result<u8, RelayError> {
     let _lock = crate::update::store_lock(root, false)?;
-    let browser = super::system_browser()?;
+    let browser = match super::system_browser()? {
+        Some(browser) => Some(browser),
+        None => chrome::reusable_cached(root).await?,
+    };
     if browser.is_none() && cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         return Err(
             "Install Chromium from your system package manager, then run ox browser install again."
@@ -460,7 +464,7 @@ pub(super) async fn install(root: &Path, allow_fresh: bool) -> Result<u8, RelayE
         );
     }
     let legacy = legacy_component(root)?;
-    let client = download_client()?;
+    let client = download_client(crate::update::release_client_builder())?;
     println!("Checking for an eligible agent-browser release…");
     let asset = resolve_asset(&client, allow_fresh)
         .await
@@ -481,24 +485,16 @@ pub(super) async fn install(root: &Path, allow_fresh: bool) -> Result<u8, RelayE
     }
     check_contract(root, &component, &asset.version).await?;
 
-    let browser = if let Some(browser) = browser {
-        browser.display().to_string()
-    } else {
-        println!("Installing Chrome for Testing…");
-        let mut command = child_command(root, &component);
-        for key in DOWNLOAD_ENV {
-            if let Some(value) = env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        let status = command.arg("install").status()?;
-        if !status.success() {
-            return Ok(exit_code(status));
-        }
-        "Chrome for Testing".to_owned()
+    let browser = match browser {
+        Some(browser) => browser,
+        None => chrome::install(root, allow_fresh).await?,
     };
     activate(root, &component, legacy.as_ref())?;
-    println!("agent-browser {} is ready with {browser}.", asset.version);
+    println!(
+        "agent-browser {} is ready with {}.",
+        asset.version,
+        browser.display()
+    );
     Ok(0)
 }
 

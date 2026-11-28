@@ -1,10 +1,12 @@
 # Verify a local app with OX Browser
 
-Run this on the host serving your development app. OX installs its browser component on request and uses an existing Chrome or Chromium executable when available. If the host needs Chrome for Testing, OX downloads it during installation. Linux ARM64 requires a system Chromium installation. You can choose an installed executable with `OX_BROWSER_EXECUTABLE=/absolute/path/to/chromium`.
+Run this on the host serving your development app. OX installs its browser component on request and uses an existing Chrome, Chromium, or Chrome for Testing executable when available. You can choose an installed executable with `OX_BROWSER_EXECUTABLE=/absolute/path/to/chromium`. Linux ARM64 requires a system Chromium installation. A managed Chrome for Testing download on macOS requires macOS 13 or later.
 
 Run `ox browser install` again to refresh the component. It checks the official `vercel-labs/agent-browser` releases and verifies the checksum and size of the binary for your platform. The stable release and its binary must both be at least 24 hours old. The wait gives maintainers and users time to find and withdraw a bad or compromised binary before it runs on your machine. For an urgent fix, `ox browser install --allow-fresh` skips the wait and keeps the other checks. Other browser commands use the installed component and never check for updates. Open sessions keep the component that started them. Close and reopen a session to use the refreshed version.
 
 During installation, OX can copy a matching native `agent-browser` from your `PATH`, including the native binary behind npm's standard launcher. OX verifies the copy against official release metadata and stores it privately. If OX needs a copy and finds no match locally, it downloads the verified release binary.
+
+If the host needs Chrome for Testing, installation selects the newest Stable release and platform archive that have both been available for at least 24 hours. OX checks Google's published size and checksums for the selected archive before unpacking it privately. `ox browser install --allow-fresh` can skip that wait for both managed downloads.
 
 ```sh
 ox browser install
