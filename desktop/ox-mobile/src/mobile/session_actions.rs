@@ -9,7 +9,6 @@ use crate::keyboard_on_tap;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _, Hsla,
     IntoElement, ParentElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
@@ -26,7 +25,6 @@ use ox_desk_core::{
 enum Step {
     Menu,
     Rename,
-    Archive,
 }
 
 /// What the phone has asked the host to do and has not seen answered yet.
@@ -117,9 +115,6 @@ impl Availability {
 }
 
 impl SessionActions {
-    pub(crate) fn is_open(&self) -> bool {
-        self.open.is_some()
-    }
     pub(crate) fn thread(&self) -> Option<&str> {
         self.open.as_ref().map(|open| open.thread.as_str())
     }
@@ -267,14 +262,11 @@ impl Mobile {
             return None;
         }
         let thread = self.owner()?.to_owned();
-        if !Availability::of(self.store()?, &thread).any {
+        let open = self.session_actions.thread() == Some(thread.as_str());
+        if !open && !Availability::of(self.store()?, &thread).any {
             return None;
         }
-        let label = if self.session_actions.thread() == Some(thread.as_str()) {
-            "Close"
-        } else {
-            "Actions"
-        };
+        let label = if open { "Close" } else { "Actions" };
         Some(
             button("session-actions", label)
                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -295,13 +287,6 @@ impl Mobile {
             return None;
         }
         let availability = Availability::of(store, &thread);
-        if !availability.any {
-            return None;
-        }
-        let title = store
-            .catalog_row(&thread)
-            .map(|row| row.title().to_owned())
-            .unwrap_or_default();
         let step = self.session_actions.step().unwrap_or(Step::Menu);
         let waiting = self.session_actions.has_pending();
         let muted = cx.theme().muted_foreground;
@@ -315,7 +300,6 @@ impl Mobile {
                     .child(match step {
                         Step::Menu => "Session actions",
                         Step::Rename => "Rename session",
-                        Step::Archive => "Archive session",
                     }),
             );
         match step {
@@ -346,7 +330,7 @@ impl Mobile {
                         waiting,
                         true,
                         muted,
-                        cx.listener(|app, _, _, cx| app.confirm_archive(cx)),
+                        cx.listener(|app, _, window, cx| app.archive_session(window, cx)),
                     ));
                 if waiting {
                     // A user-controlled way out of a request whose answer never
@@ -408,34 +392,6 @@ impl Mobile {
                             .child(problem.to_owned()),
                     );
                 }
-            }
-            Step::Archive => {
-                card = card
-                    .child(
-                        div().text_sm().child(format!(
-                            "Archive “{title}”? It leaves every client's session list; the transcript stays on the host."
-                        )),
-                    )
-                    .when(availability.archive.enabled && !waiting, |card| {
-                        card.child(
-                            button("session-archive-confirm", "Archive session")
-                                .danger()
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.archive_session(window, cx)
-                                })),
-                        )
-                    })
-                    .when(!availability.archive.enabled || waiting, |card| {
-                        let reason = if waiting {
-                            "Waiting for the host to apply the last change."
-                        } else {
-                            availability.archive.reason
-                        };
-                        card.child(div().text_xs().text_color(muted).child(reason))
-                    })
-                    .child(button("session-archive-cancel", "Cancel").on_click(
-                        cx.listener(|app, _, _, cx| app.return_to_menu(cx)),
-                    ));
             }
         }
         Some(card.into_any_element())
@@ -544,11 +500,6 @@ impl Mobile {
         cx.notify();
     }
 
-    fn confirm_archive(&mut self, cx: &mut Context<Self>) {
-        self.session_actions.show_step(Step::Archive);
-        cx.notify();
-    }
-
     fn return_to_menu(&mut self, cx: &mut Context<Self>) {
         self.session_actions.show_step(Step::Menu);
         cx.notify();
@@ -563,6 +514,13 @@ impl Mobile {
         let Some(thread) = self.session_actions.thread().map(str::to_owned) else {
             return;
         };
+        if self.session_actions.has_pending()
+            || !self
+                .store()
+                .is_some_and(|store| Availability::of(store, &thread).archive.enabled)
+        {
+            return;
+        }
         self.session_actions.close();
         let notice = self.store().and_then(Store::notice).map(str::to_owned);
         self.session_actions.wait_for(

@@ -222,7 +222,14 @@ impl Mobile {
         match self.screen {
             // The sheet carries its own editor; the message composer would cover
             // it and its draft stays in the store until the sheet closes.
-            Screen::Conversation if self.session_actions.is_open() => ComposerOwner::Hidden,
+            Screen::Conversation
+                if self
+                    .session_actions
+                    .thread()
+                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+            {
+                ComposerOwner::Hidden
+            }
             Screen::Conversation => {
                 ComposerOwner::Conversation(self.scope.clone(), self.owner().map(str::to_owned))
             }
