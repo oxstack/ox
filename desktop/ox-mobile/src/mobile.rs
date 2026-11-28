@@ -28,7 +28,7 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 #[path = "signin.rs"]
 mod signin;
-use signin::{Account, ChatGptLogin, TerminalAccess};
+use signin::{Account, SubscriptionLogin, TerminalAccess};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -39,6 +39,7 @@ enum Screen {
     Conversation,
     Settings,
     ChatGpt,
+    Claude,
     InputTest,
 }
 
@@ -76,7 +77,7 @@ pub(crate) struct Mobile {
     events: Option<Task<()>>,
     account: Account,
     terminal: Option<TerminalAccess>,
-    login: Option<ChatGptLogin>,
+    login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
 }
 
@@ -184,10 +185,11 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
-        if screen != Screen::ChatGpt {
+        if !matches!(screen, Screen::ChatGpt | Screen::Claude) {
             // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output outlives the view.
-            self.login = None;
+            // host reaps the process and no terminal output or pasted code
+            // outlives the view.
+            self.cancel_login(window, cx);
         }
         self.screen = screen;
         self.error = None;
@@ -582,6 +584,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
+            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -617,6 +620,7 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -855,6 +859,29 @@ impl Mobile {
                             })),
                     )
                     .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Claude Code"),
+                    )
+                    .child(div().text_sm().child(self.claude_status()))
+                    .child(
+                        button("claude-sign-in", "Sign in with Claude")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Claude, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-claude", "Refresh account").on_click(
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )

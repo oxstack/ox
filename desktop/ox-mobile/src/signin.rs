@@ -1,22 +1,31 @@
 use super::{Mobile, button, column, scroll};
-use crate::remote;
+use crate::{keyboard_on_tap, remote};
 use gpui::{
-    AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window,
-    div, px,
+    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _, link::Link};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _,
+    button::ButtonVariants as _,
+    input::{Input, InputEvent, InputState},
+    link::Link,
+};
 use ox_host_web::{
     client::Operator,
-    terminal_protocol::{Event, codex_device_code, codex_device_url},
+    terminal_protocol::{
+        Event, OpenTerminal, claude_auth_code, claude_login_url, codex_device_code,
+        codex_device_url,
+    },
 };
 use std::{io, path::PathBuf, sync::Arc};
 
-/// The host's saved ChatGPT account, read from the `ReadRows` snapshot.
+/// The host's saved agent accounts, read from the `ReadRows` snapshot.
 #[derive(Default)]
 pub(super) struct Account {
     loaded: bool,
     value: Option<String>,
+    claude: bool,
     error: Option<String>,
 }
 
@@ -25,21 +34,42 @@ pub(super) struct TerminalAccess {
     device: Option<String>,
 }
 
-/// The stock ChatGPT device sign-in on a paired host.
+/// Which stock subscription sign-in a login screen drives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignInRuntime {
+    ChatGpt,
+    Claude,
+}
+
+impl SignInRuntime {
+    fn request(self) -> OpenTerminal {
+        match self {
+            Self::ChatGpt => OpenTerminal::CodexLogin,
+            Self::Claude => OpenTerminal::ClaudeLogin,
+        }
+    }
+}
+
+/// One reviewed stock subscription sign-in on a paired host.
 ///
-/// The host owns the reviewed command, the PTY and the one-time code. This
-/// value only mirrors the frames it sends: the screen text and the stock
-/// device page stay in memory while the process runs and are discarded when
-/// it exits, and nothing here is written to disk or to a log.
-pub(super) struct ChatGptLogin {
+/// The host owns the reviewed command, the PTY and any one-time code. This
+/// value only mirrors the frames it sends: the screen text, the sign-in page
+/// and a pasted Claude code stay in memory while the process runs and are
+/// discarded when it exits. Nothing here is written to disk or to a log.
+pub(super) struct SubscriptionLogin {
+    runtime: SignInRuntime,
     phase: LoginPhase,
     operator: Option<Arc<Operator>>,
     review: Option<(String, PathBuf)>,
     screen: String,
-    device_url: Option<String>,
+    sign_in_url: Option<String>,
     device_code: Option<String>,
+    code: Option<Entity<InputState>>,
+    code_error: Option<String>,
     summary: Option<String>,
-    // The tasks are held only so dropping this value cancels them.
+    // The tasks and the input subscription are held only so dropping this
+    // value cancels them.
+    _code_events: Option<Subscription>,
     _opening: Option<Task<()>>,
     _events: Option<Task<()>>,
 }
@@ -55,28 +85,73 @@ enum LoginPhase {
     Failed,
 }
 
-impl ChatGptLogin {
-    fn opening() -> Self {
-        Self {
+impl SubscriptionLogin {
+    fn opening(runtime: SignInRuntime, window: &mut Window, cx: &mut Context<Mobile>) -> Self {
+        let mut login = Self {
+            runtime,
             phase: LoginPhase::Opening,
             operator: None,
             review: None,
             screen: String::new(),
-            device_url: None,
+            sign_in_url: None,
             device_code: None,
+            code: None,
+            code_error: None,
             summary: None,
+            _code_events: None,
             _opening: None,
             _events: None,
+        };
+        if runtime == SignInRuntime::Claude {
+            // The prompt may echo nothing; keep the typed value masked in the
+            // app as well. The field is dropped or cleared when the view leaves.
+            let code = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Code or redirect URL Claude Code shows")
+                    .masked(true)
+            });
+            login._code_events = Some(cx.subscribe_in(&code, window, |app, _, event, _, cx| {
+                super::keyboard(event);
+                if matches!(event, InputEvent::Change)
+                    && let Some(login) = app.login.as_mut()
+                {
+                    login.code_error = None;
+                }
+                cx.notify();
+            }));
+            login.code = Some(code);
+        }
+        login
+    }
+
+    /// Drop the terminal contents once the process has ended. The page and a
+    /// pasted code have no use after that and must not linger in the app.
+    fn forget_output(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.screen.clear();
+        self.sign_in_url = None;
+        self.device_code = None;
+        self.code_error = None;
+        self.operator = None;
+        if let Some(code) = &self.code {
+            code.update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
-    /// Drop the terminal contents once the process has ended. The one-time
-    /// code has no use after that and must not linger in the app.
-    fn forget_output(&mut self) {
-        self.screen.clear();
-        self.device_url = None;
-        self.device_code = None;
-        self.operator = None;
+    /// Keep the first official page the terminal showed. Later frames may
+    /// scroll it away, and the host may hand over the complete line before
+    /// terminal wrapping split it on screen.
+    fn capture_url(&mut self, host_line: Option<&str>, screen: &str) {
+        let captured = match self.runtime {
+            SignInRuntime::ChatGpt => host_line
+                .and_then(codex_device_url)
+                .or_else(|| codex_device_url(screen)),
+            SignInRuntime::Claude => host_line
+                .and_then(claude_login_url)
+                .or_else(|| claude_login_url(screen)),
+        };
+        if captured.is_some() {
+            self.sign_in_url = captured;
+        }
     }
 }
 
@@ -102,8 +177,8 @@ fn open_stock_page(cx: &mut gpui::App, url: &str) {
 }
 
 impl Mobile {
-    /// Read the host's saved ChatGPT account and this device's terminal grant
-    /// together, so the sign-in screen can refuse before opening a socket.
+    /// Read the host's saved accounts and this device's terminal grant
+    /// together, so a sign-in screen can refuse before opening a socket.
     pub(super) fn refresh_sign_in_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -116,6 +191,7 @@ impl Mobile {
                 match result {
                     Ok(status) => {
                         app.account.value = status.account;
+                        app.account.claude = status.claude;
                         app.account.error = status.account_error;
                         app.terminal = Some(TerminalAccess {
                             allowed: status.terminal,
@@ -130,18 +206,20 @@ impl Mobile {
         cx.notify();
     }
 
-    fn refresh_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Read both saved accounts again after a sign-in terminal ends.
+    fn refresh_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let task = cx.background_spawn(async move { remote::chatgpt_account(client) });
+        let task = cx.background_spawn(async move { remote::saved_accounts(client) });
         self.status = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, _, cx| {
                 app.account.loaded = true;
                 match result {
-                    Ok(account) => {
-                        app.account.value = account;
+                    Ok(accounts) => {
+                        app.account.value = accounts.chatgpt;
+                        app.account.claude = accounts.claude;
                         app.account.error = None;
                     }
                     Err(error) => app.account.error = Some(error.to_string()),
@@ -152,9 +230,9 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Open the reviewed Codex login. Nothing starts until the host's preview
+    /// Open the reviewed stock login. Nothing starts until the host's preview
     /// arrives and the operator answers it with an explicit Run.
-    fn open_chatgpt_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_login(&mut self, runtime: SignInRuntime, window: &mut Window, cx: &mut Context<Self>) {
         if self.login.is_some() {
             return;
         }
@@ -162,8 +240,9 @@ impl Mobile {
             return;
         };
         self.error = None;
-        let task = cx.background_spawn(async move { remote::codex_login(client) });
-        let mut login = ChatGptLogin::opening();
+        let request = runtime.request();
+        let task = cx.background_spawn(async move { remote::login(client, request) });
+        let mut login = SubscriptionLogin::opening(runtime, window, cx);
         login._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| app.login_opened(result, window, cx));
@@ -182,6 +261,7 @@ impl Mobile {
             Ok(operator) => Arc::new(operator),
             Err(error) => {
                 if let Some(login) = self.login.as_mut() {
+                    login.forget_output(window, cx);
                     login.phase = LoginPhase::Failed;
                     login.summary = Some(error.to_string());
                 }
@@ -237,13 +317,11 @@ impl Mobile {
                     screen, login_url, ..
                 } => {
                     // The host's output stays in this view only. The app opens
-                    // just the stock device page, never a URL it guesses at.
-                    // Keep the page once seen: later frames may scroll it away.
-                    let captured = login_url.as_deref().and_then(|line| codex_device_url(line));
-                    if let Some(url) = captured.or_else(|| codex_device_url(&screen)) {
-                        login.device_url = Some(url);
-                    }
-                    if login.device_url.is_some()
+                    // just the official page these parsers accept, never a URL
+                    // it guesses at.
+                    login.capture_url(login_url.as_deref(), &screen);
+                    if login.runtime == SignInRuntime::ChatGpt
+                        && login.sign_in_url.is_some()
                         && let Some(code) = codex_device_code(&screen)
                     {
                         login.device_code = Some(code.to_owned());
@@ -252,13 +330,13 @@ impl Mobile {
                     false
                 }
                 Event::Error { error } => {
-                    login.forget_output();
+                    login.forget_output(window, cx);
                     login.phase = LoginPhase::Failed;
                     login.summary = Some(error);
                     true
                 }
                 Event::Exit { exit } => {
-                    login.forget_output();
+                    login.forget_output(window, cx);
                     login.phase = LoginPhase::Finished;
                     login.summary = Some(match exit {
                         Some(code) => {
@@ -272,7 +350,7 @@ impl Mobile {
             }
         };
         if ended {
-            self.refresh_account(window, cx);
+            self.refresh_accounts(window, cx);
         }
         cx.notify();
     }
@@ -285,7 +363,7 @@ impl Mobile {
             if matches!(login.phase, LoginPhase::Finished | LoginPhase::Failed) {
                 false
             } else {
-                login.forget_output();
+                login.forget_output(window, cx);
                 login.phase = LoginPhase::Failed;
                 login.summary =
                     Some("The host closed the sign-in terminal before it exited.".to_owned());
@@ -293,12 +371,12 @@ impl Mobile {
             }
         };
         if ended {
-            self.refresh_account(window, cx);
+            self.refresh_accounts(window, cx);
         }
         cx.notify();
     }
 
-    fn run_chatgpt_login(&mut self, cx: &mut Context<Self>) {
+    fn run_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(login) = self.login.as_mut() else {
             return;
         };
@@ -308,7 +386,7 @@ impl Mobile {
         match operator.run() {
             Ok(()) => login.phase = LoginPhase::Starting,
             Err(error) => {
-                login.forget_output();
+                login.forget_output(window, cx);
                 login.phase = LoginPhase::Failed;
                 login.summary = Some(error.to_string());
             }
@@ -316,8 +394,44 @@ impl Mobile {
         cx.notify();
     }
 
-    fn cancel_chatgpt_login(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(login) = self.login.as_mut() {
+            login.forget_output(window, cx);
+        }
         self.login = None;
+        cx.notify();
+    }
+
+    /// Send one pasted Claude code to the stock prompt, then clear it. The
+    /// value is not kept anywhere and the terminal frame is the only copy.
+    fn send_claude_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(login) = self.login.as_mut() else {
+            return;
+        };
+        if login.runtime != SignInRuntime::Claude || login.phase != LoginPhase::Running {
+            return;
+        }
+        let Some(input) = login.code.clone() else {
+            return;
+        };
+        let Some(operator) = login.operator.clone() else {
+            return;
+        };
+        let value = input.read(cx).value().to_string();
+        let Some(code) = claude_auth_code(&value) else {
+            login.code_error = Some("Paste the code or redirect URL Claude Code shows.".to_owned());
+            cx.notify();
+            return;
+        };
+        let mut text = code.to_owned();
+        text.push('\r');
+        match operator.keys(&text) {
+            Ok(()) => {
+                login.code_error = None;
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            Err(error) => login.code_error = Some(error.to_string()),
+        }
         cx.notify();
     }
 
@@ -335,6 +449,20 @@ impl Mobile {
         }
     }
 
+    pub(super) fn claude_status(&self) -> String {
+        if let Some(error) = &self.account.error {
+            return error.clone();
+        }
+        if !self.account.loaded {
+            return "Checking the host's Claude account…".to_owned();
+        }
+        if self.account.claude {
+            "Signed in with Claude on the host.".to_owned()
+        } else {
+            "Signed out on the host.".to_owned()
+        }
+    }
+
     fn grant_command(&self) -> String {
         match self
             .terminal
@@ -345,24 +473,42 @@ impl Mobile {
             None => "ox host terminal <device-id> on".to_owned(),
         }
     }
-    /// One native Codex device sign-in: the host's reviewed command, an
-    /// explicit Run, then the stock ChatGPT page and the one-time code its
-    /// terminal printed. Claude, Antigravity and a general terminal follow in
-    /// their own changes.
+
+    /// One native stock sign-in: the host's reviewed command, an explicit
+    /// Run, then the official page the CLI printed. Claude Code may also ask
+    /// for a pasted code, which arrives through a masked field that is
+    /// cleared on send, back and restart.
     pub(super) fn chatgpt_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.login_screen(SignInRuntime::ChatGpt, cx)
+    }
+
+    pub(super) fn claude_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.login_screen(SignInRuntime::Claude, cx)
+    }
+
+    fn login_screen(&self, runtime: SignInRuntime, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
-        let mut view = scroll("chatgpt-sign-in")
-            .child(div().text_sm().child(self.chatgpt_status()))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Review the command to start Codex sign-in on the host."),
-            )
-            .child(div().text_xs().text_color(muted).child(
+        let (view_id, status, intro) = match runtime {
+            SignInRuntime::ChatGpt => (
+                "chatgpt-sign-in",
+                self.chatgpt_status(),
+                "Review the command to start Codex sign-in on the host.",
+            ),
+            SignInRuntime::Claude => (
+                "claude-sign-in",
+                self.claude_status(),
+                "Review the command to start Claude Code sign-in on the host.",
+            ),
+        };
+        let mut view = scroll(view_id)
+            .child(div().text_sm().child(status))
+            .child(div().text_sm().text_color(muted).child(intro));
+        if runtime == SignInRuntime::ChatGpt {
+            view = view.child(div().text_xs().text_color(muted).child(
                 "Device sign-in must be enabled in the ChatGPT account's security settings.",
             ));
+        }
 
         match &self.terminal {
             None => {
@@ -411,11 +557,15 @@ impl Mobile {
             }
         }
 
+        let start_id = match runtime {
+            SignInRuntime::ChatGpt => "start-chatgpt-login",
+            SignInRuntime::Claude => "start-claude-login",
+        };
         if self.login.is_none() {
             let allowed = self.terminal.as_ref().is_some_and(|access| access.allowed);
             view = view.child(
                 button(
-                    "start-chatgpt-login",
+                    start_id,
                     if allowed {
                         "Sign in on the host"
                     } else {
@@ -424,11 +574,13 @@ impl Mobile {
                 )
                 .primary()
                 .disabled(!allowed)
-                .on_click(cx.listener(|app, _, window, cx| app.open_chatgpt_login(window, cx))),
+                .on_click(
+                    cx.listener(move |app, _, window, cx| app.open_login(runtime, window, cx)),
+                ),
             );
         }
 
-        let Some(login) = self.login.as_ref() else {
+        let Some(login) = self.login.as_ref().filter(|login| login.runtime == runtime) else {
             return view;
         };
         let state = match login.phase {
@@ -462,44 +614,35 @@ impl Mobile {
                 );
         }
         if login.phase == LoginPhase::Review {
-            card = card.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button("run-chatgpt-login", "Run")
-                            .primary()
-                            .on_click(cx.listener(|app, _, _, cx| app.run_chatgpt_login(cx))),
-                    )
-                    .child(
-                        button("cancel-chatgpt-login", "Cancel")
-                            .on_click(cx.listener(|app, _, _, cx| app.cancel_chatgpt_login(cx))),
-                    ),
-            );
+            let (run_id, cancel_id) = match runtime {
+                SignInRuntime::ChatGpt => ("run-chatgpt-login", "cancel-chatgpt-login"),
+                SignInRuntime::Claude => ("run-claude-login", "cancel-claude-login"),
+            };
+            card =
+                card.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(run_id, "Run").primary().on_click(
+                                cx.listener(|app, _, window, cx| app.run_login(window, cx)),
+                            ),
+                        )
+                        .child(button(cancel_id, "Cancel").on_click(
+                            cx.listener(|app, _, window, cx| app.cancel_login(window, cx)),
+                        )),
+                );
         }
-        if login.device_code.is_none() && !login.screen.is_empty() {
-            let screen = login
-                .screen
-                .lines()
-                .map(str::trim_end)
-                .collect::<Vec<_>>()
-                .join("\n");
+        if login.runtime == SignInRuntime::ChatGpt
+            && login.device_code.is_none()
+            && !login.screen.is_empty()
+        {
+            let screen = rendered_screen(&login.screen);
             card = card
                 .child(div().text_xs().text_color(muted).child(
                     "At the sign-in page, enter the one-time code printed in this host output.",
                 ))
-                .child(
-                    div()
-                        .id("chatgpt-terminal")
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().background)
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .child(screen),
-                );
+                .child(terminal_output("chatgpt-terminal", screen, &mono, cx));
         }
         if let Some(code) = &login.device_code {
             let copy = code.clone();
@@ -519,36 +662,109 @@ impl Mobile {
                     )),
                 );
         }
-        if let Some(url) = &login.device_url {
-            let target = url.clone();
+        if login.runtime == SignInRuntime::Claude && !login.screen.is_empty() {
+            let screen = rendered_screen(&login.screen);
             card = card.child(
-                Link::new("chatgpt-device-page")
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Follow the host output, then paste the code here."),
+            );
+            card = card.child(terminal_output("claude-terminal", screen, &mono, cx));
+        }
+        if login.runtime == SignInRuntime::Claude
+            && login.phase == LoginPhase::Running
+            && let Some(input) = &login.code
+        {
+            let value = input.read(cx).value();
+            let ready = claude_auth_code(&value).is_some();
+            card = card
+                .child(div().text_sm().child("Paste the code Claude Code shows."))
+                .child(keyboard_on_tap(
+                    Input::new(input),
+                    input.read(cx).focus_handle(cx),
+                ))
+                .child(
+                    button("send-claude-code", "Send code")
+                        .primary()
+                        .disabled(!ready)
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.send_claude_code(window, cx)),
+                        ),
+                );
+            if let Some(error) = &login.code_error {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+        }
+        if let Some(url) = &login.sign_in_url {
+            let target = url.clone();
+            let (id, label) = match runtime {
+                SignInRuntime::ChatGpt => ("chatgpt-device-page", "Open ChatGPT sign-in"),
+                SignInRuntime::Claude => ("claude-sign-in-page", "Open Claude sign-in"),
+            };
+            card = card.child(
+                Link::new(id)
                     .on_click(cx.listener(move |_, _, _, cx| open_stock_page(cx, &target)))
-                    .child("Open ChatGPT sign-in"),
+                    .child(label),
             );
         }
         if let Some(summary) = &login.summary {
             card = card.child(div().text_sm().child(summary.clone()));
         }
         if matches!(login.phase, LoginPhase::Finished | LoginPhase::Failed) {
-            card = card.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button("retry-chatgpt-login", "Sign in again")
-                            .primary()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.login = None;
-                                app.open_chatgpt_login(window, cx);
-                            })),
-                    )
-                    .child(
-                        button("close-chatgpt-login", "Close")
-                            .on_click(cx.listener(|app, _, _, cx| app.cancel_chatgpt_login(cx))),
-                    ),
-            );
+            let (retry_id, close_id) = match runtime {
+                SignInRuntime::ChatGpt => ("retry-chatgpt-login", "close-chatgpt-login"),
+                SignInRuntime::Claude => ("retry-claude-login", "close-claude-login"),
+            };
+            card =
+                card.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(retry_id, "Sign in again")
+                                .primary()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.cancel_login(window, cx);
+                                    app.open_login(runtime, window, cx);
+                                })),
+                        )
+                        .child(button(close_id, "Close").on_click(
+                            cx.listener(|app, _, window, cx| app.cancel_login(window, cx)),
+                        )),
+                );
         }
         view.child(card)
     }
+}
+
+fn rendered_screen(screen: &str) -> String {
+    screen
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn terminal_output(
+    id: &'static str,
+    screen: String,
+    mono: &SharedString,
+    cx: &mut Context<Mobile>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .p_2()
+        .rounded_md()
+        .bg(cx.theme().background)
+        .max_h(px(320.))
+        .overflow_y_scroll()
+        .font_family(mono.clone())
+        .text_xs()
+        .child(screen)
 }
