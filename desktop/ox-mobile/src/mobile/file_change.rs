@@ -225,6 +225,7 @@ impl Mobile {
     pub(super) fn close_file_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_change = None;
         self.navigate(Screen::Conversation, window, cx);
+        self.refresh_conversation(window, cx);
     }
 
     /// The patch screen. The detail is a plain, full-width text layout: a long
