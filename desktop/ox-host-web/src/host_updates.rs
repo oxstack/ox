@@ -28,8 +28,8 @@ pub struct Status {
 
 /// The body of the signed `settings` request that carries one [`Command`].
 ///
-/// The desktop admin socket, the web settings page and the phone all use this
-/// one envelope, so the command cannot drift between them.
+/// The paired native clients share this envelope with the host's settings
+/// action.
 pub fn request(command: Command) -> serde_json::Value {
     serde_json::json!({"action": "host_update", "command": command})
 }
@@ -104,12 +104,12 @@ mod wire_tests {
 
 // Terminal sessions live in the web service, outside the agent engine's turn count.
 // The shared lease serializes starting a PTY with reserving an idle host for update.
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub static TERMINALS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub use controller::*;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod controller {
     use super::*;
     use std::{
@@ -270,7 +270,11 @@ mod controller {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(
+    test,
+    feature = "server",
+    not(any(target_os = "ios", target_os = "android"))
+))]
 mod tests {
     use super::*;
     #[test]
@@ -315,7 +319,11 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(
+    test,
+    feature = "server",
+    not(any(target_os = "ios", target_os = "android"))
+))]
 mod recovery_tests {
     use super::*;
     #[test]
