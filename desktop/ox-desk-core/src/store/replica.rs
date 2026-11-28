@@ -76,16 +76,12 @@ impl Remote {
             .is_some_and(|c| c.iter().any(|v| v == cap))
     }
 
-    /// A send is waiting for the host, or the host never acknowledged one. Its
-    /// text must stay in memory only: it is not a draft the user chose to park.
-    pub(super) fn has_unknown_delivery(&self, owner: Option<&str>) -> bool {
-        self.pending
-            .values()
-            .any(|(pending, ..)| pending.as_deref() == owner)
-            || self
-                .unconfirmed
-                .iter()
-                .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
+    /// An unacknowledged send copied back into the composer on reconnect has
+    /// unknown delivery. An in-flight send still lives outside the composer.
+    pub(super) fn has_restored_unconfirmed(&self, owner: Option<&str>) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
     }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
@@ -1555,14 +1551,14 @@ mod local_command_tests {
             .iter()
             .find_map(|(id, action)| matches!(action, Action::SendText(..)).then(|| id.clone()))
             .expect("a send was written");
-        // A successful acknowledgement leaves no draft to rehydrate.
+        store.edit(Some("t00000"), "follow-up".into());
+        let follow_up = [
+            (None, "new conversation".into()),
+            (Some("t00000".into()), "follow-up".into()),
+        ];
+        assert_eq!(store.unsent_drafts(), follow_up);
         store.apply_host(Server::Ack { id }).unwrap();
-        assert!(
-            store
-                .unsent_drafts()
-                .iter()
-                .all(|(owner, _)| owner.as_deref() != Some("t00000"))
-        );
+        assert_eq!(store.unsent_drafts(), follow_up);
 
         // A rejected send is a draft again and may be restored.
         store.edit(Some("t00000"), "retry".into());

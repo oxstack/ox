@@ -301,7 +301,7 @@ impl Store {
             .filter(|(owner, _)| {
                 !self
                     .remote()
-                    .is_some_and(|remote| remote.has_unknown_delivery(owner.as_deref()))
+                    .is_some_and(|remote| remote.has_restored_unconfirmed(owner.as_deref()))
             })
             .collect();
         drafts.sort_by(|left, right| left.0.cmp(&right.0));
