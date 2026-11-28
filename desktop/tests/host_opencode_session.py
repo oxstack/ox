@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import tempfile
 import threading
 import time
@@ -41,6 +42,22 @@ class DesktopClient(Client):
 def available(client, project):
     client.send(type="local_opencode_available", project=str(project))
     return client.until(lambda frame: frame["type"] == "local_opencode_available")["available"]
+
+
+def available_without_hello(endpoint, project, scope):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect(endpoint)
+        with conn.makefile("rb") as frames:
+            probe = {"type": "local_opencode_available", "project": str(project)}
+            conn.sendall(json.dumps(probe).encode() + b"\n")
+            reply = json.loads(frames.readline())
+            assert reply["type"] == "local_opencode_available", reply
+            subscribe = {"type": "subscribe", "scope": scope, "terminal": True}
+            conn.sendall(json.dumps(subscribe).encode() + b"\n")
+            rejected = json.loads(frames.readline())
+            assert rejected["type"] == "error" and "hello first" in rejected["message"], rejected
+            return reply["available"]
 
 
 def await_result(client, key):
@@ -124,11 +141,12 @@ def exercise(root, host, ox, stock, provider):
     with (root / "host.log").open("w") as log:
         with session_host(binary, root, env, log) as local, closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
             assert "local_opencode_available" in client.hello["capabilities"], client.hello
-            assert not available(client, project), "An uninstalled runtime was offered"
+            assert not available_without_hello(env["OX_HOST_SOCKET"], project, route), "An uninstalled runtime was offered"
             client.open(route)
             error = client.until(lambda frame: frame["type"] == "error")
             assert "Install OpenCode on this host" in error["message"], error
             (root / "bin/opencode").symlink_to(stock)
+            assert available_without_hello(env["OX_HOST_SOCKET"], project, route)
             assert available(client, project), "The local host did not see the installed executable"
             assert not available(client, root / "missing")
             assert route_worker_switches(local.pid) is None

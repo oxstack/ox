@@ -804,7 +804,10 @@ impl Engine {
                     "The requested runtime is unavailable on this OX host protocol version",
                 ));
             }
-        } else if !matches!(message, Client::Hello { .. }) {
+        } else if !matches!(
+            message,
+            Client::Hello { .. } | Client::LocalOpenCodeAvailable { .. }
+        ) {
             return Err(io::Error::other("Send a protocol hello first"));
         }
         match message {
@@ -1027,7 +1030,10 @@ impl Engine {
                 self.subscribe(id, scope, after)
             }
             Client::LocalOpenCodeAvailable { project } => {
-                let available = client.surface == Some(ox_desk_core::surface::Surface::Desktop)
+                // A same-user socket can ask this before Hello. The bridge denies it,
+                // and this boolean projects unchanged at every wire version.
+                let available = (client.version.is_none()
+                    || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
                     && project.is_absolute()
                     && project.is_dir()
                     && self.config.installed(Runtime::OpenCode);

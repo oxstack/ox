@@ -2,7 +2,7 @@
 
 Open a trusted project in local OX Desktop, select **Agent**, choose **OpenCode** under **Run with**, and pick a configured OX API model. Desktop saves the selected runtime and alias as its normal project route. The option appears when the local host finds the installed CLI on its standard execution path. Checking availability never runs the CLI. Selecting the model starts the host's normal compatibility checks before accepting a prompt. Existing drafts stay on their original route when switching to OpenCode. The standalone `ox opencode` launcher has its own lifecycle and configuration.
 
-An explicit project subscription requires wire protocol 3 and a local Desktop connection. The paired-device bridge rejects both readiness queries and OpenCode subscriptions. Public route discovery, catalog watches and broad subscriptions omit the route.
+The picker checks availability through a single read-only request to the running host's same-user socket. It reads the executable's current status on the host's PATH without running settings preparation. An explicit project subscription requires wire protocol 3 and a local Desktop connection. The paired-device bridge rejects both readiness queries and OpenCode subscriptions. Public route discovery, catalog watches and broad subscriptions omit the route.
 
 ## Authority
 

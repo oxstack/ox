@@ -7,7 +7,7 @@ use ox_desk_core::{
     links::LinkEvent,
     store::{Profile, Route, Store, ThreadRow, replica},
 };
-use ox_host_service::{Paths, ensure_running, is_running};
+use ox_host_service::{Paths, connect_running, ensure_running, is_running};
 #[cfg(test)]
 use std::io::BufRead as _;
 use std::{
@@ -40,14 +40,13 @@ impl HostLink {
         }
     }
     pub(crate) fn local_opencode_available(&self, project: &Path) -> io::Result<bool> {
-        use ox_desk_core::host_protocol::LOCAL_OPENCODE_AVAILABLE;
         if self.remote().is_some() {
             return Ok(false);
         }
-        let (mut input, mut socket, capabilities, _) = self.handshake()?;
-        if !capabilities.iter().any(|c| c == LOCAL_OPENCODE_AVAILABLE) {
+        // The picker checks the running host without preparing a session subscription.
+        let Some(mut socket) = connect_running(&Paths::discover()?)? else {
             return Ok(false);
-        }
+        };
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         write_frame(
             &mut socket,
@@ -55,7 +54,7 @@ impl HostLink {
                 project: project.to_owned(),
             },
         )?;
-        match read_frame(&mut input)? {
+        match read_frame(&mut BufReader::new(socket))? {
             Server::LocalOpenCodeAvailable { available } => Ok(available),
             Server::Error { message, .. } => Err(io::Error::other(message)),
             _ => Err(io::Error::other(

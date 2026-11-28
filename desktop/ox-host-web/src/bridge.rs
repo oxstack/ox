@@ -563,6 +563,10 @@ mod tests {
         };
         let mut other = scope.clone();
         other.project = "/other".into();
+        let readiness = Client::LocalOpenCodeAvailable {
+            project: scope.project.clone(),
+        };
+        assert!(!a.permit(&app, &readiness));
         assert!(a.permit(&app, &Client::Hello { version: VERSION }));
         let hello = Server::Hello {
             version: VERSION,
@@ -572,12 +576,7 @@ mod tests {
             host: None,
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
-        assert!(!a.permit(
-            &app,
-            &Client::LocalOpenCodeAvailable {
-                project: scope.project.clone(),
-            }
-        ));
+        assert!(!a.permit(&app, &readiness));
         let opencode = Client::Subscribe {
             scope: Some(Scope {
                 project: scope.project.clone(),
