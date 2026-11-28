@@ -379,18 +379,24 @@ impl Workbench {
         else {
             return;
         };
-        if !self
+        let Some(store) = self
             .store
             .as_ref()
-            .is_some_and(|store| store.can_compose(Some(&owner)))
-        {
+            .filter(|store| store.can_compose(Some(&owner)))
+        else {
             preview.viewport.update(cx, |viewport, cx| {
                 viewport.error =
                     Some("Wait for the composer to be ready, then add the screenshot.".into());
                 cx.notify();
             });
             return;
-        }
+        };
+        let project = store.profile().project.clone();
+        let route = store.profile().route.clone();
+        let capture_focus = window
+            .focused(cx)
+            .filter(|_| preview.focus.contains_focused(window, cx))
+            .map(|focus| focus.downgrade());
         preview.viewport.update(cx, |viewport, cx| {
             viewport.capturing = true;
             viewport.error = None;
@@ -412,9 +418,22 @@ impl Workbench {
                     }
                 }
                 cx.notify();
+                // Like a pasted image, the accepted screenshot belongs to the original draft.
+                let attached = s.store.as_mut().is_some_and(|store| {
+                    if store.profile().project != project
+                        || store.profile().route != route
+                        || !store.can_compose(Some(&owner))
+                    {
+                        return false;
+                    }
+                    // The bounded viewport JPEG is already smaller than the local paste limit.
+                    store.attach_image(Some(&owner), image);
+                    true
+                });
                 let Some(preview) = s.browser_preview.as_ref().filter(|preview| {
                     preview.viewport.entity_id() == generation
                         && preview.owner == owner
+                        && !s.review.open
                         && s.browser_owner() == Some(owner.as_str())
                 }) else {
                     return;
@@ -423,20 +442,19 @@ impl Workbench {
                     viewport.capturing = false;
                     cx.notify();
                 });
-                let Some(store) = s
-                    .store
-                    .as_mut()
-                    .filter(|store| store.can_compose(Some(&owner)))
-                else {
+                if !attached
+                    || !window.is_window_active()
+                    || !capture_focus
+                        .as_ref()
+                        .and_then(WeakFocusHandle::upgrade)
+                        .is_some_and(|focus| focus.is_focused(window))
+                {
                     return;
-                };
-                // The bounded viewport JPEG is already smaller than the local paste limit.
-                store.attach_image(Some(&owner), image);
+                }
                 if preview.expanded || s.pane_width < px(500. + WIDTH) {
                     s.clear_browser_preview(Some(window), cx);
                 }
                 s.focus_editor_for = Some(Some(owner));
-                cx.notify();
             });
         })
         .detach();

@@ -1,8 +1,5 @@
 //! Typed companion operations for the local browser.
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::{path::Path, process::Command};
 
 pub(crate) enum PreviewPort {
     Ready(u16),
@@ -21,11 +18,15 @@ fn parse_port(endpoint: &str) -> Option<u16> {
     port.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
-fn command(project: &Path, label: &str) -> Command {
+fn companion() -> Command {
     let mut command = Command::new(super::ox());
+    command.arg("browser").env("PATH", super::child_path());
     command
-        .args(["browser", "--session", label])
-        .current_dir(project);
+}
+
+fn command(project: &Path, label: &str) -> Command {
+    let mut command = companion();
+    command.args(["--session", label]).current_dir(project);
     command
 }
 
@@ -37,7 +38,10 @@ pub(crate) fn open(project: &Path, label: &str, url: &str) -> Result<(), String>
     if output.status.success() {
         return Ok(());
     }
-    Err(command_error(output, "Could not open the local browser."))
+    Err(command_error(
+        &output.stderr,
+        "Could not open the local browser.",
+    ))
 }
 
 pub(crate) fn close(project: &Path, label: &str) -> Result<(), String> {
@@ -48,30 +52,37 @@ pub(crate) fn close(project: &Path, label: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(command_error(output, "Could not stop the browser session."))
+        Err(command_error(
+            &output.stderr,
+            "Could not stop the browser session.",
+        ))
     }
 }
 
 pub(crate) fn install() -> Result<(), String> {
-    let output = Command::new(super::ox())
-        .args(["browser", "install"])
-        .env("PATH", super::child_path())
+    let output = companion()
+        .arg("install")
         .output()
         .map_err(|error| format!("Could not install the browser component. {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
         Err(command_error(
-            output,
+            &output.stderr,
             "Could not install the browser component.",
         ))
     }
 }
 
-fn command_error(output: Output, fallback: &str) -> String {
-    String::from_utf8_lossy(&output.stderr)
+fn command_error(stderr: &[u8], fallback: &str) -> String {
+    String::from_utf8_lossy(stderr)
         .lines()
-        .next()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("--- AGENT_BROWSER_PAGE_CONTENT ")
+                && !line.starts_with("--- END_AGENT_BROWSER_PAGE_CONTENT ")
+        })
         .map(|line| line.strip_prefix("ox: ").unwrap_or(line))
         .filter(|line| !line.is_empty())
         .map(|line| line.chars().take(200).collect())
@@ -99,7 +110,15 @@ pub(crate) fn preview_port(project: &Path, label: &str) -> Result<PreviewPort, S
 
 #[cfg(test)]
 mod tests {
-    use super::parse_port;
+    use super::{command_error, parse_port};
+
+    #[test]
+    fn shows_browser_error_inside_the_content_boundary() {
+        let stderr = b"--- AGENT_BROWSER_PAGE_CONTENT nonce=fixture origin=unknown ---\n\
+            Chrome not found.\n--- END_AGENT_BROWSER_PAGE_CONTENT nonce=fixture ---\n";
+        assert_eq!(command_error(stderr, "Start failed."), "Chrome not found.");
+        assert_eq!(command_error(b"\n", "Start failed."), "Start failed.");
+    }
 
     #[test]
     fn accepts_only_the_companion_loopback_origin() {
