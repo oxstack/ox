@@ -14,8 +14,8 @@ use gpui_component::{
 use ox_host_web::{
     client::Operator,
     terminal_protocol::{
-        Event, OpenTerminal, claude_auth_code, claude_login_url, codex_device_code,
-        codex_device_url,
+        Event, OpenTerminal, capture_login_url, claude_auth_code, claude_login_url,
+        codex_device_code, codex_device_url,
     },
 };
 use std::{io, path::PathBuf, sync::Arc};
@@ -141,16 +141,12 @@ impl SubscriptionLogin {
     /// scroll it away, and the host may hand over the complete line before
     /// terminal wrapping split it on screen.
     fn capture_url(&mut self, host_line: Option<&str>, screen: &str) {
-        let captured = match self.runtime {
-            SignInRuntime::ChatGpt => host_line
-                .and_then(codex_device_url)
-                .or_else(|| codex_device_url(screen)),
-            SignInRuntime::Claude => host_line
-                .and_then(claude_login_url)
-                .or_else(|| claude_login_url(screen)),
+        let parse = match self.runtime {
+            SignInRuntime::ChatGpt => codex_device_url,
+            SignInRuntime::Claude => claude_login_url,
         };
-        if captured.is_some() {
-            self.sign_in_url = captured;
+        if let Some(url) = capture_login_url(parse, self.sign_in_url.is_some(), host_line, screen) {
+            self.sign_in_url = Some(url);
         }
     }
 }
