@@ -5,7 +5,10 @@ use ox_desk_core::{
     runtime::Route,
     store::{Store, replica::ReplicaTransport},
 };
-use ox_host_web::client::{self, Credential, Invitation, PairedClient};
+use ox_host_web::{
+    client::{self, Credential, Invitation, Operator, PairedClient},
+    terminal_protocol::OpenTerminal,
+};
 use std::{
     io::{self, BufReader},
     net::Shutdown,
@@ -49,6 +52,14 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     Ok(revoked.err().map(|_| {
         "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
     }))
+}
+
+/// Open the reviewed host shell for `project` on this paired host.
+///
+/// The host still authorizes the terminal, shows its explicit command review and
+/// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.
+pub(crate) fn operator(client: PairedClient, project: PathBuf) -> io::Result<Operator> {
+    client::runtime()?.block_on(client.operator(OpenTerminal::Shell { project }))
 }
 
 pub(crate) struct Directory {
