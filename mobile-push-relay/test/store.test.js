@@ -264,6 +264,8 @@ test('revocation removes the routing token from the logical row', async (t) => {
     );
     await assert.rejects(
       store.revokeInstallation({ hostId: HOST_A, installationId: INSTALL_A }),
+      (error) => error instanceof StoreError && error.code === 'storage' &&
+        error.message === 'relay store failed: storage' && error.cause === undefined,
     );
     db.exec('DROP TRIGGER fail_invalidation');
     assert.equal(read().state, 'active');

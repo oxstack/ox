@@ -167,9 +167,9 @@ export class SqliteRelayStore extends RelayStore {
     const provider = readProvider(input.provider);
     const routingToken = readRoutingToken(input.routingToken);
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       const existing = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
       if (!existing) {
         const registrationId = newId();
@@ -233,9 +233,9 @@ export class SqliteRelayStore extends RelayStore {
     const hostId = readOpaqueId(input.hostId, 'hostId');
     const installationId = readOpaqueId(input.installationId, 'installationId');
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       const existing = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
       if (!existing) return { status: 'not_found', invalidatedDeliveries: 0 };
 
@@ -276,9 +276,9 @@ export class SqliteRelayStore extends RelayStore {
     const eventRef = readEventRef(input.eventRef);
     const expiresAtMs = readExpiresAt(input.expiresAt);
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       const registration = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
       if (!registration) return { status: EnqueueStatus.NOT_REGISTERED };
 
@@ -331,9 +331,9 @@ export class SqliteRelayStore extends RelayStore {
   async claimDeliveries(request) {
     const { limit, hostId } = readClaimRequest(request);
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       this.#sweep(now);
       const rows = hostId
         ? this.#db.prepare(CLAIM_HOST_SQL).all(now, now, now, hostId, limit)
@@ -380,8 +380,12 @@ export class SqliteRelayStore extends RelayStore {
     this.#ensureOpen();
     const now = this.#timestamp();
 
-    const row = this.#db.prepare(VALIDATE_LEASE_SQL).get(leaseId, now, now);
-    return { status: row ? 'valid' : 'stale_lease' };
+    try {
+      const row = this.#db.prepare(VALIDATE_LEASE_SQL).get(leaseId, now, now);
+      return { status: row ? 'valid' : 'stale_lease' };
+    } catch {
+      throw new StoreError();
+    }
   }
 
   async completeDelivery(request) {
@@ -389,9 +393,9 @@ export class SqliteRelayStore extends RelayStore {
     rejectUnknown(input, COMPLETION_FIELDS);
     const leaseId = readOpaqueId(input.leaseId, 'leaseId');
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       // Both checks are part of the write statement, so a lease that expired
       // or an event that reached its deadline between the claim and this call
       // cannot be recorded as delivered.
@@ -437,9 +441,9 @@ export class SqliteRelayStore extends RelayStore {
         ? this.#retryDelayMs
         : nonNegativeInteger(input.retryAfterMs, 'retryAfterMs');
     this.#ensureOpen();
-    const now = this.#timestamp();
 
     return this.#transaction(() => {
+      const now = this.#timestamp();
       // The lease expiry is checked inside this write transaction, so a worker
       // whose lease ran out cannot report a failure for a claim that belongs to
       // nobody until the sweep reclaims it.
@@ -505,14 +509,17 @@ export class SqliteRelayStore extends RelayStore {
 
   async expireDeliveries() {
     this.#ensureOpen();
-    const now = this.#timestamp();
-    return this.#transaction(() => this.#sweep(now));
+    return this.#transaction(() => this.#sweep(this.#timestamp()));
   }
 
   async close() {
     if (this.#closed) return;
-    this.#closed = true;
-    this.#db.close();
+    try {
+      this.#db.close();
+      this.#closed = true;
+    } catch {
+      throw new StoreError();
+    }
   }
 
   #initialize() {
@@ -541,7 +548,7 @@ export class SqliteRelayStore extends RelayStore {
     } catch (error) {
       // Raw SQLite errors can contain the database path; report a sanitized
       // code like every other storage failure.
-      if (error instanceof StoreError) throw error;
+      if (error instanceof StoreError && error.code === 'schema') throw error;
       throw new StoreError('open');
     }
   }
@@ -564,19 +571,23 @@ export class SqliteRelayStore extends RelayStore {
   }
 
   #transaction(operation) {
-    this.#db.exec('BEGIN IMMEDIATE');
     try {
-      const result = operation();
-      this.#db.exec('COMMIT');
-      return result;
-    } catch (error) {
+      this.#db.exec('BEGIN IMMEDIATE');
       try {
-        this.#db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already be gone; the original error is the one
-        // that explains the failure.
+        const result = operation();
+        this.#db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try {
+          this.#db.exec('ROLLBACK');
+        } catch {
+          // SQLite may already have rolled back the transaction.
+        }
+        throw error;
       }
-      throw error;
+    } catch (error) {
+      if (error instanceof StoreError || error instanceof InvalidInputError) throw error;
+      throw new StoreError();
     }
   }
 
