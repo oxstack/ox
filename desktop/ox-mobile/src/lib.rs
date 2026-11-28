@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "ios", target_os = "android"))]
 
 mod credentials;
+#[cfg(target_os = "ios")]
+mod device_auth;
 mod mobile;
 mod probe;
 mod remote;
