@@ -1,0 +1,876 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { generateHostCredential } from '../src/http/host-auth.js';
+import {
+  createHostApi,
+  DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_NOTIFICATION_LIFETIME_MS,
+  MAX_BODY_BYTES_CEILING,
+} from '../src/http/host-api.js';
+import { Provider } from '../src/store/relay-store.js';
+import { SqliteRelayStore } from '../src/store/sqlite-store.js';
+
+const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
+const HOST_A = 'host-alpha';
+const HOST_B = 'host-bravo';
+const INSTALLATION = 'install-alpha';
+const TOKEN_A = `apns-${'a'.repeat(59)}`;
+const TOKEN_B = `apns-${'b'.repeat(59)}`;
+const CONTENT_TYPE = 'application/json';
+
+function eventRef(label) {
+  return `${label}-${'e'.repeat(20)}`;
+}
+
+function authHeaders(credential, extra = {}) {
+  return {
+    authorization: `Bearer ${credential}`,
+    'content-type': CONTENT_TYPE,
+    ...extra,
+  };
+}
+
+/**
+ * One SQLite file, one mutable clock and zero or more loopback servers over
+ * the same store. Nothing here is reachable off the machine, and the server
+ * listens on an ephemeral port.
+ */
+function workspace(t, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ox-relay-api-'));
+  let now = NOW;
+  const store = new SqliteRelayStore({
+    path: join(dir, 'relay.sqlite'),
+    now: () => now,
+    maxAttempts: 3,
+    leaseMs: 1_000,
+    retryDelayMs: 0,
+    enqueueLimit: 10,
+    enqueueWindowMs: 60_000,
+    ...overrides,
+  });
+  const servers = [];
+  const credentials = {
+    a: generateHostCredential(),
+    aNext: generateHostCredential(),
+    b: generateHostCredential(),
+    unknown: generateHostCredential(),
+  };
+
+  const start = async ({ hosts, ...settings } = {}) => {
+    const handler = createHostApi({
+      store,
+      hosts: hosts ?? [
+        { hostId: HOST_A, credentials: [credentials.a, credentials.aNext] },
+        { hostId: HOST_B, credentials: [credentials.b] },
+      ],
+      now: () => now,
+      maxBodyBytes: 256,
+      maxNotificationLifetimeMs: 60_000,
+      ...settings,
+    });
+    const server = createServer(handler);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    servers.push(server);
+    const { port } = server.address();
+    return {
+      port,
+      call: (options) => call(port, options),
+    };
+  };
+
+  t.after(async () => {
+    for (const server of servers) {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      });
+    }
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  return {
+    store,
+    credentials,
+    start,
+    clock: {
+      get now() {
+        return now;
+      },
+      advance(ms) {
+        now += ms;
+      },
+    },
+  };
+}
+
+/**
+ * Send one request and read the complete (always tiny) response. A supplied
+ * body is declared with `Content-Length` (Node does not chunk a DELETE);
+ * `chunks` is written without one and therefore exercises the streamed path.
+ */
+function call(port, { method, path = '/v1/registrations', headers = {}, body, chunks }) {
+  const requestHeaders =
+    body !== undefined && headers['content-length'] === undefined
+      ? { ...headers, 'content-length': String(Buffer.byteLength(body)) }
+      : headers;
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      { host: '127.0.0.1', port, method, path, headers: requestHeaders, agent: false },
+      (response) => {
+        const received = [];
+        response.on('data', (chunk) => received.push(chunk));
+        response.on('end', () => {
+          const text = Buffer.concat(received).toString('utf8');
+          let json;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = undefined;
+          }
+          resolve({ status: response.statusCode, headers: response.headers, text, json });
+        });
+        response.on('error', reject);
+      },
+    );
+    request.on('error', reject);
+    if (chunks) {
+      for (const chunk of chunks) request.write(chunk);
+    } else if (body !== undefined) {
+      request.write(body);
+    }
+    request.end();
+  });
+}
+
+/**
+ * Open a request without ending it, so a test can cross the byte bound and
+ * still receive the early answer. The returned promise settles with the
+ * response, and ignores a client-side error after the response arrived.
+ */
+function startRequest(port, { method, path = '/v1/registrations', headers = {} }) {
+  let responded = false;
+  const request = httpRequest({
+    host: '127.0.0.1',
+    port,
+    method,
+    path,
+    headers,
+    agent: false,
+  });
+  const response = new Promise((resolve, reject) => {
+    request.on('response', (res) => {
+      responded = true;
+      const received = [];
+      res.on('data', (chunk) => received.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(received).toString('utf8');
+        let json;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = undefined;
+        }
+        resolve({ status: res.statusCode, headers: res.headers, text, json });
+      });
+      res.on('error', reject);
+    });
+    request.on('error', (error) => {
+      if (!responded) reject(error);
+    });
+  });
+  return { request, response };
+}
+
+function registerBody(overrides = {}) {
+  return JSON.stringify({
+    installationId: INSTALLATION,
+    provider: Provider.APNS,
+    routingToken: TOKEN_A,
+    ...overrides,
+  });
+}
+
+function notifyBody(overrides = {}) {
+  return JSON.stringify({
+    installationId: INSTALLATION,
+    eventRef: eventRef('event'),
+    expiresAt: NOW + 30_000,
+    ...overrides,
+  });
+}
+
+async function register({ call }, credential, body = registerBody()) {
+  return call({
+    method: 'PUT',
+    headers: authHeaders(credential),
+    body,
+  });
+}
+
+test('registers, queues and deduplicates through the loopback handler', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const registered = await register({ call }, ws.credentials.a);
+  assert.equal(registered.status, 200);
+  assert.deepEqual(registered.json, { status: 'registered' });
+  assert.equal(registered.headers['cache-control'], 'no-store');
+  assert.equal(registered.headers['content-type'], 'application/json; charset=utf-8');
+  assert.equal(Number(registered.headers['content-length']), Buffer.byteLength(registered.text));
+
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody(),
+  });
+  assert.equal(queued.status, 202);
+  assert.deepEqual(queued.json, { status: 'queued' });
+  assert.equal(queued.headers['cache-control'], 'no-store');
+
+  const duplicate = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody(),
+  });
+  assert.equal(duplicate.status, 202);
+  assert.deepEqual(duplicate.json, { status: 'duplicate' });
+
+  const leases = await ws.store.claimDeliveries({ limit: 10 });
+  assert.equal(leases.length, 1);
+  assert.equal(leases[0].hostId, HOST_A);
+  assert.equal(leases[0].eventRef, eventRef('event'));
+});
+
+test('PUT is idempotent and accepts a rotated provider token', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  assert.equal((await register({ call }, ws.credentials.a)).status, 200);
+  assert.equal((await register({ call }, ws.credentials.a)).status, 200);
+  const rotated = await register(
+    { call },
+    ws.credentials.a,
+    registerBody({ routingToken: TOKEN_B }),
+  );
+  assert.equal(rotated.status, 200);
+  assert.deepEqual(rotated.json, { status: 'registered' });
+
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody(),
+  });
+  assert.equal(queued.status, 202);
+});
+
+test('rejects an expired event and an expiry past the configured bound', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  await register({ call }, ws.credentials.a);
+
+  for (const expiresAt of [NOW, NOW - 1]) {
+    const expired = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(ws.credentials.a),
+      body: notifyBody({ eventRef: eventRef('past'), expiresAt }),
+    });
+    assert.equal(expired.status, 400);
+    assert.deepEqual(expired.json, { error: 'expired' });
+  }
+
+  const tooFar = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('far'), expiresAt: NOW + 60_001 }),
+  });
+  assert.equal(tooFar.status, 400);
+  assert.deepEqual(tooFar.json, { error: 'expiry_too_far' });
+
+  const atBound = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('edge'), expiresAt: NOW + 60_000 }),
+  });
+  assert.equal(atBound.status, 202);
+});
+
+test('returns the store retry-after when the host window is full', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 2, enqueueWindowMs: 1_000 });
+  const { call } = await ws.start();
+  await register({ call }, ws.credentials.a);
+
+  for (const label of ['one', 'two']) {
+    const accepted = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(ws.credentials.a),
+      body: notifyBody({ eventRef: eventRef(label) }),
+    });
+    assert.equal(accepted.status, 202);
+  }
+
+  const limited = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('three') }),
+  });
+  assert.equal(limited.status, 429);
+  assert.deepEqual(limited.json, { error: 'rate_limited' });
+  assert.match(limited.headers['retry-after'], /^[1-9][0-9]*$/);
+  assert.equal(limited.headers['cache-control'], 'no-store');
+
+  ws.clock.advance(1_000);
+  const accepted = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('four'), expiresAt: NOW + 31_000 }),
+  });
+  assert.equal(accepted.status, 202);
+});
+
+test('revocation invalidates queued events and refuses new ones', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  await register({ call }, ws.credentials.a);
+
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('queued') }),
+  });
+  assert.equal(queued.status, 202);
+
+  const revoked = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: JSON.stringify({ installationId: INSTALLATION }),
+  });
+  assert.equal(revoked.status, 200);
+  assert.deepEqual(revoked.json, { status: 'revoked' });
+
+  assert.deepEqual(await ws.store.claimDeliveries({ limit: 10 }), []);
+
+  const afterRevocation = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('later') }),
+  });
+  assert.equal(afterRevocation.status, 410);
+  assert.deepEqual(afterRevocation.json, { error: 'revoked' });
+
+  const again = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: JSON.stringify({ installationId: INSTALLATION }),
+  });
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.json, { status: 'revoked' });
+
+  const missing = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: JSON.stringify({ installationId: 'install-missing' }),
+  });
+  assert.equal(missing.status, 200);
+  assert.deepEqual(missing.json, { status: 'not_registered' });
+
+  const notifyMissing = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ installationId: 'install-missing' }),
+  });
+  assert.equal(notifyMissing.status, 404);
+  assert.deepEqual(notifyMissing.json, { error: 'not_registered' });
+});
+
+test('keeps one host from reading or revoking another host binding', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  assert.equal((await register({ call }, ws.credentials.a)).status, 200);
+
+  const foreignNotify = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.b),
+    body: notifyBody(),
+  });
+  assert.equal(foreignNotify.status, 404);
+  assert.deepEqual(foreignNotify.json, { error: 'not_registered' });
+
+  const foreignRevoke = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.b),
+    body: JSON.stringify({ installationId: INSTALLATION }),
+  });
+  assert.equal(foreignRevoke.status, 200);
+  assert.deepEqual(foreignRevoke.json, { status: 'not_registered' });
+
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('alpha') }),
+  });
+  assert.equal(queued.status, 202);
+
+  assert.equal(
+    (
+      await call({
+        method: 'DELETE',
+        headers: authHeaders(ws.credentials.a),
+        body: JSON.stringify({ installationId: INSTALLATION }),
+      })
+    ).status,
+    200,
+  );
+
+  assert.equal((await register({ call }, ws.credentials.b, registerBody({ routingToken: TOKEN_B }))).status, 200);
+  const bravo = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.b),
+    body: notifyBody({ eventRef: eventRef('bravo') }),
+  });
+  assert.equal(bravo.status, 202);
+
+  const alpha = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credentials.a),
+    body: notifyBody({ eventRef: eventRef('alpha2') }),
+  });
+  assert.equal(alpha.status, 410);
+
+  assert.equal((await ws.store.claimDeliveries({ hostId: HOST_A, limit: 10 })).length, 0);
+  const bravoLeases = await ws.store.claimDeliveries({ hostId: HOST_B, limit: 10 });
+  assert.equal(bravoLeases.length, 1);
+  assert.equal(bravoLeases[0].eventRef, eventRef('bravo'));
+});
+
+test('rotates credentials for one host and refuses a removed one', async (t) => {
+  const ws = workspace(t);
+  const first = await ws.start();
+
+  assert.equal((await register(first, ws.credentials.a)).status, 200);
+  assert.equal((await register(first, ws.credentials.aNext)).status, 200);
+
+  const unknown = await register(first, ws.credentials.unknown);
+  assert.equal(unknown.status, 401);
+
+  // A new configuration with only the new credential retires the old one.
+  const second = await ws.start({
+    hosts: [{ hostId: HOST_A, credentials: [ws.credentials.aNext] }],
+  });
+  assert.equal((await register(second, ws.credentials.a)).status, 401);
+  assert.equal((await register(second, ws.credentials.aNext)).status, 200);
+});
+
+test('answers every authentication failure the same generic way', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const values = [
+    undefined,
+    '',
+    'Bearer',
+    'Basic abc',
+    `Bearer ${'A'.repeat(42)}`,
+    `Bearer ${ws.credentials.unknown}`,
+    `Bearer  ${ws.credentials.a}`,
+    `Bearer ${ws.credentials.a} extra`,
+  ];
+
+  const answers = [];
+  for (const authorization of values) {
+    const headers = { 'content-type': CONTENT_TYPE };
+    if (authorization !== undefined) headers.authorization = authorization;
+    const answer = await call({
+      method: 'PUT',
+      headers,
+      body: registerBody(),
+    });
+    assert.equal(answer.status, 401);
+    assert.deepEqual(answer.json, { error: 'unauthorized' });
+    assert.equal(answer.headers['www-authenticate'], 'Bearer');
+    assert.equal(answer.headers['cache-control'], 'no-store');
+    answers.push(answer.text);
+  }
+
+  assert.equal(new Set(answers).size, 1);
+  for (const answer of answers) {
+    assert.ok(!answer.includes(ws.credentials.a));
+    assert.ok(!answer.includes(ws.credentials.unknown));
+    assert.ok(!answer.includes(HOST_A));
+    assert.ok(!answer.includes(TOKEN_A));
+  }
+});
+
+test('requires a UTF-8 JSON content type', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const base = { authorization: `Bearer ${ws.credentials.a}` };
+
+  for (const contentType of [undefined, 'text/plain', 'application/x-www-form-urlencoded', 'application/json; charset=latin1']) {
+    const headers = { ...base };
+    if (contentType !== undefined) headers['content-type'] = contentType;
+    const answer = await call({ method: 'PUT', headers, body: registerBody() });
+    assert.equal(answer.status, 415);
+    assert.deepEqual(answer.json, { error: 'unsupported_media_type' });
+    assert.equal(answer.headers['cache-control'], 'no-store');
+  }
+
+  for (const contentType of ['application/json', 'APPLICATION/JSON', 'application/json; charset=UTF-8']) {
+    const answer = await call({
+      method: 'PUT',
+      headers: { ...base, 'content-type': contentType },
+      body: registerBody(),
+    });
+    assert.equal(answer.status, 200);
+  }
+});
+
+test('refuses a declared body over the limit without reading it', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const body = 'x'.repeat(257);
+
+  const answer = await call({
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a, { 'content-length': '257' }),
+    body,
+  });
+  assert.equal(answer.status, 413);
+  assert.deepEqual(answer.json, { error: 'payload_too_large' });
+  assert.equal(answer.headers['cache-control'], 'no-store');
+});
+
+test('refuses a streamed body over the limit', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const answer = await call({
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a),
+    chunks: [Buffer.alloc(200, 0x20), Buffer.alloc(200, 0x20)],
+  });
+  assert.equal(answer.status, 413);
+  assert.deepEqual(answer.json, { error: 'payload_too_large' });
+});
+
+test('answers 413 at the byte bound without waiting for the client to finish', async (t) => {
+  const ws = workspace(t);
+  const { port } = await ws.start();
+  const { request, response } = startRequest(port, {
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a),
+  });
+
+  // No Content-Length, so this is chunked. Two chunks cross the 256-byte
+  // bound with the request still open; awaiting the response would hang if
+  // the handler waited for `end`.
+  request.write(Buffer.alloc(200, 0x20));
+  request.write(Buffer.alloc(100, 0x20));
+  assert.equal(request.writableEnded, false);
+
+  const answer = await response;
+  assert.equal(answer.status, 413);
+  assert.deepEqual(answer.json, { error: 'payload_too_large' });
+  assert.equal(answer.headers['cache-control'], 'no-store');
+  assert.equal(request.writableEnded, false);
+
+  request.destroy();
+});
+
+test('a client that aborts mid-body leaves the server serving', async (t) => {
+  const ws = workspace(t);
+  const { call, port } = await ws.start();
+
+  const { request, response } = startRequest(port, {
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a),
+  });
+  // The abort path is not a response; keep the rejection from going unhandled.
+  response.catch(() => {});
+  request.write(Buffer.alloc(100, 0x20));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  request.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  // Node emits `aborted` and then `error` on the request for this. A removed
+  // `error` listener would throw out of the request's emitter; the next
+  // request proves the handler's listener stayed attached.
+  const answer = await register({ call }, ws.credentials.a);
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json, { status: 'registered' });
+});
+
+test('handles aborted followed by error on the same request', async (t) => {
+  const ws = workspace(t);
+  const handler = createHostApi({
+    store: ws.store,
+    hosts: [{ hostId: HOST_A, credentials: [ws.credentials.a] }],
+    now: () => NOW,
+  });
+
+  // Node does not emit the second, real error on every version, so this
+  // deterministic request proves the listener bookkeeping: once the abort
+  // settles the read, a later error must still have a listener.
+  const request = new EventEmitter();
+  request.url = '/v1/registrations';
+  request.method = 'PUT';
+  request.headers = {
+    authorization: `Bearer ${ws.credentials.a}`,
+    'content-type': CONTENT_TYPE,
+  };
+  request.resume = () => {};
+  let destroyed = false;
+  const response = {
+    headersSent: false,
+    setHeader() {},
+    end() {},
+    destroy() {
+      destroyed = true;
+    },
+  };
+
+  const handled = handler(request, response);
+  request.emit('aborted');
+  request.emit('error', new Error('socket reset'));
+  await handled;
+
+  assert.equal(destroyed, true);
+});
+
+test('accepts a chunked JSON body within the limit', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const answer = await call({
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a),
+    chunks: [Buffer.from(registerBody())],
+  });
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.json, { status: 'registered' });
+});
+
+test('refuses malformed, non-object, duplicate-key and unknown-field bodies', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  await register({ call }, ws.credentials.a);
+
+  // Whitespace anywhere a JSON token allows it still parses, and the
+  // duplicate-key scan must not mistake it for a second key.
+  const spaced = await call({
+    method: 'PUT',
+    headers: authHeaders(ws.credentials.a),
+    body: `{ "installationId" : "${INSTALLATION}" , "provider" : "apns" , "routingToken" : "${TOKEN_A}" }`,
+  });
+  assert.equal(spaced.status, 200);
+
+  const badBodies = [
+    '',
+    'not json',
+    '[]',
+    'null',
+    '"text"',
+    '{"installationId":"a"',
+    Buffer.from([0x7b, 0xff, 0x7d]),
+    '{"installationId":"a","installationId":"b"}',
+    '{"installationId":"a","installation\\u0049d":"b"}',
+    '{"installationId":"a","provider":"apns","routingToken":"x","routingToken":"y"}',
+    '{"hostId":"host-alpha"}',
+  ];
+
+  for (const body of badBodies) {
+    const answer = await call({
+      method: 'PUT',
+      headers: authHeaders(ws.credentials.a),
+      body,
+    });
+    assert.equal(answer.status, 400, `body ${String(body)}`);
+    assert.deepEqual(answer.json, { error: 'bad_request' });
+  }
+
+  for (const body of [
+    JSON.stringify({ installationId: INSTALLATION, hostId: HOST_A }),
+    JSON.stringify({ installationId: 5 }),
+    JSON.stringify({ installationId: {}, provider: Provider.APNS, routingToken: TOKEN_A }),
+    JSON.stringify({ installationId: INSTALLATION, provider: 1, routingToken: TOKEN_A }),
+    JSON.stringify({ installationId: INSTALLATION, provider: Provider.APNS, routingToken: {} }),
+  ]) {
+    const answer = await call({ method: 'PUT', headers: authHeaders(ws.credentials.a), body });
+    assert.equal(answer.status, 400);
+  }
+
+  for (const body of [
+    JSON.stringify({ installationId: INSTALLATION, hostId: HOST_A }),
+    JSON.stringify({ installationId: [] }),
+  ]) {
+    const answer = await call({ method: 'DELETE', headers: authHeaders(ws.credentials.a), body });
+    assert.equal(answer.status, 400);
+  }
+
+  for (const body of [
+    JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: NOW + 1_000, hostId: HOST_A }),
+    JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: '1000' }),
+    JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: 1.5 }),
+    JSON.stringify({ installationId: INSTALLATION, eventRef: 7, expiresAt: NOW + 1_000 }),
+    JSON.stringify({ installationId: INSTALLATION, eventRef: 'short', expiresAt: NOW + 1_000 }),
+  ]) {
+    const answer = await call({ method: 'POST', path: '/v1/notifications', headers: authHeaders(ws.credentials.a), body });
+    assert.equal(answer.status, 400);
+  }
+});
+
+test('refuses unknown paths, queries and methods without reading the body', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const wrongMethods = [
+    { method: 'GET', path: '/v1/registrations', allow: 'PUT, DELETE' },
+    { method: 'POST', path: '/v1/registrations', allow: 'PUT, DELETE' },
+    { method: 'GET', path: '/v1/notifications', allow: 'POST' },
+    { method: 'PUT', path: '/v1/notifications', allow: 'POST' },
+  ];
+  for (const { method, path, allow } of wrongMethods) {
+    const answer = await call({ method, path, headers: authHeaders(ws.credentials.a) });
+    assert.equal(answer.status, 405);
+    assert.deepEqual(answer.json, { error: 'method_not_allowed' });
+    assert.equal(answer.headers.allow, allow);
+    assert.equal(answer.headers['cache-control'], 'no-store');
+  }
+
+  for (const path of ['/v1/other', '/v1', '/', '/v1/notifications?x=1', '/v1/registrations/']) {
+    const answer = await call({ method: 'GET', path, headers: authHeaders(ws.credentials.a) });
+    assert.equal(answer.status, 404, path);
+    assert.deepEqual(answer.json, { error: 'not_found' });
+  }
+});
+
+test('returns a sanitized 503 when the store fails', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  await register({ call }, ws.credentials.a);
+  await ws.store.close();
+
+  const answers = [
+    await call({ method: 'PUT', headers: authHeaders(ws.credentials.a), body: registerBody() }),
+    await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(ws.credentials.a),
+      body: notifyBody({ eventRef: eventRef('closed') }),
+    }),
+    await call({
+      method: 'DELETE',
+      headers: authHeaders(ws.credentials.a),
+      body: JSON.stringify({ installationId: INSTALLATION }),
+    }),
+  ];
+
+  for (const answer of answers) {
+    assert.equal(answer.status, 503);
+    assert.deepEqual(answer.json, { error: 'store_unavailable' });
+    assert.equal(answer.headers['cache-control'], 'no-store');
+    assert.ok(!answer.text.includes('relay.sqlite'));
+    assert.ok(!answer.text.includes('relay store'));
+  }
+});
+
+test('never puts a credential, provider token or host id in a response', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const secretInstallation = 'install-secret-identifier';
+
+  const answers = [
+    await register({ call }, ws.credentials.a, registerBody({ installationId: secretInstallation })),
+    await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(ws.credentials.a),
+      body: notifyBody({ installationId: secretInstallation, eventRef: eventRef('ok') }),
+    }),
+    await call({ method: 'GET', path: '/v1/registrations', headers: authHeaders(ws.credentials.a) }),
+    await call({ method: 'PUT', headers: { authorization: `Bearer ${ws.credentials.unknown}`, 'content-type': CONTENT_TYPE }, body: registerBody() }),
+    await call({ method: 'PUT', headers: { 'content-type': CONTENT_TYPE }, body: registerBody() }),
+    await call({ method: 'PUT', headers: authHeaders(ws.credentials.a), body: '{' }),
+    await call({ method: 'DELETE', headers: authHeaders(ws.credentials.a), body: JSON.stringify({ installationId: secretInstallation }) }),
+  ];
+
+  for (const answer of answers) {
+    for (const forbidden of [
+      ws.credentials.a,
+      ws.credentials.unknown,
+      TOKEN_A,
+      HOST_A,
+      secretInstallation,
+      eventRef('ok'),
+    ]) {
+      assert.ok(!answer.text.includes(forbidden), `response leaked ${forbidden}`);
+    }
+    assert.equal(answer.headers['cache-control'], 'no-store');
+    assert.ok(Buffer.byteLength(answer.text) < 128);
+  }
+});
+
+test('validates handler configuration before serving', () => {
+  const store = {
+    registerInstallation() {},
+    revokeInstallation() {},
+    enqueueDelivery() {},
+  };
+  const hosts = [{ hostId: HOST_A, credentials: [generateHostCredential()] }];
+
+  assert.ok(DEFAULT_MAX_BODY_BYTES > 0);
+  assert.ok(DEFAULT_MAX_BODY_BYTES <= MAX_BODY_BYTES_CEILING);
+  assert.ok(DEFAULT_MAX_NOTIFICATION_LIFETIME_MS > 0);
+
+  assert.throws(() => createHostApi({ hosts }), { name: 'InvalidInputError' });
+  assert.throws(() => createHostApi({ store }), { name: 'InvalidInputError' });
+  assert.throws(
+    () => createHostApi({ store, hosts, maxBodyBytes: MAX_BODY_BYTES_CEILING + 1 }),
+    { name: 'InvalidInputError' },
+  );
+  assert.throws(
+    () => createHostApi({ store, hosts, maxBodyBytes: 0 }),
+    { name: 'InvalidInputError' },
+  );
+  assert.throws(
+    () => createHostApi({ store, hosts, maxNotificationLifetimeMs: 0 }),
+    { name: 'InvalidInputError' },
+  );
+  assert.throws(
+    () => createHostApi({ store, hosts, maxNotificationLifetimeMs: 1.5 }),
+    { name: 'InvalidInputError' },
+  );
+  assert.throws(
+    () => createHostApi({ store, hosts, now: 1 }),
+    { name: 'InvalidInputError' },
+  );
+  assert.throws(
+    () => createHostApi({ store, hosts: [] }),
+    { name: 'InvalidInputError' },
+  );
+});
