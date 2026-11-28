@@ -21,6 +21,11 @@ on the host without shipping the host service or PTY implementation.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+5. Open **Actions** in a conversation to rename, fork or archive the
+   session. The host decides which of them the session offers; a button it
+   would refuse stays visible with the reason. A fork opens as the new
+   conversation, an archive returns every client to its session list, and a
+   message draft is still in the composer when the sheet closes.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
