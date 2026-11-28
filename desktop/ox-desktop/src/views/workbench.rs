@@ -281,6 +281,12 @@ impl Workbench {
             }
         })
         .detach();
+        cx.observe(&workers, |s, _, cx| {
+            if s.front {
+                cx.notify();
+            }
+        })
+        .detach();
         let (wake, pump) = if front {
             Self::connection(link.clone(), project.clone(), route.clone(), window, cx)
         } else {
