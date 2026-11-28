@@ -1397,19 +1397,18 @@ impl Workbench {
                     .gap(px(SPACE_S))
                     .justify_between()
                     .child(breadcrumb)
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .gap(px(SPACE_XS))
-                            .children(inline_tools)
-                            .when_some(trailing_window_controls, |tools, controls| {
-                                tools
-                                    .when(!narrow_header, |tools| {
-                                        tools.child(crate::chrome::control_separator(p))
-                                    })
-                                    .child(controls)
-                            }),
-                    ),
+                    .children(inline_tools.map(|tools| tools.justify_end()))
+                    .when_some(trailing_window_controls, |bar, controls| {
+                        bar.child(
+                            row()
+                                .flex_shrink_0()
+                                .gap(px(SPACE_XS))
+                                .when(!narrow_header, |r| {
+                                    r.child(crate::chrome::control_separator(p))
+                                })
+                                .child(controls),
+                        )
+                    }),
             )
             .when_some(wrapped_tools, |bar, tools| {
                 bar.child(
