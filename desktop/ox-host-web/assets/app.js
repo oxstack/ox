@@ -312,6 +312,19 @@ $("open-memory").onclick = () => {
   page("settings");
   void phoneSettings.memory(current.scope.project, () => open(current.scope, current.id));
 };
+$("manage-session-memory").onclick = $("open-memory").onclick;
+
+function showMemoryActivity(activity) {
+  const panel = $("memory-activity");
+  const labels = Array.isArray(activity)
+    ? activity.slice(-3).reverse().map((entry) => entry.label).filter((label) => typeof label === "string")
+    : [];
+  panel.hidden = !labels.length;
+  const list = panel.querySelector("ul");
+  const previous = Array.from(list.children, (item) => item.textContent);
+  if (previous.length === labels.length && previous.every((label, i) => label === labels[i])) return;
+  list.replaceChildren(...labels.map((label) => el("li", "", label)));
+}
 
 /** The host took a send and then lost it (a resume that failed after the Ack): its text
  * comes back into the composer once per lost message, before anything typed since, as in
@@ -366,6 +379,7 @@ class Link {
   }
   async start() {
     if (this.closed) return;
+    this.openFailed = false;
     const generation = ++this.generation;
     try {
       const signed = await proof(key, "connect");
@@ -529,6 +543,11 @@ class Link {
     }
     if (msg.type === "ack" || msg.type === "error") {
       if (msg.type === "error") {
+        // A subscription can fail before the host has a scope snapshot to send.
+        if (this === detailLink && !this.ready && msg.id == null) {
+          this.openFailed = true;
+          updateComposerState();
+        }
         this.opens.delete(msg.id);
         if (msg.id && msg.id === this.discovery) {
           cold = this.discovering;
@@ -1780,6 +1799,26 @@ function updateComposerState() {
   const canSend = id
     ? caps.some((c) => c === "send" || c === "steer")
     : s?.capabilities.includes("start");
+  $("project-setup-starter").hidden = Boolean(id) || !detailLink?.ready || !canSend;
+  const { runtime, billing } = scope.route;
+  const needsSetup = !id && !canSend && (runtime === "codex" || runtime === "claude");
+  const connection = detailLink?.ready ? s?.connection : detailLink?.openFailed ? "closed" : null;
+  const signIn = connection === "sign_in_required" && billing === "subscription";
+  const waiting = connection === "connecting";
+  const setup = $("runtime-setup");
+  setup.hidden = !needsSetup || !(signIn || waiting || connection === "closed");
+  if (!setup.hidden) {
+    const host = connectedHostName();
+    const agent = runtime === "codex" ? "Codex" : "Claude Code";
+    const account = runtime === "codex" ? "ChatGPT" : "Claude";
+    const text = signIn
+      ? `Sign in with ${account} on ${host} to send this draft.`
+      : waiting ? `Connecting to ${agent} on ${host}…` : `${agent} cannot start on ${host}.`;
+    if ($("runtime-setup-text").textContent !== text) $("runtime-setup-text").textContent = text;
+    $("runtime-setup-actions").hidden = waiting;
+    $("runtime-setup-accounts").hidden = !signIn;
+    $("runtime-setup-hosts").hidden = signIn || waiting;
+  }
   const command = composerCommand($("draft").value);
   commandSuggestions(command);
   const canRun = localCommands.has(command) || inputCaps.includes("native_commands");
@@ -1813,14 +1852,39 @@ $("worker-review-starter").onclick = () => {
   if (selected?.id) suggestPrompt(workerReviewPrompt);
 };
 $("project-setup-starter").onclick = () => {
-  if (selected && !selected.id)
+  if (!$("project-setup-starter").hidden)
     suggestPrompt("Help me set up this project. Read its setup instructions, check the prerequisites, and explain the next steps. Ask before changing my machine or installing anything.");
+};
+$("runtime-setup-accounts").onclick = () => {
+  if (!selected || selected.id) return;
+  const { scope } = selected;
+  void phoneSettings.openAccounts(() => open(scope, null));
+};
+$("runtime-setup-hosts").onclick = () => {
+  if (!selected || selected.id) return;
+  const { scope } = selected;
+  void phoneSettings.openHosts(() => open(scope, null), "← Draft");
+};
+$("runtime-setup-reconnect").onclick = () => {
+  if (selected && !selected.id) open(selected.scope, null);
 };
 
 let workerResultsKey;
+const linkedWorkerStatuses = new Map([
+  ["preparing", "Preparing checkout"],
+  ["starting", "Starting"],
+  ["running", "Running"],
+  ["waiting_for_operator", "Needs you"],
+  ["returning_result", "Returning changes"],
+  ["completed", "Completed"],
+  ["failed", "Failed"],
+  ["cancelled", "Cancelled"],
+  ["interrupted", "Interrupted"],
+  ["declined", "Declined"],
+  ["detached", "Link unavailable"],
+]);
 function renderWorkerResults(scope, id, row) {
   const list = $("worker-results-list");
-  $("project-setup-starter").hidden = Boolean(id) || !detailLink?.ready;
   if (!id) {
     $("worker-results").hidden = true;
     $("worker-review-starter").hidden = true;
@@ -1836,20 +1900,22 @@ function renderWorkerResults(scope, id, row) {
       findParent(entry)?.key === parentKey &&
       !global.scopes.get(scopeKey(entry.scope))?.detail?.archived?.includes(session.id);
   });
-  const key = JSON.stringify([parentKey, workers.map(entry => [
+  const linked = row?.detail?.linked_workers ?? [];
+  const count = workers.length + linked.length;
+  const key = JSON.stringify([parentKey, linked, workers.map(entry => [
     entry.scope, entry.session.id, entry.session.title, entry.session.status,
     sessionResult(entry.session)?.outcome,
     entry.session.detail?.worker_model, entry.session.detail?.origin?.ceiling
   ])]);
-  $("worker-results").hidden = !workers.length;
-  $("worker-review-starter").hidden = workers.length !== 0 || row?.detail?.origin ||
+  $("worker-results").hidden = !count;
+  $("worker-review-starter").hidden = count !== 0 || row?.detail?.origin ||
     !["codex", "claude"].includes(scope.route.runtime) || !row?.capabilities?.includes("open") ||
     !detailLink?.ready || row?.status === "running" || row?.status === "needs_input" ||
     sessionResult(row)?.outcome !== "completed";
   if (workerResultsKey === key) return;
   workerResultsKey = key;
-  $("worker-results-title").textContent = `Workers (${workers.length})`;
-  list.replaceChildren(...workers.map(entry => {
+  $("worker-results-title").textContent = `Workers (${count})`;
+  const localRows = workers.map(entry => {
     const { session } = entry;
     const status = ({
       running: "Running", needs_input: "Needs you", queued: "Queued",
@@ -1862,7 +1928,23 @@ function renderWorkerResults(scope, id, row) {
     const item = el("div", "worker-result-row");
     item.append(result, el("div", "meta", metadata));
     return item;
-  }));
+  });
+  const linkedRows = linked.map(worker => {
+    const item = el("div", "worker-result-row");
+    const label = `${worker.title || `Worker #${worker.job}`} on ${worker.name}`;
+    const result = button(label, () => phoneSettings.openHosts(() => {
+      page("conversation");
+      repaint();
+      result.focus();
+    }, "← Conversation", worker));
+    const status = linkedWorkerStatuses.get(worker.status) ?? "Status unavailable";
+    const ceiling = ceilingLabels[worker.ceiling];
+    const meta = [status, routesLabel(worker.route), ceiling && `${ceiling} ceiling`, worker.actual_model]
+      .filter(Boolean).join(" · ");
+    item.append(result, el("div", "meta", meta));
+    return item;
+  });
+  list.replaceChildren(...localRows, ...linkedRows);
 }
 
 function conversation() {
@@ -1949,6 +2031,7 @@ function conversation() {
     $("context").append(el("div", "meta", amount + (memory.from_parent_host
       ? " attached from the parent host" : " attached at session start")));
   }
+  showMemoryActivity(row?.detail?.memory_activity);
   handoffMarks(row);
   renderWorkerResults(scope, id, row);
   if (

@@ -237,10 +237,10 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
   applyLocal();
   systemLight.addEventListener("change", applyLocal);
   window.addEventListener("ox-native-login-finished", async () => {
-    const id = accountsPage;
-    if (panel.hidden || id !== pageId) return;
+    if (panel.hidden || !accountsPage || accountsPage.id !== pageId) return;
+    const { id, show } = accountsPage;
     try {
-      await load(accounts);
+      await load(show);
     } catch (err) {
       if (id === pageId && !panel.hidden) status.textContent = err.message;
     }
@@ -480,23 +480,25 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     for (const message of snapshot?.issues || [])
       body.append(node("p", message));
   }
-  document.getElementById("open-phone-settings").onclick = async () => {
+  async function openSettings(show = menu, back = close, backLabel) {
     open();
-    const id = screen("Settings", close);
+    const id = screen("Settings", back, backLabel);
     status.textContent = "Loading host settings…";
     try {
-      await load();
+      await load(show);
     } catch (err) {
       if (id === pageId) {
         snapshot = null;
-        menu();
+        if (show === menu) menu();
         status.textContent = err.message;
       }
     }
-  };
-  async function accounts() {
-    const id = screen("Accounts");
-    accountsPage = id;
+  }
+  document.getElementById("open-phone-settings").onclick = () => openSettings();
+  async function accounts(back = menu, backLabel) {
+    const show = () => accounts(back, backLabel);
+    const id = screen("Accounts", back, backLabel);
+    accountsPage = { id, show };
     const deviceStatus = await readPage(id, { action: "devices" });
     if (!deviceStatus) return;
     const granted = deviceStatus.devices.some(
@@ -556,7 +558,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     await agentsCard(id);
     if (id !== pageId || panel.hidden) return;
     body.append(
-      action("Refresh accounts", () => load(accounts)),
+      action("Refresh accounts", () => load(show)),
       button("Configure API provider", providers),
     );
   }
@@ -1240,8 +1242,8 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     }
     show(initial);
   }
-  async function hosts(back = close, backLabel) {
-    const show = () => hosts(back, backLabel);
+  async function hosts(back = close, backLabel, worker = null) {
+    const show = () => hosts(back, backLabel, worker);
     const id = screen("Hosts", back, backLabel);
     const current = node("div", undefined, "phone-settings-card");
     current.append(node("h2", hostName()), node("p", "Current host"));
@@ -1268,6 +1270,9 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     }
     if (id !== pageId || panel.hidden) return;
     status.textContent = offline ? "Couldn’t refresh the host list." : "";
+    if (worker && !peers.some(([host]) => host.id === worker.host)) {
+      body.append(node("p", `Check the connection to ${worker.name} to open worker #${worker.job}.`));
+    }
     if (peers.length) body.append(node("p", "Open another host to view its sessions. Pair this phone there if asked."));
     else if (!offline) body.append(node("p", "No worker destinations are linked."));
     for (const [host, state] of peers) {
@@ -1276,7 +1281,12 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
       const origin = registeredHostOrigin(host.origin);
       if (origin) {
         const address = node("p", origin.host, "phone-settings-host-address");
-        const link = node("a", `Open ${host.name}`, "phone-settings-host-open");
+        const target = !offline && host.id === worker?.host ? worker.phone_target : null;
+        if (target) origin.hash = new URLSearchParams({ thread: target }).toString();
+        const label = target
+          ? `Open ${worker.title || `worker #${worker.job}`} on ${host.name}`
+          : `Open ${host.name}`;
+        const link = node("a", label, "phone-settings-host-open");
         link.href = origin.href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
@@ -1828,13 +1838,16 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
   }
   return {
     memory,
+    openAccounts(back) {
+      return openSettings(() => accounts(back, "← Draft"), back, "← Draft");
+    },
     openNotifications() {
       open();
       return notificationPreferences(close);
     },
-    openHosts(back, backLabel) {
+    openHosts(back, backLabel, worker) {
       open();
-      return hosts(back, backLabel);
+      return hosts(back, backLabel, worker);
     },
     reset() {
       pageId++;
