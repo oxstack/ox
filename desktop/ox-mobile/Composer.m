@@ -1,5 +1,6 @@
 #import "Composer.h"
 #import "Embedding.h"
+#include <stdio.h>
 
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
@@ -33,6 +34,8 @@ static __weak OXComposer *composer;
     uint64_t _revision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
+    BOOL _showingInputTest;
+    BOOL _reportedInputTest;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -87,15 +90,23 @@ static __weak OXComposer *composer;
     [self addSubview:_footer];
 
     UILayoutGuide *margins = self.layoutMarginsGuide;
+    // When a stack hides the composer or its buttons, UIKit gives them a
+    // zero-size constraint. Let those views collapse without breaking layout.
+    NSLayoutConstraint *footerBottom = [_footer.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
+    NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    footerBottom.priority = UILayoutPriorityRequired - 1;
+    sendHeight.priority = UILayoutPriorityRequired - 1;
+    stopHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [_footer.topAnchor constraintEqualToAnchor:margins.topAnchor],
-        [_footer.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor],
+        footerBottom,
         [_footer.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
         [_footer.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:10],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:12],
-        [_send.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        sendHeight,
+        stopHeight,
         _editorHeight,
     ]];
     return self;
@@ -111,6 +122,12 @@ static __weak OXComposer *composer;
         _footer.alignment = largeText ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
     }
     [self updateEditorHeight];
+    if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
+        && CGRectGetHeight(self.bounds) > 0 && CGRectGetWidth(_editor.bounds) > 0
+        && CGRectGetHeight(_editor.bounds) > 0) {
+        _reportedInputTest = YES;
+        fputs("OX Mobile native input test laid out\n", stderr);
+    }
 }
 
 - (NSArray<UIKeyCommand *> *)keyCommands {
@@ -172,6 +189,7 @@ static __weak OXComposer *composer;
     if (_pendingSubmit && revision >= _pendingSubmit) {
         _pendingSubmit = 0;
     }
+    _showingInputTest = visible && !conversation;
     self.hidden = !visible;
     _canSubmit = canSubmit;
     _stop.hidden = !running;
