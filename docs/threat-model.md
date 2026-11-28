@@ -100,6 +100,15 @@ install code that is not ours.
   may ask.
 - Device keys are non-extractable in the browser, in the Secure Enclave or
   Keychain on macOS, and in Secret Service or a 0600 file on Linux.
+- OX Mobile generates a software P-256 signing key. Its saved credential
+  contains that private key, the paired origin and the host's session token.
+  On iPhone, OX stores it as an app-scoped generic password in the iOS
+  Keychain. iOS enforces Keychain access through the app's signing identity.
+  On Android, OX uses a 0600 file in the app's UID-private internal storage
+  and disables Android app backup in its manifest. Phone signing keys are
+  loaded into the app process to sign requests. A compromise that can read
+  the app's protected storage or memory can recover the credential and act
+  within that pairing's grants until the host revokes or expires it.
 - Revoking a device removes its record and closes its live sockets and
   terminals. Phone and desktop pairings expire after 30 days unused.
 
