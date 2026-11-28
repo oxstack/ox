@@ -24,6 +24,9 @@ on the host without shipping the host service or PTY implementation.
 
 **Input test** opens the original multiline composer and long-list fixture
 without a host. It is available on the pairing screen and in host settings.
+**Settings → Paired devices** lists the devices paired with this host, marks
+this phone, revokes another device, and approves or declines a device waiting
+in an open pairing window.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
 ## Run on Android
@@ -121,8 +124,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and the rest of the phone web
-app settings are outside this first remote-session build.
+Terminal access, push, background approvals, and settings other than paired
+devices are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
