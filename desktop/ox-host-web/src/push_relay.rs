@@ -214,7 +214,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One agent runtime a phone can be reached through.
+/// The push provider for an installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -400,7 +400,8 @@ impl Client {
         Ok(Self::with_http(config, authorization, http))
     }
 
-    fn with_http(config: Config, authorization: HeaderValue, http: reqwest::Client) -> Self {
+    fn with_http(config: Config, mut authorization: HeaderValue, http: reqwest::Client) -> Self {
+        authorization.set_sensitive(true);
         Self {
             origin: config.origin,
             max_notification_lifetime: config.max_notification_lifetime,
