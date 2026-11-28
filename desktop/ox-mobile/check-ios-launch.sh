@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+app="${1:?Provide the simulator app bundle}"
+artifacts="${2:?Provide an absolute directory for launch logs}"
+mkdir -p "$artifacts"
+bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
+# Give each check a fresh, unpaired phone. The runner's default device set
+# can contain stale iPhone/Watch pairs that abort simctl before app launch.
+device_set="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ox-ios-device-set.XXXXXX")"
+simctl=(xcrun simctl --set "$device_set")
+device=
+cleanup() {
+  if [[ -n "$device" ]]; then
+    "${simctl[@]}" shutdown "$device" || true
+    "${simctl[@]}" delete "$device" || true
+  fi
+}
+trap cleanup EXIT
+config="$("${simctl[@]}" list runtimes -j | python3 -c '
+import json
+import sys
+
+runtimes = json.load(sys.stdin)["runtimes"]
+for runtime in reversed(runtimes):
+    if not runtime["isAvailable"] or not runtime["version"].startswith("27."):
+        continue
+    if not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+        continue
+    phones = [
+        device["identifier"] for device in runtime["supportedDeviceTypes"]
+        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
+    ]
+    if phones:
+        # Prefer the conventional single-screen phone used by the launch check.
+        preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+        print(preferred if preferred in phones else phones[0], runtime["identifier"])
+        sys.exit(0)
+sys.exit("An iOS 27 runtime with a supported iPhone is required.")
+')"
+read -r type runtime <<< "$config"
+device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
+"${simctl[@]}" boot "$device"
+"${simctl[@]}" bootstatus "$device" -b
+"${simctl[@]}" install "$device" "$app"
+stdout="$artifacts/stdout.log"
+stderr="$artifacts/stderr.log"
+touch "$stdout" "$stderr"
+launch="$("${simctl[@]}" launch --stdout="$stdout" --stderr="$stderr" "$device" "$bundle")"
+printf '%s\n' "$launch"
+pid="${launch##* }"
+if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+    echo 'The simulator did not return an app process ID.' >&2
+    exit 1
+fi
+
+for _attempt in {1..30}; do
+    if ! kill -0 "$pid" 2>/dev/null || grep -Fq 'OX Mobile scene active' "$stderr"; then
+        break
+    fi
+    sleep 1
+done
+sleep 3
+"${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/launch.png"
+if ! kill -0 "$pid" 2>/dev/null || ! grep -Fq 'OX Mobile scene active' "$stderr"; then
+    cat "$stderr" >&2
+    echo 'OX Mobile did not reach and remain in an active scene.' >&2
+    exit 1
+fi
+echo 'OX Mobile reached an active scene and stayed running.'

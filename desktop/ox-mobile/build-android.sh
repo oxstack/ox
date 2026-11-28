@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Build a debug-signed APK from the same Rust application used on iOS.
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
+: "${JAVA_HOME:?Set JAVA_HOME to a JDK}"
+export PATH="$JAVA_HOME/bin:$PATH"
+ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
+tools="$ANDROID_HOME/build-tools/36.0.0"
+android_jar="$ANDROID_HOME/platforms/android-36/android.jar"
+target="${1:-x86_64-linux-android}"
+case "$target" in
+    x86_64-linux-android) abi=x86_64 ;;
+    aarch64-linux-android) abi=arm64-v8a ;;
+    *) echo "Unsupported Android target: $target" >&2; exit 2 ;;
+esac
+case "$(uname -s)" in
+    Linux) host=linux-x86_64 ;;
+    Darwin) host=darwin-x86_64 ;;
+    *) echo "Unsupported Android SDK host" >&2; exit 2 ;;
+esac
+
+bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
+target_var="${target//-/_}"
+linker_var="$(printf 'CARGO_TARGET_%s_LINKER' "$target_var" | tr '[:lower:]' '[:upper:]')"
+export "$linker_var=$bin/${target}28-clang"
+export "CC_$target_var=$bin/${target}28-clang"
+export "AR_$target_var=$bin/llvm-ar"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+export RUST_FONTCONFIG_DLOPEN=on
+CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
+
+cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target"
+gpui_dir="$(cargo metadata --locked --format-version 1 --filter-platform "$target" | python3 -c '
+import json, pathlib, sys
+packages = json.load(sys.stdin)["packages"]
+print(next(pathlib.Path(p["manifest_path"]).parent for p in packages if p["name"] == "gpui-mobile"))
+')"
+android_app="$gpui_dir/example/android/gradle/app/src/main"
+java="$android_app/java/dev/gpui/mobile"
+out="$CARGO_TARGET_DIR/$target"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
+javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
+    "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java"
+jar cf "$work/glue.jar" -C "$work/classes" .
+"$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
+"$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \
+    --min-sdk-version 28 --target-sdk-version 34 --version-code 1 --version-name 0.1.0 \
+    -o "$work/resources.apk"
+cp "$work/dex/classes.dex" "$work/apk/"
+cp "$out/debug/libox_mobile.so" "$work/apk/lib/$abi/"
+cp "$android_app/assets/fonts/NotoColorEmoji.ttf" "$work/apk/assets/fonts/"
+cp android/NotoColorEmoji-LICENSE.txt "$work/apk/assets/fonts/"
+(cd "$work/apk" && zip -q -r "$work/resources.apk" classes.dex lib assets)
+"$tools/zipalign" -f -P 16 4 "$work/resources.apk" "$work/aligned.apk"
+key="$CARGO_TARGET_DIR/ox-android-debug.jks"
+if [[ ! -f "$key" ]]; then
+    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey \
+        -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+fi
+"$tools/apksigner" sign --ks "$key" --ks-pass pass:android \
+    --out "$out/OXMobile-debug.apk" "$work/aligned.apk"
+"$tools/apksigner" verify "$out/OXMobile-debug.apk"
+printf 'Built %s\n' "$out/OXMobile-debug.apk"

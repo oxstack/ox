@@ -62,6 +62,7 @@ pub(crate) struct ContinueSetup(pub Option<String>);
 impl EventEmitter<ContinueSetup> for Preferences {}
 
 pub struct Preferences {
+    pub(crate) top_chrome: bool,
     link: platform::HostLink,
     hosts: Entity<hosts::Hosts>,
     focus: FocusHandle,
@@ -109,7 +110,10 @@ impl Preferences {
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         let mut ui = Self {
+            top_chrome: false,
             link,
             hosts: cx.new(|cx| hosts::Hosts::new(window, cx)),
             focus,
@@ -1346,14 +1350,45 @@ impl Preferences {
 }
 
 impl Render for Preferences {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::app::guard(cx, |cx| self.draw(cx).into_any_element())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::app::guard(cx, |cx| self.draw(window, cx).into_any_element())
     }
 }
 
 impl Preferences {
-    fn draw(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
+        let radii = gpui_component::window_corner_radii(window, cx);
+        let window_active = window.is_window_active();
+        let settings_title: SharedString = self
+            .link
+            .remote()
+            .map_or_else(|| "Settings".into(), |h| format!("Settings · {}", h.name))
+            .into();
+        let top_bar = self.top_chrome.then(|| {
+            let trailing = crate::chrome::trailing_controls(p, window, cx);
+            crate::chrome::drag_strip("settings-titlebar", window, cx)
+                .flex_shrink_0()
+                .h(px(44.))
+                .w_full()
+                .px_5()
+                .gap(px(crate::kit::SPACE_S))
+                .bg(rgb(p.bg))
+                .border_b_1()
+                .border_color(rgb(crate::appearance::mix(p.bg, p.line, 45)))
+                .rounded_tr(radii.top_right)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(p.text(Step::Ui))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if window_active { p.fg } else { p.muted }))
+                        .child(settings_title.clone()),
+                )
+                .children(trailing)
+        });
         let mut header = div()
             .p_5()
             .pb_3()
@@ -1362,13 +1397,9 @@ impl Preferences {
             .gap_3()
             .border_b_1()
             .border_color(rgb(p.line))
-            .child(
-                div().text_size(p.text(Step::Display)).child(
-                    self.link
-                        .remote()
-                        .map_or_else(|| "Settings".into(), |h| format!("Settings · {}", h.name)),
-                ),
-            );
+            .when(!self.top_chrome, |d| {
+                d.child(div().text_size(p.text(Step::Display)).child(settings_title))
+            });
         let mut tabs = div().flex().flex_wrap().gap_1();
         for (page, title) in [
             (Page::Accounts, "Accounts"),
@@ -1513,6 +1544,7 @@ impl Preferences {
             .text_color(rgb(p.fg))
             .flex()
             .flex_col()
+            .children(top_bar)
             .child(header)
             .child(body)
     }

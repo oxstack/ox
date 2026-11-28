@@ -401,13 +401,30 @@ impl Palette {
             cx,
         );
         let font_size = cx.global::<Active>().font_size;
+        let on_error = [0x101115, 0xffffff]
+            .into_iter()
+            .max_by(|a, b| contrast(*a, self.error).total_cmp(&contrast(*b, self.error)))
+            .unwrap_or(self.on_accent);
         Theme::update(cx, |theme| {
             theme.font_size = px(font_size as f32);
             theme.mono_font_size = px(font_size.saturating_sub(3) as f32);
+            theme.radius = px(crate::kit::CONTROL_RADIUS);
+            theme.radius_lg = px(crate::kit::OVERLAY_RADIUS);
+            theme.window_radius = px(10.);
             let c = &mut theme.colors;
             c.background = rgb(self.bg).into();
             c.foreground = rgb(self.fg).into();
             c.border = rgb(self.line).into();
+            c.window_border = rgb(self.line_strong).into();
+            c.title_bar = rgb(self.nav).into();
+            c.title_bar_border = rgb(self.line).into();
+            c.sidebar = rgb(self.nav).into();
+            c.sidebar_foreground = rgb(self.fg).into();
+            c.sidebar_border = rgb(self.line).into();
+            c.sidebar_accent = rgb(self.hover).into();
+            c.sidebar_accent_foreground = rgb(self.fg).into();
+            c.list = rgb(self.nav).into();
+            c.list_hover = rgb(self.hover).into();
             c.input = c.border;
             c.muted = rgb(self.panel).into();
             c.muted_foreground = rgb(self.muted).into();
@@ -424,6 +441,10 @@ impl Palette {
             c.secondary = c.muted;
             c.secondary_foreground = c.foreground;
             c.scrollbar_thumb = c.border;
+            c.danger = rgb(self.error).into();
+            c.danger_foreground = rgb(on_error).into();
+            c.danger_hover = rgb(mix(self.error, self.fg, 12)).into();
+            c.danger_active = rgb(mix(self.error, self.bg, 16)).into();
             c.button_primary = c.primary;
             c.button_primary_foreground = c.primary_foreground;
             c.button_primary_hover = rgb(mix(self.accent, self.on_accent, 12)).into();
@@ -511,7 +532,17 @@ pub fn observe_window(window: &mut gpui::Window) {
         .detach();
 }
 
+fn sync_native_appearance(cx: &App) {
+    let target = match cx.global::<Active>().theme {
+        ThemeSource::System => None,
+        ThemeSource::Light => Some(gpui::WindowAppearance::Light),
+        ThemeSource::Dark => Some(gpui::WindowAppearance::Dark),
+    };
+    cx.set_window_appearance(target);
+}
+
 pub fn refresh(cx: &mut App) {
+    sync_native_appearance(cx);
     current_palette(cx).apply(cx);
     cx.refresh_windows();
 }

@@ -323,6 +323,7 @@ impl Access {
                     | Action::NativeCommand(..)
                     | Action::ModelOptions(..)
                     | Action::LoadOlder(_)
+                    | Action::MoreThreads
                     | Action::Stop(_)
                     | Action::EndSession(_)
                     | Action::ForceEndSession(_)
@@ -330,7 +331,6 @@ impl Access {
                     Action::NewDraft
                     | Action::DismissNotice
                     | Action::PaletteMore
-                    | Action::MoreThreads
                     | Action::OpenCatalogRow(_)
                     | Action::ConfirmAliasAndResume(_)
                     | Action::ResumeHere(_)
@@ -612,7 +612,12 @@ mod tests {
             action,
             approval,
         };
-        assert!(!a.permit(&app, &act(other, Action::Stop("thread".into()), None)));
+        assert!(!a.permit(
+            &app,
+            &act(other.clone(), Action::Stop("thread".into()), None)
+        ));
+        assert!(!a.permit(&app, &act(other, Action::MoreThreads, None)));
+        assert!(a.permit(&app, &act(scope.clone(), Action::MoreThreads, None)));
         assert!(a.permit(
             &app,
             &act(

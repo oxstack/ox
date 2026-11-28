@@ -185,6 +185,7 @@ you call it done.
 | Path | Where it lives | How to exercise it before merge |
 | --- | --- | --- |
 | Developer ID signing and notarization | `sign-cli` in `ci.yml`, `sign-macos` in `desktop.yml`, `desktop/ci/macos-*.sh` | Manual OX Desktop run with `sign` on a ref the `apple-release` environment admits. Ask the maintainer to admit the branch for that run. |
+| TestFlight | `upload` in `mobile.yml` | Pull requests build the unsigned app and run the simulator. Verify signing and upload in the first run on `main`. |
 | The release asset list | `desktop/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Signing itself still runs only on `main`. |
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
@@ -214,9 +215,9 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel only run with `full-ci` or on `main`.
-- **Any failed job on `main` loses the release for every platform.**
-  `publish-dev` needs every job. `retry-main.yml` re-runs failed jobs once;
-  it does not make an intermittent test acceptable.
+- **A failed prerequisite of `publish-dev` holds every desktop platform.**
+  TestFlight delivery is independent. `retry-main.yml` re-runs failed jobs
+  once; it does not make an intermittent test acceptable.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
@@ -248,8 +249,8 @@ you call it done.
 
 ## Secrets
 
-- The certificate and the App Store Connect key live only in the
-  `apple-release` environment. Only the two signing jobs enter it.
+- The certificates and the App Store Connect key live only in the
+  `apple-release` environment. The CLI, desktop, and mobile signing jobs enter it.
 - Never reference a secret in a job that compiles third-party crates or
   installs third-party packages. That is why signing is a separate job.
 - Which refs may enter the environment is a repository setting (`main` and
