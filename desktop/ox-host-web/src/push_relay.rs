@@ -1,0 +1,700 @@
+//! Outbound wire client for the self-hosted approval relay's host API.
+//!
+//! The relay handler is documented in `mobile-push-relay/README.md`. This
+//! module is the OX host's only caller: it registers a paired installation,
+//! revokes it and enqueues an approval notification. It talks to exactly three
+//! paths, over HTTPS, with one bearer credential that the trusted host
+//! configuration supplies separately from the origin.
+//!
+//! Deliberate limits of this slice:
+//!
+//! - No retries. The caller owns scheduling; a returned [`Error`] is final.
+//! - No logs. Nothing here writes an identifier, credential, provider token or
+//!   request/response body, and the [`Debug`] implementations redact the
+//!   values that would carry them.
+//! - No provider traffic. Only relay endpoints are contacted; APNs and FCM
+//!   belong to the relay worker.
+//! - Requests and responses are bounded, redirects are not followed and the
+//!   notification expiry is checked against the local clock before sending.
+//!
+//! This slice is only the wire client: app enrollment, the settings/config
+//! file and the approval host integration are separate.
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{
+    Method, Response,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+
+/// Largest request this client builds. It matches the relay's default body
+/// bound; a provider token is capped below it to keep the body inside.
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+/// The relay's fixed statuses are under 128 bytes. Anything larger is not the
+/// contract, so it is refused instead of buffered.
+const MAX_RESPONSE_BYTES: usize = 1024;
+const DEFAULT_MAX_NOTIFICATION_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const MAX_NOTIFICATION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// `expiresAt` crosses a JSON boundary whose safe range ends here.
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+const REGISTRATIONS: &str = "/v1/registrations";
+const NOTIFICATIONS: &str = "/v1/notifications";
+
+/// Trusted host configuration: one canonical HTTPS origin and one bearer
+/// credential, both supplied explicitly by the caller.
+#[derive(Clone)]
+pub struct Config {
+    origin: String,
+    credential: Credential,
+    max_notification_lifetime: Duration,
+}
+
+impl Config {
+    /// `origin` must be a canonical HTTPS origin: no userinfo, path, query or
+    /// fragment, and no trailing slash. `credential` is a separately supplied
+    /// 32-byte base64url value (43 characters).
+    pub fn new(origin: &str, credential: &str) -> Result<Self, ConfigError> {
+        Ok(Self {
+            origin: canonical_origin(origin).ok_or(ConfigError::Origin)?,
+            credential: Credential::parse(credential).ok_or(ConfigError::Credential)?,
+            max_notification_lifetime: DEFAULT_MAX_NOTIFICATION_LIFETIME,
+        })
+    }
+
+    /// Bound how far ahead an approval notification may expire. The relay's
+    /// own default is ten minutes; this client refuses anything outside one
+    /// second to one day so a queued alert cannot outlive its approval.
+    pub fn with_max_notification_lifetime(
+        mut self,
+        lifetime: Duration,
+    ) -> Result<Self, ConfigError> {
+        if lifetime < Duration::from_secs(1) || lifetime > MAX_NOTIFICATION_LIFETIME {
+            return Err(ConfigError::NotificationLifetime);
+        }
+        self.max_notification_lifetime = lifetime;
+        Ok(self)
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("origin", &self.origin)
+            .field("credential", &self.credential)
+            .field("max_notification_lifetime", &self.max_notification_lifetime)
+            .finish()
+    }
+}
+
+/// A configuration value the relay could not accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Not a canonical HTTPS origin.
+    Origin,
+    /// Not a 32-byte base64url credential.
+    Credential,
+    /// Outside the supported notification lifetime.
+    NotificationLifetime,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Origin => "the approval relay origin is not a canonical HTTPS origin",
+            Self::Credential => "the approval relay credential is not 32 base64url bytes",
+            Self::NotificationLifetime => "the approval notification lifetime is out of range",
+        })
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// A value the caller asked to send that the relay would refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    InstallationId,
+    RoutingToken,
+    EventRef,
+    ExpiresAt,
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InstallationId => "the installation identifier is out of range",
+            Self::RoutingToken => "the provider routing token is out of range",
+            Self::EventRef => "the event reference is out of range",
+            Self::ExpiresAt => "the expiry is not a positive safe integer",
+        })
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+/// Why a relay request did not produce its documented success status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The request was refused here because the serialized body exceeded the
+    /// bound. A provider token at its byte ceiling whose characters need JSON
+    /// escaping reaches this; the relay's own body bound would refuse it too.
+    RequestTooLarge,
+    /// The response body exceeded the bound or its declared length did.
+    ResponseTooLarge,
+    /// The credential was missing, malformed or unknown to the relay.
+    Unauthorized,
+    /// An unknown path or a query string, which this client never sends.
+    NotFound,
+    /// This host has no such installation.
+    NotRegistered,
+    /// The installation was revoked.
+    Revoked,
+    /// `expiresAt` had passed, locally or on the relay clock.
+    Expired,
+    /// `expiresAt` was further ahead than the accepted lifetime.
+    ExpiryTooFar,
+    /// Malformed body, field or value.
+    BadRequest,
+    /// The endpoint does not accept this method, which this client never asks.
+    MethodNotAllowed,
+    /// The request body was over the relay's bound.
+    PayloadTooLarge,
+    /// The relay refused a non-JSON content type, which this client never sends.
+    UnsupportedMediaType,
+    /// The host enqueue window is full. `retry_after` is the relay's whole
+    /// seconds when present and within the bound; this client does not retry.
+    RateLimited { retry_after: Option<Duration> },
+    /// Unexpected handler failure at the relay.
+    Internal,
+    /// The relay store failed or is closed.
+    StoreUnavailable,
+    /// A status this client does not expect on this endpoint.
+    UnexpectedStatus(u16),
+    /// A known status whose body was not its fixed shape.
+    UnexpectedResponse,
+    /// The request ran past the client's deadline.
+    Timeout,
+    /// DNS, TLS or connection failure. The URL is deliberately not carried.
+    Transport,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RequestTooLarge => "the approval relay request is too large",
+            Self::ResponseTooLarge => "the approval relay response is too large",
+            Self::Unauthorized => "the approval relay refused the host credential",
+            Self::NotFound => "the approval relay endpoint was not found",
+            Self::NotRegistered => "the installation is not registered with the approval relay",
+            Self::Revoked => "the installation was revoked by the approval relay",
+            Self::Expired => "the approval notification expired",
+            Self::ExpiryTooFar => "the approval notification expiry is too far ahead",
+            Self::BadRequest => "the approval relay rejected the request",
+            Self::MethodNotAllowed => "the approval relay does not accept this method",
+            Self::PayloadTooLarge => "the approval relay rejected the request size",
+            Self::UnsupportedMediaType => "the approval relay rejected the content type",
+            Self::RateLimited { .. } => "the approval relay is rate limiting this host",
+            Self::Internal => "the approval relay failed the request",
+            Self::StoreUnavailable => "the approval relay store is unavailable",
+            Self::UnexpectedStatus(_) => "the approval relay returned an unexpected status",
+            Self::UnexpectedResponse => "the approval relay returned an unexpected body",
+            Self::Timeout => "the approval relay request timed out",
+            Self::Transport => "the approval relay could not be reached",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One agent runtime a phone can be reached through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Apns,
+    Fcm,
+}
+
+/// The relay's opaque identifier for one paired installation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstallationId(String);
+
+impl InstallationId {
+    /// Printable, non-space ASCII, 1 to 128 bytes.
+    pub fn new(value: &str) -> Result<Self, Invalid> {
+        let bytes = value.as_bytes();
+        (matches!(bytes.len(), 1..=128) && bytes.iter().all(|b| (b'!'..=b'~').contains(b)))
+            .then(|| Self(value.to_owned()))
+            .ok_or(Invalid::InstallationId)
+    }
+}
+
+impl fmt::Debug for InstallationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstallationId(<redacted>)")
+    }
+}
+
+/// The APNs or FCM routing token a phone gave its host.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RoutingToken(String);
+
+impl RoutingToken {
+    /// Printable, non-space ASCII, 8 to 4096 bytes.
+    pub fn new(value: &str) -> Result<Self, Invalid> {
+        let bytes = value.as_bytes();
+        (matches!(bytes.len(), 8..=4096) && bytes.iter().all(|b| (b'!'..=b'~').contains(b)))
+            .then(|| Self(value.to_owned()))
+            .ok_or(Invalid::RoutingToken)
+    }
+}
+
+impl fmt::Debug for RoutingToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RoutingToken(<redacted>)")
+    }
+}
+
+/// The relay-facing reference for one approval event.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EventRef(String);
+
+impl EventRef {
+    /// Base64url characters, 16 to 128 bytes.
+    pub fn new(value: &str) -> Result<Self, Invalid> {
+        let bytes = value.as_bytes();
+        (matches!(bytes.len(), 16..=128)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then(|| Self(value.to_owned()))
+        .ok_or(Invalid::EventRef)
+    }
+}
+
+impl fmt::Debug for EventRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EventRef(<redacted>)")
+    }
+}
+
+/// A registration request for one paired installation.
+#[derive(Clone)]
+pub struct Installation {
+    installation_id: InstallationId,
+    provider: Provider,
+    routing_token: RoutingToken,
+}
+
+impl Installation {
+    pub fn new(
+        installation_id: InstallationId,
+        provider: Provider,
+        routing_token: RoutingToken,
+    ) -> Self {
+        Self {
+            installation_id,
+            provider,
+            routing_token,
+        }
+    }
+}
+
+impl fmt::Debug for Installation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Installation")
+            .field("installation_id", &self.installation_id)
+            .field("provider", &self.provider)
+            .field("routing_token", &self.routing_token)
+            .finish()
+    }
+}
+
+/// One approval alert for an already registered installation.
+#[derive(Clone)]
+pub struct Notification {
+    installation_id: InstallationId,
+    event_ref: EventRef,
+    expires_at: i64,
+}
+
+impl Notification {
+    /// `expires_at` is epoch milliseconds on the relay clock. The future and
+    /// lifetime checks happen in [`Client::queue`] against the local clock.
+    pub fn new(
+        installation_id: InstallationId,
+        event_ref: EventRef,
+        expires_at: i64,
+    ) -> Result<Self, Invalid> {
+        (1..=MAX_SAFE_INTEGER)
+            .contains(&expires_at)
+            .then_some(Self {
+                installation_id,
+                event_ref,
+                expires_at,
+            })
+            .ok_or(Invalid::ExpiresAt)
+    }
+}
+
+impl fmt::Debug for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notification")
+            .field("installation_id", &self.installation_id)
+            .field("event_ref", &self.event_ref)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationStatus {
+    Registered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationStatus {
+    Revoked,
+    NotRegistered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueStatus {
+    Queued,
+    Duplicate,
+}
+
+/// A relay client bound to one origin and credential.
+#[derive(Clone)]
+pub struct Client {
+    origin: String,
+    max_notification_lifetime: Duration,
+    authorization: HeaderValue,
+    http: reqwest::Client,
+}
+
+impl Client {
+    /// Build the HTTPS transport. Redirects are never followed, the scheme is
+    /// pinned to HTTPS and both connecting and the whole request are bounded.
+    pub fn new(config: Config) -> std::io::Result<Self> {
+        let authorization = HeaderValue::from_str(&format!("Bearer {}", config.credential.0))
+            .map_err(|_| std::io::Error::other("approval relay credential"))?;
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            // The trusted origin is contacted directly. An environment proxy
+            // is not part of that configuration and must not pick a different
+            // destination for the bearer credential.
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|_| std::io::Error::other("approval relay transport"))?;
+        Ok(Self::with_http(config, authorization, http))
+    }
+
+    fn with_http(config: Config, authorization: HeaderValue, http: reqwest::Client) -> Self {
+        Self {
+            origin: config.origin,
+            max_notification_lifetime: config.max_notification_lifetime,
+            authorization,
+            http,
+        }
+    }
+
+    /// `PUT /v1/registrations`.
+    pub async fn register(&self, installation: &Installation) -> Result<RegistrationStatus, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            installation_id: &'a str,
+            provider: Provider,
+            routing_token: &'a str,
+        }
+        let body = serde_json::to_vec(&Body {
+            installation_id: &installation.installation_id.0,
+            provider: installation.provider,
+            routing_token: &installation.routing_token.0,
+        })
+        .map_err(|_| Error::UnexpectedResponse)?;
+        match self
+            .exchange(Method::PUT, REGISTRATIONS, body, reqwest::StatusCode::OK)
+            .await?
+        {
+            Status::Registered => Ok(RegistrationStatus::Registered),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    /// `DELETE /v1/registrations`.
+    pub async fn revoke(
+        &self,
+        installation_id: &InstallationId,
+    ) -> Result<RevocationStatus, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            installation_id: &'a str,
+        }
+        let body = serde_json::to_vec(&Body {
+            installation_id: &installation_id.0,
+        })
+        .map_err(|_| Error::UnexpectedResponse)?;
+        match self
+            .exchange(Method::DELETE, REGISTRATIONS, body, reqwest::StatusCode::OK)
+            .await?
+        {
+            Status::Revoked => Ok(RevocationStatus::Revoked),
+            Status::NotRegistered => Ok(RevocationStatus::NotRegistered),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    /// `POST /v1/notifications`. The expiry is checked here first, so an
+    /// expired or too-distant alert never reaches the network.
+    pub async fn queue(&self, notification: &Notification) -> Result<QueueStatus, Error> {
+        let now = unix_ms();
+        if notification.expires_at <= now {
+            return Err(Error::Expired);
+        }
+        let lifetime = self
+            .max_notification_lifetime
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        if notification.expires_at.saturating_sub(now) > lifetime {
+            return Err(Error::ExpiryTooFar);
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            installation_id: &'a str,
+            event_ref: &'a str,
+            expires_at: i64,
+        }
+        let body = serde_json::to_vec(&Body {
+            installation_id: &notification.installation_id.0,
+            event_ref: &notification.event_ref.0,
+            expires_at: notification.expires_at,
+        })
+        .map_err(|_| Error::UnexpectedResponse)?;
+        match self
+            .exchange(
+                Method::POST,
+                NOTIFICATIONS,
+                body,
+                reqwest::StatusCode::ACCEPTED,
+            )
+            .await?
+        {
+            Status::Queued => Ok(QueueStatus::Queued),
+            Status::Duplicate => Ok(QueueStatus::Duplicate),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        expected: reqwest::StatusCode,
+    ) -> Result<Status, Error> {
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(Error::RequestTooLarge);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, self.authorization.clone());
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let response = self
+            .http
+            .request(method, format!("{}{}", self.origin, path))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    Error::Timeout
+                } else {
+                    Error::Transport
+                }
+            })?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(retry_after);
+        if status != expected {
+            // Only the refused-status bodies that name a more specific reason
+            // need reading; every other status maps without its body, so an
+            // oversized error page cannot hide the status.
+            let body = if matches!(status.as_u16(), 400 | 404) {
+                bounded_body(response).await?
+            } else {
+                Vec::new()
+            };
+            return Err(failure(status.as_u16(), retry_after, &body));
+        }
+        let body = bounded_body(response).await?;
+        serde_json::from_slice::<StatusBody>(&body)
+            .map(|body| body.status)
+            .map_err(|_| Error::UnexpectedResponse)
+    }
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("origin", &self.origin)
+            .field("credential", &"<redacted>")
+            .field("max_notification_lifetime", &self.max_notification_lifetime)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct Credential(String);
+
+impl Credential {
+    fn parse(value: &str) -> Option<Self> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 43
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        let decoded = URL_SAFE_NO_PAD.decode(value).ok()?;
+        (decoded.len() == 32 && URL_SAFE_NO_PAD.encode(&decoded) == value)
+            .then(|| Self(value.to_owned()))
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credential(<redacted>)")
+    }
+}
+
+fn canonical_origin(input: &str) -> Option<String> {
+    let url = Url::parse(input).ok()?;
+    url.host_str()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.origin().ascii_serialization() == input)
+        .then(|| url.origin().ascii_serialization())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusBody {
+    status: Status,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Registered,
+    Revoked,
+    NotRegistered,
+    Queued,
+    Duplicate,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorBody {
+    error: String,
+}
+
+fn failure(status: u16, retry_after: Option<Duration>, body: &[u8]) -> Error {
+    let code = error_code(body);
+    let code = code.as_deref();
+    match status {
+        400 => match code {
+            Some("expired") => Error::Expired,
+            Some("expiry_too_far") => Error::ExpiryTooFar,
+            Some("bad_request") => Error::BadRequest,
+            _ => Error::UnexpectedResponse,
+        },
+        401 => Error::Unauthorized,
+        404 => match code {
+            Some("not_registered") => Error::NotRegistered,
+            Some("not_found") => Error::NotFound,
+            _ => Error::UnexpectedResponse,
+        },
+        405 => Error::MethodNotAllowed,
+        410 => Error::Revoked,
+        413 => Error::PayloadTooLarge,
+        415 => Error::UnsupportedMediaType,
+        429 => Error::RateLimited { retry_after },
+        500 => Error::Internal,
+        503 => Error::StoreUnavailable,
+        code => Error::UnexpectedStatus(code),
+    }
+}
+
+fn error_code(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<ErrorBody>(body)
+        .ok()
+        .map(|body| body.error)
+}
+
+fn retry_after(value: &str) -> Option<Duration> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = value.parse::<u64>().ok()?;
+    (1..=MAX_RETRY_AFTER.as_secs())
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
+}
+
+/// Read at most [`MAX_RESPONSE_BYTES`], refusing a larger declared length
+/// before reading and a streamed body at the first byte past the bound.
+async fn bounded_body(mut response: Response) -> Result<Vec<u8>, Error> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(Error::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            Error::Timeout
+        } else {
+            Error::Transport
+        }
+    })? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(MAX_SAFE_INTEGER as u128) as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests;
