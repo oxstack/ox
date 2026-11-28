@@ -232,9 +232,11 @@ export async function openPhoneTerminal(
         screen.scrollTop = screen.scrollHeight;
         if (nativeLogin) {
           // The host supplies OAuth URLs that may wrap in the terminal view.
-          const candidates = antigravityLogin
-            ? [f.login_url]
-            : [f.login_url, ...(f.screen.match(/https:\/\/[^\s<>"']+/g) ?? [])];
+          const link = el("operator-link");
+          const fromScreen = !antigravityLogin && !link.hasAttribute("href")
+            ? f.screen.match(/https:\/\/[^\s<>"']+/g) ?? []
+            : [];
+          const candidates = [f.login_url, ...fromScreen];
           for (const candidate of candidates) {
             if (typeof candidate !== "string") continue;
             let url;
@@ -258,8 +260,8 @@ export async function openPhoneTerminal(
                     "https://console.anthropic.com",
                   ].includes(url.origin) && url.pathname.includes("/oauth/");
             if (native && !url.username && !url.password) {
-              el("operator-link").href = antigravityLogin ? candidate : url.href;
-              el("operator-link").hidden = false;
+              link.href = antigravityLogin ? candidate : url.href;
+              link.hidden = false;
               break;
             }
           }

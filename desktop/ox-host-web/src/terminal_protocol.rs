@@ -84,6 +84,19 @@ pub fn claude_login_url(text: &str) -> Option<String> {
     })
 }
 
+/// A host-captured line can replace a screen fallback. Later terminal frames
+/// may contain a wrapped copy and cannot replace the URL already captured.
+pub fn capture_login_url(
+    parse: fn(&str) -> Option<String>,
+    has_url: bool,
+    host_line: Option<&str>,
+    screen: &str,
+) -> Option<String> {
+    host_line
+        .and_then(parse)
+        .or_else(|| if has_url { None } else { parse(screen) })
+}
+
 /// The code or redirect URL pasted at the stock Claude prompt, when it is
 /// text a single terminal line can receive. The caller sends it once and
 /// then drops it; this function never stores or reports a value.
@@ -384,6 +397,21 @@ Paste code here if prompted > ";
         ] {
             assert_eq!(claude_login_url(text).as_deref(), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn wrapped_terminal_frames_cannot_replace_the_host_captured_page() {
+        let complete = "https://claude.com/cai/oauth/authorize?client_id=fixture&state=long-state";
+        let wrapped = "https://claude.com/cai/oauth/authorize?client_id=fix\nture&state=long-state";
+        assert!(capture_login_url(claude_login_url, false, None, wrapped).is_some());
+        assert_eq!(
+            capture_login_url(claude_login_url, true, Some(complete), wrapped).as_deref(),
+            Some(complete),
+        );
+        assert_eq!(
+            capture_login_url(claude_login_url, true, None, wrapped),
+            None
+        );
     }
 
     #[test]
