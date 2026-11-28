@@ -2,6 +2,7 @@
 //! subscription is live only; a caller must reconcile history and approvals
 //! after disconnect. The OX host owns the durable session registry.
 
+mod asks;
 mod bootstrap;
 mod events;
 mod profile;
@@ -9,6 +10,7 @@ pub mod runtime;
 #[path = "../../../src/sse.rs"]
 mod sse;
 
+use asks::NativeAsk;
 pub use bootstrap::Hosted;
 pub use events::{Event, Events};
 pub use profile::{Owner, Profile};
@@ -141,7 +143,8 @@ impl Session {
 struct NativeSession {
     id: String,
     directory: PathBuf,
-    permission: Option<Value>,
+    #[serde(rename = "parentID")]
+    parent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,43 +243,24 @@ impl Adapter {
     }
 
     pub fn create(&self, owner: &Owner, title: &str) -> Result<Session> {
-        self.create_with_permissions(owner, title, None)
-    }
-
-    fn create_with_permissions(
-        &self,
-        owner: &Owner,
-        title: &str,
-        permission: Option<Value>,
-    ) -> Result<Session> {
         self.check_owner(owner)?;
-        let mut body = json!({ "title": title });
-        if let Some(permission) = &permission {
-            body["permission"] = permission.clone();
-        }
         let native: NativeSession = self.json(
             "create a session",
             Method::POST,
             &["session"],
             &[],
-            Some(body),
+            Some(json!({ "title": title })),
         )?;
-        check_permissions(native.permission.as_ref(), permission.as_ref())?;
         self.session(native)
     }
 
     /// Recover a session ID from the host's trusted durable registry.
     pub fn reopen_registered(&self, owner: &Owner, native_id: &str) -> Result<Session> {
-        self.reopen_with_permissions(owner, native_id, None)
+        self.check_owner(owner)?;
+        self.session(self.native_session(native_id)?)
     }
 
-    fn reopen_with_permissions(
-        &self,
-        owner: &Owner,
-        native_id: &str,
-        permission: Option<Value>,
-    ) -> Result<Session> {
-        self.check_owner(owner)?;
+    fn native_session(&self, native_id: &str) -> Result<NativeSession> {
         check_id(native_id, "ses_")?;
         let native: NativeSession = self.json(
             "reopen the session",
@@ -290,8 +274,10 @@ impl Adapter {
                 "OpenCode returned a different session",
             ));
         }
-        check_permissions(native.permission.as_ref(), permission.as_ref())?;
-        self.session(native)
+        if native.directory != self.profile.owner().project() {
+            return Err(Error::OwnerMismatch);
+        }
+        Ok(native)
     }
 
     pub fn push_text(
@@ -445,6 +431,24 @@ impl Adapter {
     /// Stop the turn and resolve any native asks left behind by stock abort.
     /// The host must also fence its own receipts before calling this method.
     pub fn cancel(&mut self, owner: &Owner, session: &Session) -> Result<()> {
+        self.cancel_scoped(owner, session, None)
+    }
+
+    fn cancel_turn(
+        &mut self,
+        owner: &Owner,
+        session: &Session,
+        tasks: &HashSet<String>,
+    ) -> Result<()> {
+        self.cancel_scoped(owner, session, Some(tasks))
+    }
+
+    fn cancel_scoped(
+        &mut self,
+        owner: &Owner,
+        session: &Session,
+        tasks: Option<&HashSet<String>>,
+    ) -> Result<()> {
         let id = self.check_session(owner, session)?.to_owned();
         self.fenced.insert(id.clone());
         let aborted: bool = self.json(
@@ -466,11 +470,19 @@ impl Adapter {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        for ask in self.pending_in(&id)? {
+        let pending = |adapter: &Self| match tasks {
+            Some(tasks) => adapter.pending_turn_in(&id, tasks),
+            None => Ok(adapter
+                .pending_in(&id)?
+                .into_iter()
+                .map(NativeAsk::Permission)
+                .collect()),
+        };
+        for ask in pending(self)? {
             if Instant::now() >= deadline {
                 return Err(Error::BlockedByCancellation);
             }
-            if let Err(error) = self.reply(&ask.id, Decision::Reject)
+            if let Err(error) = self.reject_native(&ask)
                 && !matches!(
                     error,
                     Error::NativeStatus {
@@ -482,7 +494,7 @@ impl Adapter {
                 return Err(error);
             }
         }
-        if !self.pending_in(&id)?.is_empty() {
+        if !pending(self)?.is_empty() {
             return Err(Error::BlockedByCancellation);
         }
         self.fenced.remove(&id);
@@ -689,15 +701,6 @@ fn check_id(id: &str, prefix: &str) -> Result<()> {
         })
     {
         return Err(Error::InvalidInput("Invalid OpenCode identifier"));
-    }
-    Ok(())
-}
-
-fn check_permissions(actual: Option<&Value>, expected: Option<&Value>) -> Result<()> {
-    if expected.is_some() && actual != expected {
-        return Err(Error::InvalidResponse(
-            "OpenCode did not attest the host's session permissions",
-        ));
     }
     Ok(())
 }

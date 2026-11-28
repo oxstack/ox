@@ -183,6 +183,11 @@ impl Client {
     pub fn supported_by(&self, version: u32) -> bool {
         let scope = match self {
             Self::Act { scope, action, .. } => {
+                if matches!(action, Action::AnswerOpenCodeQuestions(..))
+                    && scope.route.runtime != crate::runtime::Runtime::OpenCode
+                {
+                    return false;
+                }
                 if let Action::StartHandoff(start) = action
                     && !supports_runtime(version, start.runtime)
                 {

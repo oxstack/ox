@@ -24,6 +24,7 @@ pub enum Command {
     Send(Option<String>, String),
     LoadOlder(String),
     Answer(String, RequestId, String, usize),
+    AnswerQuestions(String, RequestId, String, Vec<Vec<String>>),
     Stop(String, u64),
 }
 
@@ -151,64 +152,61 @@ impl Store {
             sending: None,
             submitted: None,
         };
-        let command = match action {
-            Action::NewDraft => {
-                self.new_session();
-                self.changed.mark(Changed::CONNECTION);
-                return Ok(());
-            }
-            Action::DraftEdit(id, text) => {
-                self.edit(id.as_deref(), text);
-                return Ok(());
-            }
-            Action::DismissNotice => {
-                self.dismiss_notice();
-                return Ok(());
-            }
-            Action::OpenCatalogRow(row) => Command::Select(row.id),
-            Action::SelectThread(id) => Command::Select(id),
-            Action::LoadOlder(id) => Command::LoadOlder(id),
-            Action::Stop(id) => {
-                let sequence = self
-                    .opencode()
-                    .sequences
-                    .get(&id)
-                    .copied()
-                    .ok_or_else(|| io::Error::other("No OpenCode turn is available to stop"))?;
-                Command::Stop(id, sequence)
-            }
-            Action::AnswerAsk(id, choice) => {
-                let (thread, ask) = self
-                    .opencode()
-                    .asks
-                    .iter()
-                    .find_map(|(thread, asks)| {
-                        asks.iter()
-                            .find(|ask| ask.id == id)
-                            .map(|ask| (thread, ask))
-                    })
-                    .ok_or_else(|| io::Error::other("OpenCode approval is no longer pending"))?;
-                if choice >= ask.choices.len() {
-                    return Err(io::Error::other("Invalid OpenCode approval choice"));
+        let command =
+            match action {
+                Action::NewDraft => {
+                    self.new_session();
+                    self.changed.mark(Changed::CONNECTION);
+                    return Ok(());
                 }
-                Command::Answer(thread.clone(), id, ask.token.clone(), choice)
-            }
-            Action::Submit(id) => {
-                let text = self.draft(id.as_deref()).to_owned();
-                pending.sending = Some(id.clone());
-                pending.submitted = Some(text.clone());
-                Command::Send(id, text)
-            }
-            Action::SendText(id, text) => {
-                pending.sending = Some(id.clone());
-                Command::Send(id, text)
-            }
-            _ => {
-                return Err(io::Error::other(
-                    "This action is unavailable for hosted OpenCode",
-                ));
-            }
-        };
+                Action::DraftEdit(id, text) => {
+                    self.edit(id.as_deref(), text);
+                    return Ok(());
+                }
+                Action::DismissNotice => {
+                    self.dismiss_notice();
+                    return Ok(());
+                }
+                Action::OpenCatalogRow(row) => Command::Select(row.id),
+                Action::SelectThread(id) => Command::Select(id),
+                Action::LoadOlder(id) => Command::LoadOlder(id),
+                Action::Stop(id) => {
+                    let sequence =
+                        self.opencode().sequences.get(&id).copied().ok_or_else(|| {
+                            io::Error::other("No OpenCode turn is available to stop")
+                        })?;
+                    Command::Stop(id, sequence)
+                }
+                Action::AnswerAsk(id, choice) => {
+                    let (thread, ask) = self.opencode_ask(&id)?;
+                    if choice >= ask.choices.len() {
+                        return Err(io::Error::other("Invalid OpenCode approval choice"));
+                    }
+                    Command::Answer(thread.clone(), id, ask.token.clone(), choice)
+                }
+                Action::AnswerOpenCodeQuestions(id, answers) => {
+                    let (thread, ask) = self.opencode_ask(&id)?;
+                    if ask.questions.is_empty() {
+                        return Err(io::Error::other("OpenCode questions are no longer pending"));
+                    }
+                    Command::AnswerQuestions(thread.clone(), id, ask.token.clone(), answers)
+                }
+                Action::Submit(id) => {
+                    let text = self.draft(id.as_deref()).to_owned();
+                    pending.sending = Some(id.clone());
+                    pending.submitted = Some(text.clone());
+                    Command::Send(id, text)
+                }
+                Action::SendText(id, text) => {
+                    pending.sending = Some(id.clone());
+                    Command::Send(id, text)
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "This action is unavailable for hosted OpenCode",
+                    ));
+                }
+            };
         if self.state != Connection::Ready {
             return Err(io::Error::other("OpenCode is connecting or offline"));
         }
@@ -227,6 +225,7 @@ impl Store {
             | Command::LoadOlder(id)
             | Command::Stop(id, _)
             | Command::Answer(id, ..)
+            | Command::AnswerQuestions(id, ..)
                 if self.catalog.get(id).is_none() =>
             {
                 return Err(io::Error::other(
@@ -251,6 +250,18 @@ impl Store {
         }
         self.opencode_mut().pending.insert(key.into(), pending);
         Ok(())
+    }
+
+    fn opencode_ask(&self, id: &RequestId) -> io::Result<(&String, &AskView)> {
+        self.opencode()
+            .asks
+            .iter()
+            .find_map(|(thread, asks)| {
+                asks.iter()
+                    .find(|ask| &ask.id == id)
+                    .map(|ask| (thread, ask))
+            })
+            .ok_or_else(|| io::Error::other("OpenCode request is no longer pending"))
     }
 
     fn opencode_send_changed(&mut self, owner: Option<&str>) {

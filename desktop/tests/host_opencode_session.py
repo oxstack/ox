@@ -92,6 +92,9 @@ def exercise(root, host, ox, stock, provider):
     env = setup(root, host, ox)
     (root / "bin/opencode").symlink_to(stock)
     project = root / "project"
+    (project / "opencode.json").write_text(json.dumps({
+        "permission": {"bash": "ask", "question": "allow"},
+    }))
     config = root / "codex/codeox.toml"
     provider.key = secrets.token_urlsafe(24)
     provider.requests, provider.requests_lock = [], threading.Lock()
@@ -235,6 +238,27 @@ def exercise(root, host, ox, stock, provider):
             await_result(client, "older")
             archive = snapshot(client, route)["transcripts"][thread]
             assert not archive["detail"]["older"] and assistant(archive, "first restored"), archive
+
+            client.act(route, "native-question", {"send_text": [None, "native question"]})
+            question_thread = response(client, "native-question", {"opened"})["thread"]
+            await_result(client, "native-question")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = snapshot(client, route)
+                if state["asks"]:
+                    break
+                time.sleep(.08)
+            question = state["asks"][0]
+            assert question["thread"] == question_thread, question
+            assert question["questions"][0]["multiSelect"], question
+            answers = [["Red, Blue", "Custom, too"], []]
+            action = {"answer_open_code_questions": [question["id"], answers]}
+            request_failure(client, route, "wrong-question-token", action, "already resolved", "wrong")
+            client.act(route, "answer-question", action, question["token"])
+            await_result(client, "answer-question")
+            state_with(client, route, question_thread, lambda tl, rows:
+                       completed(tl, rows, question_thread, "native question"))
+            request_failure(client, route, "stale-question-token", action, "already resolved", question["token"])
     print("OpenCode socket enrollment, exact API billing, text before native text-end, transcript deltas, receipts, approval, Stop, restart and history paging passed")
     if Path("/proc").is_dir():
         print("Verified off route starts no worker and idle worker blocks without scheduled refreshes")

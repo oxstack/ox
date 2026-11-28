@@ -37,18 +37,38 @@ class RuntimeProvider(Provider):
         # an assistant, so the next explicit prompt follows it in this case.
         if case == "cancel approval next":
             case = "next"
-        if case != "read tool":
-            return super().stream(case, filename)
+        if case in ("automatic", "provider error automatic"):
+            filename = "automatic.txt"
+        if case == "native child work":
+            filename = "child.txt"
+        if case == "read tool":
+            return self.tool("read", {"filePath": str(self.server.read_file)})
+        if case == "native question":
+            return self.tool("question", {"questions": [
+                {"question": "Which options?", "header": "Options", "multiple": True,
+                 "options": [{"label": "Red, Blue", "description": "Combined color option"},
+                             {"label": "Green", "description": "Single color option"}]},
+                {"question": "Any additional detail?", "header": "Details",
+                 "options": [{"label": "None", "description": "No details"}]},
+            ]})
+        if case == "native task":
+            return self.tool("task", {
+                "description": "Run the fixture task", "prompt": "native child work", "subagent_type": "general",
+            })
+        return super().stream(case, filename)
+
+    def tool(self, name, arguments):
+        tag = secrets.token_hex(8)
         self.write_event("message_start", message={
-            "id": "msg_read", "type": "message", "role": "assistant", "model": "local",
+            "id": f"msg_fixture_{tag}", "type": "message", "role": "assistant", "model": "local",
             "content": [], "stop_reason": None, "stop_sequence": None,
             "usage": {"input_tokens": 12, "output_tokens": 0},
         })
         self.write_event("content_block_start", index=0, content_block={
-            "type": "tool_use", "id": "toolu_read", "name": "read", "input": {},
+            "type": "tool_use", "id": f"toolu_fixture_{tag}", "name": name, "input": {},
         })
         self.write_event("content_block_delta", index=0, delta={
-            "type": "input_json_delta", "partial_json": json.dumps({"filePath": str(self.server.read_file)}),
+            "type": "input_json_delta", "partial_json": json.dumps(arguments),
         })
         self.write_event("content_block_stop", index=0)
         self.write_event("message_delta", delta={"stop_reason": "tool_use", "stop_sequence": None},
@@ -68,8 +88,9 @@ def run(stock, ox, test):
         provider.read_file = project / "test-read.txt"
         provider.read_file.write_text("The fixture read this file.\n")
         (project / "opencode.json").write_text(json.dumps({
-            "autoupdate": False, "share": "disabled", "permission": {"*": "allow", "bash": "allow"},
-            "agent": {"build": {"permission": {"bash": "allow"}}},
+            "autoupdate": False, "share": "disabled",
+            "permission": {"bash": {"*": "ask", "printf OK >> automatic.txt": "allow"},
+                           "read": "ask", "question": "allow", "task": "allow"},
         }))
         alias = MODEL.split("/", 1)[1]
         (home / "codeox.toml").write_text(

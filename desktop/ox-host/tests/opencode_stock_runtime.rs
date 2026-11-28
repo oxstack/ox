@@ -1,6 +1,6 @@
 //! Opt-in end-to-end test driven by desktop/tests/opencode_host_runtime.py.
 use ox_host::opencode::{
-    Decision, Error, Events, Owner, Profile,
+    Decision, Error, Event, Events, Owner, Profile,
     runtime::{Phase, RouteRuntime, Snapshot},
 };
 use std::{
@@ -22,11 +22,11 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-fn event(stream: &mut Events, kind: &str) {
+fn event(stream: &mut Events, kind: &str) -> Event {
     loop {
         let event = stream.read_event().unwrap().expect("event stream ended");
         if event.name == kind {
-            return;
+            return event;
         }
     }
 }
@@ -122,7 +122,7 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         Phase::Completed
     );
 
-    // A project rule allowing Bash cannot bypass the host's session rule.
+    // The project's ordinary Bash rule asks. A command-specific override allows.
     for (sequence, prompt, decision) in [
         (2, "allow", Decision::AllowOnce),
         (3, "deny", Decision::Reject),
@@ -264,4 +264,185 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     let failed = terminal(&mut restarted, &owner, first);
     assert_eq!(failed.receipt.unwrap().phase, Phase::Failed);
     assert_eq!(failed.session.status, "failed");
+
+    restarted.send(&owner, first, 9, "automatic").unwrap();
+    let allowed = terminal(&mut restarted, &owner, first);
+    assert_eq!(allowed.receipt.unwrap().phase, Phase::Completed);
+    assert!(allowed.asks.is_empty());
+    assert_eq!(fs::read(project.join("automatic.txt")).unwrap(), b"OK");
+
+    let question = Uuid::new_v4();
+    restarted.create(&owner, question, "Question").unwrap();
+    let mut stream = restarted.events(&owner, question).unwrap();
+    event(&mut stream, "server.connected");
+    restarted
+        .send(&owner, question, 1, "native question")
+        .unwrap();
+    event(&mut stream, "question.asked");
+    let ask = restarted.read(&owner, question).unwrap().asks.remove(0);
+    assert_eq!(ask.questions.len(), 2);
+    assert!(ask.questions[0].multi_select);
+    assert_eq!(
+        ask.questions[0].options.as_ref().unwrap()[0].label,
+        "Red, Blue"
+    );
+    let answers = vec![
+        vec!["Red, Blue".to_owned(), "Custom, too".to_owned()],
+        vec![],
+    ];
+    assert!(matches!(
+        restarted.answer_question(&owner, first, &ask.id, &ask.token, Some(&answers)),
+        Err(Error::UnknownPermission)
+    ));
+    assert!(matches!(
+        restarted.answer_question(&owner, question, &ask.id, &ask.token, Some(&answers[..1])),
+        Err(Error::InvalidInput(_))
+    ));
+    restarted
+        .answer_question(&owner, question, &ask.id, &ask.token, Some(&answers))
+        .unwrap();
+    let reply = event(&mut stream, "question.replied");
+    assert_eq!(reply.properties["answers"], serde_json::json!(answers));
+    assert_eq!(
+        terminal(&mut restarted, &owner, question)
+            .receipt
+            .unwrap()
+            .phase,
+        Phase::Completed
+    );
+    restarted
+        .send(&owner, question, 2, "native question")
+        .unwrap();
+    event(&mut stream, "question.asked");
+    let ask = restarted.read(&owner, question).unwrap().asks.remove(0);
+    restarted
+        .answer_question(&owner, question, &ask.id, &ask.token, None)
+        .unwrap();
+    event(&mut stream, "question.rejected");
+    assert_eq!(
+        terminal(&mut restarted, &owner, question)
+            .receipt
+            .unwrap()
+            .phase,
+        Phase::Stopped
+    );
+
+    let other = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    restarted.create(&owner, other, "Other").unwrap();
+    restarted.create(&owner, parent, "Task").unwrap();
+    let mut stream = restarted.events(&owner, other).unwrap();
+    restarted.send(&owner, other, 1, "deny").unwrap();
+    event(&mut stream, "permission.asked");
+    let other_ask = restarted.read(&owner, other).unwrap().asks.remove(0);
+    let mut stream = restarted.route_events(&owner).unwrap();
+    event(&mut stream, "server.connected");
+    restarted.send(&owner, parent, 1, "native task").unwrap();
+    let native_child_ask = event(&mut stream, "permission.asked");
+    let mut child_ask = None;
+    wait_for(|| {
+        child_ask = restarted
+            .read(&owner, parent)
+            .unwrap()
+            .asks
+            .into_iter()
+            .next();
+        child_ask.is_some()
+    });
+    let child_ask = child_ask.unwrap();
+    assert_eq!(
+        child_ask.command.as_ref().unwrap().command,
+        "printf OK >> child.txt"
+    );
+    assert!(matches!(
+        restarted.answer(
+            &owner,
+            parent,
+            &other_ask.id,
+            &other_ask.token,
+            Decision::AllowOnce
+        ),
+        Err(Error::UnknownPermission)
+    ));
+    assert!(matches!(
+        restarted.answer(
+            &owner,
+            other,
+            &child_ask.id,
+            &child_ask.token,
+            Decision::AllowOnce
+        ),
+        Err(Error::UnknownPermission)
+    ));
+    assert_eq!(
+        restarted.stop(&owner, parent, 1).unwrap().phase,
+        Phase::Stopped
+    );
+    let child_rejected = event(&mut stream, "permission.replied");
+    assert_eq!(
+        child_rejected.properties["sessionID"],
+        native_child_ask.properties["sessionID"]
+    );
+    assert_eq!(
+        child_rejected.properties["requestID"],
+        native_child_ask.properties["id"]
+    );
+    assert_eq!(child_rejected.properties["reply"], "reject");
+    assert!(restarted.read(&owner, parent).unwrap().asks.is_empty());
+    assert!(!project.join("child.txt").exists());
+    assert!(matches!(
+        restarted.answer(
+            &owner,
+            parent,
+            &child_ask.id,
+            &child_ask.token,
+            Decision::AllowOnce
+        ),
+        Err(Error::UnknownPermission)
+    ));
+    assert_eq!(
+        restarted.read(&owner, other).unwrap().asks[0].token,
+        other_ask.token
+    );
+    restarted
+        .answer(
+            &owner,
+            other,
+            &other_ask.id,
+            &other_ask.token,
+            Decision::Reject,
+        )
+        .unwrap();
+
+    let parent = Uuid::new_v4();
+    restarted.create(&owner, parent, "Allow task").unwrap();
+    restarted.send(&owner, parent, 1, "native task").unwrap();
+    let mut child_ask = None;
+    wait_for(|| {
+        child_ask = restarted
+            .read(&owner, parent)
+            .unwrap()
+            .asks
+            .into_iter()
+            .next();
+        child_ask.is_some()
+    });
+    let child_ask = child_ask.unwrap();
+    restarted
+        .answer(
+            &owner,
+            parent,
+            &child_ask.id,
+            &child_ask.token,
+            Decision::AllowOnce,
+        )
+        .unwrap();
+    assert_eq!(
+        terminal(&mut restarted, &owner, parent)
+            .receipt
+            .unwrap()
+            .phase,
+        Phase::Completed
+    );
+    assert_eq!(fs::read(project.join("child.txt")).unwrap(), b"OK");
 }

@@ -5,7 +5,7 @@ use observer::Observer;
 use ox_desk_core::{
     host_protocol::{AskView, Scope, SessionView, Timeline},
     links::LinkEvent,
-    runtime::Billing,
+    runtime::{Billing, RequestId},
     store::{
         Profile as StoreProfile, Store,
         opencode::{Command, Event},
@@ -205,12 +205,26 @@ impl Worker<'_> {
             }
             Command::Answer(thread, request, token, choice) => {
                 let id = thread.parse().map_err(|_| Error::UnknownSession)?;
-                let decision = match choice {
-                    0 => Decision::AllowOnce,
-                    1 => Decision::Reject,
+                let result = match (&request, choice) {
+                    (RequestId::Text(id_text), 0) if id_text.starts_with("que_") => self
+                        .runtime
+                        .answer_question(owner, id, &request, &token, None),
+                    (_, 0) => self
+                        .runtime
+                        .answer(owner, id, &request, &token, Decision::AllowOnce),
+                    (_, 1) => self
+                        .runtime
+                        .answer(owner, id, &request, &token, Decision::Reject),
                     _ => return Err(Error::UnknownPermission),
                 };
-                let result = self.runtime.answer(owner, id, &request, &token, decision);
+                self.refresh(id, false)?;
+                result?;
+            }
+            Command::AnswerQuestions(thread, request, token, answers) => {
+                let id = thread.parse().map_err(|_| Error::UnknownSession)?;
+                let result =
+                    self.runtime
+                        .answer_question(owner, id, &request, &token, Some(&answers));
                 self.refresh(id, false)?;
                 result?;
             }

@@ -3,14 +3,14 @@
 mod ledger;
 mod projection;
 
-use super::{Decision, Error, Events, Hosted, Owner, Profile, Result, Session};
+use super::{Decision, Error, Events, Hosted, Owner, Profile, Result, Session, asks::Answer};
 use ledger::{Ledger, Record, Turn};
 use ox_desk_core::{
     host_protocol::{AskView, SessionOutcome, SessionView, Timeline},
     runtime::RequestId,
 };
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -79,6 +79,7 @@ struct Live {
     native: Session,
     tokens: HashMap<String, Uuid>,
     answered: HashSet<String>,
+    cancel_tasks: HashSet<String>,
 }
 
 impl Live {
@@ -87,6 +88,7 @@ impl Live {
             native,
             tokens: HashMap::new(),
             answered: HashSet::new(),
+            cancel_tasks: HashSet::new(),
         }
     }
 }
@@ -107,6 +109,7 @@ impl RouteRuntime {
             .open(profile.root().join("controller.lock"))?;
         lock.try_lock().map_err(std::io::Error::from)?;
         let hosted = Hosted::start(ox, profile)?;
+        hosted.adapter.question_requests()?;
         let ledger = Ledger::open(ledger_path, owner_key)?;
         Ok(Self {
             hosted,
@@ -156,10 +159,7 @@ impl RouteRuntime {
                 "Invalid OpenCode host session ID or title",
             ));
         }
-        let native =
-            self.hosted
-                .adapter
-                .create_with_permissions(owner, title, Some(permissions()))?;
+        let native = self.hosted.adapter.create(owner, title)?;
         self.ledger.put(
             id,
             Record {
@@ -196,7 +196,11 @@ impl RouteRuntime {
         }
         if old.is_some_and(|turn| turn.phase.outcome().is_none())
             || !self.hosted.adapter.is_idle(owner, &native)?
-            || !self.hosted.adapter.pending(owner, &native)?.is_empty()
+            || !self
+                .hosted
+                .adapter
+                .pending_turn(owner, &native, &HashSet::new())?
+                .is_empty()
         {
             return Err(Error::TurnInProgress);
         }
@@ -230,9 +234,13 @@ impl RouteRuntime {
             .history(owner, &native, RECENT_MESSAGES, None)?;
         let idle = self.hosted.adapter.is_idle(owner, &native)?;
         let mut record = self.record(id)?.clone();
-        let phase = record.turn.as_ref().map(|turn| turn.phase);
-        let asks = if phase == Some(Phase::Pending) {
-            let pending = self.hosted.adapter.pending(owner, &native)?;
+        let asks = if let Some(turn) = record
+            .turn
+            .as_ref()
+            .filter(|turn| turn.phase == Phase::Pending)
+        {
+            let tasks = projection::running_tasks(&page, &turn.native_message);
+            let pending = self.hosted.adapter.pending_turn(owner, &native, &tasks)?;
             if idle
                 && pending.is_empty()
                 && let Some(turn) = &mut record.turn
@@ -296,13 +304,40 @@ impl RouteRuntime {
         token: &str,
         decision: Decision,
     ) -> Result<()> {
+        self.answer_ask(owner, id, request, token, Answer::Permission(decision))
+    }
+
+    pub fn answer_question(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        request: &RequestId,
+        token: &str,
+        answers: Option<&[Vec<String>]>,
+    ) -> Result<()> {
+        self.answer_ask(owner, id, request, token, Answer::Question(answers))
+    }
+
+    fn answer_ask(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        request: &RequestId,
+        token: &str,
+        answer: Answer<'_>,
+    ) -> Result<()> {
         self.check_owner(owner)?;
         let RequestId::Text(request) = request else {
             return Err(Error::UnknownPermission);
         };
-        if self.record(id)?.turn.as_ref().map(|turn| turn.phase) != Some(Phase::Pending) {
-            return Err(Error::UnknownPermission);
-        }
+        let message = self
+            .record(id)?
+            .turn
+            .as_ref()
+            .filter(|turn| turn.phase == Phase::Pending)
+            .ok_or(Error::UnknownPermission)?
+            .native_message
+            .clone();
         let live = self.open(id)?;
         if !Uuid::parse_str(token)
             .ok()
@@ -311,11 +346,29 @@ impl RouteRuntime {
             return Err(Error::UnknownPermission);
         }
         let native = live.native.clone();
+        let page = self
+            .hosted
+            .adapter
+            .history(owner, &native, RECENT_MESSAGES, None)?;
+        let tasks = projection::running_tasks(&page, &message);
+        let ask = self
+            .hosted
+            .adapter
+            .pending_turn(owner, &native, &tasks)?
+            .into_iter()
+            .find(|ask| ask.id() == request)
+            .ok_or(Error::UnknownPermission)?;
+        ask.validate_answer(&answer)?;
+        let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
         live.tokens.remove(request);
         live.answered.insert(request.clone());
-        self.hosted
-            .adapter
-            .answer(owner, &native, request, decision)
+        match self.hosted.adapter.answer_native(&ask, answer) {
+            Err(Error::NativeStatus {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }) => Err(Error::UnknownPermission),
+            result => result,
+        }
     }
 
     /// Fence the specific turn before interacting with stock. A late Stop
@@ -332,13 +385,18 @@ impl RouteRuntime {
         if turn.phase.outcome().is_some() {
             return Ok(turn.receipt());
         }
+        let page = self
+            .hosted
+            .adapter
+            .history(owner, &native, RECENT_MESSAGES, None)?;
+        let tasks = projection::running_tasks(&page, &turn.native_message);
         if turn.phase == Phase::Pending && self.hosted.adapter.is_idle(owner, &native)? {
-            let page = self
-                .hosted
-                .adapter
-                .history(owner, &native, RECENT_MESSAGES, None)?;
             if let Some(phase) = projection::terminal(&page, &turn.native_message)
-                && self.hosted.adapter.pending(owner, &native)?.is_empty()
+                && self
+                    .hosted
+                    .adapter
+                    .pending_turn(owner, &native, &tasks)?
+                    .is_empty()
             {
                 turn.phase = phase;
                 self.store_turn(id, turn.clone())?;
@@ -350,6 +408,8 @@ impl RouteRuntime {
         let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
         live.tokens.clear();
         live.answered.clear();
+        live.cancel_tasks.extend(tasks);
+        let cancel_tasks = live.cancel_tasks.clone();
         // prompt_async acknowledges a fork, which may not yet have entered
         // the native run-state registry. Abort against an initially idle
         // session can succeed and still let that fork start later.
@@ -367,7 +427,14 @@ impl RouteRuntime {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        self.hosted.adapter.cancel(owner, &native)?;
+        self.hosted
+            .adapter
+            .cancel_turn(owner, &native, &cancel_tasks)?;
+        self.sessions
+            .get_mut(&id)
+            .ok_or(Error::UnknownSession)?
+            .cancel_tasks
+            .clear();
         turn.phase = Phase::Stopped;
         self.store_turn(id, turn.clone())?;
         Ok(turn.receipt())
@@ -394,11 +461,10 @@ impl RouteRuntime {
     fn open(&mut self, id: Uuid) -> Result<&mut Live> {
         if !self.sessions.contains_key(&id) {
             let record = self.record(id)?;
-            let native = self.hosted.adapter.reopen_with_permissions(
-                &self.owner,
-                &record.native,
-                Some(permissions()),
-            )?;
+            let native = self
+                .hosted
+                .adapter
+                .reopen_registered(&self.owner, &record.native)?;
             if let Some(mut turn) = record
                 .turn
                 .clone()
@@ -415,21 +481,16 @@ impl RouteRuntime {
                 } else {
                     projection::terminal(&page, &turn.native_message).unwrap_or(Phase::Stopped)
                 };
-                self.hosted.adapter.cancel(&self.owner, &native)?;
+                let tasks = projection::running_tasks(&page, &turn.native_message);
+                self.hosted
+                    .adapter
+                    .cancel_turn(&self.owner, &native, &tasks)?;
                 self.store_turn(id, turn)?;
             }
             self.sessions.insert(id, Live::new(native));
         }
         self.sessions.get_mut(&id).ok_or(Error::UnknownSession)
     }
-}
-
-fn permissions() -> Value {
-    json!([
-        {"permission":"*", "pattern":"*", "action":"ask"},
-        {"permission":"task", "pattern":"*", "action":"deny"},
-        {"permission":"question", "pattern":"*", "action":"deny"},
-    ])
 }
 
 fn now_millis() -> i64 {

@@ -576,6 +576,34 @@
         {
           "additionalProperties": false,
           "properties": {
+            "answer_open_code_questions": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/RequestId"
+                },
+                {
+                  "items": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "answer_open_code_questions"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "set_next_access": {
               "$ref": "#/$defs/Access"
             }

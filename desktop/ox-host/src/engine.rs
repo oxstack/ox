@@ -1694,7 +1694,9 @@ impl Engine {
             _ => (),
         }
         let live = self.running.get_mut(scope).expect("validated live scope");
-        if let Action::AnswerAsk(ask, _) | Action::AnswerQuestions(ask, _) = &action
+        if let Action::AnswerAsk(ask, _)
+        | Action::AnswerQuestions(ask, _)
+        | Action::AnswerOpenCodeQuestions(ask, _) = &action
             && (approval.is_none() || live.tokens.get(ask) != approval.as_ref())
         {
             return Err(io::Error::other(

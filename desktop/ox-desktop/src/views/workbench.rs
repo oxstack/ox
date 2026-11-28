@@ -146,7 +146,7 @@ pub struct Workbench {
     pub(super) editors: HashMap<Option<String>, Entity<gpui_component::input::TextareaState>>,
     pub(super) focused_ask: Option<ox_desk_core::runtime::RequestId>,
     pub(super) answer_fields:
-        HashMap<ox_desk_core::runtime::RequestId, Vec<Entity<gpui_component::input::InputState>>>,
+        HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
     pub(super) mascot_frame: u8,

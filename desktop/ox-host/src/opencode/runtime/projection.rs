@@ -1,7 +1,7 @@
 use super::{Live, Phase, Record, Snapshot, Turn};
-use crate::opencode::{HistoryEntry, HistoryPage, PermissionRequest};
+use crate::opencode::{HistoryEntry, HistoryPage, asks::NativeAsk};
 use ox_desk_core::{
-    asks::CommandApproval,
+    asks::{CommandApproval, Question},
     host_protocol::{AskView, SessionResult, SessionView, Timeline, TimelineItem},
     runtime::RequestId,
     transcript::item::{Content, Item},
@@ -20,6 +20,22 @@ pub(super) fn started(page: &HistoryPage, user: &str) -> bool {
     latest_assistant(page, user).is_some()
 }
 
+pub(super) fn running_tasks(page: &HistoryPage, user: &str) -> HashSet<String> {
+    page.entries
+        .iter()
+        .filter(|entry| entry.info["role"] == "assistant" && entry.info["parentID"] == user)
+        .flat_map(|entry| &entry.parts)
+        .filter(|part| {
+            part["type"] == "tool" && part["tool"] == "task" && part["state"]["status"] == "running"
+        })
+        .filter_map(|part| {
+            part["state"]["metadata"]["sessionId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 pub(super) fn terminal(page: &HistoryPage, user: &str) -> Option<Phase> {
     let latest = latest_assistant(page, user)?;
     let info = &latest.info;
@@ -36,13 +52,15 @@ pub(super) fn terminal(page: &HistoryPage, user: &str) -> Option<Phase> {
         {
             return Some(Phase::Completed);
         }
-        // Stock can end the loop on a rejected native permission without a
-        // final assistant response. Its terminal marker is the tool error.
+        // Stock can end the loop when the user declines a tool or question.
+        // The native tool error then marks the end of this turn.
         if latest.parts.iter().any(|part| {
             part["type"] == "tool"
                 && part["state"]["status"] == "error"
-                && part["state"]["error"]
+                && (part["state"]["error"]
                     == "The user rejected permission to use this specific tool call."
+                    || (part["tool"] == "question"
+                        && part["state"]["error"] == "The user dismissed this question"))
         }) {
             return Some(Phase::Stopped);
         }
@@ -182,50 +200,78 @@ pub(super) fn asks(
     id: Uuid,
     turn: Option<&Turn>,
     live: &mut Live,
-    pending: Vec<PermissionRequest>,
+    pending: Vec<NativeAsk>,
 ) -> Vec<AskView> {
     let Some(turn) = turn.filter(|turn| turn.phase == Phase::Pending) else {
         live.tokens.clear();
         live.answered.clear();
         return Vec::new();
     };
-    let pending_ids: HashSet<_> = pending.iter().map(|ask| ask.id.as_str()).collect();
+    let pending_ids: HashSet<_> = pending.iter().map(NativeAsk::id).collect();
     live.tokens
         .retain(|request, _| pending_ids.contains(request.as_str()));
     live.answered
         .retain(|request| pending_ids.contains(request.as_str()));
     pending
         .into_iter()
-        .filter(|ask| !live.answered.contains(&ask.id))
+        .filter(|ask| !live.answered.contains(ask.id()))
         .map(|ask| {
+            let request = ask.id().to_owned();
             let token = live
                 .tokens
-                .entry(ask.id.clone())
+                .entry(request.clone())
                 .or_insert_with(Uuid::new_v4);
-            let command = if ask.permission == "bash" {
-                ask.metadata["command"]
-                    .as_str()
-                    .map(|command| CommandApproval {
-                        command: command.into(),
-                        cwd: ask.metadata["workdir"].as_str().map(Into::into),
-                        decline: 1,
-                    })
-            } else {
-                None
-            };
-            AskView {
-                command,
-                id: RequestId::Text(ask.id),
+            let mut view = AskView {
+                command: None,
+                id: RequestId::Text(request),
                 token: token.to_string(),
                 thread: Some(id.to_string()),
                 turn: Some(turn.native_message.clone()),
                 item: None,
-                title: format!("Allow {}?", ask.permission),
-                detail: ask.patterns.join("\n"),
-                choices: vec!["Allow once".into(), "Reject".into()],
-                choice_details: vec![None, None],
+                title: String::new(),
+                detail: String::new(),
+                choices: Vec::new(),
+                choice_details: Vec::new(),
                 questions: Vec::new(),
+            };
+            match ask {
+                NativeAsk::Permission(ask) => {
+                    if ask.permission == "bash" {
+                        view.command =
+                            ask.metadata["command"]
+                                .as_str()
+                                .map(|command| CommandApproval {
+                                    command: command.into(),
+                                    cwd: ask.metadata["workdir"].as_str().map(Into::into),
+                                    decline: 1,
+                                });
+                    }
+                    view.title = format!("Allow {}?", ask.permission);
+                    view.detail = ask.patterns.join("\n");
+                    view.choices = vec!["Allow once".into(), "Reject".into()];
+                    view.choice_details = vec![None, None];
+                }
+                NativeAsk::Question(ask) => {
+                    view.title = "OpenCode has a question".into();
+                    view.choices = vec!["Dismiss question".into()];
+                    view.choice_details = vec![None];
+                    view.questions = ask
+                        .questions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, question)| Question {
+                            id: index.to_string(),
+                            question: question.question,
+                            header: question.header,
+                            is_other: question.custom.unwrap_or(true),
+                            is_secret: false,
+                            multi_select: question.multiple,
+                            options: Some(question.options),
+                        })
+                        .collect();
+                }
             }
+            view
         })
         .collect()
 }

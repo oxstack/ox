@@ -177,7 +177,9 @@ impl Store {
             .remote()
             .ok_or_else(|| io::Error::other("No host connection"))?;
         let token = match &action {
-            Action::AnswerAsk(id, _) | Action::AnswerQuestions(id, _) => Some(
+            Action::AnswerAsk(id, _)
+            | Action::AnswerQuestions(id, _)
+            | Action::AnswerOpenCodeQuestions(id, _) => Some(
                 r.tokens
                     .get(id)
                     .cloned()
