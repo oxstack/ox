@@ -6,8 +6,26 @@ registrations and queued events for a single-container pilot. Node 22.13 or
 newer runs the local tests.
 
 ```sh
-node --test mobile-push-relay/test/*.test.js
+cd mobile-push-relay && npm ci && npm test
 ```
+
+## Running the relay
+
+`npm start` in this directory runs the production entry point: it reads the
+trusted configuration from mounted files named by `OX_RELAY_*` variables,
+opens one SQLite store, creates only the configured provider adapters, and
+serves the host API until `SIGTERM` or `SIGINT`. See [RUNNING.md](RUNNING.md)
+for the variable table, the host credential and service account formats, the
+shutdown bounds and the fixed startup failure codes.
+
+```sh
+npm ci
+npm start
+```
+
+There are no default live credentials and no credential discovery. The
+listener defaults to `127.0.0.1`; it writes plain HTTP, so a deployment names
+its private interface and terminates TLS at an ingress in front of it.
 
 ## APNs transport
 
