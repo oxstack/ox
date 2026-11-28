@@ -269,6 +269,10 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, _, cx| {
                 app.busy = false;
+                if app.screen != Screen::Folders {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(folders) => {
                         app.browsing_unavailable = false;
@@ -311,6 +315,9 @@ impl Mobile {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if !app.directory.projects.contains(&resolved.project) {
+                    app.directory.projects.push(resolved.project.clone());
+                }
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
                 if reconnecting && let Some(previous) = app.store_mut() {
                     session.store.recover_from(previous);
@@ -689,7 +696,7 @@ impl Mobile {
             })
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    "No projects are available on this host. Open one in OX Desktop and refresh.",
+                    "No projects are registered on this host yet. Browse host folders to choose one.",
                 )
             })
             .children(
@@ -764,9 +771,6 @@ impl Mobile {
                 .disabled(self.busy)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.project = Some(here.clone());
-                    if !app.directory.projects.contains(&here) {
-                        app.directory.projects.push(here.clone());
-                    }
                     app.navigate(Screen::Routes, window, cx);
                 })),
         )
