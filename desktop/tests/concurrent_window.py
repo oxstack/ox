@@ -1,8 +1,10 @@
 """Run inside a 1280x900 Xvfb display. Arguments are the packaged GUI and stock Codex."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 from host_fixture import session_host
+from host_stock_session import Client
 import shutil
 import socket
 import subprocess
@@ -280,6 +282,25 @@ def run(gui, stock, root):
                         time.sleep(.06)
                     else:
                         raise AssertionError(f"Rename did not reach stock Codex: {result['thread']['name']!r}")
+                # A stock read can see the new name before OX processes the rename reply.
+                # Wait for the host to restore Archive before opening a menu that captures its state.
+                def archive_ready(frame):
+                    def ready(row):
+                        return (row["id"] == fork and row["title"] == "Cherry fixture"
+                                and "archive" in row["capabilities"])
+
+                    if frame["type"] == "snapshot":
+                        return any(ready(row) for scope in frame["scopes"] for row in scope["sessions"])
+                    return any(
+                        (change["kind"] == "session" and ready(change["session"]))
+                        or (change["kind"] == "sessions" and any(map(ready, change["sessions"])))
+                        for change in frame.get("changes", [])
+                    )
+
+                with closing(Client(child["OX_HOST_SOCKET"])) as observer:
+                    observer.conn.settimeout(8)
+                    observer.open({"project": str(beta), "route": {"runtime": "codex", "billing": {"api": "fixture/demo"}}})
+                    observer.until(archive_ready)
                 press("thread-menu")
                 click(*word("archive"))
                 click(*word("cancel"))
