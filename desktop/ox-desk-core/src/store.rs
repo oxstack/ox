@@ -341,7 +341,6 @@ impl Store {
             if self.profile.project == previous.profile.project
                 && self.profile.route == previous.profile.route
             {
-                self.drafts = std::mem::take(&mut previous.drafts);
                 self.selected.clone_from(&previous.selected);
                 self.front = previous.front;
                 self.query.clone_from(&previous.query);
