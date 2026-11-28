@@ -9,7 +9,7 @@ listener, and runs one dispatch loop until `SIGTERM` or `SIGINT`.
 Node 22.13 or newer, then from this directory:
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 ```
 
 `google-auth-library` is a runtime dependency pinned in `package-lock.json`.
