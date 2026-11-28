@@ -23,6 +23,7 @@ use gpui_component::{
 use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
+    changed::Changed,
     host_protocol::Scope,
     runtime::RequestId,
     store::{Connection, Store, replica::ReplicaDrafts},
@@ -546,9 +547,10 @@ impl Mobile {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
-                                if let Some(store) = app.store_mut() {
-                                    store.drain(events, Instant::now());
-                                }
+                                let draft_changed = app.store_mut().is_some_and(|store| {
+                                    store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
+                                        != 0
+                                });
                                 if app.creating
                                     && was_opening
                                     && app.store().and_then(Store::selected)
@@ -557,6 +559,9 @@ impl Mobile {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
                                     app.continue_new_conversation(window, cx);
+                                }
+                                if draft_changed {
+                                    app.flush_drafts();
                                 }
                                 app.refresh_conversation(window, cx);
                                 cx.notify();

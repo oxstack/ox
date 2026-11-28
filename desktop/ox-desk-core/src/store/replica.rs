@@ -510,6 +510,7 @@ impl Store {
                     id.and_then(|id| self.remote_mut().pending.remove(&id))
                 {
                     draft.restore_before(self.drafts.entry(owner).or_default());
+                    self.changed.mark(Changed::DRAFT);
                 }
                 self.notice = Some(message);
                 // An unrelated host error must not cancel the auto-select of the
@@ -617,7 +618,7 @@ impl Store {
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
-                self.changed.mark(Changed::NOTICE);
+                self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 if let Some(o) = &u.owner {
                     self.changed.transcript(o);
                 }
@@ -865,6 +866,7 @@ impl Store {
                 } else {
                     format!("{text}\n{}", current.text)
                 };
+                self.changed.mark(Changed::DRAFT);
             }
             self.changed.mark(Changed::NOTICE);
         }
@@ -1574,12 +1576,14 @@ mod local_command_tests {
                     .then(|| id.clone())
             })
             .expect("the retry was written");
-        store
-            .apply_host(Server::Error {
+        let changed = store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Error {
                 id: Some(id),
                 message: "The host refused the message".into(),
-            })
-            .unwrap();
+            }))],
+            Instant::now(),
+        );
+        assert_ne!(changed.surfaces() & Changed::DRAFT, 0);
         assert_eq!(
             store
                 .unsent_drafts()
