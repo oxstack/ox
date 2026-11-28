@@ -1,6 +1,7 @@
 use crate::{
     keyboard_on_tap,
     probe::Probe,
+    provider_keys::ProviderKeys,
     remote::{self, Directory, Session},
 };
 use gpui::{
@@ -33,6 +34,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    ProviderKeys,
     InputTest,
 }
 
@@ -43,6 +45,7 @@ pub(crate) struct Mobile {
     address: Entity<InputState>,
     code: Entity<InputState>,
     composer: Entity<TextareaState>,
+    provider_keys: Option<Entity<ProviderKeys>>,
     question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -101,6 +104,7 @@ impl Mobile {
             address,
             code,
             composer,
+            provider_keys: None,
             question_fields: None,
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
@@ -459,6 +463,7 @@ impl Mobile {
                 match result {
                     Ok(warning) => {
                         app.client = None;
+                        app.provider_keys = None;
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -506,6 +511,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -537,6 +543,10 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::ProviderKeys => self
+                .provider_keys
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -577,6 +587,14 @@ impl Mobile {
         self.before_test = self.screen;
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
+        self.navigate(Screen::ProviderKeys, window, cx);
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -755,6 +773,11 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("provider-keys", "Provider API keys")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
+            )
             .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
