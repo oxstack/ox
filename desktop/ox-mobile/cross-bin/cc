@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+case " $* " in
+    *" -target arm64-apple-ios"* | *" -target x86_64-apple-ios"*)
+        exec clang -fuse-ld=lld --ld-path="$OX_SPIKE_DARWIN_LINKER" -isysroot "$SDKROOT" "$@"
+        ;;
+    *)
+        exec /usr/bin/cc "$@"
+        ;;
+esac

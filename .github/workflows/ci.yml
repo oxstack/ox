@@ -66,6 +66,7 @@ jobs:
       mac_package: ${{ steps.scope.outputs.mac_package }}
       focused: ${{ steps.scope.outputs.focused }}
       full: ${{ steps.scope.outputs.full }}
+      mobile: ${{ steps.scope.outputs.mobile }}
       docs_only: ${{ steps.docs.outputs.docs_only }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -852,6 +853,16 @@ jobs:
       pr_macos: ${{ needs.version.outputs.mac_package == 'true' }}
       full: ${{ needs.version.outputs.full == 'true' }}
 
+  mobile:
+    name: Check and deliver OX Mobile
+    needs: version
+    if: >-
+      needs.version.outputs.mobile == 'true' ||
+      (github.ref == 'refs/heads/main' && needs.version.outputs.docs_only != 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+    uses: ./.github/workflows/mobile.yml
+    secrets: inherit
+
   # The publish jobs run for the first time on main or a tag. This runs their
   # asset check on the artifacts of a full-ci pull request, which builds the
   # same four platforms, so a renamed artifact or file is caught before merge.
@@ -884,7 +895,7 @@ jobs:
   merge:
     name: OX merge check
     if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    needs: [version, fast, verify, release, native, focused, desktop-release, release-assets]
+    needs: [version, fast, verify, release, native, focused, desktop-release, mobile, release-assets]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -897,7 +908,7 @@ jobs:
           jobs = json.loads(os.environ["RESULTS"])
           scope = jobs["version"]["outputs"]
           selected = {"version", "fast", "verify", "release"}
-          for job, flag in [("native", "native"), ("desktop-release", "packages"),
+          for job, flag in [("native", "native"), ("desktop-release", "packages"), ("mobile", "mobile"),
                             ("release-assets", "full")]:
               if scope[flag] == "true":
                   selected.add(job)

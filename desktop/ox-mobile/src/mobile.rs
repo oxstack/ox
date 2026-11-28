@@ -1,0 +1,1075 @@
+use crate::{
+    keyboard_on_tap,
+    probe::Probe,
+    remote::{self, Directory, Session},
+};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
+    prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    text::TextView,
+};
+use ox_desk_core::{
+    actions::Action,
+    host_protocol::Scope,
+    runtime::RequestId,
+    store::{Connection, Store},
+    transcript::{Row, item::Item},
+};
+use ox_host_web::client::PairedClient;
+use std::{io, path::PathBuf, time::Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Pair,
+    Projects,
+    Routes,
+    Sessions,
+    Conversation,
+    Settings,
+    InputTest,
+}
+
+pub(crate) struct Mobile {
+    screen: Screen,
+    before_test: Screen,
+    probe: Option<Entity<Probe>>,
+    address: Entity<InputState>,
+    code: Entity<InputState>,
+    composer: Entity<TextareaState>,
+    question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
+    question_subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<Subscription>,
+    client: Option<PairedClient>,
+    origin: String,
+    directory: Directory,
+    project: Option<PathBuf>,
+    scope: Option<Scope>,
+    session: Option<Session>,
+    creating: bool,
+    list: ListState,
+    list_owner: Option<String>,
+    list_len: usize,
+    list_prepended: usize,
+    busy: bool,
+    error: Option<String>,
+    request: Option<Task<()>>,
+    events: Option<Task<()>>,
+}
+
+impl Mobile {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let address =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
+        let code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Pairing code")
+                .masked(true)
+        });
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .placeholder("Message")
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    let owner = this.owner().map(str::to_owned);
+                    let value = input.read(cx).value().to_string();
+                    if let Some(store) = this.store_mut() {
+                        store.edit(owner.as_deref(), value);
+                    }
+                    cx.notify();
+                }
+            }),
+        ];
+        let list = ListState::new(0, ListAlignment::Bottom, px(350.));
+        list.set_follow_mode(gpui::FollowMode::Tail);
+        let mut app = Self {
+            screen: Screen::Pair,
+            before_test: Screen::Pair,
+            probe: None,
+            address,
+            code,
+            composer,
+            question_fields: None,
+            question_subscriptions: Vec::new(),
+            _subscriptions: subscriptions,
+            client: None,
+            origin: String::new(),
+            directory: Directory {
+                projects: vec![],
+                routes: vec![],
+            },
+            project: None,
+            scope: None,
+            session: None,
+            creating: false,
+            list,
+            list_owner: None,
+            list_len: 0,
+            list_prepended: 0,
+            busy: false,
+            error: None,
+            request: None,
+            events: None,
+        };
+        let task = cx.background_spawn(async { remote::cached_client() });
+        app.busy = true;
+        app.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
+                    Ok(None) => cx.notify(),
+                    Err(error) => app.failure(error, cx),
+                }
+            });
+        }));
+        app
+    }
+
+    fn store(&self) -> Option<&Store> {
+        self.session.as_ref().map(|session| &session.store)
+    }
+
+    fn store_mut(&mut self) -> Option<&mut Store> {
+        self.session.as_mut().map(|session| &mut session.store)
+    }
+
+    fn owner(&self) -> Option<&str> {
+        if self.creating {
+            None
+        } else {
+            self.store().and_then(Store::selected)
+        }
+    }
+
+    fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.error = Some(error.to_string());
+        cx.notify();
+    }
+
+    fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        self.screen = screen;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let address = self.address.read(cx).value().to_string();
+        let code = self.code.read(cx).value().to_string();
+        if address.trim().is_empty() {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::pair(address, code) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok((origin, client)) => {
+                        app.address
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.code
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.connected(origin, client, window, cx);
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn connected(
+        &mut self,
+        origin: String,
+        client: PairedClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.origin = origin;
+        self.client = Some(client);
+        self.navigate(Screen::Projects, window, cx);
+        self.refresh_projects(window, cx);
+    }
+
+    fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_spawn(async move { remote::directory(client) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(directory) => app.directory = directory,
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let subscribing = scope.clone();
+        let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                let (mut session, incoming) = match result {
+                    Ok(connection) => connection,
+                    Err(error) => return app.failure(error, cx),
+                };
+                let resolved = Scope {
+                    project: session.store.profile().project.clone(),
+                    route: scope.route,
+                };
+                let reconnecting = app.scope.as_ref() == Some(&resolved);
+                if reconnecting && let Some(previous) = app.store_mut() {
+                    session.store.recover_from(previous);
+                }
+                app.events = None;
+                app.session = Some(session);
+                app.scope = Some(resolved);
+                if !reconnecting {
+                    app.creating = false;
+                    app.navigate(Screen::Sessions, window, cx);
+                }
+                app.events = Some(cx.spawn_in(window, async move |app, cx| {
+                    while let Ok(first) = incoming.recv_async().await {
+                        let events = std::iter::once(first)
+                            .chain(incoming.try_iter().take(255))
+                            .collect();
+                        if app
+                            .update_in(cx, |app, window, cx| {
+                                let was_opening = app.store().is_some_and(Store::opening_thread);
+                                let old_selection =
+                                    app.store().and_then(Store::selected).map(str::to_owned);
+                                if let Some(store) = app.store_mut() {
+                                    store.drain(events, Instant::now());
+                                }
+                                if app.creating
+                                    && was_opening
+                                    && app.store().and_then(Store::selected)
+                                        != old_selection.as_deref()
+                                {
+                                    app.creating = false;
+                                }
+                                app.refresh_conversation(window, cx);
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                app.refresh_conversation(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        let (len, prepended) = owner
+            .as_deref()
+            .and_then(|id| self.store()?.transcript(id))
+            .map_or((0, 0), |transcript| {
+                (transcript.len(), transcript.prepended())
+            });
+        if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+            self.list.reset(len);
+            self.list.scroll_to_end();
+        } else if len > self.list_len {
+            let added = prepended
+                .saturating_sub(self.list_prepended)
+                .min(len - self.list_len);
+            if added > 0 {
+                self.list.splice(0..0, added);
+            }
+            let end = self.list_len + added;
+            if end < len {
+                self.list.splice(end..end, len - end);
+            }
+        }
+        if let Some(id) = owner.as_deref()
+            && let Some(store) = self.store_mut()
+        {
+            for index in store.take_remeasure(id) {
+                if index < len {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        self.list_owner = owner.clone();
+        self.list_len = len;
+        self.list_prepended = prepended;
+        if self.screen == Screen::Conversation {
+            let value = self
+                .store()
+                .map(|store| store.draft(owner.as_deref()))
+                .unwrap_or_default();
+            if self.composer.read(cx).value().as_ref() != value {
+                let value = value.to_owned();
+                self.composer
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            self.refresh_questions(window, cx);
+        }
+    }
+
+    fn refresh_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .ask()
+            .filter(|ask| !ask.questions.is_empty())
+            .map(|ask| (ask.id.clone(), ask.questions.clone()));
+        if current.as_ref().map(|(id, _)| id) == self.question_fields.as_ref().map(|(id, _)| id) {
+            return;
+        }
+        self.question_subscriptions.clear();
+        self.question_fields = current.map(|(id, questions)| {
+            let fields: Vec<_> = questions
+                .iter()
+                .map(|question| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Answer")
+                            .masked(question.is_secret)
+                    })
+                })
+                .collect();
+            self.question_subscriptions
+                .extend(fields.iter().map(|field| {
+                    cx.subscribe_in(field, window, |_, _, event, _, cx| {
+                        keyboard(event);
+                        cx.notify();
+                    })
+                }));
+            (id, fields)
+        });
+    }
+
+    fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
+        let owner = self.owner();
+        self.store()?
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == owner)
+    }
+
+    fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.error = None;
+        if let Some(store) = self.store_mut()
+            && let Err(error) = store.dispatch(action)
+        {
+            self.failure(error, cx);
+            return false;
+        }
+        self.refresh_conversation(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.action(Action::SelectThread(id), window, cx) {
+            self.creating = false;
+            self.navigate(Screen::Conversation, window, cx);
+            self.refresh_conversation(window, cx);
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        let Some(store) = self.store() else { return };
+        let draft = store.draft(owner.as_deref());
+        use ox_desk_core::slash::Action as Command;
+        let action = match store.parse_command(owner.as_deref(), draft) {
+            Some(Command::New) => {
+                self.creating = true;
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.refresh_conversation(window, cx);
+                cx.notify();
+                return;
+            }
+            Some(Command::Resume) => {
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.navigate(Screen::Sessions, window, cx);
+                return;
+            }
+            Some(Command::Terminal) => {
+                self.failure(
+                    io::Error::other("Run this command on the host terminal."),
+                    cx,
+                );
+                return;
+            }
+            Some(_) => Action::ExecuteCommand(owner),
+            None => Action::Submit(owner),
+        };
+        if self.action(action, window, cx) {
+            self.list.scroll_to_end();
+        }
+    }
+
+    fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        let task = cx.background_spawn(async move { remote::remove(client) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(warning) => {
+                        app.client = None;
+                        app.session = None;
+                        app.events = None;
+                        app.scope = None;
+                        app.origin.clear();
+                        app.directory.projects.clear();
+                        app.directory.routes.clear();
+                        app.navigate(Screen::Pair, window, cx);
+                        app.error = warning;
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}
+
+fn keyboard(event: &InputEvent) {
+    match event {
+        InputEvent::Focus => gpui_mobile::show_keyboard(),
+        InputEvent::Blur => gpui_mobile::hide_keyboard(),
+        _ => {}
+    }
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).label(label).h(px(44.))
+}
+
+fn column() -> gpui::Div {
+    div().flex().flex_col().min_h_0().gap_2()
+}
+
+fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    column().id(id).flex_1().overflow_y_scroll()
+}
+
+impl Render for Mobile {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, back) = match self.screen {
+            Screen::Pair => ("OX Mobile", None),
+            Screen::Projects => ("Projects", None),
+            Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Sessions => ("Sessions", Some(Screen::Projects)),
+            Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::InputTest => ("Input test", Some(self.before_test)),
+        };
+        let header = div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .gap_1()
+            .when_some(back, |header, back| {
+                header.child(button("back", "Back").on_click(
+                    cx.listener(move |app, _, window, cx| app.navigate(back, window, cx)),
+                ))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .when(self.screen == Screen::Projects, |header| {
+                header.child(button("settings", "Settings").on_click(
+                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
+                ))
+            });
+        let body: AnyElement = match self.screen {
+            Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::Sessions => self.sessions_screen(cx).into_any_element(),
+            Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::InputTest => self
+                .probe
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+        };
+        #[cfg(target_os = "android")]
+        let insets = window.insets().effective();
+        #[cfg(target_os = "ios")]
+        let insets = {
+            // UIKit already confines the GPUI view to the safe area and keyboard guide.
+            let _ = window;
+            gpui::Edges::<gpui::Pixels>::default()
+        };
+        let padding = px(12.);
+        column()
+            .size_full()
+            .pt(insets.top + padding)
+            .pr(insets.right + padding)
+            .pb(insets.bottom + padding)
+            .pl(insets.left + padding)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(header)
+            .when_some(self.error.as_ref(), |root, error| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+            })
+            .child(body)
+    }
+}
+
+impl Mobile {
+    fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.before_test = self.screen;
+        self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
+        self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("pair-form")
+            .child("Enable Remote access on the OX host and connect this phone to the same tailnet.")
+            .child(keyboard_on_tap(
+                Input::new(&self.address).disabled(self.busy),
+                self.address.read(cx).focus_handle(cx),
+            ))
+            .child(keyboard_on_tap(
+                Input::new(&self.code).disabled(self.busy),
+                self.code.read(cx).focus_handle(cx),
+            ))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                .child("Paste a pairing link, enter an address and code, or enter the address of a host with an open pairing window."))
+            .child(button("pair", if self.busy { "Connecting…" } else { "Pair with host" })
+                .primary().disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))))
+            .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))))
+    }
+
+    fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("projects")
+            .child(
+                button(
+                    "refresh-projects",
+                    if self.busy {
+                        "Loading projects…"
+                    } else {
+                        "Refresh projects"
+                    },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.refresh_projects(window, cx))),
+            )
+            .when(!self.busy && self.directory.projects.is_empty(), |view| {
+                view.child(
+                    "No projects are available on this host. Open one in OX Desktop and refresh.",
+                )
+            })
+            .children(
+                self.directory
+                    .projects
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let project = path.clone();
+                        let label = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        column()
+                            .p_2()
+                            .rounded_md()
+                            .bg(cx.theme().secondary)
+                            .child(button(("project", index), label).on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    app.project = Some(project.clone());
+                                    app.navigate(Screen::Routes, window, cx);
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(path.display().to_string()),
+                            )
+                    }),
+            )
+    }
+
+    fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("routes")
+            .when(self.directory.routes.is_empty(), |view| {
+                view.child("Configure a runtime on the host, then refresh projects.")
+            })
+            .children(
+                self.directory
+                    .routes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, route)| {
+                        let route = route.clone();
+                        button(("route", index), route.label())
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if let Some(project) = app.project.clone() {
+                                    let scope = Scope {
+                                        project,
+                                        route: route.clone(),
+                                    };
+                                    if app.scope.as_ref() == Some(&scope)
+                                        && app.store().is_some_and(|store| {
+                                            !matches!(store.state(), Connection::Closed(_))
+                                        })
+                                    {
+                                        app.navigate(Screen::Sessions, window, cx);
+                                    } else {
+                                        app.connect_scope(scope, window, cx);
+                                    }
+                                }
+                            }))
+                    }),
+            )
+    }
+
+    fn sessions_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store();
+        scroll("sessions")
+            .when_some(self.scope.as_ref(), |view, scope| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{} · {}",
+                            scope.project.display(),
+                            scope.route.label()
+                        )),
+                )
+            })
+            .child(self.connection(cx))
+            .child(
+                button("new-conversation", "New conversation")
+                    .primary()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.creating = true;
+                        app.navigate(Screen::Conversation, window, cx);
+                        app.refresh_conversation(window, cx);
+                    })),
+            )
+            .when(
+                store.is_some_and(|store| store.threads().is_empty()),
+                |view| view.child("No conversations on this route yet."),
+            )
+            .children(store.into_iter().flat_map(Store::threads).map(|thread| {
+                let id = thread.id.clone();
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        button(
+                            (
+                                gpui::ElementId::from("thread"),
+                                SharedString::from(id.clone()),
+                            ),
+                            thread.title().to_owned(),
+                        )
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| app.open_thread(id.clone(), window, cx),
+                        )),
+                    )
+                    .when(!thread.preview.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(thread.preview.clone()),
+                        )
+                    })
+            }))
+    }
+
+    fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("host-settings")
+            .child(self.origin.clone())
+            .child(
+                button("forget-pairing", "Remove paired host")
+                    .danger()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+            )
+            .child(
+                button("settings-input-test", "Input test")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+            )
+    }
+
+    fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.store().map(Store::state) {
+            Some(Connection::Connecting) => div().text_sm().child("Connecting…").into_any_element(),
+            Some(Connection::SignInRequired) => div()
+                .text_sm()
+                .child("Sign in to this runtime on the OX host.")
+                .into_any_element(),
+            Some(Connection::Closed(reason)) => column()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(reason.clone()),
+                )
+                .child(
+                    button(
+                        "reconnect",
+                        if self.busy {
+                            "Reconnecting…"
+                        } else {
+                            "Reconnect"
+                        },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        if let Some(scope) = app.scope.clone() {
+                            app.connect_scope(scope, window, cx);
+                        }
+                    })),
+                )
+                .into_any_element(),
+            _ => div().into_any_element(),
+        }
+    }
+
+    fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store();
+        let owner = self.owner();
+        let transcript = owner.and_then(|id| store?.transcript(id));
+        let title = owner
+            .and_then(|id| store?.threads().iter().find(|thread| thread.id == id))
+            .map_or(
+                if owner.is_some() {
+                    "Session"
+                } else {
+                    "New conversation"
+                },
+                |thread| thread.title(),
+            );
+        let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
+        let can_send = store.is_some_and(|store| {
+            store.can_send(owner)
+                && !store.sending(owner)
+                && !store.draft(owner).trim().is_empty()
+                && store.state() == &Connection::Ready
+        });
+        let older = owner
+            .filter(|_| {
+                transcript
+                    .is_some_and(|transcript| transcript.has_older() && !transcript.is_loading())
+            })
+            .map(str::to_owned);
+        let weak = cx.weak_entity();
+
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .child(self.connection(cx))
+            .when_some(store.and_then(Store::notice), |view, notice| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice.to_owned()),
+                )
+            })
+            .when_some(
+                transcript.and_then(|transcript| transcript.error()),
+                |view, error| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.to_owned()),
+                    )
+                },
+            )
+            .when_some(older, |view, thread| {
+                view.child(button("older", "Load older messages").on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        app.action(Action::LoadOlder(thread.clone()), window, cx);
+                    },
+                )))
+            })
+            .child(
+                list(self.list.clone(), move |index, _, cx| {
+                    weak.upgrade().map_or_else(
+                        || div().into_any_element(),
+                        |app| app.read(cx).message_row(index),
+                    )
+                })
+                .min_h_0()
+                .flex_1(),
+            )
+            .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
+            .child(keyboard_on_tap(
+                Textarea::new(&self.composer),
+                self.composer.read(cx).focus_handle(cx),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .when_some(owner.filter(|_| running).map(str::to_owned), |row, id| {
+                        row.child(button("stop", "Stop").danger().on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.action(Action::Stop(id.clone()), window, cx);
+                            },
+                        )))
+                    })
+                    .child(
+                        button("send", if running { "Steer" } else { "Send" })
+                            .primary()
+                            .disabled(!can_send)
+                            .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
+                    ),
+            )
+    }
+
+    fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = ask.id.clone();
+        let mut pane = column()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(ask.title().to_owned()),
+            )
+            .when(!ask.detail.is_empty(), |card| {
+                card.child(div().text_sm().child(ask.detail.clone()))
+            });
+        if let Some(command) = &ask.command {
+            pane = pane.child(div().text_sm().child(command.command.clone()));
+        }
+        pane = pane.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
+            let id = id.clone();
+            button(("decision", index), decision.label.clone()).on_click(cx.listener(
+                move |app, _, window, cx| {
+                    app.action(Action::AnswerAsk(id.clone(), index), window, cx);
+                },
+            ))
+        }));
+        if let Some((_, fields)) = self
+            .question_fields
+            .as_ref()
+            .filter(|(owner, _)| owner == &id)
+        {
+            let ready = fields
+                .iter()
+                .all(|field| !field.read(cx).value().trim().is_empty());
+            pane = pane
+                .children(ask.questions.iter().zip(fields).enumerate().map(
+                    |(index, (question, field))| {
+                        let choices = question.options.as_deref().unwrap_or_default();
+                        column()
+                            .child(question.question.clone())
+                            .children(choices.iter().enumerate().map(|(item, choice)| {
+                                let field = field.clone();
+                                let choice = choice.label.clone();
+                                button(("question-choice", index * 100 + item), choice.clone())
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        field.update(cx, |input, cx| {
+                                            input.set_value(choice.clone(), window, cx)
+                                        });
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(keyboard_on_tap(
+                                Input::new(field)
+                                    .disabled(!choices.is_empty() && !question.is_other),
+                                field.read(cx).focus_handle(cx),
+                            ))
+                    },
+                ))
+                .child(
+                    button("answer-questions", "Send answers")
+                        .primary()
+                        .disabled(!ready)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some((request, fields)) = app
+                                .question_fields
+                                .as_ref()
+                                .filter(|(request, _)| request == &id)
+                            {
+                                let values = fields
+                                    .iter()
+                                    .map(|field| field.read(cx).value().to_string())
+                                    .collect();
+                                app.action(
+                                    Action::AnswerQuestions(request.clone(), values),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+        }
+        pane
+    }
+
+    fn message_row(&self, index: usize) -> AnyElement {
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return div().into_any_element();
+        };
+        match transcript.row(index) {
+            Some(Row::Message(key)) => transcript
+                .entry(key)
+                .map(|entry| message(&key.item, &entry.item, &entry.output))
+                .unwrap_or_else(|| div().into_any_element()),
+            Some(Row::Tools(keys)) => column()
+                .children(keys.iter().filter_map(|key| {
+                    transcript
+                        .entry(key)
+                        .map(|entry| message(&key.item, &entry.item, &entry.output))
+                }))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+fn message(id: &str, item: &Item, output: &str) -> AnyElement {
+    let (label, text, markdown) = match item {
+        Item::UserMessage { content } => (
+            "You",
+            content
+                .iter()
+                .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            false,
+        ),
+        Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
+        Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
+        Item::Plan { text } => ("Plan", text.clone(), true),
+        Item::CommandExecution {
+            command,
+            status,
+            aggregated_output,
+            ..
+        } => (
+            "Command",
+            format!(
+                "{command}\n{status}\n{}",
+                excerpt(if output.is_empty() {
+                    aggregated_output.as_deref().unwrap_or_default()
+                } else {
+                    output
+                })
+            ),
+            false,
+        ),
+        Item::FileChange { status, changes } => (
+            "Files",
+            format!(
+                "{status}\n{}",
+                changes
+                    .iter()
+                    .map(|change| change.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            false,
+        ),
+        Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
+            ("Tool", format!("{tool} · {status}"), false)
+        }
+        Item::McpToolCall {
+            tool,
+            server,
+            status,
+        } => ("Tool", format!("{server}/{tool} · {status}"), false),
+        Item::WebSearch { query } => ("Search", query.clone(), false),
+        Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
+    };
+    column()
+        .py_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(if markdown {
+            TextView::markdown(SharedString::from(id.to_owned()), text).into_any_element()
+        } else {
+            div().text_sm().child(text).into_any_element()
+        })
+        .into_any_element()
+}
+
+fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(4_000) {
+        Some((end, _)) => format!("{}\n…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
