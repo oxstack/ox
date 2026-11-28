@@ -398,7 +398,9 @@ impl Workbench {
                 (_, true) => name.to_owned(),
                 (_, false) => format!("{name} · {value}"),
             };
-            if store.has_command_schema() || self.route.runtime == Runtime::Antigravity {
+            if store.has_command_schema()
+                || matches!(self.route.runtime, Runtime::Antigravity | Runtime::OpenCode)
+            {
                 let caps = store.command_caps(owner);
                 if (kind == Kind::Speed && !caps.speed)
                     || (kind == Kind::Effort
