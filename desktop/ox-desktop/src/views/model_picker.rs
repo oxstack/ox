@@ -738,6 +738,8 @@ impl ModelPicker {
                 let opencode = self.runtime == Some(Runtime::OpenCode);
                 let current = entry.current && (!opencode || self.runtime == self.source_runtime);
                 let new_session = !current && (entry.new_session || opencode);
+                let handoff =
+                    self.handoff && !opencode && self.source_runtime != Some(Runtime::OpenCode);
                 let probe_id: gpui::ElementId = ("model-row", ix).into();
                 let probe_label: SharedString = format!("{} · {}", entry.label, id).into();
                 let row = kit::row()
@@ -804,7 +806,7 @@ impl ModelPicker {
                     .when(new_session, |row| {
                         row.child(tag(p, "New session", p.warning))
                     })
-                    .when(new_session && self.handoff && !opencode, |row| {
+                    .when(new_session && handoff, |row| {
                         row.child(kit::toolbar_button(
                             p,
                             ("model-handoff", ix),
