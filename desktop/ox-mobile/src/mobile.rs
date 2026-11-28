@@ -841,44 +841,58 @@ impl Mobile {
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = scroll("pair-form")
-            .child("Enable Remote access on the OX host and connect this phone to the same tailnet.")
-            .child(keyboard_on_tap(
-                Input::new(&self.address).disabled(self.busy),
-                self.address.read(cx).focus_handle(cx),
-            ))
-            .child(keyboard_on_tap(
-                Input::new(&self.code).disabled(self.busy),
-                self.code.read(cx).focus_handle(cx),
-            ))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("Paste a pairing link, enter an address and code, or enter the address of a host with an open pairing window."));
-        #[cfg(target_os = "ios")]
-        let form = form.child(
-            button(
-                "pair-scan",
-                if self.qr_scanning {
-                    "Opening camera…"
-                } else {
-                    "Scan pairing QR"
-                },
-            )
-            .disabled(self.busy || self.qr_scanning)
-            .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
+        let form = scroll("pair-form").child(
+            "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        form.child(
-            button(
-                "pair",
-                if self.busy {
-                    "Connecting…"
-                } else {
-                    "Pair with host"
-                },
+        #[cfg(target_os = "ios")]
+        let form = form
+            .child(
+                button(
+                    "pair-scan",
+                    if self.qr_scanning {
+                        "Opening camera…"
+                    } else {
+                        "Scan pairing QR code"
+                    },
+                )
+                .primary()
+                .disabled(self.busy || self.qr_scanning)
+                .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
-            .primary()
-            .disabled(self.busy)
-            .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))),
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Or pair manually"),
+            );
+        let pair = button(
+            "pair",
+            if self.busy {
+                "Connecting…"
+            } else {
+                "Pair with host"
+            },
         )
+        .disabled(self.busy)
+        .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
+        #[cfg(target_os = "android")]
+        let pair = pair.primary();
+        form.child(keyboard_on_tap(
+            Input::new(&self.address).disabled(self.busy),
+            self.address.read(cx).focus_handle(cx),
+        ))
+        .child(keyboard_on_tap(
+            Input::new(&self.code).disabled(self.busy),
+            self.code.read(cx).focus_handle(cx),
+        ))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
+        )
+        .child(pair)
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
