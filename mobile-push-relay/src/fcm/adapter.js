@@ -24,10 +24,10 @@ const KNOWN_WORDS = new Set([
 ]);
 
 /** The alert body is fixed here; only the opaque reference is added. */
-export function buildFcmMessage({ routingToken, approvalRef, ttlSeconds }) {
+export function buildFcmMessage({ routingToken, approvalRef, ttlSeconds, targetField = 'token' }) {
   return {
     message: {
-      token: routingToken,
+      [targetField === 'fid' ? 'fid' : 'token']: routingToken,
       notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
       data: { approval_ref: approvalRef },
       android: { priority: 'high', ttl: `${ttlSeconds}s` },
@@ -39,18 +39,21 @@ export function buildFcmMessage({ routingToken, approvalRef, ttlSeconds }) {
  * FCM HTTP v1 delivery.
  *
  * Config is explicit: `projectId`, an injected `accessTokenProvider`, and an
- * injected `transport`. The provider is a narrow function returning
+ * injected `transport`. Use `targetField: 'fid'` for a project whose clients
+ * register with Firebase Installation IDs. The default is `token` for
+ * senders with legacy FCM registration tokens. The access token provider returns
  * `{ accessToken, expiresAtMs }` (or a bare string); the server wires Google's
  * official auth library to it later. The adapter asks on every send and keeps
  * no token cache, so the provider owns refresh and caching.
  */
 export class FcmPushAdapter {
   #projectId;
+  #targetField;
   #accessTokenProvider;
   #transport;
   #now;
 
-  constructor({ projectId, accessTokenProvider, transport, now = Date.now } = {}) {
+  constructor({ projectId, accessTokenProvider, transport, targetField = 'token', now = Date.now } = {}) {
     if (typeof projectId !== 'string' || !PROJECT_ID.test(projectId)) {
       throw new InvalidInputError('projectId');
     }
@@ -63,8 +66,12 @@ export class FcmPushAdapter {
     if (!transport || typeof transport.send !== 'function') {
       throw new InvalidInputError('transport');
     }
+    if (targetField !== 'token' && targetField !== 'fid') {
+      throw new InvalidInputError('targetField');
+    }
     if (typeof now !== 'function') throw new InvalidInputError('now');
     this.#projectId = projectId;
+    this.#targetField = targetField;
     this.#accessTokenProvider = accessTokenProvider;
     this.#transport = transport;
     this.#now = now;
@@ -81,7 +88,7 @@ export class FcmPushAdapter {
     // upper bound: an oversized payload is refused before a credential is
     // fetched for a send that could never happen.
     const oversized =
-      Buffer.byteLength(upperBoundBody(parsed.routingToken, parsed.approvalRef)) >
+      Buffer.byteLength(upperBoundBody(parsed.routingToken, parsed.approvalRef, this.#targetField)) >
       MAX_PAYLOAD_BYTES;
     if (oversized) {
       return invalidRequest('fcm', 'payload_too_large');
@@ -104,6 +111,7 @@ export class FcmPushAdapter {
         routingToken: parsed.routingToken,
         approvalRef: parsed.approvalRef,
         ttlSeconds,
+        targetField: this.#targetField,
       }),
     );
 
@@ -153,9 +161,9 @@ export class FcmPushAdapter {
   }
 }
 
-function upperBoundBody(routingToken, approvalRef) {
+function upperBoundBody(routingToken, approvalRef, targetField) {
   return JSON.stringify(
-    buildFcmMessage({ routingToken, approvalRef, ttlSeconds: MAX_TTL_SECONDS }),
+    buildFcmMessage({ routingToken, approvalRef, ttlSeconds: MAX_TTL_SECONDS, targetField }),
   );
 }
 

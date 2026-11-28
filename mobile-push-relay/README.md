@@ -58,6 +58,12 @@ scope. The transport uses the fixed FCM HTTP v1 endpoint, refuses redirects,
 and bounds the notification TTL by the event expiry. The relay pilot needs
 a Firebase service account authorized for the installed app.
 
+For Android clients registered with a Firebase Installation ID, configure
+the adapter with `targetField: 'fid'` and pass the installation ID as
+`routingToken`. The default `targetField: 'token'` accepts existing FCM
+registration tokens. Both send a single destination in the
+[FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
 ## Durable event storage
 
 `SqliteRelayStore` is the pilot storage implementation. It uses the built-in
