@@ -4,7 +4,7 @@ use crate::appearance::{AccentColor, Step};
 use crate::sidebar_state::{GroupingMode, SidebarState, ThreadMetaKey};
 mod discovery;
 use discovery::{Discovery, Location, Scope};
-pub(super) use discovery::{ParentLink, WorkerIndex};
+pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
 pub(crate) mod layout;
 mod palette;
 mod shortcuts;

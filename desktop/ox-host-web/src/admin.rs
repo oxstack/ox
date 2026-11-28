@@ -317,16 +317,4 @@ fn exchange(state_dir: &Path, req: &Request) -> io::Result<(UnixStream, Reply)> 
 }
 
 /// Accept the usual Crockford base32 substitutions when typing an invitation.
-pub fn manual_code(input: &str) -> Option<String> {
-    let text: String = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
-        .map(|b| match b.to_ascii_uppercase() {
-            b'O' => '0',
-            b'I' | b'L' => '1',
-            b => char::from(b),
-        })
-        .collect();
-    (text.len() == 12 && text.bytes().all(|b| b.is_ascii_alphanumeric() && b != b'U'))
-        .then_some(text)
-}
+pub use crate::pairing::manual_code;

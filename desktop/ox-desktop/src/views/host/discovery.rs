@@ -145,9 +145,11 @@ pub(crate) struct WorkerIndex {
     pub results: HashMap<(HostScope, String), Vec<WorkerRow>>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct WorkerRow {
     pub target: ParentLink,
     pub status: &'static str,
+    pub active: bool,
     pub billing: String,
     pub access: String,
     pub model: Option<String>,
@@ -477,6 +479,7 @@ impl Discovery {
                         id: row.id.clone(),
                     },
                     status: worker_status(&worker.status, worker.result.as_ref()),
+                    active: matches!(worker.status.as_str(), "queued" | "running" | "needs_input"),
                     billing: worker.route.label(),
                     access: origin.ceiling.label(origin.runtime).to_owned(),
                     model: worker.actual_model.clone(),
@@ -1146,8 +1149,11 @@ impl Host {
             self.walk_tree(key, &children, cx, &mut tree);
         }
         let worker_results = self.discovery.worker_results();
-        self.workers.update(cx, |index, _| {
-            index.results = worker_results;
+        self.workers.update(cx, |index, cx| {
+            if index.results != worker_results {
+                index.results = worker_results;
+                cx.notify();
+            }
             index.trees = tree;
             index.parents = links;
         });
@@ -1730,6 +1736,47 @@ mod parent_link_tests {
                 ("p", Some(Route::CODEX_SUBSCRIPTION))
             );
         }
+    }
+
+    #[test]
+    fn worker_results_track_status_on_a_different_checkout_and_route() {
+        use crate::platform::CatalogEvent;
+        use ox_desk_core::host_protocol::SessionView;
+
+        let parent = hosted_parent();
+        let worker = ox_desk_core::host_protocol::Scope {
+            project: "/work/worker".into(),
+            route: Route::codex_api("fixture/demo".into()),
+        };
+        let mut view = SessionView {
+            id: "worker".into(),
+            title: "Review".into(),
+            parent: Some("p".into()),
+            status: "needs_input".into(),
+            updated_at: 1,
+            capabilities: vec![],
+            detail: serde_json::json!({
+                "owned": true,
+                "row": {"id": "worker", "cwd": worker.project, "modelProvider": "codeox"},
+                "origin": origin(Relation::Worker, "/work/parent", Some(parent.clone()), Some("p"))
+            }),
+        };
+        let mut discovery = super::Discovery::default();
+        let key = (parent, "p".to_owned());
+        assert!(discovery.live_event(CatalogEvent::Update(worker.clone(), view.clone())));
+        let results = discovery.worker_results();
+        let result = &results[&key][0];
+        assert_eq!(result.target.project, worker.project);
+        assert_eq!(result.target.route.as_ref(), Some(&worker.route));
+        assert_eq!(result.target.id, "worker");
+        assert_eq!(result.status, "Needs you");
+        assert!(result.active);
+
+        view.status = "failed".into();
+        assert!(discovery.live_event(CatalogEvent::Update(worker, view)));
+        let results = discovery.worker_results();
+        assert_eq!(results[&key][0].status, "Failed");
+        assert!(!results[&key][0].active);
     }
 
     #[test]

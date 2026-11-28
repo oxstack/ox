@@ -1,5 +1,10 @@
 //! In-memory presentation state for a subscribed client. Native I/O exists only
 //! on the publishing store. The caller provides one ordered, nonblocking writer.
+#[cfg(unix)]
+mod transport;
+#[cfg(unix)]
+pub use transport::ReplicaTransport;
+
 use super::*;
 use crate::{
     actions::{Action, Effect},

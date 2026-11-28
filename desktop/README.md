@@ -58,6 +58,16 @@ To use the laptop terminal from the desktop, open the command palette and choose
 
 On Omarchy, OX reads the active desktop palette and follows theme changes while the window is open. A running pixel ox marks history loads. During a turn, the activity sprite changes as the agent thinks, writes, uses tools or runs a worker. Omarchy’s disabled-animations toggle or `OXA_REDUCED_MOTION=1` keeps the sprites still. Click a tool row or thinking summary to see its details. A code card shows the language and offers Copy.
 
+With **Theme source → System** selected, you can override the Desktop palette by saving `theme.toml` beside `preferences.json`. The directory is `$XDG_STATE_HOME/ox/desktop` when set, otherwise `~/.local/state/ox/desktop` on Linux or `~/Library/Application Support/ox/desktop` on macOS.
+
+```toml
+background = "#18202e"
+foreground = "#eaf1ff"
+accent = "#92bcf5"
+```
+
+Desktop applies valid changes while your sessions run. A malformed file or unreadable foreground/background pair keeps the last working palette. Remove the file to return to the system palette, or choose **Light** or **Dark** to use the built-in theme.
+
 The permissions picker in the composer applies to the selected Codex thread. Choose **Read only**, **Workspace**, **Auto-review**, or **YOLO**. YOLO grants full filesystem and network access and runs commands without approval. A burning ox marks that mode after Codex accepts it. Switch back in the same picker.
 
 Subagents and OX workers appear beneath the session that started them. Click a child to see its activity, send an instruction, or stop it. Click the parent to return to the conversation. Saved OX jobs from a previous process show their recorded activity. Live OX controls reconnect through the session host.
