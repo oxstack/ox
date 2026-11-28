@@ -64,7 +64,7 @@ fi
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
     "$object" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore \
-    "${simulator_link_flags[@]}" -o "$binary"
+    ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
