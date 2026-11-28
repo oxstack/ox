@@ -1,6 +1,6 @@
 """Verify the stock OpenCode server contract used by a future OX hosted adapter.
 
-Run with a stock binary from the pinned release and a built OX gateway.
+Run with an installed stock binary and a built OX gateway.
 python3 desktop/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
 """
 
@@ -20,12 +20,46 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
-VERSION = "1.19.6"
 MODEL = "fixture/local"
 SHELL_CASES = {"deny": "deny.txt", "allow": "allow.txt", "cancel approval": "cancel.txt"}
+
+
+class RejectRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+open_local = build_opener(ProxyHandler({}), RejectRedirect()).open
+
+
+def blocked_proxy_env(blocked):
+    # A bound socket with no listener rejects proxy connections. Hold it for
+    # the fixture's lifetime so the port cannot be reused by another service.
+    blocked.bind(("127.0.0.1", 0))
+    proxy = f"http://127.0.0.1:{blocked.getsockname()[1]}"
+    return {
+        **{name: proxy for name in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"
+        )},
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+    }
+
+
+def report_version(binary):
+    with tempfile.TemporaryDirectory(prefix="ox-opencode-version-") as temp, socket.socket() as blocked:
+        state = Path(temp)
+        env = {
+            **blocked_proxy_env(blocked),
+            "PATH": os.environ["PATH"], "HOME": temp,
+            **{f"XDG_{name}_HOME": str(state / name.lower())
+               for name in ("CONFIG", "DATA", "STATE", "CACHE")},
+        }
+        shown = subprocess.check_output([binary, "--version"], text=True, cwd=state, env=env)
+        print("Testing stock OpenCode", shown.strip(), flush=True)
 
 
 def wait(check, description):
@@ -116,7 +150,7 @@ class Api:
                       headers={"Content-Type": "application/json",
                                **(self.headers if authenticate else {}), **(headers or {})})
         try:
-            return urlopen(req, timeout=15)
+            return open_local(req, timeout=15)
         except HTTPError as error:
             return error
 
@@ -284,14 +318,18 @@ def assert_cancel_stream(api, session, provider):
     assert "unwanted tail" not in json.dumps(api.history(session))
 
 
-def run(opencode, ox, root, provider):
+def run(opencode, ox, root, provider, network):
     paths = {name: root / name for name in ("config", "data", "state", "cache", "project", "other", "relay")}
     for path in paths.values():
         path.mkdir(mode=0o700)
+    git_env = {
+        **network, "PATH": os.environ["PATH"], "HOME": str(root),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    }
     for name in ("project", "other"):
-        subprocess.run(["git", "init", "-q", paths[name]], check=True)
+        subprocess.run(["git", "init", "-q", paths[name]], check=True, env=git_env)
         subprocess.run(["git", "-C", paths[name], "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "--allow-empty", "-qm", name], check=True)
+                        "commit", "--allow-empty", "-qm", name], check=True, env=git_env)
     (paths["relay"] / "codeox.toml").write_text(
         '[providers.fixture]\n'
         f'base_url = "http://127.0.0.1:{provider.server_port}/v1"\n'
@@ -302,9 +340,11 @@ def run(opencode, ox, root, provider):
     gateway_key = secrets.token_urlsafe(24)
     gateway = f"http://127.0.0.1:{gateway_port}/v1"
     env = {
+        **network,
         "PATH": os.environ["PATH"], "HOME": str(root), "LANG": "C",
         **{f"XDG_{name.upper()}_HOME": str(paths[name]) for name in ("config", "data", "state", "cache")},
         "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
         "OPENCODE_SERVER_PASSWORD": secrets.token_urlsafe(24), "FIXTURE_GATEWAY_KEY": gateway_key,
         "OPENCODE_CONFIG_CONTENT": json.dumps({
             "autoupdate": False, "share": "disabled", "enabled_providers": ["ox"],
@@ -323,7 +363,7 @@ def run(opencode, ox, root, provider):
 
     def ready():
         try:
-            with urlopen(catalog, timeout=1) as response:
+            with open_local(catalog, timeout=1) as response:
                 return MODEL in {model["id"] for model in json.load(response)["data"]}
         except URLError:
             return False
@@ -332,7 +372,7 @@ def run(opencode, ox, root, provider):
                  stdout=subprocess.DEVNULL), start_server(opencode, root, env, paths["project"]) as api:
         wait(ready, "OX gateway model catalog")
         assert api.read("/global/health", authenticate=False, status=401) is None
-        assert api.read("/global/health") == {"healthy": True, "version": VERSION}
+        assert api.read("/global/health")["healthy"] is True
         native = api.read("/path")
         assert native["directory"] == str(paths["project"])
         assert native["state"] == str(paths["state"] / "opencode")
@@ -365,19 +405,19 @@ def run(opencode, ox, root, provider):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("opencode", type=Path, help=f"path to stock OpenCode {VERSION}")
+    parser.add_argument("opencode", type=Path, help="path to a stock OpenCode binary")
     parser.add_argument("ox", type=Path, help="path to the OX gateway executable")
     args = parser.parse_args()
     opencode, ox = (path.resolve(strict=True) for path in (args.opencode, args.ox))
-    assert subprocess.check_output([opencode, "--version"], text=True).strip() == VERSION
+    report_version(opencode)
     with tempfile.TemporaryDirectory(prefix="ox-opencode-contract-") as temp, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+            ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider, socket.socket() as blocked:
         provider.key = secrets.token_urlsafe(24)
         provider.gates = {case: threading.Event() for case in ("reconnect", "cancel stream")}
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         try:
-            run(opencode, ox, Path(temp).resolve(), provider)
+            run(opencode, ox, Path(temp).resolve(), provider, blocked_proxy_env(blocked))
         finally:
             for gate in provider.gates.values():
                 gate.set()
