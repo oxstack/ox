@@ -45,9 +45,9 @@ and a general terminal are later changes.
 **Settings → Sign in with Claude** does the same for the host's stock
 `ox login claude`: review the command, tap Run, then open only the official
 Claude sign-in page the terminal printed. The phone accepts the same page as
-the browser operator: `https://claude.ai`, `https://platform.claude.com` or
-`https://console.anthropic.com` with a `/oauth/` path, and never opens a
-malformed, non-HTTPS or credential-bearing URL. When Claude Code asks for a
+the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
+`platform.claude.com` or `console.anthropic.com`, or the stock endpoint
+`https://claude.com/cai/oauth/authorize`. When Claude Code asks for a
 code, paste it into the masked field; it is cleared when sent, when you go
 back and when the sign-in restarts. The terminal output, sign-in page and
 pasted code stay in memory only while the process runs and are discarded when

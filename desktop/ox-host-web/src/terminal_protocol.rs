@@ -59,28 +59,28 @@ pub fn codex_device_code(screen: &str) -> Option<&str> {
 /// The stock Claude Code sign-in page, when the terminal shows it.
 ///
 /// `claude auth login --claudeai` prints the page on its own line or after a
-/// short "visit:" prefix. The browser operator already accepts exactly
-/// `https://claude.ai`, `https://platform.claude.com` and
-/// `https://console.anthropic.com`, with any path containing `/oauth/`, and
-/// no credentials. This is the same rule for the typed client, so the phone
-/// never opens a look-alike host, another scheme, a port, userinfo or a
-/// malformed URL.
+/// short "visit:" prefix. Keep the provider's existing OAuth origins and
+/// the exact `/cai/oauth/authorize` endpoint on `claude.com` used by stock
+/// Claude Code. Keep the same rules in the browser operator.
 pub fn claude_login_url(text: &str) -> Option<String> {
     text.split_ascii_whitespace().find_map(|candidate| {
         let end = candidate
             .find(['<', '>', '"', '\''])
             .unwrap_or(candidate.len());
-        let url = url::Url::parse(candidate.get(..end)?).ok()?;
-        (url.scheme() == "https"
-            && matches!(
-                url.host_str(),
-                Some("claude.ai" | "platform.claude.com" | "console.anthropic.com")
-            )
-            && url.port().is_none()
-            && url.path().contains("/oauth/")
-            && url.username().is_empty()
-            && url.password().is_none())
-        .then(|| url.to_string())
+        let candidate = candidate.get(..end)?;
+        if !candidate.starts_with("https://") {
+            return None;
+        }
+        let url = url::Url::parse(candidate).ok()?;
+        let official = match url.host_str() {
+            Some("claude.ai" | "platform.claude.com" | "console.anthropic.com") => {
+                url.path().contains("/oauth/")
+            }
+            Some("claude.com") => url.path() == "/cai/oauth/authorize",
+            _ => false,
+        };
+        (official && url.port().is_none() && url.username().is_empty() && url.password().is_none())
+            .then(|| url.to_string())
     })
 }
 
@@ -365,7 +365,16 @@ Paste code here if prompted > ";
             ("https://evil@claude.ai/oauth/authorize?code=true", None),
             ("https://claude.ai:8443/oauth/authorize?code=true", None),
             ("https://claude.ai/not-oauth/authorize?code=true", None),
-            ("https://claude.com/cai/oauth/authorize?code=true", None),
+            (
+                "https://claude.com/cai/oauth/authorize?client_id=fixture&state=fixture",
+                Some("https://claude.com/cai/oauth/authorize?client_id=fixture&state=fixture"),
+            ),
+            ("https://claude.com/other/oauth/authorize?code=true", None),
+            (
+                "https://user@claude.com/cai/oauth/authorize?code=true",
+                None,
+            ),
+            ("https:claude.ai/oauth/authorize?code=true", None),
             (
                 "https://evil.test/?next=https://claude.ai/oauth/authorize",
                 None,
