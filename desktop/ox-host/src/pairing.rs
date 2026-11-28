@@ -178,10 +178,10 @@ pub fn pair_with_ports(
             .window
             .ok_or("The host did not open a pairing window")?;
         println!("Waiting five minutes for a device to pair.");
-        match reply.origin.as_deref() {
-            Some(origin) => println!("{}", window_output(origin)?),
-            None => println!("On the other machine, choose this host under Add host."),
+        if let Some(origin) = reply.origin.as_deref() {
+            println!("On your phone, enter this address to ask to pair: {origin}");
         }
+        println!("On desktop, choose this host under Add host.");
         println!(
             "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
         );
@@ -247,23 +247,17 @@ fn invitation_output(pairing: &admin::Pairing, origin: Option<&str>) -> Result<S
     if let Some(origin) = origin {
         out.push_str("\nAddress     ");
         out.push_str(origin);
+        if !origin.trim_start_matches("https://").contains(':') {
+            // A bare host entered with a manual code defaults to OX's port 8443.
+            // Show 443 explicitly when Tailscale Serve uses the standard HTTPS port.
+            out.push_str(":443");
+        }
     }
     if let Some(code) = pairing.short_code.as_deref() {
         out.push_str("\nCode        ");
         out.push_str(code);
     }
     Ok(out)
-}
-
-/// A pairing window is the reusable path: any device that reaches this
-/// address may ask to pair until the window closes, and the operator accepts
-/// each request. The QR carries only the address, because a window has no
-/// code to carry.
-fn window_output(origin: &str) -> Result<String, String> {
-    Ok(format!(
-        "Scan this address with OX on your phone, or enter it under Add host.\n{}\nAddress     {origin}",
-        qr(origin)?
-    ))
 }
 
 pub fn pending(paths: &Paths) -> Result<(), String> {
@@ -610,11 +604,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pairing_window_prints_its_address_as_a_qr_and_plain_text() {
-        let origin = "https://studio.fixture.ts.net:8443";
-        let output = window_output(origin).unwrap();
-        assert!(output.contains(&qr(origin).unwrap()));
-        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:8443"));
-        assert!(output.contains("enter it under Add host"));
+    fn the_manual_address_names_standard_https_explicitly() {
+        let output =
+            invitation_output(&invitation(), Some("https://studio.fixture.ts.net")).unwrap();
+        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:443"));
     }
 }

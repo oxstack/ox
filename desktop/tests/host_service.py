@@ -185,11 +185,9 @@ else:
         assert code and re.fullmatch(r"[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}", code.group(1)), paired
         assert any(block in paired.stdout for block in "█▀▄"), f"no QR code in {paired.stdout!r}"
         assert "https://workstation.fixture.ts.net:9443 → 127.0.0.1:49162" in command("status").stdout
-        # A window is reusable until it expires: a phone can scan the printed
-        # address, and the operator accepts its request from the same terminal.
+        # A pairing window lets the phone enter a host address and wait for approval.
         window = command("pair", "--window")
-        assert "Address     https://workstation.fixture.ts.net:9443" in window.stdout, window
-        assert any(block in window.stdout for block in "█▀▄"), f"no window QR in {window.stdout!r}"
+        assert "enter this address to ask to pair: https://workstation.fixture.ts.net:9443" in window.stdout, window
         assert "No device is waiting to pair." in command("pending").stdout
         # Subsequent pair without flags remembers the configured custom ports.
         paired_again = command("pair")
