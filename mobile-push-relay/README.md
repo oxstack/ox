@@ -332,7 +332,12 @@ is read.
 | `DELETE` | `/v1/registrations` | `{"installationId"}` | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
 | `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 
-`provider` is `apns` or `fcm`. `expiresAt` is epoch milliseconds on the relay
+`provider` is `apns` or `fcm`. A deployment creates adapters only for the
+providers it configured, so a registration (`PUT`) for the other
+provider is refused with `422 {"error":"provider_unavailable"}` before the
+store is touched. The check runs after authentication and does not apply to
+revocation (`DELETE`): an installation registered while that provider was
+configured can still be removed. `expiresAt` is epoch milliseconds on the relay
 clock; it must be in the future and no further ahead than
 `maxNotificationLifetimeMs`. A repeated `(host, installation, eventRef)` returns
 `duplicate` and is the same delivery, matching the store's at-least-once
@@ -374,6 +379,7 @@ a value copied from the request.
 | `410` | `{"error":"revoked"}` | the installation was revoked |
 | `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
 | `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
+| `422` | `{"error":"provider_unavailable"}` | this deployment configured no adapter for the registration's provider |
 | `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
 | `500` | `{"error":"internal"}` | unexpected handler failure |
 | `503` | `{"error":"store_unavailable"}` | the store failed or is closed |
@@ -412,6 +418,13 @@ its private interface and a fixed port. `start()` resolves with the bound
 address; `address()` returns it while the listener is open and `null` before
 start and after stop. `stop()` is idempotent, and a stopped service cannot
 start again; create another one over the same store instead.
+
+The host API accepts a registration only for a provider in the adapter set the
+service built, so an APNs-only service answers an FCM registration with `422
+{"error":"provider_unavailable"}` and the reverse. That set comes from the
+adapters `PushDispatcher` validated. A standalone `createHostApi` without a
+`providers` option keeps accepting both providers, as before; pass `providers`
+to narrow it.
 
 ### Bounds and the dispatch loop
 
