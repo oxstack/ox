@@ -152,6 +152,29 @@ def run(gui, stock, root):
                         time.sleep(.06)
                     raise AssertionError(f"Timed out waiting for thread state: {view}")
 
+                def archive_thread():
+                    def menu_items(view):
+                        return [
+                            control["label"]
+                            for control in view["layout"]
+                            if control["id"].startswith("menu-item ") and control["enabled"]
+                        ]
+
+                    deadline = time.monotonic() + 14
+                    items = []
+                    while time.monotonic() < deadline:
+                        press("thread-menu")
+                        items = menu_items(wait_view(menu_items))
+                        if "Archive thread…" in items:
+                            press("Archive thread…")
+                            return
+                        # The stock reader can see a new name before OX receives the
+                        # rename acknowledgement. Each popup captures its opening state.
+                        command("xdotool", "key", "Escape")
+                        wait_view(lambda view: not menu_items(view))
+                        time.sleep(.06)
+                    raise AssertionError(f"Archive never became available in the thread menu: {items}")
+
                 def enter(prompt):
                     command("xdotool", "key", "ctrl+l")
                     command("xdotool", "type", prompt)
@@ -280,14 +303,10 @@ def run(gui, stock, root):
                         time.sleep(.06)
                     else:
                         raise AssertionError(f"Rename did not reach stock Codex: {result['thread']['name']!r}")
-                press("thread-menu")
-                click(*word("archive"))
-                click(*word("cancel"))
-                press("thread-menu")
-                click(*word("archive"))
-                # The confirmation precedes Cancel in keyboard focus order.
-                x, y = word("cancel")
-                click(x - 110, y)
+                archive_thread()
+                press("cancel-thread-edit")
+                archive_thread()
+                press("apply-thread-edit")
                 wait_view(lambda s: s["selected_thread"] is None)
                 print("Forked, renamed and archived a copy of the API thread.")
                 print("Switched between two models on Beta, selected high effort, and kept its original thread.")
