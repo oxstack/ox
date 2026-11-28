@@ -13,6 +13,7 @@ use ox_desk_core::{
 };
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
+mod browser_preview;
 pub(super) mod empty;
 mod review;
 pub(super) mod thread_menu;
@@ -99,6 +100,7 @@ pub struct Workbench {
     worker_results_open: Option<String>,
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
+    browser_preview: Option<browser_preview::BrowserPreview>,
     pub(super) review_width: u32,
     pub(super) pane_width: Pixels,
     pub(super) host_caption: Option<String>,
@@ -296,6 +298,7 @@ impl Workbench {
                 .enter_sends,
             thread_edit: None,
             review: Default::default(),
+            browser_preview: None,
             review_width: 360,
             pane_width: window.viewport_size().width,
             host_caption: None,
@@ -558,6 +561,7 @@ impl Workbench {
                                 }
                                 cx.notify();
                             }
+                            s.sync_browser_preview_move(window, cx);
                             s.finish_local_command(local_result, cx);
                             s.finish_command_discovery(cx);
                             s.finish_pending_row_action(window, cx);
@@ -974,6 +978,7 @@ impl Workbench {
     pub(super) fn set_front(&mut self, front: bool, cx: &mut Context<Self>) {
         if !front {
             self.focus_editor_for = None;
+            self.clear_browser_preview(None, cx);
         }
         if front && !self.front {
             self.refresh_worker_hosts();
@@ -998,6 +1003,7 @@ impl Workbench {
     ) {
         if !front {
             self.focus_editor_for = None;
+            self.clear_browser_preview(Some(window), cx);
         }
         if front && !self.front {
             self.refresh_worker_hosts();
@@ -1138,8 +1144,20 @@ impl Workbench {
             .then(|| self.start_worker_button(p, cx))
             .flatten();
         let review_toggle = self.review_toggle(cx);
+        let preview_toggle = self.browser_preview_toggle(cx);
         let inline_request = self.pane_width < px(825.);
         let asks = self.ask_sheet(inline_request, window, cx);
+        if self.browser_preview.is_some()
+            && (asks.is_some() || self.review.open || !self.browser_preview_is_current())
+        {
+            self.clear_browser_preview(Some(window), cx);
+        }
+        let narrow_preview = self.pane_width < px(500. + browser_preview::WIDTH);
+        let full_preview = self
+            .browser_preview
+            .as_ref()
+            .is_some_and(|preview| narrow_preview || preview.expanded);
+        let preview = self.browser_preview_panel(narrow_preview, cx);
         let launch = (!source_reserved)
             .then(|| self.launch_sheet(window.viewport_size().height * 0.6, cx))
             .flatten();
@@ -1148,13 +1166,15 @@ impl Workbench {
         let review_width = px(self.review_width as f32 + 5.);
         let narrow_review = review.is_some() && self.pane_width - review_width < px(500.);
         let move_panel = self.live_move_panel(p, cx);
-        let (move_panel, review_move_panel) = if narrow_review {
+        let (move_panel, detail_move_panel) = if narrow_review || full_preview {
             (None, move_panel)
         } else {
             (move_panel, None)
         };
         let detail_width = if review.is_some() && !narrow_review {
             self.pane_width - review_width
+        } else if preview.is_some() && !full_preview {
+            self.pane_width - px(browser_preview::WIDTH)
         } else if asks.is_some() && !inline_request {
             self.pane_width - px(325.)
         } else {
@@ -1167,6 +1187,7 @@ impl Workbench {
             && let Some(id) = store.selected()
         {
             if !narrow_review
+                && !full_preview
                 && !source_reserved
                 && restore_probe::wants(id, Milestone::ComposerReady)
                 && store.can_compose(Some(id))
@@ -1207,7 +1228,7 @@ impl Workbench {
             .size_full()
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .when(!narrow_review, |layout| {
+            .when(!narrow_review && !full_preview, |layout| {
                 layout.child(
                     col()
                         .flex_1()
@@ -1356,6 +1377,7 @@ impl Workbench {
                                             },
                                         )
                                         .children(review_toggle)
+                                        .children(preview_toggle)
                                         .children(terminal)
                                         .children(start_worker)
                                         .children(move_button)
@@ -1547,18 +1569,19 @@ impl Workbench {
                         .w(px(self.review_width as f32))
                         .flex_shrink_0()
                         .when(narrow_review, |pane| pane.w_full().min_w_0())
-                        .child(match review_move_panel {
-                            Some(panel) => col()
-                                .size_full()
-                                .min_h_0()
-                                .child(panel.flex_shrink_0())
-                                .child(div().w_full().flex_1().min_h_0().child(pane))
-                                .into_any_element(),
-                            None => pane,
-                        }),
+                        .child(pane),
                 )
             })
+            .children(preview)
             .children(side_sheet)
+            .map(|layout| match detail_move_panel {
+                Some(panel) => col()
+                    .size_full()
+                    .min_h_0()
+                    .child(panel.flex_shrink_0())
+                    .child(layout.flex_1().min_h_0()),
+                None => layout,
+            })
     }
 }
 

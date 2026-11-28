@@ -24,6 +24,20 @@ pub(crate) enum MovePhase {
     Cancelled,
 }
 
+impl MovePhase {
+    pub(crate) fn source_fenced(self) -> bool {
+        matches!(self, Self::Closing | Self::Checking | Self::Ready)
+    }
+
+    pub(crate) fn locks_composer(self) -> bool {
+        self.source_fenced()
+            || matches!(
+                self,
+                Self::WaitingForWorkers | Self::Preparing | Self::Failed
+            )
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct MoveStatus {
     pub id: String,
@@ -106,4 +120,78 @@ fn destinations(inventory: Option<&Value>, route: &Route) -> Vec<MoveDestination
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MoveStatus;
+    use ox_desk_core::{
+        host_protocol::{Change, Cursor, Scope, Server, SessionView},
+        links::LinkEvent,
+        store::{Profile, Route, Store},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn source_move_fence_and_composer_lock_follow_host_progress_independently() {
+        let scope = Scope {
+            project: "/fixture".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let mut store = Store::remote_client(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: String::new(),
+            },
+            |_, _| panic!("move observation does not issue host actions"),
+        );
+        for (seq, (phase, fenced, locked)) in [
+            ("waiting", false, false),
+            ("waiting_for_workers", false, true),
+            ("preparing", false, true),
+            ("failed", false, true),
+            ("cancelled", false, false),
+            ("closing", true, true),
+            ("checking", true, true),
+            ("ready", true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.apply(LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "fixture".into(),
+                    seq: seq as u64,
+                },
+                scope: scope.clone(),
+                changes: vec![Change::Session {
+                    session: SessionView {
+                        id: "source".into(),
+                        title: "Source".into(),
+                        parent: None,
+                        status: "idle".into(),
+                        updated_at: 0,
+                        capabilities: Vec::new(),
+                        detail: json!({"move": {
+                            "id": "move", "phase": phase,
+                            "destination": {"id": "destination", "name": "Destination"}
+                        }}),
+                    },
+                }],
+            })));
+            let observed = MoveStatus::read(&store, "source").unwrap().phase;
+            assert_eq!(
+                observed.source_fenced(),
+                fenced,
+                "source ownership in {phase}"
+            );
+            assert_eq!(
+                observed.locks_composer(),
+                locked,
+                "composer policy in {phase}"
+            );
+            assert!(MoveStatus::read(&store, "destination").is_none());
+        }
+    }
 }

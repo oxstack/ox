@@ -28,23 +28,18 @@ impl Workbench {
         Some((thread, MoveStatus::read(store, thread)?))
     }
 
+    pub(super) fn live_move_phase(&self) -> Option<MovePhase> {
+        self.live_move_mark().map(|(_, mark)| mark.phase)
+    }
+
     pub(super) fn live_move_pending(&self) -> bool {
-        self.live_move_mark()
-            .is_some_and(|(_, mark)| mark.phase != MovePhase::Cancelled)
+        self.live_move_phase()
+            .is_some_and(|phase| phase != MovePhase::Cancelled)
     }
 
     pub(super) fn live_move_locked(&self) -> bool {
-        self.live_move_mark().is_some_and(|(_, mark)| {
-            matches!(
-                mark.phase,
-                MovePhase::WaitingForWorkers
-                    | MovePhase::Preparing
-                    | MovePhase::Closing
-                    | MovePhase::Checking
-                    | MovePhase::Ready
-                    | MovePhase::Failed
-            )
-        })
+        self.live_move_phase()
+            .is_some_and(MovePhase::locks_composer)
     }
 
     pub(super) fn live_move_button(
