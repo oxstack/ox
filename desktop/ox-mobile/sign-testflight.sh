@@ -80,6 +80,17 @@ if (
 if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
     sys.exit("The App Store Connect profile has expired.")
 
+require_apns = os.environ.get("OX_IOS_REQUIRE_PRODUCTION_APNS", "")
+if require_apns not in ("", "0", "1"):
+    sys.exit("Set OX_IOS_REQUIRE_PRODUCTION_APNS to 0 or 1.")
+keys = ("application-identifier", "com.apple.developer.team-identifier",
+        "get-task-allow", "beta-reports-active")
+signing_entitlements = {key: entitlements[key] for key in keys if key in entitlements}
+if require_apns == "1":
+    if entitlements.get("aps-environment") != "production":
+        sys.exit("The APNs pilot requires an App Store Connect profile with aps-environment=production.")
+    signing_entitlements["aps-environment"] = "production"
+
 def public_key(kind, pem):
     flags = ["-pubout"] if kind == "pkey" else ["-pubkey", "-noout"]
     return subprocess.check_output(["/usr/bin/openssl", kind, *flags], input=pem + b"\n")
@@ -106,11 +117,7 @@ for certificate in certificates:
 else:
     sys.exit("The App Store Connect profile must include a certificate and private key from the .p12.")
 
-keys = ("application-identifier", "com.apple.developer.team-identifier",
-        "get-task-allow", "beta-reports-active")
-(work / "entitlements.plist").write_bytes(
-    plistlib.dumps({key: entitlements[key] for key in keys if key in entitlements})
-)
+(work / "entitlements.plist").write_bytes(plistlib.dumps(signing_entitlements))
 PY
 )"
 
@@ -149,4 +156,17 @@ fi
 codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlement-der \
   --entitlements "$work/entitlements.plist" "$app"
 codesign --verify --strict --verbose=2 "$app"
+if [[ "${OX_IOS_REQUIRE_PRODUCTION_APNS:-}" == 1 ]]; then
+    codesign -d --entitlements - "$app" > "$work/signed-entitlements.plist"
+    python3 - "$work/signed-entitlements.plist" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+entitlements = plistlib.loads(Path(sys.argv[1]).read_bytes())
+if entitlements.get("aps-environment") != "production":
+    sys.exit("The signed TestFlight app is missing aps-environment=production.")
+print("Verified aps-environment=production in the signed TestFlight app.")
+PY
+fi
 ditto -c -k --keepParent "$payload" "$output"
