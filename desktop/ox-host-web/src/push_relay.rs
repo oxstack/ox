@@ -169,6 +169,8 @@ pub enum Error {
     PayloadTooLarge,
     /// The relay refused a non-JSON content type, which this client never sends.
     UnsupportedMediaType,
+    /// This relay has no adapter for the requested push provider.
+    ProviderUnavailable,
     /// The host enqueue window is full. `retry_after` is the relay's whole
     /// seconds when present and within the bound; this client does not retry.
     RateLimited { retry_after: Option<Duration> },
@@ -201,6 +203,7 @@ impl fmt::Display for Error {
             Self::MethodNotAllowed => "the approval relay does not accept this method",
             Self::PayloadTooLarge => "the approval relay rejected the request size",
             Self::UnsupportedMediaType => "the approval relay rejected the content type",
+            Self::ProviderUnavailable => "the approval relay does not support this push provider",
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
             Self::Internal => "the approval relay failed the request",
             Self::StoreUnavailable => "the approval relay store is unavailable",
@@ -538,7 +541,7 @@ impl Client {
             // Only the refused-status bodies that name a more specific reason
             // need reading; every other status maps without its body, so an
             // oversized error page cannot hide the status.
-            let body = if matches!(status.as_u16(), 400 | 404) {
+            let body = if matches!(status.as_u16(), 400 | 404 | 422) {
                 bounded_body(response).await?
             } else {
                 Vec::new()
@@ -642,6 +645,7 @@ fn failure(status: u16, retry_after: Option<Duration>, body: &[u8]) -> Error {
         410 => Error::Revoked,
         413 => Error::PayloadTooLarge,
         415 => Error::UnsupportedMediaType,
+        422 if code == Some("provider_unavailable") => Error::ProviderUnavailable,
         429 => Error::RateLimited { retry_after },
         500 => Error::Internal,
         503 => Error::StoreUnavailable,

@@ -209,6 +209,14 @@ async fn an_oversized_serialized_request_never_reaches_the_network() {
 #[test]
 fn failure_statuses_are_typed() {
     assert_eq!(
+        failure(422, None, br#"{"error":"provider_unavailable"}"#),
+        Error::ProviderUnavailable
+    );
+    assert_eq!(
+        failure(422, None, br#"{"error":"unknown"}"#),
+        Error::UnexpectedStatus(422)
+    );
+    assert_eq!(
         failure(400, None, br#"{"error":"bad_request"}"#),
         Error::BadRequest
     );
