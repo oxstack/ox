@@ -336,6 +336,18 @@ impl Credential {
         &self.origin
     }
 
+    /// An opaque, non-secret identifier for this pairing. It scopes private
+    /// local state, including composer drafts, so a new pairing never reads
+    /// what the previous one left on the phone.
+    pub fn identity(&self) -> String {
+        let digest = Sha256::digest(self.token.as_bytes());
+        digest[..16].iter().fold(String::new(), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
     pub fn discard_key(&self) -> io::Result<()> {
         match DeviceKey::load(&self.key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -799,6 +811,21 @@ mod tests {
             let link = format!("{origin}/#pair={}", "a".repeat(43));
             assert_eq!(Invitation::parse(&link, "").unwrap().origin, origin);
         }
+    }
+
+    #[test]
+    fn a_pairing_identity_is_stable_opaque_and_not_shared_with_another_pairing() {
+        let credential = |token: &str| Credential {
+            origin: "https://build.tail.ts.net".into(),
+            key: SavedKey::Software(B64.encode([0u8; 32])),
+            token: token.into(),
+        };
+        let first = credential("secret-token-a");
+        let second = credential("secret-token-b");
+        assert_eq!(first.identity(), first.identity());
+        assert_eq!(first.identity().len(), 32);
+        assert!(!first.identity().contains("secret-token"));
+        assert_ne!(first.identity(), second.identity());
     }
 }
 

@@ -75,6 +75,18 @@ impl Remote {
             .get(id)
             .is_some_and(|c| c.iter().any(|v| v == cap))
     }
+
+    /// A send is waiting for the host, or the host never acknowledged one. Its
+    /// text must stay in memory only: it is not a draft the user chose to park.
+    pub(super) fn has_unknown_delivery(&self, owner: Option<&str>) -> bool {
+        self.pending
+            .values()
+            .any(|(pending, ..)| pending.as_deref() == owner)
+            || self
+                .unconfirmed
+                .iter()
+                .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
+    }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
@@ -1499,5 +1511,93 @@ mod local_command_tests {
         // Its own echo (same path) still reconciles.
         fresh.apply_host(echo("/tmp/shot.png")).unwrap();
         assert_eq!(fresh.draft(Some("t00000")), "");
+    }
+
+    #[test]
+    fn only_parked_composer_text_is_offered_for_relaunch() {
+        use std::sync::{Arc, Mutex};
+
+        let sent = Arc::new(Mutex::new(Vec::<(String, Action)>::new()));
+        let log = sent.clone();
+        let mut store = Store::remote_client(profile(), move |action, _| {
+            let mut sent = log.lock().unwrap();
+            let id = format!("a-{}", sent.len());
+            sent.push((id.clone(), action));
+            Ok(id)
+        });
+        let mut rows = page(0, 1);
+        rows[0].capabilities = vec!["send".into()];
+        store.apply_host(snapshot(1, rows)).unwrap();
+        store.select_replica("t00000");
+        store.edit(Some("t00000"), "  keep indentation\n".into());
+        store.edit(None, "new conversation".into());
+        assert_eq!(
+            store.unsent_drafts(),
+            [
+                (None, "new conversation".into()),
+                (Some("t00000".into()), "  keep indentation\n".into()),
+            ]
+        );
+
+        // Once submitted, the text is the transport's pending input, not a draft.
+        store.submit(Some("t00000")).unwrap();
+        assert!(
+            store
+                .unsent_drafts()
+                .iter()
+                .all(|(owner, _)| owner.as_deref() != Some("t00000"))
+        );
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| matches!(action, Action::SendText(..)).then(|| id.clone()))
+            .expect("a send was written");
+        // A successful acknowledgement leaves no draft to rehydrate.
+        store.apply_host(Server::Ack { id }).unwrap();
+        assert!(
+            store
+                .unsent_drafts()
+                .iter()
+                .all(|(owner, _)| owner.as_deref() != Some("t00000"))
+        );
+
+        // A rejected send is a draft again and may be restored.
+        store.edit(Some("t00000"), "retry".into());
+        store.submit(Some("t00000")).unwrap();
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| {
+                matches!(action, Action::SendText(Some(owner), text) if owner == "t00000" && text == "retry")
+                    .then(|| id.clone())
+            })
+            .expect("the retry was written");
+        store
+            .apply_host(Server::Error {
+                id: Some(id),
+                message: "The host refused the message".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .unsent_drafts()
+                .into_iter()
+                .find(|(owner, _)| owner.as_deref() == Some("t00000")),
+            Some((Some("t00000".into()), "retry".into()))
+        );
+    }
+
+    #[test]
+    fn an_unacknowledged_send_stays_in_memory_and_out_of_the_draft_file() {
+        let mut old = store_whose_host_closed_the_socket();
+        let (mut fresh, _) = counting_replica();
+        fresh.recover_from(&mut old);
+        assert_eq!(fresh.draft(Some("t00000")), "do not lose me");
+        assert!(
+            fresh.unsent_drafts().is_empty(),
+            "delivery is unknown, so relaunch must not restore it"
+        );
     }
 }

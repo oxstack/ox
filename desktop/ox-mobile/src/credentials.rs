@@ -38,21 +38,12 @@ pub(crate) use ios::{clear, load, save};
 #[cfg(target_os = "android")]
 pub(crate) mod android {
     use ox_host_web::client::Credential;
-    use std::{fs, io, path::PathBuf, sync::OnceLock};
+    use std::{fs, io};
 
     // NativeActivity returns its UID-private files directory. The manifest disables backup,
     // and the shared atomic writer creates the replacement with mode 0600.
-    static FILE: OnceLock<PathBuf> = OnceLock::new();
-
-    pub(crate) fn initialize(directory: Option<PathBuf>) {
-        if let Some(directory) = directory {
-            let _ = FILE.set(directory.join("paired-host.json"));
-        }
-    }
-
-    fn path() -> io::Result<&'static PathBuf> {
-        FILE.get()
-            .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
+    fn path() -> io::Result<std::path::PathBuf> {
+        crate::storage::path("paired-host.json")
     }
 
     pub(crate) fn load() -> io::Result<Option<Credential>> {
@@ -64,7 +55,7 @@ pub(crate) mod android {
     }
 
     pub(crate) fn save(credential: &Credential) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(path()?, credential)
+        ox_desk_core::state_file::write_json(&path()?, credential)
     }
 
     pub(crate) fn clear() -> io::Result<()> {

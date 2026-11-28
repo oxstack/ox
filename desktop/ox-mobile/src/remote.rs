@@ -14,10 +14,13 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
+pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient, String)>> {
     crate::credentials::load()?
         .as_ref()
-        .map(paired_client)
+        .map(|credential| {
+            let identity = credential.identity();
+            paired_client(credential).map(|(origin, client)| (origin, client, identity))
+        })
         .transpose()
 }
 
@@ -26,7 +29,7 @@ fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> 
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
 }
 
-pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient)> {
+pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient, String)> {
     let runtime = client::runtime()?;
     let credential = if code.trim().is_empty() && !address.contains("#pair=") {
         runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?
@@ -34,13 +37,14 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
         let invitation = Invitation::parse(&address, &code)?;
         runtime.block_on(client::register_phone(invitation, "OX Mobile"))?
     };
+    let identity = credential.identity();
     let (origin, client) = paired_client(&credential)?;
     if let Err(error) = crate::credentials::save(&credential) {
         let _ = runtime.block_on(client.revoke_self());
         let _ = credential.discard_key();
         return Err(error);
     }
-    Ok((origin, client))
+    Ok((origin, client, identity))
 }
 
 pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {

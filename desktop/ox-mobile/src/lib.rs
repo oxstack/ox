@@ -1,11 +1,13 @@
 #![cfg(any(target_os = "ios", target_os = "android"))]
 
 mod credentials;
+mod drafts;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 mod mobile;
 mod probe;
 mod remote;
+mod storage;
 
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
@@ -49,7 +51,7 @@ fn android_main(app: android_activity::AndroidApp) {
             .with_tag("ox-mobile"),
     );
     jni::install_panic_hook();
-    credentials::android::initialize(app.internal_data_path());
+    storage::initialize(app.internal_data_path());
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())

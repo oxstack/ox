@@ -40,7 +40,7 @@ if (("${#native_libraries[@]}" == 0)); then
   exit 1
 fi
 
-objects=("$out/ProbeApp.o" "$out/Composer.o")
+objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/DraftStorage.o")
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
@@ -48,6 +48,8 @@ triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
   -c App.m -o "${objects[0]}"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c Composer.m -o "${objects[1]}"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c DraftStorage.m -o "${objects[2]}"
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
     "${objects[@]}" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore \

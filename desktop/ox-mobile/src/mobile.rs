@@ -1,6 +1,7 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 use crate::{
+    drafts::DraftStorage,
     keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Session},
@@ -28,7 +29,12 @@ use ox_desk_core::{
     transcript::{Row, item::Item},
 };
 use ox_host_web::client::PairedClient;
-use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -71,6 +77,9 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
     client: Option<PairedClient>,
+    draft_storage: Option<DraftStorage>,
+    draft_save: Option<Task<()>>,
+    draft_epoch: u64,
     origin: String,
     directory: Directory,
     project: Option<PathBuf>,
@@ -121,7 +130,7 @@ impl Mobile {
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
             #[cfg(target_os = "android")]
-            cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
+            cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
@@ -129,6 +138,7 @@ impl Mobile {
                     if let Some(store) = this.store_mut() {
                         store.edit(owner.as_deref(), value);
                     }
+                    this.schedule_draft_save(window, cx);
                     cx.notify();
                 }
             }),
@@ -157,6 +167,9 @@ impl Mobile {
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
             client: None,
+            draft_storage: None,
+            draft_save: None,
+            draft_epoch: 0,
             origin: String::new(),
             directory: Directory {
                 projects: vec![],
@@ -188,7 +201,9 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
+                    Ok(Some((origin, client, identity))) => {
+                        app.connected(origin, client, identity, window, cx)
+                    }
                     Ok(None) => cx.notify(),
                     Err(error) => app.failure(error, cx),
                 }
@@ -203,6 +218,61 @@ impl Mobile {
 
     fn store_mut(&mut self) -> Option<&mut Store> {
         self.session.as_mut().map(|session| &mut session.store)
+    }
+
+    fn persist_drafts(&self) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
+            return;
+        };
+        let drafts = session.store.unsent_drafts();
+        let _ = storage.replace_scope(scope, drafts);
+    }
+
+    fn flush_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.persist_drafts();
+    }
+
+    fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_storage.is_none() {
+            return;
+        }
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        let epoch = self.draft_epoch;
+        self.draft_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update_in(cx, |app, _, _| {
+                if app.draft_epoch == epoch {
+                    app.persist_drafts();
+                }
+            });
+        }));
+    }
+
+    fn restore_persisted_drafts(&self, scope: &Scope, store: &mut Store) {
+        let Some(storage) = &self.draft_storage else {
+            return;
+        };
+        for draft in storage.restore(scope) {
+            if store.draft(draft.thread()).is_empty() {
+                store.edit(draft.thread(), draft.text().to_owned());
+            }
+        }
+    }
+
+    /// Clear this composer from private storage before a send is queued. A
+    /// crash after the host may have taken the prompt then cannot rehydrate it.
+    /// Draft writes are best effort: if the phone storage refuses this write,
+    /// the send still happens and a relaunch can restore that prompt.
+    fn clear_persisted_draft(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+            return;
+        };
+        let _ = storage.remove(scope, owner);
     }
 
     fn owner(&self) -> Option<&str> {
@@ -278,6 +348,7 @@ impl Mobile {
                     self.probe_text = text;
                 } else {
                     self.edit_conversation(text);
+                    self.schedule_draft_save(window, cx);
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
@@ -285,6 +356,8 @@ impl Mobile {
                 self.edit_conversation(text);
                 if has_text && self.can_submit() {
                     self.submit(window, cx);
+                } else {
+                    self.schedule_draft_save(window, cx);
                 }
             }
             NativeAction::Stop if self.screen == Screen::Conversation => {
@@ -306,7 +379,7 @@ impl Mobile {
     }
 
     #[cfg(target_os = "ios")]
-    fn continue_new_conversation(&mut self) {
+    fn continue_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Screen::Conversation, ComposerOwner::Conversation(_, None)) =
             (self.screen, &self.composer_owner)
         else {
@@ -322,6 +395,7 @@ impl Mobile {
                 store.edit(Some(&id), next_draft);
             }
         }
+        self.schedule_draft_save(window, cx);
         // This is the same visible conversation. Keep accepting edits already
         // sent by UIKit while the host was assigning its new thread ID.
         self.composer_owner = self.current_composer_owner();
@@ -333,6 +407,9 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.flush_drafts();
+        }
         window.blur(cx);
         self.screen = screen;
         self.error = None;
@@ -357,12 +434,12 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok((origin, client)) => {
+                    Ok((origin, client, identity)) => {
                         app.address
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(origin, client, window, cx);
+                        app.connected(origin, client, identity, window, cx);
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -375,9 +452,16 @@ impl Mobile {
         &mut self,
         origin: String,
         client: PairedClient,
+        identity: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(previous) = self.draft_storage.take()
+            && previous.identity() != identity.as_str()
+        {
+            let _ = previous.clear();
+        }
+        self.draft_storage = DraftStorage::open(identity).ok();
         self.origin = origin;
         self.client = Some(client);
         self.navigate(Screen::Projects, window, cx);
@@ -431,6 +515,7 @@ impl Mobile {
                         session.store.recover_from(previous);
                     }
                 } else {
+                    app.flush_drafts();
                     if let Some(previous_scope) = app.scope.clone()
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
@@ -438,6 +523,8 @@ impl Mobile {
                     }
                     if let Some(drafts) = app.drafts.remove(&resolved) {
                         session.store.restore_replica_drafts(drafts);
+                    } else {
+                        app.restore_persisted_drafts(&resolved, &mut session.store);
                     }
                     app.question_fields = None;
                     app.question_subscriptions.clear();
@@ -469,7 +556,7 @@ impl Mobile {
                                 {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
-                                    app.continue_new_conversation();
+                                    app.continue_new_conversation(window, cx);
                                 }
                                 app.refresh_conversation(window, cx);
                                 cx.notify();
@@ -617,6 +704,7 @@ impl Mobile {
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
+                self.flush_drafts();
                 self.refresh_conversation(window, cx);
                 cx.notify();
                 return;
@@ -635,10 +723,19 @@ impl Mobile {
                 );
                 return;
             }
-            Some(_) => Action::ExecuteCommand(owner),
-            None => Action::Submit(owner),
+            Some(_) => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::ExecuteCommand(owner)
+            }
+            None => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::Submit(owner)
+            }
         };
-        if self.action(action, window, cx) {
+        let sent = self.action(action, window, cx);
+        // A refused send put the draft back in memory; save it again.
+        self.flush_drafts();
+        if sent {
             self.list.scroll_to_end();
         }
     }
@@ -655,6 +752,11 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.draft_epoch = app.draft_epoch.wrapping_add(1);
+                        app.draft_save = None;
+                        if let Some(storage) = app.draft_storage.take() {
+                            let _ = storage.clear();
+                        }
                         app.client = None;
                         app.session = None;
                         app.events = None;

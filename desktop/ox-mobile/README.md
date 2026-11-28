@@ -21,6 +21,13 @@ on the host without shipping the host service or PTY implementation.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+   Text typed in a conversation composer is also kept in app-private
+   storage across a relaunch. It is scoped to the current pairing, project,
+   runtime route and thread, restored only as a draft, and cleared when the
+   host is forgotten. Attachments and input whose send has no acknowledgement
+   are not written to that file. The writes are best effort: if private
+   storage refuses a write, sending still works, but a relaunch can restore
+   text the host already received.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
