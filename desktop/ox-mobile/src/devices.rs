@@ -13,7 +13,7 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
-use ox_host_web::client::PairedClient;
+use ox_host_web::client::{self, PairedClient};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -164,7 +164,8 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
     };
     app.devices.busy = true;
     app.devices.notice = None;
-    let task = cx.background_spawn(async move { apply(client, action).await });
+    let task =
+        cx.background_spawn(async move { client::runtime()?.block_on(apply(client, action)) });
     app.devices.request = Some(cx.spawn_in(window, async move |view, cx| {
         let result = task.await;
         let _ = view.update_in(cx, |app, _, cx| {
@@ -245,14 +246,6 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child("No devices are paired with this host."),
-                )
-            })
-            .when(reply.devices.len() == 1, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This is the only device paired with this host."),
                 )
             })
             .children(
@@ -397,7 +390,7 @@ fn used(last_used: i64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let delta = now.saturating_sub(last_used);
+    let delta = now.saturating_sub(last_used).max(0);
     match delta {
         0..60 => "Active now".to_owned(),
         60..3_600 => format!("Active {} min ago", delta / 60),
