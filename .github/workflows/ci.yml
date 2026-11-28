@@ -418,6 +418,10 @@ jobs:
           echo "OX_TEST_OPENCODE_BIN=${binary}" >> "${GITHUB_ENV}"
           echo "- OpenCode (${OX_CI_CLIENT_TRACK}, ${tag}) — ${actual_version}" >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Build the hosted OpenCode fixture's session host
+        timeout-minutes: 10
+        run: cargo build --locked --manifest-path desktop/Cargo.toml -p ox-host --bin ox-host
+
       - name: Disable paid and public inference for fixture steps
         run: |
           set -euo pipefail
@@ -437,6 +441,13 @@ jobs:
       - name: Run stock OpenCode loopback fixture
         timeout-minutes: 5
         run: python3 tests/fixtures/stock_opencode.py target/debug/ox "${OX_TEST_OPENCODE_BIN}"
+
+      - name: Verify hosted OpenCode against the same installed stock client
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 desktop/tests/opencode_host_bootstrap.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox
+          python3 desktop/tests/host_opencode_session.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox desktop/target/debug/ox-host
 
       - name: Run stock Codex loopback fixtures
         timeout-minutes: 15

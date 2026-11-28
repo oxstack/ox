@@ -80,6 +80,8 @@ fn listen(owner: Owner, exchanges: Vec<Exchange>) -> (SocketAddrV4, thread::Join
                     Err(error) => panic!("Missing {} {}: {error}", exchange.method, exchange.path),
                 }
             };
+            // On macOS an accepted socket can inherit the listener's nonblocking mode.
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut line = String::new();
@@ -226,59 +228,6 @@ fn accepts_a_different_version_with_the_same_scoped_session_contract() {
 }
 
 #[test]
-fn event_timeout_tracks_inactivity_instead_of_the_age_of_the_stream() {
-    let root = private_tempdir();
-    let scope = owner(root.path(), "host", "provider/model");
-    let profile = Profile::prepare(root.path(), scope.clone()).unwrap();
-    let (address, startup_server) = listen(scope.clone(), startup(&profile));
-    let mut adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
-    let session = adapter.create(&scope, "test").unwrap();
-    startup_server.join().unwrap();
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let idle = Duration::from_millis(600);
-    adapter.origin.set_port(Some(port)).unwrap();
-    adapter.client = Client::builder().no_proxy().timeout(idle).build().unwrap();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        let mut request = BufReader::new(&mut socket);
-        let mut line = String::new();
-        request.read_line(&mut line).unwrap();
-        assert!(line.starts_with("GET /event?"));
-        loop {
-            line.clear();
-            if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
-            }
-        }
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        for id in 0..4 {
-            write!(
-                socket,
-                "data: {{\"id\":\"{id}\",\"type\":\"server.heartbeat\",\"properties\":{{}}}}\n\n"
-            )
-            .unwrap();
-            thread::sleep(Duration::from_millis(240));
-        }
-        thread::sleep(idle);
-    });
-    let mut events = adapter.events(&scope, &session).unwrap();
-    let started = Instant::now();
-    for id in 0..4 {
-        assert_eq!(events.read_event().unwrap().unwrap().id, id.to_string());
-    }
-    assert!(started.elapsed() > idle);
-    assert!(matches!(events.read_event(), Err(Error::Io(_))));
-    server.join().unwrap();
-}
-
-#[test]
 fn requires_the_owning_child_profile() {
     let tmp = private_tempdir();
     let other_state = private_tempdir();
@@ -397,5 +346,58 @@ fn requires_authentication_for_session_status() {
         error.to_string(),
         "Installed OpenCode did not require authentication for session status"
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn event_timeout_tracks_inactivity_instead_of_the_age_of_the_stream() {
+    let root = private_tempdir();
+    let scope = owner(root.path(), "host", "provider/model");
+    let profile = Profile::prepare(root.path(), scope.clone()).unwrap();
+    let (address, startup_server) = listen(scope.clone(), startup(&profile));
+    let mut adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
+    adapter.create(&scope, "test").unwrap();
+    startup_server.join().unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let idle = Duration::from_millis(600);
+    adapter.origin.set_port(Some(port)).unwrap();
+    adapter.client = Client::builder().no_proxy().timeout(idle).build().unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut request = BufReader::new(&mut socket);
+        let mut line = String::new();
+        request.read_line(&mut line).unwrap();
+        assert!(line.starts_with("GET /event?"));
+        loop {
+            line.clear();
+            if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for id in 0..4 {
+            write!(
+                socket,
+                "data: {{\"id\":\"{id}\",\"type\":\"server.heartbeat\",\"properties\":{{}}}}\n\n"
+            )
+            .unwrap();
+            thread::sleep(Duration::from_millis(240));
+        }
+        thread::sleep(idle);
+    });
+    let mut events = adapter.route_events(&scope).unwrap();
+    let started = Instant::now();
+    for id in 0..4 {
+        assert_eq!(events.read_event().unwrap().unwrap().id, id.to_string());
+    }
+    assert!(started.elapsed() > idle);
+    assert!(matches!(events.read_event(), Err(Error::Io(_))));
     server.join().unwrap();
 }

@@ -182,7 +182,9 @@ impl Store {
             .remote()
             .ok_or_else(|| io::Error::other("No host connection"))?;
         let token = match &action {
-            Action::AnswerAsk(id, _) | Action::AnswerQuestions(id, _) => Some(
+            Action::AnswerAsk(id, _)
+            | Action::AnswerQuestions(id, _)
+            | Action::AnswerOpenCodeQuestions(id, _) => Some(
                 r.tokens
                     .get(id)
                     .cloned()
@@ -879,7 +881,7 @@ impl Store {
         }
     }
 }
-fn apply_meta(t: &mut Transcript, d: Value) {
+pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.active_turn = bits(&d["active"]);
     t.last_finished = bits(&d["last_finished"]);
     t.interrupted = d["interrupted"] == true;
@@ -897,7 +899,7 @@ fn apply_meta(t: &mut Transcript, d: Value) {
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
 }
-fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
+pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
     let item = match i.role.as_str() {
         "assistant" => Item::AgentMessage {
             text: i.text,
