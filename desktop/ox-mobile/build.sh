@@ -49,12 +49,13 @@ triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
     "$object" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore \
-    -o "$binary"
+    -framework LocalAuthentication -o "$binary"
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
     -syslibroot "$SDKROOT" "$object" -force_load "$archive" -dead_strip "${native_libraries[@]}" \
-    -framework UIKit -framework Foundation -framework QuartzCore -no_adhoc_codesign -o "$binary"
+    -framework UIKit -framework Foundation -framework QuartzCore -framework LocalAuthentication \
+    -no_adhoc_codesign -o "$binary"
 fi
 cp Info.plist "$app/Info.plist"
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then

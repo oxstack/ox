@@ -18,6 +18,8 @@
   <true/>
   <key>MinimumOSVersion</key>
   <string>17.0</string>
+  <key>NSFaceIDUsageDescription</key>
+  <string>Unlock the OX host terminal and protect changes to that setting.</string>
   <key>UIApplicationSceneManifest</key>
   <dict>
     <key>UIApplicationSupportsMultipleScenes</key>

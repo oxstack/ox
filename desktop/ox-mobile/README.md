@@ -33,6 +33,11 @@ host (`ox host terminal <device> on`, or an invitation paired with
 `ox host pair --terminal`). It shows the host's default 24×80 screen,
 soft-wrapped to the phone, and does not resize the PTY to the viewport yet.
 
+On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
+iOS verifies the device owner before each open or reconnect and before
+changing the setting. The host still checks the phone's terminal grant and
+shows its command review. Set up a device passcode in iOS Settings first.
+
 **Input test** opens the original multiline composer and long-list fixture
 without a host. It is available on the pairing screen and in host settings.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.

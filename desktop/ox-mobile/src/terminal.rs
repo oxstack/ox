@@ -127,9 +127,28 @@ impl Terminal {
         self.follow = true;
         let client = self.client.clone();
         let project = self.project.clone();
-        let task = cx.background_spawn(async move { remote::operator(client, project) });
+        let executor = cx.background_executor().clone();
+        #[cfg(target_os = "ios")]
+        let authentication = crate::device_auth::required_for_terminal()
+            .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
         self.opening = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            #[cfg(target_os = "ios")]
+            if let Some(authentication) = authentication {
+                use crate::device_auth::Outcome;
+
+                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                if !matches!(result, Outcome::Allowed) {
+                    let _ = this.update_in(cx, |terminal, _, cx| {
+                        terminal.phase = Phase::Closed;
+                        terminal.error = result.error().map(str::to_owned);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let result = executor
+                .spawn(async move { remote::operator(client, project) })
+                .await;
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)
             });
