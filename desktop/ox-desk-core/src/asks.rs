@@ -46,6 +46,41 @@ pub struct Choice {
     pub description: String,
 }
 
+pub fn choice_selected(value: &str, label: &str, multi_select: bool) -> bool {
+    if multi_select {
+        value.split(", ").any(|choice| choice == label)
+    } else {
+        value == label
+    }
+}
+
+/// Build the answer string understood by the existing request protocol.
+pub fn toggle_choice(value: &str, label: &str, multi_select: bool) -> String {
+    if !multi_select {
+        return label.to_owned();
+    }
+    let mut choices: Vec<_> = value
+        .split(", ")
+        .filter(|choice| !choice.is_empty())
+        .collect();
+    if let Some(index) = choices.iter().position(|choice| *choice == label) {
+        choices.remove(index);
+    } else {
+        choices.push(label);
+    }
+    choices.join(", ")
+}
+
+#[cfg(test)]
+#[test]
+fn multi_select_adds_and_removes_choices_in_the_existing_answer_format() {
+    let answer = toggle_choice("First", "Second", true);
+    assert_eq!(answer, "First, Second");
+    assert!(choice_selected(&answer, "First", true));
+    assert_eq!(toggle_choice(&answer, "First", true), "Second");
+    assert_eq!(toggle_choice(&answer, "Single", false), "Single");
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CommandApproval {

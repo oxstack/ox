@@ -319,35 +319,19 @@ impl Workbench {
                                 p,
                                 SharedString::from(format!("question-{i}-{j}")),
                                 label.clone(),
-                                if multi {
-                                    field
-                                        .read(cx)
-                                        .value()
-                                        .split(", ")
-                                        .any(|value| value == label)
-                                } else {
-                                    field.read(cx).value().as_ref() == label
-                                },
+                                ox_desk_core::asks::choice_selected(
+                                    &field.read(cx).value(),
+                                    &label,
+                                    multi,
+                                ),
                                 true,
                                 cx.listener(move |_, _, window, cx| {
                                     field.update(cx, |f, cx| {
-                                        let value = if multi {
-                                            let current = f.value().to_string();
-                                            let mut values: Vec<_> = current
-                                                .split(", ")
-                                                .filter(|s| !s.is_empty())
-                                                .collect();
-                                            if let Some(pos) =
-                                                values.iter().position(|s| *s == label)
-                                            {
-                                                values.remove(pos);
-                                            } else {
-                                                values.push(&label);
-                                            }
-                                            values.join(", ")
-                                        } else {
-                                            label.clone()
-                                        };
+                                        let value = ox_desk_core::asks::toggle_choice(
+                                            &f.value(),
+                                            &label,
+                                            multi,
+                                        );
                                         f.set_value(value, window, cx)
                                     });
                                     cx.notify();
