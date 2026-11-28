@@ -697,7 +697,49 @@ impl super::Workspace {
                     .can_open(target.scope.as_ref(), target.thread.as_deref())
         })
     }
-    pub(super) fn open_destination(
+    pub(crate) fn linked_worker_lead(
+        &self,
+        lead: &ox_desk_core::origin::LinkedParent,
+        cx: &App,
+    ) -> Option<(String, Option<Destination>)> {
+        let (host, _) = self.linked_host(&lead.host, cx)?;
+        let label = format!("Lead on {}", self.host_name(host, cx));
+        let destination = lead
+            .parent
+            .scope
+            .as_ref()
+            .zip(lead.parent.session.as_ref())
+            .and_then(|(scope, thread)| self.linked_session(&lead.host, scope, thread, cx));
+        Some((label, destination))
+    }
+    fn linked_host(&self, id: &str, cx: &App) -> Option<(&Option<String>, &Entity<Inventory>)> {
+        self.inventory.iter().find(|(host, entry)| {
+            host.as_deref() == Some(id)
+                || entry
+                    .read(cx)
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.id.as_deref())
+                    == Some(id)
+        })
+    }
+    pub(crate) fn linked_session(
+        &self,
+        id: &str,
+        scope: &Scope,
+        thread: &str,
+        cx: &App,
+    ) -> Option<Destination> {
+        let (host, entry) = self.linked_host(id, cx)?;
+        let destination = Destination {
+            host: host.clone(),
+            registration: entry.entity_id(),
+            scope: Some(scope.clone()),
+            thread: Some(thread.to_owned()),
+        };
+        self.reachable(&destination, cx).then_some(destination)
+    }
+    pub(crate) fn open_destination(
         &mut self,
         target: &Destination,
         w: &mut Window,

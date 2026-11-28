@@ -17,7 +17,8 @@ import { pairingInvitation, setupCamera } from "./pair-camera.js";
 import { ActivityLine } from "./activity.js";
 import * as wire from "./wire.js";
 import { SessionControls } from "./controls.js";
-import { setupSettings } from "./settings.js";
+import { MoveControls } from "./move-controls.js";
+import { forgetKnownHosts, setupSettings } from "./settings.js";
 import {
   scopeKey,
   Projection,
@@ -27,6 +28,7 @@ import {
   catalogParentResolver,
   recentDays,
   sessionResult,
+  targetDigest,
 } from "./model.js";
 import {
   deviceKey,
@@ -86,8 +88,9 @@ const actualModel = (session) =>
   session?.detail?.worker_marks?.actual_model ??
   null;
 function notice(s = "") {
-  $("message").hidden = !s;
-  $("message").textContent = s;
+  const target = $("worker-sheet").open ? $("worker-message") : $("message");
+  target.hidden = !s;
+  target.textContent = s;
 }
 function closeActionMenus(except) {
   for (const menu of document.querySelectorAll(".action-menu[open]")) {
@@ -107,9 +110,11 @@ document.addEventListener("keydown", (event) => {
   }
 });
 function page(id) {
+  if (id !== "conversation") $("worker-sheet").close();
   if (id !== "catalog" && id !== "pair") notificationTarget.request(null);
   if (id !== "settings") phoneSettings?.reset?.();
   if (id !== "running") stopRunning();
+  if (id !== "conversation") moveControls.update(null);
   clearConfirm($("confirm-slot"));
   clearConfirm($("running-confirm"));
   const returningToCatalog = id === "catalog" && $("catalog").hidden;
@@ -128,7 +133,7 @@ function page(id) {
     window.scrollTo({ top: 0, behavior: "instant" });
   }
   if (id !== "pair" && !$("camera-panel").hidden) closeCamera();
-  $("location").textContent = location.hostname.split(".")[0];
+  $("location").textContent = connectedHostName();
   $("location").title = location.host;
 }
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -157,6 +162,7 @@ let cold = new Map(),
   drafts = new Map(),
   timelineRows = new Map(),
   askKeys = "",
+  askCards = new Map(),
   pendingNew = null,
   handoffStamp = "",
   // Message and images sent from a composer whose Ack has not come back, by owner.
@@ -277,6 +283,10 @@ function saveSidebarMeta() {
 loadSidebarMeta();
 const global = new Projection(true);
 const controls = new SessionControls();
+const moveControls = new MoveControls();
+function connectedHostName() {
+  return globalLink?.hostName || location.hostname.split(".")[0];
+}
 const activityLine = new ActivityLine(
   $("activity"),
   $("activity-sprite"),
@@ -284,6 +294,7 @@ const activityLine = new ActivityLine(
 );
 const phoneSettings = setupSettings({
   request: (operation) => settingsRequest(key, operation),
+  hostName: connectedHostName,
   open: () => page("settings"),
   close: home,
   pushStatus: () => {
@@ -306,6 +317,19 @@ $("open-memory").onclick = () => {
   page("settings");
   void phoneSettings.memory(current.scope.project, () => open(current.scope, current.id));
 };
+$("manage-session-memory").onclick = $("open-memory").onclick;
+
+function showMemoryActivity(activity) {
+  const panel = $("memory-activity");
+  const labels = Array.isArray(activity)
+    ? activity.slice(-3).reverse().map((entry) => entry.label).filter((label) => typeof label === "string")
+    : [];
+  panel.hidden = !labels.length;
+  const list = panel.querySelector("ul");
+  const previous = Array.from(list.children, (item) => item.textContent);
+  if (previous.length === labels.length && previous.every((label, i) => label === labels[i])) return;
+  list.replaceChildren(...labels.map((label) => el("li", "", label)));
+}
 
 /** The host took a send and then lost it (a resume that failed after the Ack): its text
  * comes back into the composer once per lost message, before anything typed since, as in
@@ -360,6 +384,7 @@ class Link {
   }
   async start() {
     if (this.closed) return;
+    this.openFailed = false;
     const generation = ++this.generation;
     try {
       const signed = await proof(key, "connect");
@@ -400,6 +425,7 @@ class Link {
           cold.clear();
           clearDrafts();
           timelineRows.clear();
+          askCards.clear();
           pickedProjects.clear();
           forgetComposer();
           routes = [];
@@ -425,8 +451,11 @@ class Link {
       if (!this.scope) {
         routes = msg.routes;
         projects = msg.projects;
+        this.hostName = msg.host?.name?.trim();
+        $("location").textContent = connectedHostName();
       }
       this.placement = msg.capabilities.includes("worker_placement");
+      this.sessionMoves = msg.capabilities.includes("session_moves");
       this.codexSubscriptionWorkers = msg.capabilities.includes("worker_codex_subscription");
       const liveCatalog =
         !this.scope && msg.capabilities.includes("live_catalog");
@@ -489,14 +518,19 @@ class Link {
     if (msg.type === "worker_reply") {
       if (this.inventoryRequest === msg.id) {
         this.inventoryRequest = null;
-        if (this === detailLink && !$("worker-form").hidden) showWorkerHosts(msg.result, msg.error);
+        if (this === detailLink) {
+          this.hostInventory = msg.result?.hosts || [];
+          this.hostInventoryError = msg.error || msg.result?.warning;
+          if (!$("worker-form").hidden) showWorkerHosts(msg.result, msg.error);
+          repaint();
+        }
         return;
       }
       if (workerSubmission === msg.id) {
         workerSubmission = null;
         $("worker-submit").disabled = false;
         if (!msg.error) {
-          $("worker-form").hidden = true;
+          closeWorkerForm();
           $("worker-task").value = "";
         }
       }
@@ -521,6 +555,11 @@ class Link {
     }
     if (msg.type === "ack" || msg.type === "error") {
       if (msg.type === "error") {
+        // A subscription can fail before the host has a scope snapshot to send.
+        if (this === detailLink && !this.ready && msg.id == null) {
+          this.openFailed = true;
+          updateComposerState();
+        }
         this.opens.delete(msg.id);
         if (msg.id && msg.id === this.discovery) {
           cold = this.discovering;
@@ -564,15 +603,27 @@ class Link {
     if (this.closed) return;
     this.ready = false;
     this.inventoryRequest = null;
-    if (this === detailLink) { workerSubmission = null; $("worker-submit").disabled = false; }
+    const requestSubmissions = new Set();
+    if (this === detailLink) {
+      workerSubmission = null;
+      $("worker-submit").disabled = false;
+      // Hello can precede replay. A cached token needs a fresh snapshot before reuse.
+      if (this.model.scopes.get(scopeKey(this.scope))?.asks.length)
+        this.model.cursor = null;
+      for (const entry of askCards.values()) {
+        if (entry.phase === "sending" || entry.phase === "accepted") {
+          requestSubmissions.add(entry.submission);
+          entry.phase = "checking";
+        }
+      }
+    }
     if (!this.scope) {
       this.discoveryResult = null;
       notificationTarget.reconnect();
     }
     if (this.pending.size) {
-      notice(
-        "Disconnected before confirmation. Check the conversation before retrying.",
-      );
+      if ([...this.pending.keys()].some((id) => !requestSubmissions.has(id)))
+        notice("Disconnected before confirmation. Check the conversation before retrying.");
       for (const cb of this.pending.values()) cb?.(false);
       this.pending.clear();
     }
@@ -837,22 +888,26 @@ function home() {
   detailLink?.close();
   detailLink = null;
   selected = null;
+  askCards.clear();
+  $("asks").replaceChildren();
   pendingNew = null;
   page("catalog");
   notice();
   repaint();
 }
-function open(scope, id) {
-  $("worker-form").hidden = true;
+function open(scope, id, request = null) {
+  closeWorkerForm();
   controls.reset();
   detailLink?.close();
-  selected = { scope, id, revealLatest: Boolean(id), openingResult: Boolean(id) };
+  selected = { scope, id, request, revealLatest: Boolean(id), openingResult: Boolean(id) };
+  $("worker-results").open = false;
   pendingVisibleResult = null;
   setComposerOwner(keyOf(scope, id), repaint, notice);
   pendingNew = null;
   visibleRows = 200;
   timelineRows.clear();
   askKeys = "";
+  askCards.clear();
   handoffStamp = "";
   jumpLatest.reset();
   $("asks").replaceChildren();
@@ -907,7 +962,12 @@ function catalog() {
         notice("This notification’s session is no longer in the list.");
       else if (match === "incomplete")
         notice("OX couldn’t load the full session list for this notification. Reconnect and look for the session.");
-      else open(match.scope, match.session?.id ?? null);
+      else {
+        const request = match.request != null || match.requestDigest
+          ? { id: match.request, digest: match.requestDigest }
+          : null;
+        open(match.scope, match.session?.id ?? null, request);
+      }
     });
   }
   const needle = $("find-sessions").value.trim().toLocaleLowerCase();
@@ -980,10 +1040,10 @@ function catalog() {
   );
   const frag = document.createDocumentFragment();
   if (filter === "all" || filter === "requests") {
-    for (const {scope} of drafts) {
+    for (const { scope, request } of drafts) {
       const title = `New session approval · ${leaf(scope.project)} · ${routesLabel(scope.route)}`;
       if (needle && !title.toLocaleLowerCase().includes(needle)) continue;
-      const entry = button(title, () => open(scope, null));
+      const entry = button(title, () => open(scope, null, { id: request }));
       entry.className = "session";
       entry.dataset.needsInput = "true";
       frag.append(entry);
@@ -1055,7 +1115,7 @@ function catalog() {
         el(
           "div",
           "worker-outcome",
-          `Worker #${worker.job_id} · ${worker.status.replaceAll("_", " ")}${worker.host ? " on " + worker.host : ""}`,
+          `Worker #${worker.job_id}${worker.host ? " on " + worker.host : ""} · ${worker.status.replaceAll("_", " ")}`,
         ),
       );
     (resultSection || frag).append(b);
@@ -1305,97 +1365,156 @@ function renderFolders(frag, tree, filtering, projectLabel, renderEntry) {
     }
   });
 }
-function showAsks(asks) {
-  const stamp = JSON.stringify(asks);
-  if (stamp === askKeys) return;
-  askKeys = stamp;
-  const root = $("asks");
-  root.replaceChildren();
-  for (const a of asks) {
-    const card = el("article", "ask");
-    // A child that would run in YOLO waits here for the operator (ox-host yolo.rs).
-    if (String(a.id).startsWith("ox-yolo-")) {
-      card.classList.add("yolo");
-      card.append(el("p", "ask-kicker", "YOLO approval"));
-    }
-    card.append(el("h2", "", a.title));
-    if (a.detail) card.append(el("p", "", a.detail));
-    // The command a shell approval would run, as the desktop card shows it.
-    if (a.command?.command) {
-      card.append(el("pre", "ask-command", a.command.command));
-      if (a.command.cwd) card.append(el("p", "ask-kicker", String(a.command.cwd)));
-    }
-    const answer = (action) => {
-      for (const b of card.querySelectorAll("button")) b.disabled = true;
-      if (
-        !detailLink.act(action, a.token, (ok) => {
-          if (!ok)
-            for (const b of card.querySelectorAll("button")) b.disabled = false;
-        })
-      )
-        for (const b of card.querySelectorAll("button")) b.disabled = false;
-    };
-    if (a.questions?.length) {
-      const fields = [];
-      for (const q of a.questions) {
-        const f = el("fieldset");
-        f.append(el("legend", "", q.question));
-        const choices = [];
-        let other = null;
-        for (const option of q.options || []) {
-          const l = el("label", "option"),
-            input = el("input");
-          input.name = q.id;
-          input.type = q.multiSelect ? "checkbox" : "radio";
-          input.value = option.label;
-          l.append(
-            input,
-            el(
-              "span",
-              "",
-              option.label +
-                (option.description ? " — " + option.description : ""),
-            ),
-          );
-          f.append(l);
-          choices.push(input);
-        }
-        if (q.isOther || !choices.length) {
-          other = el("input");
-          other.type = q.isSecret ? "password" : "text";
-          other.setAttribute("aria-label", q.question);
-          f.append(other);
-        }
-        fields.push(() =>
-          [
-            ...choices.filter((c) => c.checked).map((c) => c.value),
-            other?.value.trim(),
-          ]
-            .filter(Boolean)
-            .join(", "),
-        );
-        card.append(f);
-      }
-      card.append(
-        button("Submit answers", () => {
-          const values = fields.map((fn) => fn());
-          if (values.every(Boolean))
-            answer({ answer_questions: [a.id, values] });
-          else notice("Answer each question first.");
-        }),
-      );
-    } else {
-      a.choices.forEach((c, i) => {
-        const choice = button(c, () => answer({ answer_ask: [a.id, i] }));
-        // Permission decisions are deliberately equal-weight choices.
-        choice.className = /^(deny|decline|reject|cancel|no\b)/i.test(c)
-          ? "decision deny"
-          : "decision";
-        card.append(choice);
-      });
-    }
-    root.append(card);
+function askCard(a) {
+  const card = el("article", "ask");
+  card.tabIndex = -1;
+  const status = el("p", "ask-kicker");
+  status.setAttribute("role", "status");
+  const entry = { card, status, phase: "pending" };
+  // A child that would run in YOLO waits here for the operator (ox-host yolo.rs).
+  if (String(a.id).startsWith("ox-yolo-")) {
+    card.classList.add("yolo");
+    card.append(el("p", "ask-kicker", "YOLO approval"));
   }
+  card.append(el("h2", "", a.title));
+  if (a.detail) card.append(el("p", "", a.detail));
+  // The command a shell approval would run, as the desktop card shows it.
+  if (a.command?.command) {
+    card.append(el("pre", "ask-command", a.command.command));
+    if (a.command.cwd) card.append(el("p", "ask-kicker", String(a.command.cwd)));
+  }
+  const answer = (action) => {
+    if (entry.phase !== "pending" && entry.phase !== "retry") return;
+    const sent = detailLink.act(action, a.token, (ok, message) => {
+      if (ok) entry.phase = "accepted";
+      else if (message) entry.phase = "retry";
+      repaint();
+    });
+    if (sent) {
+      entry.phase = "sending";
+      entry.submission = sent;
+      for (const button of entry.buttons) button.disabled = true;
+      repaint();
+    }
+  };
+  if (a.questions?.length) {
+    const fields = [];
+    const group = crypto.randomUUID();
+    for (const [index, q] of a.questions.entries()) {
+      const f = el("fieldset");
+      f.append(el("legend", "", q.question));
+      const choices = [];
+      let other = null;
+      for (const option of q.options || []) {
+        const l = el("label", "option"),
+          input = el("input");
+        input.name = `${group}-${index}`;
+        input.type = q.multiSelect ? "checkbox" : "radio";
+        input.value = option.label;
+        l.append(
+          input,
+          el(
+            "span",
+            "",
+            option.label +
+              (option.description ? " — " + option.description : ""),
+          ),
+        );
+        f.append(l);
+        choices.push(input);
+      }
+      if (q.isOther || !choices.length) {
+        other = el("input");
+        other.type = q.isSecret ? "password" : "text";
+        other.setAttribute("aria-label", q.question);
+        f.append(other);
+      }
+      fields.push(() =>
+        [
+          ...choices.filter((c) => c.checked).map((c) => c.value),
+          other?.value.trim(),
+        ]
+          .filter(Boolean)
+          .join(", "),
+      );
+      card.append(f);
+    }
+    card.append(
+      button("Submit answers", () => {
+        const values = fields.map((fn) => fn());
+        if (values.every(Boolean))
+          answer({ answer_questions: [a.id, values] });
+        else notice("Answer each question first.");
+      }),
+    );
+  } else {
+    a.choices.forEach((c, i) => {
+      const choice = button(c, () => answer({ answer_ask: [a.id, i] }));
+      // Permission decisions are deliberately equal-weight choices.
+      choice.className = /^(deny|decline|reject|cancel|no\b)/i.test(c)
+        ? "decision deny"
+        : "decision";
+      card.append(choice);
+    });
+  }
+  card.append(status);
+  entry.buttons = [...card.querySelectorAll("button")];
+  return entry;
+}
+function showAsks(asks) {
+  const ready = detailLink?.ready && detailLink.model.scopes.has(scopeKey(selected.scope));
+  const visible = new Map();
+  askKeys = JSON.stringify(asks.map((a) => a.token));
+  for (const a of asks) {
+    const entry = askCards.get(a.token) ?? askCard(a);
+    if (ready && entry.phase === "checking") entry.phase = "retry";
+    const phase = entry.phase;
+    const actionable = phase === "pending" || phase === "retry";
+    for (const button of entry.buttons) button.disabled = !ready || !actionable;
+    const message = !ready
+      ? "Checking this request when OX reconnects…"
+      : {
+          pending: "",
+          sending: "Submitting…",
+          accepted: "Submitted. Waiting for the session to update…",
+          retry: "This request is still pending. Review and submit again.",
+        }[phase];
+    if (entry.status.textContent !== message) entry.status.textContent = message;
+    entry.status.hidden = !message;
+    visible.set(a.token, entry);
+  }
+  for (const [token, entry] of askCards) {
+    if (visible.has(token)) continue;
+    entry.card.remove();
+    if (ready && ["sending", "accepted", "checking"].includes(entry.phase))
+      notice(entry.phase === "accepted" ? "Request submitted." : "The request is no longer pending.");
+  }
+  askCards = visible;
+  syncChildren($("asks"), [...visible.values()].map(({ card }) => card));
+  if (ready && selected.request && !selected.targeting) {
+    selected.revealLatest = false;
+    void revealRequest(asks, selected);
+  }
+}
+async function revealRequest(asks, selection) {
+  selection.targeting = true;
+  const { id, digest } = selection.request;
+  const candidates = asks.filter((a) => id == null || a.id === id);
+  let match = candidates[0];
+  if (digest) {
+    const digests = await Promise.all(candidates.map((a) => targetDigest(a.token))).catch(() => []);
+    match = candidates[digests.indexOf(digest)];
+  }
+  selection.targeting = false;
+  if (selection !== selected || !detailLink?.ready) return;
+  selection.request = null;
+  const entry = match && askCards.get(match.token);
+  if (entry) focusAsk(entry.card);
+  else notice("The request is no longer pending.");
+}
+function focusAsk(card) {
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: "center" });
 }
 function syncChildren(root, nodes) {
   let next = root.firstChild;
@@ -1744,6 +1863,9 @@ function commandSuggestions(command) {
   }));
 }
 function updateComposerState() {
+  const draftHasText = Boolean($("draft").value.trim());
+  $("worker-review-starter").disabled = draftHasText;
+  $("project-setup-starter").disabled = draftHasText;
   if (!selected) return;
   const { scope, id } = selected,
     k = scopeKey(scope);
@@ -1768,6 +1890,26 @@ function updateComposerState() {
   const canSend = id
     ? caps.some((c) => c === "send" || c === "steer")
     : s?.capabilities.includes("start");
+  $("project-setup-starter").hidden = Boolean(id) || !detailLink?.ready || !canSend;
+  const { runtime, billing } = scope.route;
+  const needsSetup = !id && !canSend && (runtime === "codex" || runtime === "claude");
+  const connection = detailLink?.ready ? s?.connection : detailLink?.openFailed ? "closed" : null;
+  const signIn = connection === "sign_in_required" && billing === "subscription";
+  const waiting = connection === "connecting";
+  const setup = $("runtime-setup");
+  setup.hidden = !needsSetup || !(signIn || waiting || connection === "closed");
+  if (!setup.hidden) {
+    const host = connectedHostName();
+    const agent = runtime === "codex" ? "Codex" : "Claude Code";
+    const account = runtime === "codex" ? "ChatGPT" : "Claude";
+    const text = signIn
+      ? `Sign in with ${account} on ${host} to send this draft.`
+      : waiting ? `Connecting to ${agent} on ${host}…` : `${agent} cannot start on ${host}.`;
+    if ($("runtime-setup-text").textContent !== text) $("runtime-setup-text").textContent = text;
+    $("runtime-setup-actions").hidden = waiting;
+    $("runtime-setup-accounts").hidden = !signIn;
+    $("runtime-setup-hosts").hidden = signIn || waiting;
+  }
   const command = composerCommand($("draft").value);
   commandSuggestions(command);
   const canRun = localCommands.has(command) || inputCaps.includes("native_commands");
@@ -1787,6 +1929,113 @@ function updateComposerState() {
   $("stop").onclick = () => detailLink?.act({ stop: id });
   $("menu-stop").disabled = $("stop").disabled;
   $("menu-stop").hidden = !id;
+}
+
+const workerReviewPrompt = "Ask one independent read-only worker to review the result so far. Summarize its findings here.";
+function suggestPrompt(text) {
+  const draft = $("draft");
+  if (!selected || !detailLink?.ready || draft.value.trim()) return;
+  draft.value = text;
+  draft.oninput();
+  draft.focus();
+}
+$("worker-review-starter").onclick = () => {
+  if (selected?.id) suggestPrompt(workerReviewPrompt);
+};
+$("project-setup-starter").onclick = () => {
+  if (!$("project-setup-starter").hidden)
+    suggestPrompt("Help me set up this project. Read its setup instructions, check the prerequisites, and explain the next steps. Ask before changing my machine or installing anything.");
+};
+$("runtime-setup-accounts").onclick = () => {
+  if (!selected || selected.id) return;
+  const { scope } = selected;
+  void phoneSettings.openAccounts(() => open(scope, null));
+};
+$("runtime-setup-hosts").onclick = () => {
+  if (!selected || selected.id) return;
+  const { scope } = selected;
+  void phoneSettings.openHosts(() => open(scope, null), "← Draft");
+};
+$("runtime-setup-reconnect").onclick = () => {
+  if (selected && !selected.id) open(selected.scope, null);
+};
+
+let workerResultsKey;
+const linkedWorkerStatuses = new Map([
+  ["preparing", "Preparing checkout"],
+  ["starting", "Starting"],
+  ["running", "Running"],
+  ["waiting_for_operator", "Needs you"],
+  ["returning_result", "Returning changes"],
+  ["completed", "Completed"],
+  ["failed", "Failed"],
+  ["cancelled", "Cancelled"],
+  ["interrupted", "Interrupted"],
+  ["declined", "Declined"],
+  ["detached", "Link unavailable"],
+]);
+function renderWorkerResults(scope, id, row) {
+  const list = $("worker-results-list");
+  if (!id) {
+    $("worker-results").hidden = true;
+    $("worker-review-starter").hidden = true;
+    return;
+  }
+  const parentKey = keyOf(scope, id);
+  const rows = entries();
+  const findParent = catalogParentResolver(rows);
+  const workers = rows.filter(entry => {
+    const { session } = entry;
+    const origin = session.detail?.origin;
+    return (origin?.relation === "worker" && !origin.linked || !origin && session.detail?.worker) &&
+      findParent(entry)?.key === parentKey &&
+      !global.scopes.get(scopeKey(entry.scope))?.detail?.archived?.includes(session.id);
+  });
+  const linked = row?.detail?.linked_workers ?? [];
+  const count = workers.length + linked.length;
+  const key = JSON.stringify([parentKey, linked, workers.map(entry => [
+    entry.scope, entry.session.id, entry.session.title, entry.session.status,
+    sessionResult(entry.session)?.outcome,
+    entry.session.detail?.worker_model, entry.session.detail?.origin?.ceiling
+  ])]);
+  $("worker-results").hidden = !count;
+  $("worker-review-starter").hidden = count !== 0 || row?.detail?.origin ||
+    !["codex", "claude"].includes(scope.route.runtime) || !row?.capabilities?.includes("open") ||
+    !detailLink?.ready || row?.status === "running" || row?.status === "needs_input" ||
+    sessionResult(row)?.outcome !== "completed";
+  if (workerResultsKey === key) return;
+  workerResultsKey = key;
+  $("worker-results-title").textContent = `Workers (${count})`;
+  const localRows = workers.map(entry => {
+    const { session } = entry;
+    const status = ({
+      running: "Running", needs_input: "Needs you", queued: "Queued",
+      failed: "Failed", interrupted: "Interrupted"
+    })[session.status] || ({completed: "Completed", failed: "Failed", stopped: "Stopped"})[sessionResult(session)?.outcome] || "Open";
+    const ceiling = ceilingLabels[session.detail?.origin?.ceiling];
+    const result = button(session.title || "Worker session", () => open(entry.scope, session.id));
+    const metadata = [status, routesLabel(entry.scope.route), ceiling && `${ceiling} ceiling`]
+      .filter(Boolean).join(" · ") + workerModel(session.detail?.worker_model);
+    const item = el("div", "worker-result-row");
+    item.append(result, el("div", "meta", metadata));
+    return item;
+  });
+  const linkedRows = linked.map(worker => {
+    const item = el("div", "worker-result-row");
+    const label = `${worker.title || `Worker #${worker.job}`} on ${worker.name}`;
+    const result = button(label, () => phoneSettings.openHosts(() => {
+      page("conversation");
+      repaint();
+      result.focus();
+    }, "← Conversation", worker));
+    const status = linkedWorkerStatuses.get(worker.status) ?? "Status unavailable";
+    const ceiling = ceilingLabels[worker.ceiling];
+    const meta = [status, routesLabel(worker.route), ceiling && `${ceiling} ceiling`, worker.actual_model]
+      .filter(Boolean).join(" · ");
+    item.append(result, el("div", "meta", meta));
+    return item;
+  });
+  list.replaceChildren(...localRows, ...linkedRows);
 }
 
 function conversation() {
@@ -1844,6 +2093,7 @@ function conversation() {
   const worker = origin && origin.relation !== "handoff";
   $("context").textContent =
     (worker ? "checkout " + leaf(scope.project) : leaf(scope.project)) +
+    " · " + connectedHostName() +
     " · " +
     routesLabel(row?.detail?.route || scope.route) +
     (worker
@@ -1862,9 +2112,19 @@ function conversation() {
       link.className = "context-link";
       link.title = parent.project;
       $("context").append(document.createTextNode(" · "), link);
+    } else if (origin.linked) {
+      $("context").append(document.createTextNode(" · Lead on another host"));
     }
   }
+  const memory = row?.detail?.memory_attachment;
+  if (Number.isSafeInteger(memory?.entries) && memory.entries > 0) {
+    const amount = memory.entries === 1 ? "1 pinned memory" : `${memory.entries} pinned memories`;
+    $("context").append(el("div", "meta", amount + (memory.from_parent_host
+      ? " attached from the parent host" : " attached at session start")));
+  }
+  showMemoryActivity(row?.detail?.memory_activity);
   handoffMarks(row);
+  renderWorkerResults(scope, id, row);
   if (
     pendingGrant?.id === id &&
     scopeKey(pendingGrant.scope) === k &&
@@ -1888,8 +2148,38 @@ function conversation() {
   );
   $("older").hidden = !timeline?.detail?.older;
   $("older").onclick = () => detailLink.act({ load_older: id });
-  $("start-worker").hidden = !id || !caps.includes("open") || scope.route.runtime === "antigravity";
-  $("continue-in").hidden = !id || !caps.includes("open");
+  const move = row?.detail?.move;
+  const moving = Boolean(move && move.phase !== "cancelled");
+  if (moving) $("session-controls").hidden = true;
+  $("start-worker").hidden = moving || !id || !caps.includes("open") || scope.route.runtime === "antigravity";
+  $("start-worker").disabled = !detailLink?.ready;
+  $("continue-in").hidden = moving || !id || !caps.includes("open");
+  moveControls.update({
+    owner: keyOf(scope, id),
+    thread: id,
+    source: connectedHostName(),
+    ready: Boolean(detailLink?.ready),
+    supported: Boolean(id && (caps.includes("move_session") ||
+      (detailLink?.sessionMoves && ["codex", "claude"].includes(scope.route.runtime) &&
+        row?.detail?.owned && !row.parent && !row.detail.worker &&
+        !row.detail.native_live && !row.detail.terminal && caps.includes("open") &&
+        (scope.route.runtime !== "claude" || caps.includes("end"))))),
+    running: caps.includes("stop"),
+    move,
+    targets: detailLink?.hostInventory
+      ? moveDestinations(detailLink.hostInventory, scope.route)
+      : row?.detail?.move_destinations,
+    loadingTargets: Boolean(detailLink?.inventoryRequest),
+    targetError: detailLink?.hostInventoryError,
+    loadTargets: () => requestWorkerHosts(true),
+    manageHosts: (back) => phoneSettings.openHosts(() => {
+      page("conversation");
+      repaint();
+      back();
+    }, "← Move session"),
+    act: (action, reply) => detailLink?.act(action, null, reply),
+    notice,
+  });
   showAsks(asks);
   // The activity line only trusts a live link: a reconnect must not look like a finished turn.
   if (detailLink?.ready && s) {
@@ -1948,6 +2238,7 @@ function conversation() {
   const awaitingApproval =
     caps.includes("stop") && (s?.asks || []).some((a) => a.thread === id);
   $("operator-session").hidden =
+    moving ||
     !id ||
     scope.route.runtime === "antigravity" ||
     !!row?.parent ||
@@ -1955,7 +2246,7 @@ function conversation() {
     !(caps.includes("send") || awaitingApproval);
   updateComposerState();
   $("menu-session").hidden = !id;
-  $("menu-workers").hidden = !id || !caps.includes("open");
+  $("menu-workers").hidden = moving || !id || !caps.includes("open");
   $("menu-settings").hidden = $("session-controls").hidden;
 }
 function render() {
@@ -1966,29 +2257,36 @@ function render() {
   if (!$("conversation").hidden) conversation();
   updateNeedsBar();
 }
-// A sticky "needs you" bar in the composer stack whenever any session has a pending ask.
+// The live catalog reports pending destinations without revealing request contents.
 function updateNeedsBar() {
   const bar = $("needs-bar");
-  const seen = new Set(),
-    asks = [];
+  const destinations = new Map();
   for (const model of [global, detailLink?.model]) {
     for (const s of model?.scopes.values() ?? []) {
-      for (const a of s.asks ?? []) {
-        const id = scopeKey(s.scope) + " " + a.id;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        asks.push({ scope: s.scope, thread: a.thread });
-      }
+      for (const thread of s.detail?.request_threads ?? [])
+        destinations.set(keyOf(s.scope, thread), { scope: s.scope, thread });
+      if (s.detail?.draft_requests?.length)
+        destinations.set(keyOf(s.scope, null), { scope: s.scope, thread: null });
+      for (const a of s.asks ?? [])
+        destinations.set(keyOf(s.scope, a.thread), { scope: s.scope, thread: a.thread });
     }
   }
-  bar.hidden = !asks.length;
-  if (!asks.length) return;
-  const n = asks.length;
-  bar.textContent = `NEEDS YOU · ${n === 1 ? "1 request" : `${n} requests`}`;
+  bar.hidden = !destinations.size;
+  if (!destinations.size) return;
+  const n = destinations.size;
+  bar.textContent = n === 1 ? "NEEDS YOU · View requests" : `NEEDS YOU · ${n} conversations`;
   bar.onclick = () => {
     const here = $("asks").firstElementChild;
-    if (here) here.scrollIntoView({ behavior: "smooth", block: "center" });
-    else open(asks[0].scope, asks[0].thread);
+    if (n === 1 && here) focusAsk(here);
+    else if (n === 1) {
+      const { scope, thread } = destinations.values().next().value;
+      open(scope, thread);
+    } else {
+      home();
+      $("find-sessions").value = "";
+      $("filters").querySelector('[data-filter="requests"]').click();
+      repaint();
+    }
   };
 }
 $("menu-stop").onclick = () => $("stop").click();
@@ -2447,13 +2745,40 @@ let workerSeed = null;
 let workerSubmission = null;
 let workerHosts = [];
 let workerProjectRule = null;
-function requestWorkerHosts() {
-  if (!detailLink?.ready || !detailLink.placement || detailLink.inventoryRequest || $("worker-form").hidden) return;
+function requestWorkerHosts(forMove = false) {
+  if (!detailLink?.ready || !detailLink.placement || detailLink.inventoryRequest ||
+      (!forMove && $("worker-form").hidden) || $("conversation").hidden) return;
   detailLink.inventoryRequest = crypto.randomUUID();
   detailLink.send({type:"worker_hosts", id:detailLink.inventoryRequest, project:detailLink.scope.project});
+  if (forMove) repaint();
+}
+function moveDestinations(inventory, route) {
+  return inventory.filter((row) => !row.parent_host).map((row) => {
+    let unavailable = "";
+    if (row.status !== "online") unavailable = workerHostUnavailable(row);
+    else if (!row.supports_session_moves) unavailable = "OX update needed";
+    else if (!row.grant?.may_accept_moves) unavailable = "Accept session moves is off";
+    else if (!row.routes?.some((choice) => routesLabel(choice) === routesLabel(route)))
+      unavailable = "Runtime or account unavailable";
+    return {id: row.host.id, name: row.host.name, unavailable, detail: `New checkout · ${routesLabel(route)}`};
+  });
+}
+function workerHostUnavailable(row) {
+  if (row.status !== "online")
+    return {
+      unavailable: "offline or unreachable",
+      needs_update: "OX update needed",
+      access_denied: "worker link denied",
+      busy: "temporarily unavailable",
+    }[row.status] || "unavailable";
+  if (!row.parent_host && row.grant?.may_launch === false) return "worker launches disabled";
+  if (!row.parent_host && row.has_project === false) return "checkout needed";
+  return "";
 }
 function showWorkerHosts(result, error) {
-  $("worker-inventory-note").textContent = error || result?.warning || result?.placement_error || "";
+  const message = error || result?.warning || result?.placement_error;
+  const note = $("worker-inventory-note");
+  note.textContent = message || "";
   if (!result?.hosts) {
     workerHosts = [];
     showWorkerLimits();
@@ -2461,13 +2786,22 @@ function showWorkerHosts(result, error) {
   }
   workerHosts = result.hosts;
   workerProjectRule = result.project_placement;
+  if (!message) {
+    const peers = workerHosts.filter((row) => !row.parent_host);
+    if (!peers.length)
+      note.textContent = "No worker hosts are linked. You can still run a worker here.";
+    else if (peers.every(workerHostUnavailable))
+      note.textContent = "Linked hosts are unavailable for this project right now. You can still run a worker here.";
+  }
   const select = $("worker-host"), previous = select.value;
   const options = workerHosts.map(row => {
-    const name = row.parent_host ? "Same as parent" : row.paired_name || row.host.name;
+    const name = row.paired_name || row.host.name || connectedHostName();
+    const unavailable = workerHostUnavailable(row);
     const r = row.host.resources;
-    const info = r ? `load ${r.load_one_minute.toFixed(1)} · ${(r.available_memory / 1e9).toFixed(1)} GB free` : row.status;
+    const info = row.parent_host ? "this session’s host" : unavailable ||
+      (r ? `load ${r.load_one_minute.toFixed(1)} · ${(r.available_memory / 1e9).toFixed(1)} GB free` : "online");
     const opt = new Option(name + " · " + info, row.parent_host ? "parent" : row.host.id);
-    opt.disabled = row.status !== "online";
+    opt.disabled = Boolean(unavailable);
     return opt;
   });
   if (result.project_placement) {
@@ -2488,7 +2822,7 @@ function showWorkerHosts(result, error) {
 function workerRoutes() {
   const host = $("worker-host").value;
   if (!detailLink?.placement || host === "parent") return null;
-  return workerHosts.filter(r => r.status === "online" && (host === "auto" || host === "project" || r.host.id === host)).flatMap(r => r.routes || []);
+  return workerHosts.filter(r => !workerHostUnavailable(r) && (host === "auto" || host === "project" || r.host.id === host)).flatMap(r => r.routes || []);
 }
 $("worker-host").onchange = () => {
   const auto = $("worker-host").value === "auto";
@@ -2511,7 +2845,7 @@ function showWorkerLimits() {
       const selected = selector === "auto" || (selector === "parent" ? row.parent_host
         : selector.startsWith("label:") ? row.host.labels?.some(s => s.toLowerCase() === selector.slice(6))
         : [row.host.id, row.host.name, row.paired_name].some(s => s?.toLowerCase() === selector));
-      if (!selected || row.status !== "online" || (rule?.os && rule.os.toLowerCase() !== row.host.resources?.os?.toLowerCase())) continue;
+      if (!selected || workerHostUnavailable(row) || (rule?.os && rule.os.toLowerCase() !== row.host.resources?.os?.toLowerCase())) continue;
       if (!row.routes?.some(r => r.runtime === runtime && r.billing === "subscription")) continue;
       const windows = row.host.subscription_limits?.[runtime];
       if (!Array.isArray(windows)) continue;
@@ -2546,7 +2880,7 @@ function fillWorkerModels() {
     "",
   );
   const host = $("worker-host").value;
-  const hostOffers = workerHosts.filter(row => row.status === "online" && (host === "auto" || host === "project" ||
+  const hostOffers = workerHosts.filter(row => !workerHostUnavailable(row) && (host === "auto" || host === "project" ||
     (host === "parent" && row.parent_host) || host === row.host.id));
   subscription.disabled = workerHosts.length ? !hostOffers.some(row =>
     (runtime !== "codex" || row.codex_subscription_workers) && row.routes?.some(r => r.runtime === runtime && r.billing === "subscription"))
@@ -2650,14 +2984,29 @@ $("worker-runtime").onchange = () => {
   renderWorkerPermission();
 };
 $("worker-permission").onchange = renderWorkerPermission;
+$("open-hosts").onclick = () => phoneSettings.openHosts();
+$("worker-open-hosts").onclick = () => phoneSettings.openHosts(() => {
+  page("conversation");
+  if ($("worker-form").hidden) return;
+  $("worker-sheet").showModal();
+  $("worker-open-hosts").focus();
+  requestWorkerHosts();
+  repaint();
+}, "← Start worker");
 $("start-worker").onclick = () => {
+  if (!$("worker-form").hidden) {
+    $("worker-sheet").showModal();
+    $("worker-heading").focus();
+    return;
+  }
   // Start from the parent session's route, as the desktop sheet does.
   workerSubmission = null;
   $("worker-model-free").value = "";
   $("worker-submit").disabled = false;
   workerHosts = [];
+  workerProjectRule = null;
   $("worker-placement").hidden = !detailLink?.placement;
-  $("worker-host").replaceChildren(new Option("Same as parent","parent"));
+  $("worker-host").replaceChildren(new Option(`${connectedHostName()} · this session’s host`, "parent"));
   $("worker-needs").hidden = $("worker-needs").disabled = true;
   for (const id of ["worker-memory","worker-cpus","worker-os"]) $(id).value = "";
   $("worker-gpu").checked = false;
@@ -2671,11 +3020,25 @@ $("start-worker").onclick = () => {
   renderWorkerMode();
   renderWorkerPermission();
   $("worker-form").hidden = false;
+  $("worker-sheet").showModal();
   requestWorkerHosts();
-  $("worker-task").focus();
+  $("worker-heading").focus();
   loadModelChoices();
 };
-$("worker-cancel").onclick = () => ($("worker-form").hidden = true);
+function closeWorkerForm() {
+  const sheet = $("worker-sheet");
+  const restoreFocus = sheet.open;
+  sheet.close();
+  $("worker-form").hidden = true;
+  $("worker-message").hidden = true;
+  $("worker-message").textContent = "";
+  if (restoreFocus) $("start-worker").focus({ preventScroll: true });
+}
+$("worker-sheet").oncancel = (event) => {
+  event.preventDefault();
+  closeWorkerForm();
+};
+$("worker-cancel").onclick = closeWorkerForm;
 $("worker-form").onsubmit = (e) => {
   e.preventDefault();
   if (!selected?.id) return;
@@ -2686,6 +3049,10 @@ $("worker-form").onsubmit = (e) => {
   }
   const runtime = $("worker-runtime").value,
     permission = $("worker-permission").value;
+  if (detailLink?.placement && $("worker-host").selectedOptions[0]?.disabled) {
+    notice("Choose an available host for this worker.");
+    return;
+  }
   // No model chosen means the runtime's subscription, which must be configured.
   if (
     !workerModelValue() && $("worker-model").options[0]?.disabled
@@ -2846,6 +3213,7 @@ $("pair-form").onsubmit = async (e) => {
     pairingTarget = null;
     key = await deviceKey();
     clearDrafts();
+    forgetKnownHosts();
     start(true);
   } catch (err) {
     if (err.status === 403) {
@@ -2944,6 +3312,7 @@ async function registerNotifications(explicit) {
 }
 $("notifications").onclick = () => registerNotifications(true);
 function pairingPage() {
+  if (!key) forgetKnownHosts();
   page("pair");
   net("Pair device");
   const scanned = Boolean(code);

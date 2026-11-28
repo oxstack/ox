@@ -14,6 +14,54 @@ pub struct MemoryConfig {
     pub brief_override: Option<String>,
 }
 
+/// The startup context sent with a first turn. Receipt metadata excludes memory text and ids.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Attachment {
+    pub entries: usize,
+    pub from_parent_host: bool,
+}
+
+impl Attachment {
+    pub fn label(&self) -> String {
+        let entries = if self.entries == 1 {
+            "1 pinned memory".to_owned()
+        } else {
+            format!("{} pinned memories", self.entries)
+        };
+        if self.from_parent_host {
+            format!("{entries} attached from the parent host")
+        } else {
+            format!("{entries} attached at session start")
+        }
+    }
+}
+
+/// A hosted memory outcome tied to the native turn that made the call.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Activity {
+    pub turn: String,
+    pub outcome: ox_memory::Receipt,
+}
+
+/// Keep a short audit trail per conversation.
+pub const RECENT_ACTIVITY: usize = 16;
+
+/// Both conversation surfaces use the same labels for the stored outcomes.
+pub fn project_activity(activity: &[Activity]) -> serde_json::Value {
+    serde_json::Value::Array(
+        activity
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "turn": entry.turn,
+                    "outcome": entry.outcome,
+                    "label": entry.outcome.label(),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Safe sensitivity ceiling for a resolved runtime/billing route.
 ///
 /// Defaults to `Private`. `OX_MEMORY_ALLOW_LOCAL_ONLY=1` allows `LocalOnly` on a

@@ -124,8 +124,7 @@ impl Store {
     pub fn actual_model(&self, id: &str) -> Option<&str> {
         self.session_mark(id, "worker_model")?["actual_model"].as_str()
     }
-    /// A host mark on a session: `handed_off_to`, `handoff_attempts`,
-    /// `yolo_grant`, `yolo_children` or `worker_model`.
+    /// A host mark on a session, such as `linked_workers` or `worker_model`.
     pub fn session_mark(&self, id: &str, key: &str) -> Option<&Value> {
         self.remote()?
             .marks
@@ -135,6 +134,10 @@ impl Store {
     }
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
+    }
+    pub fn can_move_session(&self, id: &str) -> bool {
+        self.remote()
+            .is_some_and(|remote| remote.can(id, "move_session"))
     }
     pub(crate) fn remote(&self) -> Option<&Remote> {
         if let Link::Host(r) = &self.link {
@@ -844,10 +847,14 @@ impl Store {
         let marks: serde_json::Map<String, Value> = [
             "handed_off_to",
             "handoff_attempts",
+            "memory_activity",
             "yolo_grant",
             "yolo_grant_expires",
             "yolo_children",
             "worker_model",
+            "linked_workers",
+            "memory_attachment",
+            "move",
         ]
         .into_iter()
         .filter_map(|k| Some((k.to_owned(), data.get(k)?.clone())))

@@ -97,12 +97,14 @@ pub struct Workbench {
     pub(super) link: HostLink,
     workers: Entity<super::host::WorkerIndex>,
     pub(super) pending_local_command: Option<super::terminal_review::Pending>,
+    worker_results_open: Option<String>,
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
     browser_preview: Option<browser_preview::BrowserPreview>,
     pub(super) review_width: u32,
     pub(super) pane_width: Pixels,
     pub(super) host_caption: Option<String>,
+    pub(super) worker_update: Option<String>,
     resizing_review: bool,
     pub(super) route_models: Entity<Vec<String>>,
     pub(super) model_picker: Option<super::route_chip::Picker>,
@@ -111,6 +113,7 @@ pub struct Workbench {
     thread_edit: Option<thread_menu::ThreadEdit>,
     pub(super) launch_request: Option<super::worker_sheet::LaunchKind>,
     pub(super) launch: Option<super::worker_sheet::Launch>,
+    pub(super) move_picker: Option<super::session_move::Picker>,
     pub(super) launch_picker: Option<(
         super::worker_sheet::LaunchKind,
         Entity<super::model_picker::ModelPicker>,
@@ -170,6 +173,9 @@ pub(super) struct OpenOnPhone {
     pub title: String,
 }
 impl EventEmitter<OpenOnPhone> for Workbench {}
+
+pub(super) struct OpenMemory;
+impl EventEmitter<OpenMemory> for Workbench {}
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -286,6 +292,7 @@ impl Workbench {
             handoff_pending: None,
             link,
             workers,
+            worker_results_open: None,
             enter_sends: cx
                 .global::<crate::preferences::behavior::Active>()
                 .enter_sends,
@@ -295,12 +302,14 @@ impl Workbench {
             review_width: 360,
             pane_width: window.viewport_size().width,
             host_caption: None,
+            worker_update: None,
             resizing_review: false,
             model_picker: None,
             route_models,
             picker_dismissed: None,
             launch_request: None,
             launch: None,
+            move_picker: None,
             launch_picker: None,
             front,
             query: String::new(),
@@ -552,6 +561,7 @@ impl Workbench {
                                 }
                                 cx.notify();
                             }
+                            s.sync_browser_preview_move(window, cx);
                             s.finish_local_command(local_result, cx);
                             s.finish_command_discovery(cx);
                             s.finish_pending_row_action(window, cx);
@@ -970,6 +980,9 @@ impl Workbench {
             self.focus_editor_for = None;
             self.clear_browser_preview(None, cx);
         }
+        if front && !self.front {
+            self.refresh_worker_hosts();
+        }
         self.front = front;
         if let Some(store) = &mut self.store {
             store.set_front(front);
@@ -991,6 +1004,9 @@ impl Workbench {
         if !front {
             self.focus_editor_for = None;
             self.clear_browser_preview(Some(window), cx);
+        }
+        if front && !self.front {
+            self.refresh_worker_hosts();
         }
         self.front = front;
         if let Some(store) = &mut self.store {
@@ -1120,7 +1136,13 @@ impl Workbench {
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
         }
-        let controls = self.thread_menu(cx);
+        let move_button = self.live_move_button(p, cx);
+        let source_reserved = self.live_move_locked();
+        let move_pending = self.live_move_pending();
+        let controls = (!move_pending).then(|| self.thread_menu(cx)).flatten();
+        let start_worker = (!move_pending)
+            .then(|| self.start_worker_button(p, cx))
+            .flatten();
         let review_toggle = self.review_toggle(cx);
         let preview_toggle = self.browser_preview_toggle(cx);
         let inline_request = self.pane_width < px(825.);
@@ -1136,11 +1158,19 @@ impl Workbench {
             .as_ref()
             .is_some_and(|preview| narrow_preview || preview.expanded);
         let preview = self.browser_preview_panel(narrow_preview, cx);
-        let launch = self.launch_sheet(window.viewport_size().height * 0.6, cx);
+        let launch = (!source_reserved)
+            .then(|| self.launch_sheet(window.viewport_size().height * 0.6, cx))
+            .flatten();
         let usage = self.usage_bar(cx);
         let review = asks.is_none().then(|| self.review_panel(cx)).flatten();
         let review_width = px(self.review_width as f32 + 5.);
         let narrow_review = review.is_some() && self.pane_width - review_width < px(500.);
+        let move_panel = self.live_move_panel(p, cx);
+        let (move_panel, detail_move_panel) = if narrow_review || full_preview {
+            (None, move_panel)
+        } else {
+            (move_panel, None)
+        };
         let detail_width = if review.is_some() && !narrow_review {
             self.pane_width - review_width
         } else if preview.is_some() && !full_preview {
@@ -1151,7 +1181,29 @@ impl Workbench {
             self.pane_width
         };
         let composer = self.composer(detail_width, window, cx);
-        let terminal = (status == "Connected").then(|| {
+        use crate::platform::restore_probe::{self, Milestone};
+        if self.front
+            && let Some(store) = &self.store
+            && let Some(id) = store.selected()
+        {
+            if !narrow_review
+                && !full_preview
+                && !source_reserved
+                && restore_probe::wants(id, Milestone::ComposerReady)
+                && store.can_compose(Some(id))
+            {
+                restore_probe::mark(Milestone::ComposerReady);
+            }
+            if restore_probe::wants(id, Milestone::ThreadLive)
+                && store.state() == &Connection::Ready
+                && store
+                    .transcript(id)
+                    .is_some_and(|t| t.is_ready() && !t.is_loading() && t.error().is_none())
+            {
+                restore_probe::mark(Milestone::ThreadLive);
+            }
+        }
+        let terminal = (status == "Connected" && !source_reserved).then(|| {
             let project = self.project.clone();
             crate::kit::icon(
                 p,
@@ -1254,7 +1306,7 @@ impl Workbench {
                                                 }
                                             };
                                             let label = SharedString::from(format!(
-                                                "{host} · {} · {route}",
+                                                "Runs on {host} · {} · {route}",
                                                 self.route.runtime.name()
                                             ));
                                             view.child(crate::platform::layout_probe::mark_element(
@@ -1267,6 +1319,24 @@ impl Workbench {
                                         .when(status != "Connected", |view| {
                                             view.child(crate::small(p, status.clone()))
                                         })
+                                        .when_some(
+                                            self.store.as_ref().and_then(|store| {
+                                                serde_json::from_value::<
+                                                    ox_desk_core::memory::Attachment,
+                                                >(
+                                                    store
+                                                        .session_mark(
+                                                            store.selected()?,
+                                                            "memory_attachment",
+                                                        )?
+                                                        .clone(),
+                                                )
+                                                .ok()
+                                            }),
+                                            |view, attachment| {
+                                                view.child(crate::small(p, attachment.label()))
+                                            },
+                                        )
                                         .when_some(self.worker_crumb(p, cx), |view, crumb| {
                                             view.child(crumb)
                                         }),
@@ -1309,8 +1379,51 @@ impl Workbench {
                                         .children(review_toggle)
                                         .children(preview_toggle)
                                         .children(terminal)
+                                        .children(start_worker)
+                                        .children(move_button)
                                         .children(controls),
                                 ),
+                        )
+                        .when_some(
+                            self.store.as_ref().and_then(|store| {
+                                store
+                                    .session_mark(store.selected()?, "memory_activity")?
+                                    .as_array()
+                            }),
+                            |view, activity| {
+                                view.child(
+                                    col()
+                                        .min_w_0()
+                                        .px_3()
+                                        .gap_1()
+                                        .child(
+                                            row()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(crate::small(p, "Recent memory activity"))
+                                                .when(self.link.remote().is_none(), |line| {
+                                                    line.child(crate::kit::button(
+                                                        p,
+                                                        "manage-session-memory",
+                                                        "Manage memory",
+                                                        false,
+                                                        true,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            cx.emit(OpenMemory)
+                                                        }),
+                                                    ))
+                                                }),
+                                        )
+                                        .children(activity.iter().rev().take(3).filter_map(
+                                            |entry| {
+                                                Some(crate::small(
+                                                    p,
+                                                    entry["label"].as_str()?.to_owned(),
+                                                ))
+                                            },
+                                        )),
+                                )
+                            },
                         )
                         .when_some(
                             self.store
@@ -1389,11 +1502,20 @@ impl Workbench {
                                 .w_full()
                                 .max_w(px(if ready { 680. } else { 760. }))
                                 .gap(px(SPACE_S))
-                                .children(activity_status)
+                                .children(activity_status.filter(|_| !source_reserved))
                                 .children(self.workers_line(p, cx))
+                                .when_some(self.worker_update.as_deref(), |line, update| {
+                                    line.child(crate::platform::layout_probe::mark_element(
+                                        crate::small(p, update.to_owned()).truncate(),
+                                        &"worker-update".into(),
+                                        &update.into(),
+                                        false,
+                                    ))
+                                })
                                 .children(launch)
+                                .children(move_panel)
                                 .children(inline_sheet)
-                                .child(composer)
+                                .when(!source_reserved, |dock| dock.child(composer))
                                 .children(usage);
                             let dock = row().w_full().justify_center().child(dock);
                             if ready {
@@ -1452,6 +1574,14 @@ impl Workbench {
             })
             .children(preview)
             .children(side_sheet)
+            .map(|layout| match detail_move_panel {
+                Some(panel) => col()
+                    .size_full()
+                    .min_h_0()
+                    .child(panel.flex_shrink_0())
+                    .child(layout.flex_1().min_h_0()),
+                None => layout,
+            })
     }
 }
 

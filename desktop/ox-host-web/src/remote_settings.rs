@@ -53,6 +53,8 @@ enum DeviceAction {
         /// `None` leaves the link's memory-sync grant unchanged.
         #[serde(default)]
         may_sync_memory: Option<bool>,
+        #[serde(default)]
+        may_accept_moves: Option<bool>,
     },
     HostUpdate {
         command: crate::host_updates::Command,
@@ -212,6 +214,7 @@ pub(super) async fn settings(
                     may_launch,
                     ceiling,
                     may_sync_memory,
+                    may_accept_moves,
                 } => {
                     if !state.belongs_to_login(target, identity) {
                         return Err(DENY);
@@ -223,6 +226,7 @@ pub(super) async fn settings(
                             *may_launch,
                             *ceiling,
                             *may_sync_memory,
+                            *may_accept_moves,
                         ) {
                             Ok(()) => json!({"status":"applied"}),
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -318,6 +322,7 @@ pub(super) async fn settings(
                 | Request::EditKey { .. }
                 | Request::ImportKeys { .. }
                 | Request::Models
+                | Request::ProviderModels { .. }
                 | Request::TestProvider { .. }
         ) {
             return Err(DENY);
@@ -392,7 +397,7 @@ fn helper(request: Request) -> Result<Value, String> {
             let result: protocol::model::Outcome = ox::request(&companion, &path, request)?;
             encode(serde_json::to_value(result))
         }
-        Request::Models => {
+        Request::Models | Request::ProviderModels { .. } => {
             let models: Vec<String> = ox::request(&companion, &path, request)?;
             Ok(json!(models))
         }

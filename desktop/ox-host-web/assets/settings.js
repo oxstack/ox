@@ -151,7 +151,34 @@ function fields(parent, specs, base = {}, isNew = false) {
   return { inputs, changes };
 }
 
-export function setupSettings({ request, open, close, pushStatus, enablePush, login }) {
+export function registeredHostOrigin(value) {
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol === "https:" &&
+      url.hostname.endsWith(".ts.net") &&
+      url.origin === value &&
+      url.origin !== location.origin
+    )
+      return url;
+  } catch {}
+  return null;
+}
+
+const knownHostsKey = "ox-phone-known-hosts-v1";
+export function forgetKnownHosts() {
+  try { localStorage.removeItem(knownHostsKey); } catch {}
+}
+function knownHostAddresses() {
+  try {
+    const hosts = JSON.parse(localStorage.getItem(knownHostsKey) || "[]");
+    return hosts.filter((host) => typeof host.name === "string" && registeredHostOrigin(host.origin));
+  } catch {
+    return [];
+  }
+}
+
+export function setupSettings({ request, open, close, pushStatus, enablePush, login, hostName }) {
   const panel = node("section");
   panel.id = "settings";
   panel.hidden = true;
@@ -210,10 +237,10 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
   applyLocal();
   systemLight.addEventListener("change", applyLocal);
   window.addEventListener("ox-native-login-finished", async () => {
-    const id = accountsPage;
-    if (panel.hidden || id !== pageId) return;
+    if (panel.hidden || !accountsPage || accountsPage.id !== pageId) return;
+    const { id, show } = accountsPage;
     try {
-      await load(accounts);
+      await load(show);
     } catch (err) {
       if (id === pageId && !panel.hidden) status.textContent = err.message;
     }
@@ -242,7 +269,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshPushPermission?.();
   });
-  function screen(title, back = menu) {
+  function screen(title, back = menu, backLabel) {
     pageId++;
     refreshPushPermission = null;
     clearTimeout(inviteTimer);
@@ -254,7 +281,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     heading.tabIndex = -1;
     panel.replaceChildren(
       button(
-        back === close
+        backLabel ?? (back === close
           ? "← Sessions"
           : back === remote
             ? "← Remote access"
@@ -264,7 +291,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
               ? "← Destinations"
             : back === providers
             ? "← Providers"
-            : "← Settings",
+              : "← Settings"),
         back,
         "back",
       ),
@@ -453,23 +480,25 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     for (const message of snapshot?.issues || [])
       body.append(node("p", message));
   }
-  document.getElementById("open-phone-settings").onclick = async () => {
+  async function openSettings(show = menu, back = close, backLabel) {
     open();
-    const id = screen("Settings", close);
+    const id = screen("Settings", back, backLabel);
     status.textContent = "Loading host settings…";
     try {
-      await load();
+      await load(show);
     } catch (err) {
       if (id === pageId) {
         snapshot = null;
-        menu();
+        if (show === menu) menu();
         status.textContent = err.message;
       }
     }
-  };
-  async function accounts() {
-    const id = screen("Accounts");
-    accountsPage = id;
+  }
+  document.getElementById("open-phone-settings").onclick = () => openSettings();
+  async function accounts(back = menu, backLabel) {
+    const show = () => accounts(back, backLabel);
+    const id = screen("Accounts", back, backLabel);
+    accountsPage = { id, show };
     const deviceStatus = await readPage(id, { action: "devices" });
     if (!deviceStatus) return;
     const granted = deviceStatus.devices.some(
@@ -529,7 +558,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     await agentsCard(id);
     if (id !== pageId || panel.hidden) return;
     body.append(
-      action("Refresh accounts", () => load(accounts)),
+      action("Refresh accounts", () => load(show)),
       button("Configure API provider", providers),
     );
   }
@@ -1213,8 +1242,65 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     }
     show(initial);
   }
-  async function workerLinks() {
-    const id = screen("Worker host links", remote);
+  async function hosts(back = close, backLabel, worker = null) {
+    const show = () => hosts(back, backLabel, worker);
+    const id = screen("Hosts", back, backLabel);
+    const current = node("div", undefined, "phone-settings-card");
+    current.append(node("h2", hostName()), node("p", "Current host"));
+    body.append(current);
+    status.textContent = "Loading linked hosts…";
+    let peers;
+    let offline = false;
+    try {
+      const links = await request({ action: "worker_links" });
+      if (id !== pageId || panel.hidden) return;
+      peers = [
+        ...(links.hosts || []).map((host) => [host, "Linked for workers"]),
+        ...(links.available || []).map((host) => [host, "Worker link not enabled"]),
+      ];
+      try {
+        localStorage.setItem(knownHostsKey, JSON.stringify(peers
+          .map(([{ name, origin }]) => ({ name, origin }))
+          .filter((host) => registeredHostOrigin(host.origin))));
+      } catch {}
+    } catch (error) {
+      offline = true;
+      if (error.status === 403) forgetKnownHosts();
+      peers = knownHostAddresses().map((host) => [host, "Saved address"]);
+    }
+    if (id !== pageId || panel.hidden) return;
+    status.textContent = offline ? "Couldn’t refresh the host list." : "";
+    if (worker && !peers.some(([host]) => host.id === worker.host)) {
+      body.append(node("p", `Check the connection to ${worker.name} to open worker #${worker.job}.`));
+    }
+    if (peers.length) body.append(node("p", "Open another host to view its sessions. Pair this phone there if asked."));
+    else if (!offline) body.append(node("p", "No worker destinations are linked."));
+    for (const [host, state] of peers) {
+      const card = node("div", undefined, "phone-settings-card");
+      card.append(node("h2", host.name), node("p", state));
+      const origin = registeredHostOrigin(host.origin);
+      if (origin) {
+        const address = node("p", origin.host, "phone-settings-host-address");
+        const target = !offline && host.id === worker?.host ? worker.phone_target : null;
+        if (target) origin.hash = new URLSearchParams({ thread: target }).toString();
+        const label = target
+          ? `Open ${worker.title || `worker #${worker.job}`} on ${host.name}`
+          : `Open ${host.name}`;
+        const link = node("a", label, "phone-settings-host-open");
+        link.href = origin.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        card.append(address, link);
+      }
+      body.append(card);
+    }
+    body.append(offline
+      ? action("Retry host list", show, "quiet")
+      : action("Manage worker hosts", () => workerLinks(show, "← Hosts")));
+  }
+  async function workerLinks(back = remote, backLabel) {
+    const show = () => workerLinks(back, backLabel);
+    const id = screen("Worker host links", back, backLabel);
     const outbound = await readPage(id, {action: "worker_links"});
     if (!outbound) return;
     const form = node("form", undefined, "phone-settings-card");
@@ -1223,7 +1309,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     for (const host of outbound.available || []) {
       form.append(action("Link " + host.name, async () => {
         await request({action: "link_paired_host", host: host.id});
-        if (pageId === id && !panel.hidden) await workerLinks();
+        if (pageId === id && !panel.hidden) await show();
       }));
     }
     const address = textField(form, "Worker invitation or host URL", "worker_address");
@@ -1234,7 +1320,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
     submit(form, "Link worker host", async () => {
       await request({action: "add_worker_link", address: address.value.trim(), code: code.value.trim()});
       address.value = code.value = "";
-      if (pageId === id && !panel.hidden) await workerLinks();
+      if (pageId === id && !panel.hidden) await show();
     });
     body.append(form);
     const waiting = node("div", undefined, "phone-settings-card");
@@ -1256,7 +1342,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
           waiting.append(
             action(`${host.name} · ${host.origin}`, async () => {
               await request({ action: "add_worker_link_window", origin: host.origin });
-              if (pageId === id && !panel.hidden) await workerLinks();
+              if (pageId === id && !panel.hidden) await show();
             }, "primary"),
           );
         }
@@ -1268,7 +1354,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
       card.append(node("h2", host.name), node("p", host.origin), action("Remove outgoing link", async () => {
         const result = await request({action: "remove_worker_link", host: host.id});
         if (pageId !== id || panel.hidden) return;
-        await workerLinks();
+        await show();
         if (!result.revoked) status.textContent = "Removed here. Revoke the incoming link on the other host when it is reachable.";
       }));
       body.append(card);
@@ -1297,13 +1383,19 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
       const sync = node("input"); sync.type = "checkbox"; sync.checked = device.worker.may_sync_memory === true;
       const synced = node("label"); synced.append(sync, document.createTextNode(" Allow memory sync"));
       card.append(allowed, limit, synced);
+      const moves = node("input"); moves.type = "checkbox"; moves.checked = device.worker.may_accept_moves === true;
+      if (outbound.supports_session_moves) {
+        const label = node("label"); label.append(moves, document.createTextNode(" Accept session moves"));
+        card.append(label, node("p", "Let this host send a conversation and its working files here when you move a session."));
+      }
       submit(card, "Save worker access", async () => {
-        await request({action: "edit_worker_link", id: device.id, before: device.worker, may_launch: allow.checked, ceiling: ceiling.value, may_sync_memory: sync.checked});
-        if (pageId === id && !panel.hidden) { await workerLinks(); status.textContent = "Saved on this host."; }
+        await request({action: "edit_worker_link", id: device.id, before: device.worker, may_launch: allow.checked, ceiling: ceiling.value, may_sync_memory: sync.checked,
+          ...(outbound.supports_session_moves ? {may_accept_moves: moves.checked} : {})});
+        if (pageId === id && !panel.hidden) { await show(); status.textContent = "Saved on this host."; }
       });
       body.append(card, action("Revoke " + device.label, async () => {
         await request({action: "revoke_device", id: device.id});
-        if (pageId === id && !panel.hidden) await workerLinks();
+        if (pageId === id && !panel.hidden) await show();
       }));
     }
   }
@@ -1752,9 +1844,16 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
   }
   return {
     memory,
+    openAccounts(back) {
+      return openSettings(() => accounts(back, "← Draft"), back, "← Draft");
+    },
     openNotifications() {
       open();
       return notificationPreferences(close);
+    },
+    openHosts(back, backLabel, worker) {
+      open();
+      return hosts(back, backLabel, worker);
     },
     reset() {
       pageId++;

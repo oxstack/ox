@@ -153,6 +153,10 @@ pub(crate) struct SavedSession {
     access: Option<ox_desk_core::runtime::Access>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_result: Option<SessionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_attachment: Option<ox_desk_core::memory::Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memory_activity: Vec<ox_desk_core::memory::Activity>,
 }
 impl SavedScope {
     pub(crate) fn from_state(s: &ScopeState) -> Self {
@@ -183,6 +187,12 @@ impl SavedScope {
                     marks: serde_json::from_value(r.detail["worker_marks"].clone()).ok(),
                     access: access("access").or_else(|| access("resume_access")),
                     last_result: r.last_result(),
+                    memory_attachment: serde_json::from_value(
+                        r.detail["memory_attachment"].clone(),
+                    )
+                    .ok(),
+                    memory_activity: serde_json::from_value(r.detail["memory_activity"].clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -226,6 +236,13 @@ impl SavedScope {
                         "worker_marks": s.marks,
                         "resume_access": s.access,
                     });
+                    if let Some(attachment) = &s.memory_attachment {
+                        detail["memory_attachment"] = serde_json::json!(attachment);
+                    }
+                    if !s.memory_activity.is_empty() {
+                        detail["memory_activity"] =
+                            ox_desk_core::memory::project_activity(&s.memory_activity);
+                    }
                     if let Some(result) = &s.last_result {
                         detail["last_result"] = serde_json::json!(result);
                     }
@@ -690,6 +707,8 @@ mod tests {
                 completed_at: 41,
                 outcome: SessionOutcome::Completed,
             }),
+            memory_attachment: None,
+            memory_activity: vec![],
         };
         let saved = |scope: &Scope, sessions| SavedScope {
             scope: scope.clone(),

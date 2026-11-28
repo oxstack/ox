@@ -8,6 +8,7 @@ pub(crate) use host_client::{
     CatalogEvent, CatalogWatch, HOST_NOT_RUNNING, HostLink, IdleReservation, ProcessMonitor,
     clean_handoff_pairings, reserve_idle_update,
 };
+pub(crate) use host_client::{MoveDestination, MovePhase, MoveStatus};
 pub mod onboarding;
 pub(crate) mod remote;
 pub mod versions;
@@ -400,5 +401,6 @@ mod tests {
 
 pub mod layout_probe;
 pub mod probe;
+pub mod restore_probe;
 #[cfg(target_os = "linux")]
 pub mod theme;

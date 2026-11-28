@@ -3,6 +3,7 @@ use super::Workbench;
 use crate::{
     appearance::Palette,
     kit::{button, col, row, small},
+    platform::{MovePhase, MoveStatus},
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{Input, InputEvent, InputState, RopeExt as _};
@@ -35,6 +36,7 @@ struct Viewport {
     address: Entity<InputState>,
     frame: Option<stream::Frame>,
     screenshot_supported: bool,
+    evidence_paused: bool,
     capturing: bool,
     reading_address: bool,
     error: Option<String>,
@@ -237,29 +239,36 @@ impl Render for Viewport {
                         .child(button(
                             p,
                             "browser-preview-page-address",
-                            if self.reading_address {
+                            if self.evidence_paused {
+                                "Page address paused during move"
+                            } else if self.reading_address {
                                 "Reading page address…"
                             } else {
                                 "Add page address"
                             },
                             !self.screenshot_supported,
-                            !self.reading_address && self.stopping.is_none(),
+                            !self.reading_address
+                                && !self.evidence_paused
+                                && self.stopping.is_none(),
                             cx.listener(|_, _, _, cx| cx.emit(AddEvidence::PageAddress)),
                         ))
                         .when(self.screenshot_supported, |actions| {
                             actions.child(button(
                                 p,
                                 "browser-preview-evidence",
-                                if self.capturing {
+                                if self.evidence_paused {
+                                    "Screenshots paused during move"
+                                } else if self.capturing {
                                     "Adding screenshot…"
                                 } else {
                                     "Add screenshot"
                                 },
                                 true,
-                                !self.capturing && self.stopping.is_none(),
+                                !self.capturing && !self.evidence_paused && self.stopping.is_none(),
                                 cx.listener(|s, _, _, cx| {
                                     if let Some(frame) = &s.frame
                                         && !s.capturing
+                                        && !s.evidence_paused
                                     {
                                         cx.emit(AddEvidence::Screenshot(frame.jpeg.clone()));
                                     }
@@ -286,7 +295,7 @@ impl Render for Viewport {
                 .child("Set up Preview")
                 .child(small(
                     p,
-                    "OX downloads agent-browser and uses Chrome or Chromium if available.",
+                    "OX installs agent-browser and uses Chrome or Chromium if available.",
                 ))
                 .children(self.error.as_ref().map(|error| small(p, error.clone())))
                 .child(row().child(button(
@@ -372,6 +381,28 @@ impl Render for Viewport {
 }
 
 impl Workbench {
+    pub(super) fn sync_browser_preview_move(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.browser_preview.as_ref() else {
+            return;
+        };
+        let phase = self.live_move_phase();
+        if phase.is_some_and(MovePhase::source_fenced) {
+            self.clear_browser_preview(Some(window), cx);
+            return;
+        }
+        let paused = phase.is_some_and(MovePhase::locks_composer);
+        preview.viewport.update(cx, |viewport, cx| {
+            if viewport.evidence_paused != paused {
+                viewport.evidence_paused = paused;
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn clear_browser_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if let Some(preview) = self.browser_preview.take()
             && let Some(image) = preview
@@ -392,6 +423,9 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_move_locked() {
+            return;
+        }
         let Some(owner) = self.browser_owner().map(str::to_owned) else {
             return;
         };
@@ -402,18 +436,24 @@ impl Workbench {
         else {
             return;
         };
-        if !self
+        let Some(store) = self
             .store
             .as_ref()
-            .is_some_and(|store| store.can_compose(Some(&owner)))
-        {
+            .filter(|store| store.can_compose(Some(&owner)))
+        else {
             preview.viewport.update(cx, |viewport, cx| {
                 viewport.error =
                     Some("Wait for the composer to be ready, then add the screenshot.".into());
                 cx.notify();
             });
             return;
-        }
+        };
+        let project = store.profile().project.clone();
+        let route = store.profile().route.clone();
+        let capture_focus = window
+            .focused(cx)
+            .filter(|_| preview.focus.contains_focused(window, cx))
+            .map(|focus| focus.downgrade());
         preview.viewport.update(cx, |viewport, cx| {
             viewport.capturing = true;
             viewport.error = None;
@@ -435,9 +475,24 @@ impl Workbench {
                     }
                 }
                 cx.notify();
+                // Like a pasted image, the accepted screenshot belongs to the original draft.
+                let attached = s.store.as_mut().is_some_and(|store| {
+                    if store.profile().project != project
+                        || store.profile().route != route
+                        || !store.can_compose(Some(&owner))
+                        || MoveStatus::read(store, &owner)
+                            .is_some_and(|mark| mark.phase.locks_composer())
+                    {
+                        return false;
+                    }
+                    // The bounded viewport JPEG is already smaller than the local paste limit.
+                    store.attach_image(Some(&owner), image);
+                    true
+                });
                 let Some(preview) = s.browser_preview.as_ref().filter(|preview| {
                     preview.viewport.entity_id() == generation
                         && preview.owner == owner
+                        && !s.review.open
                         && s.browser_owner() == Some(owner.as_str())
                 }) else {
                     return;
@@ -446,15 +501,15 @@ impl Workbench {
                     viewport.capturing = false;
                     cx.notify();
                 });
-                let Some(store) = s
-                    .store
-                    .as_mut()
-                    .filter(|store| store.can_compose(Some(&owner)))
-                else {
+                if !attached
+                    || !window.is_window_active()
+                    || !capture_focus
+                        .as_ref()
+                        .and_then(WeakFocusHandle::upgrade)
+                        .is_some_and(|focus| focus.is_focused(window))
+                {
                     return;
-                };
-                // The bounded viewport JPEG is already smaller than the local paste limit.
-                store.attach_image(Some(&owner), image);
+                }
                 let expanded = preview.expanded;
                 s.focus_preview_draft(owner, expanded, window, cx);
             });
@@ -468,6 +523,9 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_move_locked() {
+            return;
+        }
         let Some(owner) = self.browser_owner().map(str::to_owned) else {
             return;
         };
@@ -515,6 +573,9 @@ impl Workbench {
                     viewport.error = result.as_ref().err().cloned();
                     cx.notify();
                 });
+                if s.live_move_locked() {
+                    return;
+                }
                 let Ok(address) = result else { return };
                 let Some(store) = s
                     .store
@@ -570,7 +631,10 @@ impl Workbench {
     }
 
     fn browser_owner(&self) -> Option<&str> {
-        if !self.front || self.link.remote().is_some() {
+        if !self.front
+            || self.link.remote().is_some()
+            || self.live_move_phase().is_some_and(MovePhase::source_fenced)
+        {
             return None;
         }
         let store = self.store.as_ref()?;
@@ -598,6 +662,7 @@ impl Workbench {
         let project = self.project.clone();
         let label = session_label(&self.route, &owner);
         let screenshot_supported = self.route.runtime != Runtime::Antigravity;
+        let evidence_paused = self.live_move_locked();
         let viewport = cx.new(|cx| {
             let address =
                 cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3000"));
@@ -622,6 +687,7 @@ impl Workbench {
                 address,
                 frame: None,
                 screenshot_supported,
+                evidence_paused,
                 capturing: false,
                 reading_address: false,
                 error: None,

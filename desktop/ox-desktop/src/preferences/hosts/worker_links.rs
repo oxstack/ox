@@ -17,6 +17,8 @@ pub(super) struct Directory {
     hosts: Vec<Target>,
     available: Vec<Target>,
     incoming: Vec<admin::Device>,
+    #[serde(default)]
+    supports_session_moves: bool,
 }
 
 fn local(request: admin::Request) -> io::Result<admin::Reply> {
@@ -45,6 +47,15 @@ fn directory(host: Option<&SavedHost>) -> io::Result<Directory> {
 }
 
 impl Hosts {
+    pub(in crate::preferences) fn open_worker_links(
+        &mut self,
+        source: Option<SavedHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = source;
+        self.link_action(Action::WorkerLinks, cx);
+    }
+
     fn link_action(&mut self, command: Action, cx: &mut Context<Self>) {
         let selected = self.selected.clone();
         self.work(cx, move || {
@@ -77,16 +88,27 @@ impl Hosts {
         &mut self,
         id: String,
         before: WorkerGrant,
-        may_launch: bool,
-        ceiling: Level,
-        may_sync_memory: bool,
+        after: WorkerGrant,
         cx: &mut Context<Self>,
     ) {
         let selected = self.selected.clone();
         self.work(cx, move || {
+            let may_accept_moves = (before.may_accept_moves != after.may_accept_moves)
+                .then_some(after.may_accept_moves);
             match selected.as_ref() {
-                Some(host) => { host.settings(json!({"action":"edit_worker_link", "id":id, "before":before, "may_launch":may_launch, "ceiling":ceiling, "may_sync_memory":may_sync_memory}))?; },
-                None => { local(admin::Request::WorkerAccess { id, before, may_launch, ceiling, may_sync_memory: Some(may_sync_memory) })?; },
+                Some(host) => {
+                    let mut edit = json!({"action":"edit_worker_link", "id":id, "before":before, "may_launch":after.may_launch, "ceiling":after.ceiling, "may_sync_memory":after.may_sync_memory});
+                    if let Some(enabled) = may_accept_moves {
+                        edit["may_accept_moves"] = enabled.into();
+                    }
+                    host.settings(edit)?;
+                },
+                None => {
+                    local(admin::Request::WorkerAccess {
+                        id, before, may_launch: after.may_launch, ceiling: after.ceiling,
+                        may_sync_memory: Some(after.may_sync_memory), may_accept_moves,
+                    })?;
+                },
             }
             directory(selected.as_ref())
         }, |s, links, _| { s.links = Some(links); });
@@ -115,32 +137,42 @@ impl Hosts {
             return section.child(button(
                 p,
                 "worker-links",
-                "Worker host links…",
+                "Manage worker hosts…",
                 false,
                 !self.busy,
                 cx.listener(|s, _, _, cx| s.link_action(Action::WorkerLinks, cx)),
             ));
         };
-        section = section.child("Worker host links").child(
+        let source = self
+            .selected
+            .as_ref()
+            .map_or("this computer", |host| host.name.as_str());
+        section = section.child(format!("Send workers from {source}")).child(
             "New links allow launches up to YOLO, subject to the receiving host’s mode policy.",
         );
         for (i, host) in links.available.iter().enumerate() {
             let id = host.id.clone();
-            section = section.child(button(
-                p,
-                ("worker-pair-known", i),
-                format!("Link {}", host.name),
-                false,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| {
-                    s.link_action(Action::LinkPairedHost { host: id.clone() }, cx)
-                }),
-            ));
+            section = section.child(
+                button(
+                    p,
+                    ("worker-pair-known", i),
+                    format!("Allow workers on {}", host.name),
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.link_action(Action::LinkPairedHost { host: id.clone() }, cx)
+                    }),
+                )
+                .tooltip(host.origin.clone()),
+            );
         }
         for (i, host) in links.hosts.iter().enumerate() {
             let id = host.id.clone();
             section = section
-                .child(format!("{} · {}", host.name, host.origin))
+                .child(format!(
+                    "{} · Linked for workers · {}",
+                    host.name, host.origin
+                ))
                 .child(button(
                     p,
                     ("worker-remove-outgoing", i),
@@ -158,7 +190,7 @@ impl Hosts {
             .child(button(
                 p,
                 "worker-pair",
-                "Link worker host",
+                "Link by invitation or address",
                 false,
                 !self.busy,
                 cx.listener(|s, _, w, cx| {
@@ -215,13 +247,30 @@ impl Hosts {
                     s.worker_access(
                         id.clone(),
                         grant.clone(),
-                        !grant.may_launch,
-                        grant.ceiling,
-                        grant.may_sync_memory,
+                        WorkerGrant {
+                            may_launch: !grant.may_launch,
+                            ..grant.clone()
+                        },
                         cx,
                     )
                 }),
             ));
+            if links.supports_session_moves {
+                let id = incoming.id.clone();
+                let grant = before.clone();
+                section = section.child(button(
+                    p,
+                    ("worker-accept-moves", i),
+                    if grant.may_accept_moves { "Accept session moves · On" } else { "Accept session moves · Off" },
+                    grant.may_accept_moves,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.worker_access(id.clone(), grant.clone(), WorkerGrant {
+                            may_accept_moves: !grant.may_accept_moves, ..grant.clone()
+                        }, cx)
+                    }),
+                ).tooltip("Let this host send a conversation and its working files here when you move a session."));
+            }
             let id = incoming.id.clone();
             let grant = before.clone();
             section = section.child(button(
@@ -238,9 +287,10 @@ impl Hosts {
                     s.worker_access(
                         id.clone(),
                         grant.clone(),
-                        grant.may_launch,
-                        grant.ceiling,
-                        !grant.may_sync_memory,
+                        WorkerGrant {
+                            may_sync_memory: !grant.may_sync_memory,
+                            ..grant.clone()
+                        },
                         cx,
                     )
                 }),
@@ -264,9 +314,10 @@ impl Hosts {
                         s.worker_access(
                             id.clone(),
                             before.clone(),
-                            before.may_launch,
-                            level,
-                            before.may_sync_memory,
+                            WorkerGrant {
+                                ceiling: level,
+                                ..before.clone()
+                            },
                             cx,
                         )
                     }),

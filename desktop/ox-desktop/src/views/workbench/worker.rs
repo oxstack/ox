@@ -5,8 +5,11 @@ use super::{OpenThread, Workbench};
 use crate::appearance::Palette;
 use crate::appearance::Step;
 use crate::views::host::ParentLink;
-use crate::{activity, row};
+use crate::views::worker_sheet::OpenWorkerHosts;
+use crate::{activity, col, kit::button, row};
 use gpui::{prelude::FluentBuilder, *};
+use ox_desk_core::host_protocol::{Scope, SessionOutcome};
+use ox_desk_core::origin::LinkedWorkerSummary;
 
 impl Workbench {
     /// The recorded parent of an open worker. The launch stamp carries the
@@ -51,7 +54,18 @@ impl Workbench {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
         let origin = store.origin(id)?;
-        let parent = self.parent_link(id, cx);
+        let parent = origin
+            .linked
+            .is_none()
+            .then(|| self.parent_link(id, cx))
+            .flatten();
+        let linked_lead = origin.linked.as_ref().map(|lead| {
+            self.workspace
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|workspace| workspace.read(cx).linked_worker_lead(lead, cx))
+                .unwrap_or_else(|| ("Lead on another host".into(), None))
+        });
         let parent_label = parent.as_ref().map(|parent| {
             let name = parent
                 .title
@@ -72,7 +86,15 @@ impl Workbench {
         let parent_path = parent
             .as_ref()
             .map(|parent| parent.project.to_string_lossy().into_owned());
-        let job = format!("Worker {}", origin.job_id);
+        let job = if self.host_caption.is_some() {
+            format!("Worker {}", origin.job_id)
+        } else {
+            let host = self
+                .link
+                .remote()
+                .map_or("this computer", |host| host.name.as_str());
+            format!("Worker {} on {host}", origin.job_id)
+        };
         let ceiling = format!("Ceiling {}", origin.ceiling.label(origin.runtime));
         let checkout = self.project.display().to_string();
         // Who pays and the model that answered; "(pending)" until the runtime confirms it.
@@ -87,6 +109,28 @@ impl Workbench {
                 .items_center()
                 .text_size(p.text(Step::Ui))
                 .text_color(rgb(p.fg))
+                .when_some(linked_lead, |line, (label, destination)| {
+                    if let Some(destination) = destination {
+                        let workspace = self.workspace.clone();
+                        line.child(crate::kit::toolbar_button(
+                            p,
+                            "linked-worker-lead",
+                            label,
+                            true,
+                            move |_, window, cx| {
+                                if let Some(workspace) =
+                                    workspace.as_ref().and_then(WeakEntity::upgrade)
+                                {
+                                    workspace.update(cx, |s, cx| {
+                                        s.open_destination(&destination, window, cx)
+                                    });
+                                }
+                            },
+                        ))
+                    } else {
+                        line.child(crate::small(p, label))
+                    }
+                })
                 .when_some(
                     parent.zip(parent_label).zip(parent_path),
                     |line, ((parent, label), path)| {
@@ -127,6 +171,110 @@ impl Workbench {
     pub(super) fn workers_line(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.as_ref()?;
         let id = store.selected()?;
+        let scope = Scope {
+            project: self.project.clone(),
+            route: self.route.clone(),
+        };
+        let owner = id.to_owned();
+        let workers = self
+            .workers
+            .read(cx)
+            .results
+            .get(&(scope, owner.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let linked: Vec<LinkedWorkerSummary> = store
+            .session_mark(id, "linked_workers")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let count = workers.len() + linked.len();
+        if count > 0 {
+            let is_open = self.worker_results_open.as_deref() == Some(id);
+            let label = format!("Workers ({count}) {}", if is_open { "▾" } else { "▸" });
+            let mut panel = col().gap_1().child(row().child(button(
+                p,
+                "worker-results-toggle",
+                label,
+                false,
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    s.worker_results_open = (!is_open).then(|| owner.clone());
+                    cx.notify();
+                }),
+            )));
+            if is_open {
+                let mut list = col()
+                    .id("worker-results")
+                    .max_h(px(190.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.line));
+                for (position, worker) in workers.iter().enumerate() {
+                    let target = worker.target.clone();
+                    let title = target
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Worker session".into());
+                    let mut meta = format!(
+                        "{} · {} · {} ceiling",
+                        worker.status, worker.billing, worker.access
+                    );
+                    if let Some(model) = &worker.model {
+                        meta.push_str(&format!(" · {model}"));
+                    }
+                    list = list.child(
+                        col()
+                            .gap_1()
+                            .child(row().child(button(
+                                p,
+                                ("worker-result", position),
+                                title,
+                                false,
+                                true,
+                                cx.listener(move |_, _, _, cx| cx.emit(OpenThread(target.clone()))),
+                            )))
+                            .child(crate::small(p, meta)),
+                    );
+                }
+                for worker in linked {
+                    list = list.child(self.linked_worker_result(worker, p, cx));
+                }
+                panel = panel.child(list);
+            }
+            return Some(panel.into_any_element());
+        }
+        if store.is_host_client()
+            && self.route.runtime.supports_workers()
+            && store.origin(id).is_none()
+            && store.draft(Some(id)).is_empty()
+            && store
+                .transcript(id)
+                .is_some_and(|transcript| transcript.active_turn().is_none())
+            && store
+                .last_result(id)
+                .is_some_and(|res| res.outcome == SessionOutcome::Completed)
+        {
+            return Some(row().child(button(
+                p,
+                "worker-review-starter",
+                "Ask for a second opinion",
+                false,
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(store) = s.store.as_mut()
+                        && store.selected() == Some(owner.as_str())
+                        && store.draft(Some(&owner)).is_empty()
+                    {
+                        store.edit(Some(&owner), "Ask one independent read-only worker to review the result so far. Summarize its findings here.".into());
+                        s.focus_editor_for = Some(Some(owner.clone()));
+                        cx.notify();
+                    }
+                }),
+            )).into_any_element());
+        }
         let tree = self
             .workers
             .read(cx)
@@ -160,5 +308,58 @@ impl Workbench {
                 })
                 .into_any_element(),
         )
+    }
+
+    fn linked_worker_result(
+        &self,
+        worker: LinkedWorkerSummary,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let workspace = self.workspace.clone();
+        let destination = worker.target.as_ref().and_then(|target| {
+            workspace.as_ref()?.upgrade()?.read(cx).linked_session(
+                &worker.host,
+                &target.scope,
+                &target.session,
+                cx,
+            )
+        });
+        let mut meta = format!("{} · {}", worker.status_label(), worker.route.label());
+        if let Some(ceiling) = worker.ceiling {
+            meta.push_str(&format!(
+                " · {} ceiling",
+                ceiling.label(worker.route.runtime)
+            ));
+        }
+        if let Some(model) = &worker.actual_model {
+            meta.push_str(&format!(" · {model}"));
+        }
+        let title = worker
+            .title
+            .unwrap_or_else(|| format!("Worker #{}", worker.job));
+        let label = format!("{title} on {}", worker.name);
+        col()
+            .gap_1()
+            .child(row().child(button(
+                p,
+                ("linked-worker-result", worker.job),
+                label,
+                false,
+                true,
+                cx.listener(move |_, _, window, cx| {
+                    if let Some((workspace, destination)) = workspace
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .zip(destination.as_ref())
+                    {
+                        workspace.update(cx, |s, cx| s.open_destination(destination, window, cx));
+                    } else {
+                        cx.emit(OpenWorkerHosts);
+                    }
+                }),
+            )))
+            .child(crate::small(p, meta))
+            .into_any_element()
     }
 }
