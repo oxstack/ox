@@ -231,11 +231,10 @@ export async function openPhoneTerminal(
         screen.textContent = f.screen;
         screen.scrollTop = screen.scrollHeight;
         if (nativeLogin) {
-          // Antigravity prints a long OAuth URL. The host supplies the complete
-          // line separately from the terminal's wrapped screen.
+          // The host supplies OAuth URLs that may wrap in the terminal view.
           const candidates = antigravityLogin
             ? [f.login_url]
-            : f.screen.match(/https:\/\/[^\s<>"']+/g) ?? [];
+            : [f.login_url, ...(f.screen.match(/https:\/\/[^\s<>"']+/g) ?? [])];
           for (const candidate of candidates) {
             if (typeof candidate !== "string") continue;
             let url;
@@ -252,7 +251,8 @@ export async function openPhoneTerminal(
                   ? url.origin === "https://accounts.google.com" &&
                     ["/o/oauth2/v2/auth", "/o/oauth2/auth"].includes(url.pathname) &&
                     url.search && !url.hash
-                  : [
+                  : (url.origin === "https://claude.com" &&
+                      url.pathname === "/cai/oauth/authorize") || [
                     "https://claude.ai",
                     "https://platform.claude.com",
                     "https://console.anthropic.com",
