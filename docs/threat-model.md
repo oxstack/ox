@@ -159,6 +159,39 @@ A paired device doing any of this is the user acting remotely.
   carries commands, message text, tool arguments or diffs.
 - Push endpoints are limited to Apple's, Google's and Mozilla's services.
 
+### Native approval push relay
+
+The pilot uses outbound HTTPS from an opted-in OX host to a relay. The host
+authenticates each device using its existing pairing and keeps the approval
+record and the authority to decide it. The relay authenticates the sending
+host with a separate credential scoped to that host and treats request
+headers and bodies as untrusted.
+
+- Enrollment binds the provider routing token to the authenticated host and
+  paired installation. Unpairing revokes the binding and cancels queued work
+  for it. A new token starts a new generation. The relay checks registration
+  state, generation and event expiry again before dispatch.
+- The relay holds routing tokens, opaque installation and event references,
+  and delivery timestamps and status. APNs and FCM receive the routing token,
+  a fixed generic alert and an opaque event reference. Session titles,
+  prompts, commands, decisions and pairing keys stay on the paired path.
+- A notification tap fetches the current approval from the paired host. An
+  alert can arrive twice, after revocation or after resolution because the
+  provider may already have accepted the send. The host checks the pairing
+  and current request before showing or acting on it. A relay or provider
+  outage may delay the alert. The paired app can open pending approvals
+  directly over the existing connection.
+- The pilot uses dedicated APNs and FCM credentials for the app builds they
+  serve. These are separate from the Apple distribution identity, App Store
+  Connect upload key and OX host credentials. The relay sends only to the
+  configured providers. Self-operated relays use credentials authorized for
+  their installed builds.
+- Access to the relay datastore, its WAL and backups exposes routing tokens
+  and delivery metadata. Keep them on a private volume with restricted
+  backups and purge retired data. The relay can suppress or send misleading
+  alerts if compromised. The phone and host still authenticate each other
+  for approval access and decisions.
+
 ### The release pipeline
 
 - The signing certificate and the App Store Connect key are in the

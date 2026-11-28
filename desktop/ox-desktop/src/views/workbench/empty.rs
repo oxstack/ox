@@ -4,7 +4,7 @@ use super::Workbench;
 use crate::appearance::{Palette, Step};
 use crate::kit::{SPACE_L, button, col, row};
 use gpui::{prelude::FluentBuilder, *};
-use ox_desk_core::runtime::Billing;
+use ox_desk_core::runtime::{Billing, Runtime};
 
 /// Ask the host to open its folder picker, so a user with no thread can open a project.
 pub(in crate::views) struct OpenProject;
@@ -110,7 +110,11 @@ impl Workbench {
                     .font_family(crate::appearance::LABEL_FONT)
                     .text_size(p.text(Step::Label) * 0.9)
                     .text_color(rgb(p.quiet()))
-                    .child("PASTE OR DROP SCREENSHOTS & FILES · @ TO MENTION · / FOR COMMANDS"),
+                    .child(if self.route.runtime == Runtime::OpenCode {
+                        "Type /model to choose a model"
+                    } else {
+                        "PASTE OR DROP SCREENSHOTS & FILES · @ TO MENTION · / FOR COMMANDS"
+                    }),
             )
     }
 }
