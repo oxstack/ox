@@ -24,6 +24,7 @@ use ox_desk_core::{
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
     runtime::RequestId,
+    slash::{self, Suggestion},
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
@@ -244,6 +245,13 @@ impl Mobile {
             ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
             ComposerOwner::Hidden => (false, false, false, false, ""),
         };
+        // The phone editor runs below the GPUI view, so UIKit draws the
+        // command list above it. The input test has no conversation commands.
+        let suggestions = if conversation {
+            self.slash_suggestions()
+        } else {
+            Vec::new()
+        };
         ios_composer::show(
             self.composer_epoch,
             self.composer_revision,
@@ -254,6 +262,7 @@ impl Mobile {
                 running,
             },
             text,
+            &suggestions,
         );
     }
 
@@ -604,6 +613,45 @@ impl Mobile {
         self.store().is_some_and(|store| {
             store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
         })
+    }
+
+    /// Slash commands the phone can run from the conversation itself. The
+    /// Store decides what this particular thread supports; `/terminal` and
+    /// informational hints stay out because only the host can act on them.
+    fn slash_suggestions(&self) -> Vec<Suggestion> {
+        let owner = self.owner();
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let caps = store.command_caps(owner);
+        slash::suggestions(store.draft(owner), &caps, |command| {
+            matches!(
+                store.parse_command(owner, command),
+                Some(action)
+                    if !matches!(action, slash::Action::Terminal | slash::Action::Hint(_))
+            )
+        })
+    }
+
+    /// A suggestion only fills the composer; the person still presses Send.
+    #[cfg(target_os = "android")]
+    fn insert_suggestion(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), command.clone());
+        }
+        // Commands are one line, so the caret belongs after the text a person
+        // may still extend. `set_value` emits no change event, so the draft was
+        // written above.
+        let end = gpui_component::input::Position {
+            line: 0,
+            character: command.chars().count() as u32,
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_value(command, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1024,6 +1072,8 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let can_send =
             self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        #[cfg(target_os = "android")]
+        let suggestions = self.slash_suggestions();
         let older = owner
             .filter(|_| {
                 transcript
@@ -1080,9 +1130,15 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: [AnyElement; 0] = [];
+                let controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]
-                let controls = [
+                let mut controls: Vec<AnyElement> = Vec::new();
+                #[cfg(target_os = "android")]
+                if !suggestions.is_empty() {
+                    controls.push(self.suggestion_list(suggestions, cx).into_any_element());
+                }
+                #[cfg(target_os = "android")]
+                controls.extend([
                     keyboard_on_tap(
                         Textarea::new(&self.composer),
                         self.composer.read(cx).focus_handle(cx),
@@ -1106,9 +1162,54 @@ impl Mobile {
                                 .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
                         )
                         .into_any_element(),
-                ];
+                ]);
                 controls
             })
+    }
+
+    /// A bounded vertical list directly above the composer: rows are easier to
+    /// read at thumb width than wrapped chips, and the height stays fixed while
+    /// the list scrolls.
+    #[cfg(target_os = "android")]
+    fn suggestion_list(&self, rows: Vec<Suggestion>, cx: &mut Context<Self>) -> impl IntoElement {
+        const ROW: f32 = 44.;
+        const GAP: f32 = 6.;
+        const VISIBLE: f32 = 4.;
+        let mut list = column()
+            .id("slash-suggestions")
+            .gap_1()
+            .max_h(px(ROW * VISIBLE + GAP * (VISIBLE - 1.)))
+            .overflow_y_scroll();
+        for (index, row) in rows.into_iter().enumerate() {
+            let command = row.command.clone();
+            let accessible = format!("{}, {}", row.command, row.label);
+            list = list.child(
+                Button::new(("slash-suggestion", index))
+                    .w_full()
+                    .h(px(ROW))
+                    .accessibility_label(accessible)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.insert_suggestion(command.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .w_full()
+                            .min_w_0()
+                            .child(div().text_sm().child(row.command))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(row.label),
+                            ),
+                    ),
+            );
+        }
+        list
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
