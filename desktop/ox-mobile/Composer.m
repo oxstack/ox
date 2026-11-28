@@ -38,6 +38,7 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *_suggestionsHeight;
     uint64_t _epoch;
     uint64_t _revision;
+    uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
     BOOL _showingInputTest;
@@ -246,14 +247,15 @@ static __weak OXComposer *composer;
 - (void)updateSuggestions {
     // Composing with marked text owns the editor; a suggestion must never
     // replace the marked range. The list returns when composition ends.
-    BOOL hidden = _suggestions.count == 0 || _editor.markedTextRange != nil || self.hidden;
+    BOOL hidden = _suggestions.count == 0 || _suggestionsRevision != _revision ||
+        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden;
     _suggestionsScroll.hidden = hidden;
     NSUInteger visible = MIN(_suggestions.count, (NSUInteger)4);
     _suggestionsHeight.constant = hidden || visible == 0 ? 0 : visible * 50 - 6;
 }
 
 - (void)useSuggestion:(UIButton *)sender {
-    if (_editor.markedTextRange != nil || _pendingSubmit != 0) {
+    if (_suggestionsScroll.hidden || sender.superview != _suggestionsStack) {
         return;
     }
     NSInteger index = sender.tag;
@@ -306,7 +308,10 @@ static __weak OXComposer *composer;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     [_send setTitle:running ? @"Steer" : @"Send" forState:UIControlStateNormal];
-    [self rebuildSuggestions:conversation ? suggestions : @[]];
+    if (revision == _revision) {
+        _suggestionsRevision = revision;
+        [self rebuildSuggestions:conversation ? suggestions : @[]];
+    }
     [self updateActions];
     [self updateEditorHeight];
 }
@@ -347,7 +352,10 @@ static __weak OXComposer *composer;
 
 - (void)emit:(OXComposerAction)action text:(NSString *)text {
     if (action != OXComposerStop) {
+        // A new edit invalidates suggestions for the previous draft until Rust
+        // renders this revision.
         ++_revision;
+        [self updateSuggestions];
     }
     if (action == OXComposerSubmit) {
         _pendingSubmit = _revision;
