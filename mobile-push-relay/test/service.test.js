@@ -359,6 +359,36 @@ test('never overlaps dispatch batches and dispatches nothing after stop', async 
   assert.equal(service.stats().inFlight, false);
 });
 
+test('zero idle delay gives HTTP and timers a turn between SQLite claims', async (t) => {
+  const ws = workspace(t);
+  const store = ws.openStore();
+  const claim = store.claimDeliveries.bind(store);
+  let yielded = false;
+  let claimsBeforeYield = 0;
+  store.claimDeliveries = async (options) => {
+    if (!yielded) {
+      claimsBeforeYield += 1;
+      if (claimsBeforeYield === 1) {
+        setImmediate(() => { yielded = true; });
+      }
+      // Let the test report and shut down even if the loop stops yielding.
+      if (claimsBeforeYield === 50) await sleep(1);
+    }
+    return claim(options);
+  };
+
+  const { service, address } = await ws.start({ store, idleDelayMs: 0 });
+  await waitFor(() => yielded);
+  assert.ok(claimsBeforeYield < 50);
+  const registered = await call(address.port, {
+    method: 'PUT',
+    headers: authHeaders(ws.credential),
+    body: registerBody(),
+  });
+  assert.equal(registered.status, 200);
+  assert.deepEqual(await service.stop(), { drained: true });
+});
+
 test('bounds shutdown when an injected adapter blocks and starts no duplicate batch', async (t) => {
   const ws = workspace(t);
   let releaseSend;

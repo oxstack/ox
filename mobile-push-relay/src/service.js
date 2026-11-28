@@ -410,7 +410,9 @@ class RelayService {
           }
         }
 
-        if (delayMs > 0 && !this.#stopping) await this.#sleep(delayMs);
+        // An immediate SQLite claim may settle without giving HTTP callbacks
+        // a turn. Even a zero delay schedules the next batch through a timer.
+        if (!this.#stopping) await this.#sleep(delayMs);
       }
     } catch {
       // The loop itself must not take the process down or write anything.
