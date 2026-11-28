@@ -1137,7 +1137,6 @@ impl Workbench {
             self.finish_pending_row_action(window, cx);
         }
         let move_button = self.live_move_button(p, cx);
-        let move_panel = self.live_move_panel(p, cx);
         let source_reserved = self.live_move_locked();
         let move_pending = self.live_move_pending();
         let controls = (!move_pending).then(|| self.thread_menu(cx)).flatten();
@@ -1166,6 +1165,12 @@ impl Workbench {
         let review = asks.is_none().then(|| self.review_panel(cx)).flatten();
         let review_width = px(self.review_width as f32 + 5.);
         let narrow_review = review.is_some() && self.pane_width - review_width < px(500.);
+        let move_panel = self.live_move_panel(p, cx);
+        let (move_panel, review_move_panel) = if narrow_review {
+            (None, move_panel)
+        } else {
+            (move_panel, None)
+        };
         let detail_width = if review.is_some() && !narrow_review {
             self.pane_width - review_width
         } else if preview.is_some() && !full_preview {
@@ -1564,7 +1569,15 @@ impl Workbench {
                         .w(px(self.review_width as f32))
                         .flex_shrink_0()
                         .when(narrow_review, |pane| pane.w_full().min_w_0())
-                        .child(pane),
+                        .child(match review_move_panel {
+                            Some(panel) => col()
+                                .size_full()
+                                .min_h_0()
+                                .child(panel.flex_shrink_0())
+                                .child(div().w_full().flex_1().min_h_0().child(pane))
+                                .into_any_element(),
+                            None => pane,
+                        }),
                 )
             })
             .children(preview)
