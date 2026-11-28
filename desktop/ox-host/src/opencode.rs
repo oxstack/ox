@@ -177,7 +177,7 @@ impl Adapter {
                 .no_proxy()
                 .redirect(Policy::none())
                 .connect_timeout(IO_TIMEOUT)
-                .timeout(IO_TIMEOUT)
+                .timeout(EVENT_TIMEOUT)
                 .build()?,
             origin,
             password,
@@ -265,7 +265,7 @@ impl Adapter {
                 "model": { "providerID": "ox", "modelID": self.profile.owner().billing_alias() },
                 "parts": [{ "type": "text", "text": text }]
             })),
-            (StatusCode::NO_CONTENT, IO_TIMEOUT),
+            (StatusCode::NO_CONTENT, Some(IO_TIMEOUT)),
         )?;
         Ok(())
     }
@@ -295,7 +295,7 @@ impl Adapter {
             &["session", id, "message"],
             &query,
             None,
-            (StatusCode::OK, IO_TIMEOUT),
+            (StatusCode::OK, Some(IO_TIMEOUT)),
         )?;
         let before = response
             .headers()
@@ -334,7 +334,9 @@ impl Adapter {
             &["event"],
             &[],
             None,
-            (StatusCode::OK, EVENT_TIMEOUT),
+            // The blocking client default applies to each read. An override on
+            // the request would also expire the entire live response body.
+            (StatusCode::OK, None),
         )?;
         Events::new(response, id.to_owned())
     }
@@ -522,7 +524,7 @@ impl Adapter {
             path,
             query,
             body,
-            (StatusCode::OK, IO_TIMEOUT),
+            (StatusCode::OK, Some(IO_TIMEOUT)),
         )?;
         read_json(response, operation)
     }
@@ -530,6 +532,7 @@ impl Adapter {
     fn verify_authentication(&self) -> Result<()> {
         let response = self
             .request_builder(Method::GET, &["session", "status"], &[])?
+            .timeout(IO_TIMEOUT)
             .send()?;
         if !matches!(
             response.status(),
@@ -566,12 +569,14 @@ impl Adapter {
         path: &[&str],
         query: &[(&str, &str)],
         body: Option<Value>,
-        (status, timeout): (StatusCode, Duration),
+        (status, timeout): (StatusCode, Option<Duration>),
     ) -> Result<Response> {
         let mut request = self
             .request_builder(method, path, query)?
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(timeout);
+            .basic_auth("opencode", Some(&self.password));
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
