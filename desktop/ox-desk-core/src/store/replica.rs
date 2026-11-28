@@ -1680,6 +1680,11 @@ mod local_command_tests {
             first.unsent_drafts().is_empty(),
             "nothing typed means nothing to park"
         );
+        assert_eq!(
+            first.applied_restores(),
+            [("t00000".into(), "restore-1".into())],
+            "the marker alone is still state the phone keeps"
+        );
 
         let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
         relaunched.seed_applied_restores(first.applied_restores());
@@ -1689,6 +1694,25 @@ mod local_command_tests {
             relaunched.draft(Some("t00000")),
             "",
             "the deliberate clear survives even though no text was saved"
+        );
+    }
+
+    #[test]
+    fn a_parked_replica_keeps_a_restore_marker_with_no_text() {
+        let (mut old, _) = counting_replica();
+        old.apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        old.edit(Some("t00000"), String::new());
+        let parked = old
+            .take_replica_drafts()
+            .expect("a marker alone is state worth carrying");
+
+        let (mut fresh, _) = counting_replica();
+        fresh.restore_replica_drafts(parked);
+        assert_eq!(fresh.draft(Some("t00000")), "");
+        assert_eq!(
+            fresh.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
         );
     }
 
