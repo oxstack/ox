@@ -5,22 +5,18 @@ use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, ProcessView, Scope, Server, VERSION},
     links::LinkEvent,
-    store::{Profile, Route, Store, ThreadRow, replica},
+    store::{Route, Store, ThreadRow, replica},
 };
-use ox_host_service::{Paths, ensure_running, is_running};
+use ox_host_service::{Paths, connect_running, ensure_running, is_running};
 #[cfg(test)]
 use std::io::BufRead as _;
 use std::{
     collections::HashSet,
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -37,6 +33,29 @@ impl HostLink {
         match self {
             Self::Local => None,
             Self::Remote(host) => Some(host),
+        }
+    }
+    pub(crate) fn local_opencode_available(&self, project: &Path) -> io::Result<bool> {
+        if self.remote().is_some() {
+            return Ok(false);
+        }
+        // The picker checks the running host without preparing a session subscription.
+        let Some(mut socket) = connect_running(&Paths::discover()?)? else {
+            return Ok(false);
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write_frame(
+            &mut socket,
+            &Client::LocalOpenCodeAvailable {
+                project: project.to_owned(),
+            },
+        )?;
+        match read_frame(&mut BufReader::new(socket))? {
+            Server::LocalOpenCodeAvailable { available } => Ok(available),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Could not check the local OpenCode runtime",
+            )),
         }
     }
     pub fn open_shell(&self, project: PathBuf, cx: &mut gpui::App) -> Result<(), String> {
@@ -480,11 +499,12 @@ impl HostLink {
             project: project.clone(),
             route: route.clone(),
         };
-        let (mut input, mut socket, caps, version) = self.handshake()?;
+        let (input, mut socket, caps, version) = self.handshake()?;
         if !ox_desk_core::host_protocol::supports_route(version, &scope.route) {
-            return Err(io::Error::other(
-                "Update this OX host to open Antigravity sessions.",
-            ));
+            return Err(io::Error::other(format!(
+                "Update this OX host to open {} sessions.",
+                scope.route.runtime.name()
+            )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
         write_frame(
@@ -496,82 +516,12 @@ impl HostLink {
             },
         )?;
         let client = getrandom::u64().map_err(io::Error::other)?;
-        let (tx, rx) = mpsc::sync_channel::<(String, Action, Option<String>)>(256);
-        let receive = Arc::new(receive);
-        let writer_scope = scope.clone();
-        let fail = receive.clone();
-        thread::Builder::new()
-            .name("ox-host-write".into())
-            .spawn(move || {
-                let mut out = BufWriter::new(socket);
-                for (id, mut action, approval) in rx {
-                    if !placement
-                        && let Action::StartWorker(s) = &mut action
-                        && s.host.as_deref() == Some("parent")
-                        && s.needs.is_none()
-                    {
-                        s.host = None;
-                    }
-                    if let Err(e) = write_frame(
-                        &mut out,
-                        &Client::Act {
-                            id,
-                            scope: writer_scope.clone(),
-                            action,
-                            approval,
-                        },
-                    ) {
-                        fail(LinkEvent::Closed {
-                            reason: e.to_string(),
-                            stderr_tail: vec![],
-                        });
-                        break;
-                    }
-                }
-                let _ = out.get_ref().shutdown(Shutdown::Both);
-            })?;
-        thread::Builder::new()
-            .name("ox-host-read".into())
-            .spawn(move || {
-                loop {
-                    match read_frame(&mut input) {
-                        Ok(frame) => receive(LinkEvent::Host(Box::new(frame))),
-                        Err(error) => {
-                            receive(LinkEvent::Closed {
-                                reason: error.to_string(),
-                                stderr_tail: vec![],
-                            });
-                            break;
-                        }
-                    }
-                }
-            })?;
-        let seq = AtomicU64::new(0);
-        let remote = self.remote().is_some();
-        Ok(Store::remote_client(
-            Profile {
-                project,
-                route,
-                provider: String::new(),
-            },
-            move |action, approval| {
-                // The native path revalidates slash commands on the host and cannot
-                // fall through to a local terminal handoff.
-                let action = match action {
-                    Action::PaletteCommand(owner, text) if remote => {
-                        Action::NativeCommand(owner, text)
-                    }
-                    other => other,
-                };
-                let id = format!(
-                    "desktop-{client:016x}-{}",
-                    seq.fetch_add(1, Ordering::Relaxed)
-                );
-                tx.try_send((id.clone(), action, approval))
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                Ok(id)
-            },
-        ))
+        replica::ReplicaTransport {
+            request_prefix: format!("desktop-{client:016x}"),
+            native_commands: self.remote().is_some(),
+            worker_placement: placement,
+        }
+        .attach(scope, input, socket, receive)
     }
 }
 pub(crate) type CatalogResult = (Vec<(Scope, ThreadRow)>, Vec<String>);

@@ -1,43 +1,53 @@
 //! Remote access service and its same-user desktop administration interface.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod access;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod admin;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod bridge;
 #[cfg(feature = "client")]
 pub mod client;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod discovery;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod host_profile;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod host_updates;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod inventory;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod paired_hosts;
-#[cfg(feature = "client")]
+mod pairing;
+#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod phone_link;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod push;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod serve;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod server;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod state;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod worker_checkout;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub use server::{run, run_with_jobs, run_with_receivers};
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod linked_jobs;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod memory_sync;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod move_manifest;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod move_transport;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod worker_result;
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(
+    test,
+    feature = "server",
+    not(any(target_os = "ios", target_os = "android"))
+))]
 mod fixture {
     #[test]
     #[ignore = "launched by the disposable browser fixture"]
@@ -54,7 +64,7 @@ mod fixture {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod cartridges;
 
 #[cfg(any(feature = "client", feature = "server"))]

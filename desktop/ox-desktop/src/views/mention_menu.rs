@@ -11,6 +11,7 @@ use gpui_component::input::{Textarea, TextareaState};
 use ox_desk_core::{
     actions::Action as DeskAction,
     mentions::{ImageInput, token},
+    runtime::Runtime,
     store::Store,
 };
 use std::{
@@ -165,6 +166,9 @@ impl Workbench {
         editor: Entity<TextareaState>,
         cx: &mut Context<Self>,
     ) {
+        if self.route.runtime == Runtime::OpenCode {
+            return;
+        }
         let read = editor.read(cx);
         let value = read.value();
         let Some(store) = &mut self.store else {
@@ -548,6 +552,9 @@ pub(super) fn composer_input(
     current_match: usize,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    if store.profile().route.runtime == Runtime::OpenCode {
+        return col().child(Textarea::new(&editor).appearance(false));
+    }
     let p = Palette::get(cx);
     let view = cx.weak_entity();
     let dest = owner.clone();
