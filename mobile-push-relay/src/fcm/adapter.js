@@ -97,7 +97,7 @@ export class FcmPushAdapter {
 
     const ttlSeconds = Math.min(
       MAX_TTL_SECONDS,
-      Math.max(1, Math.ceil((parsed.expiresAtMs - nowMs) / 1000)),
+      Math.floor((parsed.expiresAtMs - nowMs) / 1000),
     );
     const body = JSON.stringify(
       buildFcmMessage({
@@ -225,7 +225,7 @@ function fcmMessageId(bodyText) {
     // Only the documented message name is kept, so a successful response
     // cannot smuggle arbitrary text into an outcome.
     return typeof name === 'string' &&
-      /^projects\/[A-Za-z0-9:._-]{1,128}\/messages\/[A-Za-z0-9:._-]{1,128}$/.test(name)
+      /^projects\/[A-Za-z0-9:._-]{1,128}\/messages\/[A-Za-z0-9:%._-]{1,128}$/.test(name)
       ? name
       : undefined;
   } catch {

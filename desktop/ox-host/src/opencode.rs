@@ -2,11 +2,16 @@
 //! subscription is live only; a caller must reconcile history and approvals
 //! after disconnect. The OX host owns the durable session registry.
 
+mod asks;
+mod bootstrap;
 mod events;
 mod profile;
+pub mod runtime;
 #[path = "../../../src/sse.rs"]
 mod sse;
 
+use asks::NativeAsk;
+pub use bootstrap::Hosted;
 pub use events::{Event, Events};
 pub use profile::{Owner, Profile};
 
@@ -44,6 +49,11 @@ pub enum Error {
     },
     IncompatibleReply(&'static str),
     BlockedByCancellation,
+    UnknownSession,
+    TurnInProgress,
+    ConflictingSend,
+    AmbiguousSend,
+    RegistryUnavailable,
     UnknownPermission,
     Transport(reqwest::Error),
     Io(io::Error),
@@ -68,6 +78,19 @@ impl fmt::Display for Error {
             }
             Self::BlockedByCancellation => {
                 out.write_str("OpenCode cancellation is still being reconciled")
+            }
+            Self::UnknownSession => {
+                out.write_str("OpenCode session is absent from this host route")
+            }
+            Self::TurnInProgress => out.write_str("An OpenCode turn is still in progress"),
+            Self::ConflictingSend => {
+                out.write_str("OpenCode send ID conflicts with the host receipt")
+            }
+            Self::AmbiguousSend => out.write_str(
+                "OpenCode did not confirm the send; reconcile or stop the turn before trying again",
+            ),
+            Self::RegistryUnavailable => {
+                out.write_str("OpenCode host registry must be reopened after a storage error")
             }
             Self::UnknownPermission => {
                 out.write_str("OpenCode permission is no longer pending in this session")
@@ -120,6 +143,8 @@ impl Session {
 struct NativeSession {
     id: String,
     directory: PathBuf,
+    #[serde(rename = "parentID")]
+    parent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +168,8 @@ pub struct PermissionRequest {
     pub permission: String,
     pub patterns: Vec<String>,
     pub tool: Option<Value>,
+    #[serde(default)]
+    pub metadata: Value,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,7 +244,7 @@ impl Adapter {
 
     pub fn create(&self, owner: &Owner, title: &str) -> Result<Session> {
         self.check_owner(owner)?;
-        let native = self.json(
+        let native: NativeSession = self.json(
             "create a session",
             Method::POST,
             &["session"],
@@ -230,6 +257,10 @@ impl Adapter {
     /// Recover a session ID from the host's trusted durable registry.
     pub fn reopen_registered(&self, owner: &Owner, native_id: &str) -> Result<Session> {
         self.check_owner(owner)?;
+        self.session(self.native_session(native_id)?)
+    }
+
+    fn native_session(&self, native_id: &str) -> Result<NativeSession> {
         check_id(native_id, "ses_")?;
         let native: NativeSession = self.json(
             "reopen the session",
@@ -243,7 +274,10 @@ impl Adapter {
                 "OpenCode returned a different session",
             ));
         }
-        self.session(native)
+        if native.directory != self.profile.owner().project() {
+            return Err(Error::OwnerMismatch);
+        }
+        Ok(native)
     }
 
     pub fn push_text(
@@ -328,6 +362,15 @@ impl Adapter {
 
     pub fn events(&self, owner: &Owner, session: &Session) -> Result<Events> {
         let id = self.check_session(owner, session)?;
+        self.open_events(Some(id.to_owned()))
+    }
+
+    pub fn route_events(&self, owner: &Owner) -> Result<Events> {
+        self.check_owner(owner)?;
+        self.open_events(None)
+    }
+
+    fn open_events(&self, session: Option<String>) -> Result<Events> {
         let response = self.request(
             "open the native event stream",
             Method::GET,
@@ -338,7 +381,7 @@ impl Adapter {
             // the request would also expire the entire live response body.
             (StatusCode::OK, None),
         )?;
-        Events::new(response, id.to_owned())
+        Events::new(response, session)
     }
 
     pub fn pending(&self, owner: &Owner, session: &Session) -> Result<Vec<PermissionRequest>> {
@@ -388,6 +431,24 @@ impl Adapter {
     /// Stop the turn and resolve any native asks left behind by stock abort.
     /// The host must also fence its own receipts before calling this method.
     pub fn cancel(&mut self, owner: &Owner, session: &Session) -> Result<()> {
+        self.cancel_scoped(owner, session, None)
+    }
+
+    fn cancel_turn(
+        &mut self,
+        owner: &Owner,
+        session: &Session,
+        tasks: &HashSet<String>,
+    ) -> Result<()> {
+        self.cancel_scoped(owner, session, Some(tasks))
+    }
+
+    fn cancel_scoped(
+        &mut self,
+        owner: &Owner,
+        session: &Session,
+        tasks: Option<&HashSet<String>>,
+    ) -> Result<()> {
         let id = self.check_session(owner, session)?.to_owned();
         self.fenced.insert(id.clone());
         let aborted: bool = self.json(
@@ -409,11 +470,19 @@ impl Adapter {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        for ask in self.pending_in(&id)? {
+        let pending = |adapter: &Self| match tasks {
+            Some(tasks) => adapter.pending_turn_in(&id, tasks),
+            None => Ok(adapter
+                .pending_in(&id)?
+                .into_iter()
+                .map(NativeAsk::Permission)
+                .collect()),
+        };
+        for ask in pending(self)? {
             if Instant::now() >= deadline {
                 return Err(Error::BlockedByCancellation);
             }
-            if let Err(error) = self.reply(&ask.id, Decision::Reject)
+            if let Err(error) = self.reject_native(&ask)
                 && !matches!(
                     error,
                     Error::NativeStatus {
@@ -425,7 +494,7 @@ impl Adapter {
                 return Err(error);
             }
         }
-        if !self.pending_in(&id)?.is_empty() {
+        if !pending(self)?.is_empty() {
             return Err(Error::BlockedByCancellation);
         }
         self.fenced.remove(&id);
