@@ -18,6 +18,10 @@ serves the host API until `SIGTERM` or `SIGINT`. See [RUNNING.md](RUNNING.md)
 for the variable table, the host credential and service account formats, the
 shutdown bounds and the fixed startup failure codes.
 
+For the self-operated container, see [CONTAINER.md](CONTAINER.md). The image
+runs as a non-root user, installs only the locked production dependencies, and
+expects the state directory and credential files as explicit mounts.
+
 ```sh
 npm ci
 npm start
