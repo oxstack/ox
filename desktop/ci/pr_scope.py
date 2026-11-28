@@ -33,6 +33,8 @@ def lanes(paths, full_ci):
                    "desktop/ox-host-web/src/*", "src/version.rs")
     # The phone settings tests launch the ox CLI against a temporary configuration.
     browser = (*shared, "desktop/ox-host-web/*", "src/*", "desktop/ci/browser-runtime.sh")
+    mobile = (*shared, "desktop/ox-host-web/src/*", "desktop/ox-host-protocol/*",
+              "desktop/ox-mobile/*", "desktop/packaging/ox-desktop.png", ".github/workflows/mobile.yml")
     native_tests = (
         *build_inputs, "src/*.rs", "tests/*.rs", "desktop/ox-*/*.rs",
         "desktop/ox-*/tests/*", "desktop/tests/*",
@@ -56,7 +58,8 @@ def lanes(paths, full_ci):
     if verify_focus or (not packages and touched(browser)):
         focused.append("ubuntu-24.04")
     return {"native": full_ci or touched(native_tests), "packages": packages,
-            "mac_package": mac_package, "focused": focused, "full": full_ci}
+            "mac_package": mac_package, "focused": focused, "full": full_ci,
+            "mobile": full_ci or touched(mobile)}
 
 
 if __name__ == "__main__":

@@ -61,6 +61,14 @@ struct Unconfirmed {
     attachments: Vec<Option<String>>,
     seen: usize,
 }
+
+/// Local composer state that a client can keep while a scope is disconnected.
+pub struct ReplicaDrafts {
+    drafts: HashMap<Option<String>, compose::Draft>,
+    unconfirmed: Vec<Unconfirmed>,
+    restored_seen: HashMap<String, String>,
+    restored_pending: bool,
+}
 impl Remote {
     pub(super) fn can(&self, id: &str, cap: &str) -> bool {
         self.caps
@@ -517,29 +525,57 @@ impl Store {
         if loaded > 0 {
             self.remote_mut().restore = Some((loaded, None));
         }
-        let Link::Host(old) = &mut previous.link else {
-            return;
+        if let Some(drafts) = previous.take_replica_drafts() {
+            self.restore_replica_drafts(drafts);
+        } else {
+            self.drafts.clear();
+            let remote = self.remote_mut();
+            remote.restored_seen.clear();
+            remote.unconfirmed.clear();
+        }
+    }
+
+    pub fn take_replica_drafts(&mut self) -> Option<ReplicaDrafts> {
+        let Link::Host(old) = &mut self.link else {
+            return None;
         };
-        self.remote_mut().restored_seen = std::mem::take(&mut old.restored_seen);
+        let mut drafts = std::mem::take(&mut self.drafts);
         let mut unsent: Vec<_> = std::mem::take(&mut old.pending).into_values().collect();
-        // Input the old replica was already holding back for the same reason.
-        let waiting = std::mem::take(&mut old.unconfirmed);
-        self.remote_mut().unconfirmed = waiting;
+        let mut unconfirmed = std::mem::take(&mut old.unconfirmed);
+        let restored_seen = std::mem::take(&mut old.restored_seen);
         unsent.sort_by_key(|(_, _, seen)| *seen);
-        let mut restored = false;
+        let mut restored_pending = false;
         for (owner, draft, seen) in unsent {
             let Some(draft) = draft else { continue };
             let (text, attachments) = draft.signature();
-            draft.restore_before(self.drafts.entry(owner.clone()).or_default());
-            self.remote_mut().unconfirmed.push(Unconfirmed {
+            draft.restore_before(drafts.entry(owner.clone()).or_default());
+            unconfirmed.push(Unconfirmed {
                 owner,
                 text,
                 attachments,
                 seen,
             });
-            restored = true;
+            restored_pending = true;
         }
-        if restored {
+        if drafts.is_empty() && unconfirmed.is_empty() && restored_seen.is_empty() {
+            return None;
+        }
+        Some(ReplicaDrafts {
+            drafts,
+            unconfirmed,
+            restored_seen,
+            restored_pending,
+        })
+    }
+
+    /// Restore a saved composer into a fresh replica for the same scope before
+    /// applying host events that may reconcile an unconfirmed send.
+    pub fn restore_replica_drafts(&mut self, saved: ReplicaDrafts) {
+        self.drafts = saved.drafts;
+        let remote = self.remote_mut();
+        remote.unconfirmed = saved.unconfirmed;
+        remote.restored_seen = saved.restored_seen;
+        if saved.restored_pending {
             self.notice = Some(
                 "The connection dropped while sending. Your message is back in the composer; check the conversation before sending it again.".into(),
             );
@@ -1221,6 +1257,21 @@ mod local_command_tests {
             route: Route::CODEX_SUBSCRIPTION,
             provider: "openai".into(),
         }
+    }
+
+    #[test]
+    fn a_parked_composer_restores_new_and_existing_conversation_drafts() {
+        let (mut old, _) = counting_replica();
+        old.edit(None, "new conversation".into());
+        old.edit(Some("existing"), "another draft".into());
+        let drafts = old.take_replica_drafts().unwrap();
+        assert!(old.draft(None).is_empty());
+
+        let (mut fresh, _) = counting_replica();
+        fresh.restore_replica_drafts(drafts);
+        assert_eq!(fresh.draft(None), "new conversation");
+        assert_eq!(fresh.draft(Some("existing")), "another draft");
+        assert!(fresh.draft(Some("unrelated")).is_empty());
     }
     fn snapshot(seq: u64, sessions: Vec<SessionView>) -> Server {
         Server::Snapshot {

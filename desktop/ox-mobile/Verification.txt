@@ -1,0 +1,104 @@
+OX #89 | Linux spike and iPhone verification
+
+Verdict
+-------
+The shared Rust core builds for iOS. The GPUI UI path is viable through linking:
+the probe binds OX's exact component versions to gpui-mobile, compiles the
+same Textarea type that the OX composer uses, and links an arm64 UIKit app.
+Running that app and judging prompt input are the remaining decision gates.
+
+Results against the five questions
+----------------------------------
+1. Text input: device verification pending. Upstream uses a hidden native
+   UITextView for marked text, and the probe subscribes to GPUI focus and blur.
+   The UIKit host constrains the view to keyboardLayoutGuide. At this revision
+   gpui-mobile explicitly sets UITextAutocorrectionTypeNo. The scratch text
+   view retains the composition only, so test corrections to previous words
+   as well as the current word before assuming a trait change is sufficient.
+   Dictation, touch selection, the edit menu, paste, and physical keyboard
+   shortcuts need separate checks. There is a hardware key FFI entry point,
+   but the upstream Swift host and this probe do not explicitly forward UIKit
+   press events to it.
+2. gpui-component: build and link pass with gpui-pre 0.3.12,
+   gpui-component 0.10.0, gpui-kit-assets 0.10.0, and OX's tree-sitter features.
+   The probe uses a Textarea and a selectable List of 240 OX transcript items.
+   Runtime rendering, interactions and icon installation are unverified.
+   The upstream gpui-mobile example Rust library checked on both the device
+   and ARM64 simulator targets. It resolved gpui-component 0.9.1, which is
+   why the probe uses a separate manifest pinned to OX's versions.
+3. Shared crates: cargo check --locked passed for ox-desk-core and
+   ox-host-protocol on aarch64-apple-ios, aarch64-apple-ios-sim,
+   x86_64-apple-ios and x86_64-unknown-linux-gnu. A full device-target
+   cargo build also linked the protocol generator as an arm64 Mach-O.
+   The iOS core graph omits
+   ox-pty and ox-host-service. Linux ran 209 tests with zero failures and
+   six existing ignores. The protocol generator's --check passed.
+   The runtime protocol types are ox_desk_core::host_protocol.
+   ox-host-protocol is the build-time schema/TypeScript generator binary.
+4. Touch: device verification pending. There is code for raw touch,
+   momentum, safe areas and traits. Test scroll/fling and interruption,
+   tap targets, long press in text and in the list, rotation, and dark mode.
+5. Maturity: open. No VoiceOver or Dynamic Type bridge was identified in
+   the inspected gpui-mobile iOS platform code. Confirm with VoiceOver and
+   a large system font. No App Store or TestFlight validation was performed.
+
+Tools and source
+----------------
+- OX origin/main c805b7368d6fcf4e7cc3c36d08ec1f9667d229d4
+- itsbalamurali/gpui-mobile 5f6afdb570ac2d14f239c8b1e81e483392e9afdd
+- Debian 13 x86_64, Rust 1.100.0, Swift 6.4.3 (Clang 21)
+- xtool 1.24.0 AppImage and its v1.1.0 Darwin toolset (LLD 21.1.6)
+- Device compile/link used iPhoneOS 27.1 SDK from xybp888/iOS-SDKs
+  4a48e5409f8ea6ac422c44d91b86fa0f8ae010ff, deployment target iOS 17.0.
+- The component ARM64 simulator target check used the older iPhoneSimulator
+  14.5 headers from wimal-build/iPhoneSimulator.sdk
+  3376bbd9625e3487092bd7cf3b5fcd3c1afc15ba. Treat that as Rust target
+  coverage. A modern Xcode SDK is needed to build the probe's UIKit wrapper
+  for the simulator.
+- The handoff branch is based on OX edf58e577746e4d6171a23b87902b41d1357dccc.
+  Its standalone probe passed the iPhone Rust check and rebuilt the
+  unsigned arm64 UIKit app with the pinned gpui-mobile Git dependency.
+
+I ran xtool new --skip-setup, xtool dev build, xtool devices and xtool install.
+The standard SwiftPM build requested the Xcode XIP or a prepared Darwin SDK.
+Apple's Xcode 27.1 download required login, and the SDK-header mirror alone
+did not supply a working Swift SDK. The probe uses Clang and xtool's Darwin
+linker directly for this reason. The linker emitted iOS platform support
+warnings, but produced an arm64 Mach-O with the iOS 27.1 SDK load command.
+No device was listed, and xtool install stopped at Apple authentication.
+The linked device app is unsigned. Neither Xcode nor an iOS runtime
+was exercised in this workspace.
+
+What remains for one core
+-------------------------
+Reuse Store::remote_client and ox_desk_core::host_protocol on iOS. The
+desktop binary and ox-host-web's current client feature still link
+ox-host-service and ox-pty, so give the phone a client-only transport
+boundary and keep launch, local permissions and PTYs on the host. If
+typing and touch pass, extract the transcript and composer from their
+Workbench/desktop dependencies and feed them the same replica. First
+render a real OX view with fixture data, then pair with a real host and
+verify one prompt and its streamed response on the same desktop thread.
+If the GPUI input gaps are unacceptable, the PWA plus a thin native shell
+remains the issue's alternative.
+
+vphone-linux follow-up
+----------------------
+I tested vphone-linux at 5c4e0ec33c0189ee10d484d965848b3b9d37e39f.
+The VM creation dry run selected iPhone17,3 with iOS 27.0.1 (24A446).
+Actual dependency setup exited at "sudo: command not found". The checkout's
+VM creation also needs privileged USB/IP restore steps. This workspace had
+47 GB free, below the project's roughly 60 GB estimate for creation alone.
+There was no existing VM bundle to start.
+
+I repackaged the unsigned probe as OXGPUIProbe-vphone.ipa and verified the
+ZIP, bundle ID, executable permissions and arm64 Mach-O header. The stock
+tools/install-ipa.py opened the file and reached its AF_VSOCK socket call,
+which the host refused with EPERM. No upload or guest-side app launch ran.
+
+On a host with a running vphone-linux guest using the default vsock CID:
+
+  python3 tools/install-ipa.py /path/to/OXGPUIProbe-vphone.ipa \
+    --launch com.example.ox.gpui-probe --cid 3
+
+The guest handles signing for this install path.

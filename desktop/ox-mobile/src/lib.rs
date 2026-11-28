@@ -1,0 +1,56 @@
+#![cfg(any(target_os = "ios", target_os = "android"))]
+
+mod credentials;
+mod mobile;
+mod probe;
+mod remote;
+
+use gpui::{
+    App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, WindowOptions, div,
+};
+use gpui_component::Root;
+
+fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
+    // Dismissing the system keyboard can leave the GPUI editor focused.
+    div()
+        .child(input)
+        .capture_any_mouse_down(move |event, window, _| {
+            if event.button == MouseButton::Left && focus.is_focused(window) {
+                gpui_mobile::show_keyboard();
+            }
+        })
+}
+
+fn launch(cx: &mut App) {
+    gpui_component::init(cx);
+    cx.open_window(WindowOptions::default(), |window, cx| {
+        let app = cx.new(|cx| mobile::Mobile::new(window, cx));
+        cx.new(|cx| Root::new(app, window, cx))
+    })
+    .expect("open OX Mobile");
+}
+
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_register_app() {
+    gpui_mobile::ios::ffi::set_app_callback(Box::new(launch));
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    use gpui_mobile::android::jni;
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("ox-mobile"),
+    );
+    jni::install_panic_hook();
+    credentials::android::initialize(app.internal_data_path());
+    jni::init_platform(&app);
+    let platform = jni::shared_platform().expect("Android GPUI platform");
+    gpui::Application::with_platform(platform.into_rc())
+        .with_assets(gpui_kit_assets::Assets)
+        .run(launch);
+}
