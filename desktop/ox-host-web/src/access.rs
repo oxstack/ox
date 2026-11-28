@@ -16,7 +16,7 @@ use std::{
 };
 
 pub const DEFAULT_LOOPBACK_PORT: u16 = 48162;
-pub const DEFAULT_HTTPS_PORT: u16 = 8443;
+pub use crate::pairing::DEFAULT_HTTPS_PORT;
 const PORT: u16 = DEFAULT_LOOPBACK_PORT;
 
 pub fn validate_ports(

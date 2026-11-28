@@ -57,7 +57,7 @@ impl Invitation {
             .trim_end_matches('/')
             .strip_suffix(":443")
             .unwrap_or(&raw);
-        let mut origin = crate::serve::origin(normalized).ok_or_else(|| {
+        let mut origin = crate::pairing::origin(normalized).ok_or_else(|| {
             io::Error::other("Enter the HTTPS .ts.net address printed by ox host pair.")
         })?;
         if invitation.is_none()
@@ -75,7 +75,7 @@ impl Invitation {
         {
             code.to_owned()
         } else {
-            crate::admin::manual_code(code).ok_or_else(|| {
+            crate::pairing::manual_code(code).ok_or_else(|| {
                 io::Error::other("Enter the 12-character code or paste the full invitation link.")
             })?
         };
@@ -268,11 +268,27 @@ impl DeviceKey {
     }
 }
 pub async fn register(invite: Invitation, label: &str) -> io::Result<Credential> {
-    register_as(invite, label, None).await
+    register_kind(invite, label, "desktop", None).await
 }
+/// Pair a native phone with the same permissions and sender surface as the web phone.
+pub async fn register_phone(invite: Invitation, label: &str) -> io::Result<Credential> {
+    register_kind(invite, label, "phone", None).await
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) async fn register_as(
     invite: Invitation,
     label: &str,
+    source: Option<&str>,
+) -> io::Result<Credential> {
+    let class = if source.is_some() { "host" } else { "desktop" };
+    register_kind(invite, label, class, source).await
+}
+
+async fn register_kind(
+    invite: Invitation,
+    label: &str,
+    class: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
     #[cfg(any(test, feature = "fixture-transport"))]
@@ -285,11 +301,11 @@ pub(crate) async fn register_as(
     #[cfg(not(any(test, feature = "fixture-transport")))]
     let (http, (key, saved)) = (http()?, DeviceKey::generate()?);
     let result: io::Result<String> = async {
-        let (class, message, refusal) = if let Some(source) = source {
-            ("host", format!("{}.host.{source}", invite.code),
+        let (message, refusal) = if let Some(source) = source {
+            (format!("{}.host.{source}", invite.code),
              "Worker pairing was refused. Use a fresh worker invitation from the receiving host (ox host pair --worker-host). Both hosts need the invited Tailscale login.")
         } else {
-            ("desktop", invite.code.clone(),
+            (invite.code.clone(),
              "Pairing was refused. Check your Tailscale login and get a fresh invitation with ox host pair.")
         };
         let mut payload = json!({"code":invite.code, "signature":key.sign(&message)?,
@@ -316,6 +332,10 @@ pub(crate) async fn register_as(
     })
 }
 impl Credential {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     pub fn discard_key(&self) -> io::Result<()> {
         match DeviceKey::load(&self.key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -336,6 +356,7 @@ pub struct OpenHost {
 
 /// Ask a host whether its pairing window is open. Only the window's state
 /// crosses the tailnet; the login it admits stays private.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) async fn window_status(origin: &str) -> io::Result<Option<(String, i64)>> {
     let http = Client::builder()
         .timeout(Duration::from_secs(4))
@@ -364,14 +385,29 @@ pub(crate) async fn window_status(origin: &str) -> io::Result<Option<(String, i6
 /// Enrol in a host whose pairing window the operator opened, instead of
 /// carrying an invitation to it. The host only queues the request: the
 /// operator there accepts it, and this waits for that decision.
+pub async fn register_phone_window(address: &str, label: &str) -> io::Result<Credential> {
+    let origin = crate::pairing::window_origin(address)?;
+    register_window_kind(&origin, label, "phone", None).await
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) async fn register_window(
     origin: &str,
     label: &str,
     source: Option<&str>,
 ) -> io::Result<Credential> {
+    let class = if source.is_some() { "host" } else { "desktop" };
+    register_window_kind(origin, label, class, source).await
+}
+
+async fn register_window_kind(
+    origin: &str,
+    label: &str,
+    class: &str,
+    source: Option<&str>,
+) -> io::Result<Credential> {
     let (http, (key, saved)) = (http()?, DeviceKey::generate()?);
     let result: io::Result<String> = async {
-        let class = if source.is_some() { "host" } else { "desktop" };
         let mut payload = json!({"key":key.public()?, "class":class, "label":label});
         if let Some(source) = source {
             payload["source"] = json!(source);
@@ -467,7 +503,7 @@ impl PairedClient {
         Ok(())
     }
     pub fn new(origin: &str, credential: &Credential) -> io::Result<Self> {
-        let origin = crate::serve::origin(origin)
+        let origin = crate::pairing::origin(origin)
             .ok_or_else(|| io::Error::other("Invalid saved host address"))?;
         if origin != credential.origin {
             return Err(io::Error::other(
@@ -541,6 +577,17 @@ impl PairedClient {
         );
         Ok(json!({"nonce":nonce,"signature":self.key.sign(&message)?}))
     }
+    pub async fn choose_project(
+        &self,
+        path: &std::path::Path,
+        route: &ox_desk_core::runtime::Route,
+    ) -> io::Result<std::path::PathBuf> {
+        let reply = self
+            .settings(json!({"action": "choose_project", "path": path, "route": route}))
+            .await?;
+        serde_json::from_value(reply["project"].clone()).map_err(io::Error::other)
+    }
+
     pub async fn settings(&self, action: Value) -> io::Result<Value> {
         let timeout = match action["action"].as_str() {
             Some(

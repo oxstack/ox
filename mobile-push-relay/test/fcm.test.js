@@ -85,6 +85,14 @@ test('caps the ttl at the FCM maximum', async () => {
   assert.equal(JSON.parse(transport.calls[0].body).message.android.ttl, '2419200s');
 });
 
+test('rounds the ttl down and requests immediate delivery below one second', async () => {
+  for (const [remainingMs, expected] of [[1500, '1s'], [999, '0s']]) {
+    const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
+    await adapter(transport).send(approvalRequest({ expiresAt: NOW + remainingMs }));
+    assert.equal(JSON.parse(transport.calls[0].body).message.android.ttl, expected);
+  }
+});
+
 test('refuses an oversized payload without asking for an access token', async () => {
   let asked = 0;
   const transport = scriptedTransport([]);
@@ -104,14 +112,15 @@ test('refuses an oversized payload without asking for an access token', async ()
 });
 
 test('returns the FCM message id on delivery', async () => {
+  const messageId = 'projects/ox-push-12345/messages/0:1500415314455276%31bd1c9631bd1c96';
   const transport = scriptedTransport([
-    { status: 200, headers: {}, bodyText: '{"name":"projects/ox-push-12345/messages/1:abc"}' },
+    { status: 200, headers: {}, bodyText: JSON.stringify({ name: messageId }) },
   ]);
   const outcome = await adapter(transport).send(approvalRequest());
   assert.deepEqual({ ...outcome }, {
     provider: 'fcm',
     status: Status.DELIVERED,
-    messageId: 'projects/ox-push-12345/messages/1:abc',
+    messageId,
   });
 });
 
