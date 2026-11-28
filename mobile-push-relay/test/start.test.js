@@ -5,6 +5,7 @@ import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import test from 'node:test';
 import { CONFIG_KEYS, loadRelayConfig } from '../src/config.js';
+import { createProviderAdapters } from '../src/providers.js';
 import { openRelay, openRelayFromEnvironment, main } from '../src/start.js';
 import { Provider } from '../src/store/relay-store.js';
 import { SqliteRelayStore } from '../src/store/sqlite-store.js';
@@ -68,6 +69,32 @@ test('creates only the configured provider adapters', async (t) => {
   const fcm = await openRelayFromEnvironment(onlyFcm.env);
   assert.deepEqual(fcm.providers, ['fcm']);
   assert.deepEqual(await fcm.stop(), { drained: true, released: true });
+});
+
+test('uses installation IDs for Android deliveries in the configured relay', async (t) => {
+  const fixture = relayFixture(t, { apns: false });
+  const config = loadRelayConfig(fixture.env);
+  const routedTo = [];
+  const { adapters, close } = createProviderAdapters(config, {
+    createFcmTransport: () => ({
+      async send({ body }) {
+        const { fid, token } = JSON.parse(body).message;
+        routedTo.push({ fid, token });
+        return { status: 200, headers: {}, bodyText: '{}' };
+      },
+    }),
+    createAccessTokenProvider: () => async () => 'fixture-access-token',
+  });
+  t.after(close);
+
+  const fid = 'c123456789AbCDef_-mnoP';
+  const outcome = await adapters.fcm.send({
+    routingToken: fid,
+    approvalRef: EVENT_REF,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(outcome.status, 'delivered');
+  assert.deepEqual(routedTo, [{ fid, token: undefined }]);
 });
 
 test('does not release the store when a blocked adapter outlives the bound', async (t) => {

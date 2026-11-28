@@ -72,6 +72,8 @@ exactly `https://oauth2.googleapis.com/token`; `auth_uri` and
 The relay requests only
 `https://www.googleapis.com/auth/firebase.messaging` and reuses a cached access
 token until it is within a minute of expiry.
+The Android pilot registers with Firebase Installation IDs. The process sends
+those IDs in the HTTP v1 `fid` field.
 
 ## Start
 

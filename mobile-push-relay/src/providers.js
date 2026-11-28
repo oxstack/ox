@@ -76,6 +76,7 @@ export function createProviderAdapters(
       }
       adapters.fcm = new FcmPushAdapter({
         projectId: config.fcm.projectId,
+        targetField: 'fid',
         accessTokenProvider,
         transport,
         now,
