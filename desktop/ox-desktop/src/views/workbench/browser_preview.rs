@@ -3,6 +3,7 @@ use super::Workbench;
 use crate::{
     appearance::Palette,
     kit::{button, col, row, small},
+    platform::{MovePhase, MoveStatus},
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -34,6 +35,7 @@ struct Viewport {
     address: Entity<InputState>,
     frame: Option<stream::Frame>,
     screenshot_supported: bool,
+    screenshot_paused: bool,
     capturing: bool,
     error: Option<String>,
     needs_install: bool,
@@ -228,16 +230,19 @@ impl Render for Viewport {
                     panel.child(row().justify_end().child(button(
                         p,
                         "browser-preview-evidence",
-                        if self.capturing {
+                        if self.screenshot_paused {
+                            "Screenshots paused during move"
+                        } else if self.capturing {
                             "Adding screenshot…"
                         } else {
                             "Add screenshot"
                         },
                         true,
-                        !self.capturing && self.stopping.is_none(),
+                        !self.capturing && !self.screenshot_paused && self.stopping.is_none(),
                         cx.listener(|s, _, _, cx| {
                             if let Some(frame) = &s.frame
                                 && !s.capturing
+                                && !s.screenshot_paused
                             {
                                 cx.emit(AddScreenshot(frame.jpeg.clone()));
                             }
@@ -263,7 +268,7 @@ impl Render for Viewport {
                 .child("Set up Preview")
                 .child(small(
                     p,
-                    "OX downloads agent-browser and uses Chrome or Chromium if available.",
+                    "OX installs agent-browser and uses Chrome or Chromium if available.",
                 ))
                 .children(self.error.as_ref().map(|error| small(p, error.clone())))
                 .child(row().child(button(
@@ -349,6 +354,28 @@ impl Render for Viewport {
 }
 
 impl Workbench {
+    pub(super) fn sync_browser_preview_move(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.browser_preview.as_ref() else {
+            return;
+        };
+        let phase = self.live_move_phase();
+        if phase.is_some_and(MovePhase::source_fenced) {
+            self.clear_browser_preview(Some(window), cx);
+            return;
+        }
+        let paused = phase.is_some_and(MovePhase::locks_composer);
+        preview.viewport.update(cx, |viewport, cx| {
+            if viewport.screenshot_paused != paused {
+                viewport.screenshot_paused = paused;
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn clear_browser_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if let Some(preview) = self.browser_preview.take()
             && let Some(image) = preview
@@ -369,6 +396,9 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_move_locked() {
+            return;
+        }
         let Some(owner) = self.browser_owner().map(str::to_owned) else {
             return;
         };
@@ -423,6 +453,8 @@ impl Workbench {
                     if store.profile().project != project
                         || store.profile().route != route
                         || !store.can_compose(Some(&owner))
+                        || MoveStatus::read(store, &owner)
+                            .is_some_and(|mark| mark.phase.locks_composer())
                     {
                         return false;
                     }
@@ -461,7 +493,10 @@ impl Workbench {
     }
 
     fn browser_owner(&self) -> Option<&str> {
-        if !self.front || self.link.remote().is_some() {
+        if !self.front
+            || self.link.remote().is_some()
+            || self.live_move_phase().is_some_and(MovePhase::source_fenced)
+        {
             return None;
         }
         let store = self.store.as_ref()?;
@@ -489,6 +524,7 @@ impl Workbench {
         let project = self.project.clone();
         let label = session_label(&self.route, &owner);
         let screenshot_supported = self.route.runtime != Runtime::Antigravity;
+        let screenshot_paused = self.live_move_locked();
         let viewport = cx.new(|cx| {
             let address =
                 cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:3000"));
@@ -513,6 +549,7 @@ impl Workbench {
                 address,
                 frame: None,
                 screenshot_supported,
+                screenshot_paused,
                 capturing: false,
                 error: None,
                 needs_install: false,
