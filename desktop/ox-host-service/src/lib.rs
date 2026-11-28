@@ -309,13 +309,18 @@ impl Drop for SocketGuard {
 }
 
 pub fn is_running(paths: &Paths) -> io::Result<bool> {
+    Ok(connect_running(paths)?.is_some())
+}
+
+/// Connect to the owned host socket if it already has a listener.
+pub fn connect_running(paths: &Paths) -> io::Result<Option<UnixStream>> {
     if socket_meta(&paths.socket)?.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     match UnixStream::connect(&paths.socket) {
-        Ok(_) => Ok(true),
+        Ok(stream) => Ok(Some(stream)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            Ok(false)
+            Ok(None)
         }
         Err(e) => Err(e),
     }
@@ -495,12 +500,21 @@ mod tests {
         let paths = fixture(tmp.path());
         paths.prepare().unwrap();
         stale_socket(&paths.socket);
+        assert!(connect_running(&paths).unwrap().is_none());
         drop(SocketGuard::bind(&paths).unwrap());
         fs::write(&paths.socket, "keep").unwrap();
+        assert_eq!(
+            connect_running(&paths).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
         assert!(SocketGuard::bind(&paths).is_err());
         assert_eq!(fs::read_to_string(&paths.socket).unwrap(), "keep");
         fs::remove_file(&paths.socket).unwrap();
         std::os::unix::fs::symlink(tmp.path().join("missing"), &paths.socket).unwrap();
+        assert_eq!(
+            connect_running(&paths).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
         assert!(SocketGuard::bind(&paths).is_err());
         assert!(paths.socket.is_symlink());
     }

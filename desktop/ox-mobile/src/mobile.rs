@@ -8,23 +8,24 @@ use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     text::TextView,
 };
 use ox_desk_core::{
     actions::Action,
+    asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
     runtime::RequestId,
-    store::{Connection, Store},
+    store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
 use ox_host_web::client::PairedClient;
-use std::{io, path::PathBuf, time::Instant};
+use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -38,6 +39,12 @@ enum Screen {
     InputTest,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewedAsk {
+    id: RequestId,
+    token: String,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
@@ -46,7 +53,7 @@ pub(crate) struct Mobile {
     code: Entity<InputState>,
     composer: Entity<TextareaState>,
     provider_keys: Option<Entity<ProviderKeys>>,
-    question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
+    question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
     client: Option<PairedClient>,
@@ -55,6 +62,7 @@ pub(crate) struct Mobile {
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
+    drafts: HashMap<Scope, ReplicaDrafts>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -117,6 +125,7 @@ impl Mobile {
             project: None,
             scope: None,
             session: None,
+            drafts: HashMap::new(),
             creating: false,
             list,
             list_owner: None,
@@ -261,8 +270,21 @@ impl Mobile {
                     route: scope.route,
                 };
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
-                if reconnecting && let Some(previous) = app.store_mut() {
-                    session.store.recover_from(previous);
+                if reconnecting {
+                    if let Some(previous) = app.store_mut() {
+                        session.store.recover_from(previous);
+                    }
+                } else {
+                    if let Some(previous_scope) = app.scope.clone()
+                        && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
+                    {
+                        app.drafts.insert(previous_scope, drafts);
+                    }
+                    if let Some(drafts) = app.drafts.remove(&resolved) {
+                        session.store.restore_replica_drafts(drafts);
+                    }
+                    app.question_fields = None;
+                    app.question_subscriptions.clear();
                 }
                 app.events = None;
                 app.session = Some(session);
@@ -360,12 +382,17 @@ impl Mobile {
         let current = self
             .ask()
             .filter(|ask| !ask.questions.is_empty())
-            .map(|ask| (ask.id.clone(), ask.questions.clone()));
-        if current.as_ref().map(|(id, _)| id) == self.question_fields.as_ref().map(|(id, _)| id) {
+            .and_then(|ask| {
+                self.reviewed_ask(&ask.id)
+                    .map(|review| (review, ask.questions.clone()))
+            });
+        if current.as_ref().map(|(review, _)| review)
+            == self.question_fields.as_ref().map(|(review, _)| review)
+        {
             return;
         }
         self.question_subscriptions.clear();
-        self.question_fields = current.map(|(id, questions)| {
+        self.question_fields = current.map(|(review, questions)| {
             let fields: Vec<_> = questions
                 .iter()
                 .map(|question| {
@@ -383,8 +410,32 @@ impl Mobile {
                         cx.notify();
                     })
                 }));
-            (id, fields)
+            (review, fields)
         });
+    }
+
+    fn reviewed_ask(&self, id: &RequestId) -> Option<ReviewedAsk> {
+        Some(ReviewedAsk {
+            id: id.clone(),
+            token: self.store()?.command_review_token(id)?.to_owned(),
+        })
+    }
+
+    fn review_is_current(&mut self, review: &ReviewedAsk, cx: &mut Context<Self>) -> bool {
+        if self.screen == Screen::Conversation
+            && self.ask().is_some_and(|ask| ask.id == review.id)
+            && self
+                .store()
+                .and_then(|store| store.command_review_token(&review.id))
+                == Some(review.token.as_str())
+        {
+            return true;
+        }
+        self.failure(
+            io::Error::other("This request changed. Review the current request."),
+            cx,
+        );
+        false
     }
 
     fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
@@ -470,6 +521,9 @@ impl Mobile {
                         app.session = None;
                         app.events = None;
                         app.scope = None;
+                        app.drafts.clear();
+                        app.question_fields = None;
+                        app.question_subscriptions.clear();
                         app.origin.clear();
                         app.directory.projects.clear();
                         app.directory.routes.clear();
@@ -794,38 +848,38 @@ impl Mobile {
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.store().map(Store::state) {
-            Some(Connection::Connecting) => div().text_sm().child("Connecting…").into_any_element(),
+        let message = match self.store().map(Store::state) {
+            Some(Connection::Connecting) => {
+                return div().text_sm().child("Connecting…").into_any_element();
+            }
             Some(Connection::SignInRequired) => div()
                 .text_sm()
-                .child("Sign in to this runtime on the OX host.")
-                .into_any_element(),
-            Some(Connection::Closed(reason)) => column()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(reason.clone()),
+                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::Closed(reason)) => div()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(reason.clone()),
+            _ => return div().into_any_element(),
+        };
+        column()
+            .child(message)
+            .child(
+                button(
+                    "reconnect",
+                    if self.busy {
+                        "Reconnecting…"
+                    } else {
+                        "Reconnect"
+                    },
                 )
-                .child(
-                    button(
-                        "reconnect",
-                        if self.busy {
-                            "Reconnecting…"
-                        } else {
-                            "Reconnect"
-                        },
-                    )
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(scope) = app.scope.clone() {
-                            app.connect_scope(scope, window, cx);
-                        }
-                    })),
-                )
-                .into_any_element(),
-            _ => div().into_any_element(),
-        }
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    if let Some(scope) = app.scope.clone() {
+                        app.connect_scope(scope, window, cx);
+                    }
+                })),
+            )
+            .into_any_element()
     }
 
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -929,7 +983,7 @@ impl Mobile {
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = ask.id.clone();
+        let review = self.reviewed_ask(&ask.id);
         let mut pane = column()
             .p_2()
             .rounded_md()
@@ -946,18 +1000,34 @@ impl Mobile {
             pane = pane.child(div().text_sm().child(command.command.clone()));
         }
         pane = pane.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
-            let id = id.clone();
-            button(("decision", index), decision.label.clone()).on_click(cx.listener(
-                move |app, _, window, cx| {
-                    app.action(Action::AnswerAsk(id.clone(), index), window, cx);
-                },
-            ))
+            let review = review.clone();
+            let label = match &decision.detail {
+                Some(detail) => format!("{}. {detail}", decision.label),
+                None => decision.label.clone(),
+            };
+            column()
+                .when_some(decision.detail.as_ref(), |choice, detail| {
+                    choice.child(div().text_sm().child(detail.clone()))
+                })
+                .child(
+                    button(("decision", index), decision.label.clone())
+                        .accessibility_label(label)
+                        .disabled(review.is_none())
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(review) = &review
+                                && app.review_is_current(review, cx)
+                            {
+                                app.action(Action::AnswerAsk(review.id.clone(), index), window, cx);
+                            }
+                        })),
+                )
         }));
-        if let Some((_, fields)) = self
+        if let Some((form_review, fields)) = self
             .question_fields
             .as_ref()
-            .filter(|(owner, _)| owner == &id)
+            .filter(|(form_review, _)| Some(form_review) == review.as_ref())
         {
+            let form_review = form_review.clone();
             let ready = fields
                 .iter()
                 .all(|field| !field.read(cx).value().trim().is_empty());
@@ -969,11 +1039,17 @@ impl Mobile {
                             .child(question.question.clone())
                             .children(choices.iter().enumerate().map(|(item, choice)| {
                                 let field = field.clone();
-                                let choice = choice.label.clone();
-                                button(("question-choice", index * 100 + item), choice.clone())
+                                let label = choice.label.clone();
+                                let multi = question.multi_select;
+                                let selected =
+                                    choice_selected(&field.read(cx).value(), &label, multi);
+                                button(("question-choice", index * 100 + item), label.clone())
+                                    .selected(selected)
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         field.update(cx, |input, cx| {
-                                            input.set_value(choice.clone(), window, cx)
+                                            let answer =
+                                                toggle_choice(&input.value(), &label, multi);
+                                            input.set_value(answer, window, cx)
                                         });
                                         cx.notify();
                                     }))
@@ -990,17 +1066,20 @@ impl Mobile {
                         .primary()
                         .disabled(!ready)
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            if let Some((request, fields)) = app
+                            if !app.review_is_current(&form_review, cx) {
+                                return;
+                            }
+                            if let Some((_, fields)) = app
                                 .question_fields
                                 .as_ref()
-                                .filter(|(request, _)| request == &id)
+                                .filter(|(review, _)| review == &form_review)
                             {
                                 let values = fields
                                     .iter()
                                     .map(|field| field.read(cx).value().to_string())
                                     .collect();
                                 app.action(
-                                    Action::AnswerQuestions(request.clone(), values),
+                                    Action::AnswerQuestions(form_review.id.clone(), values),
                                     window,
                                     cx,
                                 );
@@ -1008,7 +1087,11 @@ impl Mobile {
                         })),
                 );
         }
-        pane
+        column()
+            .id("approval")
+            .max_h(relative(0.5))
+            .overflow_y_scroll()
+            .child(pane.flex_shrink_0())
     }
 
     fn message_row(&self, index: usize) -> AnyElement {
