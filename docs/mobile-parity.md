@@ -7,23 +7,18 @@ specific reason it stays elsewhere.
 
 ## Where the rows come from
 
-Issue #95 is a review of a handoff plan named "OX Mobile to PWA retirement"
-(2026-11-28, `spike/ios-gpui-89` at `1c3e0c2`). The plan document itself is not
-in any commit reachable from `origin`, nor in the issue and pull-request text
-searched for #89, #95, #96 and #97. Only the review survives. The rows below
-are therefore reconstructed from the two surfaces the plan had to cover:
+Issue #95 reviews the handoff plan “OX Mobile to PWA retirement”
+(2026-11-28, `spike/ios-gpui-89` at `1c3e0c2`). This checklist uses the
+review decisions and the capabilities in the repository. The original
+table was unavailable in the spike branch, issue threads and prerequisite
+PRs. Map its rows here if the handoff becomes available.
 
-- the shipped phone client, the web app in `desktop/ox-host-web/assets`
-  (`index.html`, `app.js`, `settings.js`, `sw.js`, `pair-camera.js`);
-- the native client in `desktop/ox-mobile` and the shared transport it uses.
+- The browser phone client lives in `desktop/ox-host-web/assets`.
+- The native client and its shared transport are wired through
+  `desktop/ox-mobile`.
 
-If the original table surfaces, map its rows onto this list and add anything
-missing. Nothing here is invented as a plan decision: every row names the
-code that defines the capability.
-
-Evidence was read at `mobile/parity-plan` (`116f512`, based on
-`origin/mobile/native-app` and `main` at `3234845`). This document is a code
-reading, not a device test. It does not retire the browser client.
+The status column reflects code at PR #97's `116f512`. Update it as features
+land and record device verification in the gates below.
 
 ### Status words
 
@@ -66,7 +61,7 @@ memory, 6 advanced configuration.
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). There is no cross-session needs bar. |
 | P14 | Keep a draft over a reconnect and an app restart. `app.js` draft records in local storage, `restoreHostDrafts()`. | native · 2 | `partial` - drafts live in the shared `Store` and are recovered on reconnect (`connect_scope` calls `recover_from`). They are not written to disk, so they do not survive an app relaunch. |
 | P15 | Composer extras: slash-command suggestions, `@` file mentions, image attachments, model picker, Enter behaviour. `index.html` composer, `composer-tools.js`, `app.js` `commandSuggestions()`. | native · 2 | `partial` - a multiline textarea sends text and the shared store parses slash commands. There is no suggestion list, file mention, image attachment or model picker. |
-| P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - the native conversation has no session settings or usage view. |
+| P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
 | P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `absent` - see N1-N2 below and gate G6. The browser's Web Push path is not an APNs/FCM path. |
@@ -83,7 +78,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P23 | Paired-device list, pending pairing requests, accept/decline, revoke, open a pairing window, host mode policy. `settings.js` `remote()`, `hostModePolicy()`. | native · 4 | `absent` - native can remove its own pairing (`forget()`), not manage the host's device list. CLI fallback: `ox host devices`, `pending`, `approve`, `deny`, `revoke`, `policy`. |
+| P23 | Paired-device list, pending pairing requests, accept/decline, revoke, open a pairing window, host mode policy. `settings.js` `remote()`, `hostModePolicy()`. | native · 4 | `absent` - native can remove its own pairing (`forget()`). Host device management is pending. CLI fallback: `ox host devices`, `pending`, `approve`, `deny`, `revoke`, `policy`. |
 | P24 | Host updates: Automatic, Download only, Manual; Stable or Dev. `settings.js` `hostUpdates()`, `remote_settings.rs` `HostUpdate`. | native · 4 | `absent`; CLI fallback: `ox host update`. |
 | P25 | Host status and diagnosis. Browser shows remote-access state; `ox host doctor` is CLI/desktop only. | native · 4 | `absent`; `host-only` for the checks themselves. A native screen can run and render the same report. |
 | P26 | Host name, placement labels, registered projects and starting mode policy. CLI `name`, `labels`, `project`, `policy`; browser exposes mode policy and worker links. | native · 4 | `absent`; CLI fallback exists. Project registration is needed by P7 before a phone-only user can start. |
@@ -111,8 +106,7 @@ memory, 6 advanced configuration.
 
 ## What the browser cannot do, and the native client must
 
-These are the reasons to be native and are not rows of the browser parity
-table. They are requirements for retiring the PWA, not optional polish.
+Issue #95 requires these native capabilities before PWA retirement.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
@@ -127,7 +121,7 @@ table. They are requirements for retiring the PWA, not optional polish.
 | --- | --- | --- |
 | Start, stop, install, uninstall, restart and diagnose the host; authorize Tailscale Serve. | Host CLI and OS service (`ox host install`, `status`, `doctor`, `restart`, `stop`, `uninstall`). | These configure a login service or need an interactive administrator authorization. The phone can trigger and explain them, but cannot be the only way to bootstrap or repair a host that is down. |
 | The shell process and the stock client's own `/terminal` menu. | Host PTY and stock CLI. | The phone shows the host's terminal; it must not run a local shell or ship `ox-pty`. |
-| Desktop window workspace: resizable panes, command palette, menu bar, window restoration, multi-window. | OX Desktop. | Phone layouts are different views, not a smaller desktop window. |
+| Desktop window workspace: resizable panes, command palette, menu bar, window restoration, multi-window. | OX Desktop. | The phone has its own touch layout and a single conversation view. |
 | Desktop appearance, weather and window preferences. | OX Desktop. | A headless host has no desktop window. |
 | PWA install prompt, manifest cache and service-worker shell. | Removed with the PWA. | The native app is the installed client. |
 
@@ -141,8 +135,8 @@ need a real run before this document can call anything complete.
 | G1 First TestFlight upload from `main` | `.github/workflows/mobile.yml` builds unsigned on every selected run but its `upload` job is conditional on `refs/heads/main`, and PR #97 says the new main-only signing and upload path first runs after merge. No run from `main` is part of this change. |
 | G2 A signed app that can receive push | `desktop/ox-mobile/sign-testflight.sh` copies only `application-identifier`, `com.apple.developer.team-identifier`, `get-task-allow` and `beta-reports-active` into the entitlements it signs with. An `aps-environment` entitlement from the profile is dropped, and the app has no push registration code. Push cannot work until both change and a signed build is inspected. |
 | G3 Camera QR scanning | `Info.plist` has no `NSCameraUsageDescription`, and the native app has no camera code. The browser scanner (`pair-camera.js`) does not carry over. |
-| G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI runs an iOS 27 simulator launch and Android emulator launch only. |
-| G5 A real Android device: keyboard, camera, notifications, distribution | CI builds and launches a debug APK in an x86_64 emulator. There is no Android release signing or distribution path, and no physical-device run. |
+| G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
+| G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
 | G6 Approval push and tap-through | No relay, APNs/FCM credentials, native registration, push entitlement or device run exists. Browser Web Push is a separate mechanism and does not satisfy the native requirement. |
 | G7 Live Activity and biometric gate | No code path. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
@@ -154,7 +148,7 @@ need a real run before this document can call anything complete.
 Do not remove the browser client until all of these are true and recorded
 with the run that proved them:
 
-- [ ] Every `native` row in tiers 1-5 is `present` and device-verified on a
+- [ ] Every `native` row is `present` and device-verified on a
       real iPhone and a real Android device.
 - [ ] G1-G9 are closed, including a signed push build and a
       notification tap that opens the exact pending request from a cold start.
@@ -167,4 +161,3 @@ with the run that proved them:
 - [ ] The PWA routes, assets, manifest, service worker and install prompt are
       removed together, with the browser tests updated or deleted for the
       reason written down.
-
