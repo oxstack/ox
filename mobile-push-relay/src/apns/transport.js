@@ -46,6 +46,13 @@ export function createApnsHttp2Transport({
     next.on('error', () => drop(next));
     next.on('close', () => drop(next));
     next.on('goaway', () => drop(next));
+    if (next.connecting) {
+      const timer = setTimeout(() => next.destroy(new TransportError('timeout')), timeoutMs);
+      timer.unref();
+      for (const event of ['connect', 'error', 'close']) {
+        next.once(event, () => clearTimeout(timer));
+      }
+    }
     session = next;
     return next;
   }
@@ -76,7 +83,7 @@ export function createApnsHttp2Transport({
 
       return await new Promise((resolve, reject) => {
         let settled = false;
-        let status = 0;
+        let status;
         let responseHeaders = {};
         let received = 0;
         const chunks = [];
@@ -113,12 +120,10 @@ export function createApnsHttp2Transport({
         const onSessionClose = () =>
           finish(reject, new TransportError('closed'), { destroySession: true });
 
+        // A short event deadline belongs to its stream. Other approvals
+        // using the same connection can still have time to complete.
         const timer = setTimeout(
-          () =>
-            finish(reject, new TransportError('timeout'), {
-              destroyStream: true,
-              destroySession: true,
-            }),
+          () => finish(reject, new TransportError('timeout'), { destroyStream: true }),
           deadline,
         );
 
@@ -151,6 +156,10 @@ export function createApnsHttp2Transport({
           finish(reject, new TransportError(safeCode(error?.code)), { destroyStream: true });
         });
         request.on('end', () => {
+          if (!Number.isInteger(status) || request.rstCode) {
+            finish(reject, new TransportError('closed'));
+            return;
+          }
           finish(resolve, {
             status,
             headers: responseHeaders,

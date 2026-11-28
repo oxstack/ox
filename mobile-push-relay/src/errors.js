@@ -1,3 +1,5 @@
+import { sanitizeReason } from './reasons.js';
+
 /** An invalid argument or configuration value. Never carries the value itself. */
 export class InvalidInputError extends Error {
   constructor(field) {
@@ -21,7 +23,7 @@ export class TransportError extends Error {
   }
 }
 
-/** Keep a provider or runtime code only when it is a short identifier. */
+/** Keep only recognized provider and runtime codes. */
 export function safeCode(value) {
-  return typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value) ? value : 'unknown';
+  return sanitizeReason(value);
 }
