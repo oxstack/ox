@@ -1,5 +1,7 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 // Rust entry point defined by the probe.
 void gpui_ios_register_app(void);
@@ -14,7 +16,7 @@ bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
 
-// Native QR scanner results. Rust keeps matching values in src/mobile.rs.
+// Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
 enum {
     OXQRCodeScanResultCode = 0,
     OXQRCodeScanResultCancelled = 1,
@@ -23,8 +25,9 @@ enum {
     OXQRCodeScanResultFailed = 4,
 };
 
-// `payload` is a NUL-terminated UTF-8 string, valid only for the call.
-typedef void (*OXQRCodeScanCallback)(int result, const char *payload);
+// Payload bytes are valid only for the call.
+typedef void (*OXQRCodeScanCallback)(int result, const uint8_t *payload, size_t len);
+bool ox_mobile_is_pairing_qr(const uint8_t *payload, size_t len);
 
 // Presents the scanner from the foreground scene on the main queue. The
 // callback receives exactly one result; camera permission is requested first.

@@ -1,3 +1,5 @@
+#[cfg(target_os = "ios")]
+use crate::ios_qr as qr;
 use crate::{
     keyboard_on_tap,
     probe::Probe,
@@ -24,68 +26,6 @@ use ox_desk_core::{
 };
 use ox_host_web::client::PairedClient;
 use std::{io, path::PathBuf, time::Instant};
-
-#[cfg(target_os = "ios")]
-mod qr {
-    use std::{
-        ffi::CStr,
-        os::raw::{c_char, c_int},
-        sync::Mutex,
-    };
-
-    pub(super) enum Event {
-        Code(String),
-        Cancelled,
-        Denied,
-        Unavailable,
-        Failed(String),
-    }
-
-    static EVENTS: Mutex<Option<flume::Sender<Event>>> = Mutex::new(None);
-
-    pub(super) fn events() -> flume::Receiver<Event> {
-        let (sender, receiver) = flume::unbounded();
-        if let Ok(mut slot) = EVENTS.lock() {
-            *slot = Some(sender);
-        }
-        receiver
-    }
-
-    pub(super) fn start() {
-        unsafe { ox_qr_scan_start(receive) }
-    }
-
-    extern "C" fn receive(result: c_int, payload: *const c_char) {
-        let payload = if payload.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(payload) }
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
-        let event = match result {
-            0 => match payload {
-                Some(code) if !code.is_empty() => Event::Code(code),
-                _ => Event::Failed("The camera returned an empty QR code.".into()),
-            },
-            1 => Event::Cancelled,
-            2 => Event::Denied,
-            3 => Event::Unavailable,
-            _ => {
-                Event::Failed(payload.unwrap_or_else(|| "The camera could not scan a code.".into()))
-            }
-        };
-        if let Some(sender) = EVENTS.lock().ok().and_then(|slot| slot.clone()) {
-            let _ = sender.send(event);
-        }
-    }
-
-    unsafe extern "C" {
-        fn ox_qr_scan_start(callback: extern "C" fn(c_int, *const c_char));
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -126,7 +66,7 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "ios")]
     qr_scanning: bool,
     #[cfg(target_os = "ios")]
-    _qr_events: Option<Task<()>>,
+    _qr_events: Task<()>,
 }
 
 impl Mobile {
@@ -163,7 +103,7 @@ impl Mobile {
         #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
-            Some(cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 while let Ok(event) = events.recv_async().await {
                     if this
                         .update_in(cx, |app, window, cx| app.scanned(event, window, cx))
@@ -172,7 +112,7 @@ impl Mobile {
                         break;
                     }
                 }
-            }))
+            })
         };
         let mut app = Self {
             screen: Screen::Pair,
@@ -298,6 +238,10 @@ impl Mobile {
     #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
+        if self.screen != Screen::Pair {
+            cx.notify();
+            return;
+        }
         match event {
             qr::Event::Cancelled => cx.notify(),
             qr::Event::Denied => {
@@ -319,16 +263,6 @@ impl Mobile {
             }
             qr::Event::Code(code) => {
                 if self.busy {
-                    return;
-                }
-                if !code.contains("#pair=")
-                    || ox_host_web::client::Invitation::parse(&code, "").is_err()
-                {
-                    self.error = Some(
-                        "That QR code is not an OX pairing link. Scan the fresh code from the host, or paste the link."
-                            .into(),
-                    );
-                    cx.notify();
                     return;
                 }
                 self.address

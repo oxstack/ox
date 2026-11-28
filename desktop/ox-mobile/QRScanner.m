@@ -20,6 +20,7 @@
 - (instancetype)initWithCallback:(OXQRCodeScanCallback)callback {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
         _callback = callback;
         _sessionQueue = dispatch_queue_create("dev.ox.mobile.qr", DISPATCH_QUEUE_SERIAL);
     }
@@ -29,8 +30,6 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
-    self.modalPresentationStyle = UIModalPresentationFullScreen;
-
     _session = [[AVCaptureSession alloc] init];
     _session.sessionPreset = AVCaptureSessionPreset1280x720;
 
@@ -76,17 +75,19 @@
     _status.textColor = UIColor.whiteColor;
     _status.textAlignment = NSTextAlignmentCenter;
     _status.numberOfLines = 0;
+    _status.adjustsFontForContentSizeCategory = YES;
     _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     _status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     _status.layer.cornerRadius = 10;
     _status.clipsToBounds = YES;
     [self.view addSubview:_status];
 
-    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration filledButtonConfiguration];
+    cancelConfig.title = @"Cancel";
+    cancelConfig.baseBackgroundColor = UIColor.blackColor;
+    cancelConfig.baseForegroundColor = UIColor.whiteColor;
+    UIButton *cancel = [UIButton buttonWithConfiguration:cancelConfig primaryAction:nil];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    [cancel setTitle:@"Cancel" forState:UIControlStateNormal];
-    cancel.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    cancel.tintColor = UIColor.whiteColor;
     [cancel addTarget:self action:@selector(cancel:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:cancel];
 
@@ -176,36 +177,14 @@
         if (![object.type isEqualToString:AVMetadataObjectTypeQRCode] || payload.length == 0) {
             continue;
         }
-        if (![self isPairingLink:payload]) {
+        NSData *encoded = [payload dataUsingEncoding:NSUTF8StringEncoding];
+        if (!ox_mobile_is_pairing_qr(encoded.bytes, encoded.length)) {
             [self showInvalidCode];
             continue;
         }
         [self finishWithResult:OXQRCodeScanResultCode payload:payload];
         return;
     }
-}
-
-// The native adapter only rejects codes that cannot be an invitation at all.
-// The Rust pairing flow still validates the origin and the invitation secret.
-- (BOOL)isPairingLink:(NSString *)payload {
-    NSURLComponents *components =
-        [NSURLComponents componentsWithString:[payload
-                                                 stringByTrimmingCharactersInSet:
-                                                     NSCharacterSet.whitespaceAndNewlineCharacterSet]];
-    if (![components.scheme.lowercaseString isEqualToString:@"https"] || components.host.length == 0) {
-        return NO;
-    }
-    NSString *fragment = components.percentEncodedFragment;
-    if (fragment.length == 0) {
-        return NO;
-    }
-    for (NSString *part in [fragment componentsSeparatedByString:@"&"]) {
-        NSArray<NSString *> *pair = [part componentsSeparatedByString:@"="];
-        if (pair.count == 2 && [pair[0] isEqualToString:@"pair"] && pair[1].length > 0) {
-            return YES;
-        }
-    }
-    return NO;
 }
 
 - (void)showInvalidCode {
@@ -231,9 +210,77 @@
     [self dismissViewControllerAnimated:YES
                              completion:^{
                                  if (callback != NULL) {
-                                     callback(result, payload.UTF8String);
+                                     NSData *encoded = [payload dataUsingEncoding:NSUTF8StringEncoding];
+                                     callback(result, encoded.bytes, encoded.length);
                                  }
                              }];
 }
 
 @end
+
+static UIViewController *OXTopViewController(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState != UISceneActivationStateForegroundActive
+            && windowScene.activationState != UISceneActivationStateForegroundInactive) {
+            continue;
+        }
+        for (UIWindow *window in windowScene.windows) {
+            if (!window.isKeyWindow) {
+                continue;
+            }
+            UIViewController *top = window.rootViewController;
+            while (top.presentedViewController != nil) {
+                top = top.presentedViewController;
+            }
+            return top;
+        }
+    }
+    return nil;
+}
+
+static void OXPresentQRCodeScanner(OXQRCodeScanCallback callback) {
+    UIViewController *top = OXTopViewController();
+    if (top == nil) {
+        callback(OXQRCodeScanResultFailed, NULL, 0);
+        return;
+    }
+    OXQRCodeScannerViewController *scanner =
+        [[OXQRCodeScannerViewController alloc] initWithCallback:callback];
+    [top presentViewController:scanner animated:YES completion:nil];
+}
+
+void ox_qr_scan_start(OXQRCodeScanCallback callback) {
+    if (callback == NULL) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo] == nil) {
+            callback(OXQRCodeScanResultUnavailable, NULL, 0);
+            return;
+        }
+        switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]) {
+            case AVAuthorizationStatusAuthorized:
+                OXPresentQRCodeScanner(callback);
+                return;
+            case AVAuthorizationStatusNotDetermined:
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                       completionHandler:^(BOOL granted) {
+                                           dispatch_async(dispatch_get_main_queue(), ^{
+                                               if (granted) {
+                                                   OXPresentQRCodeScanner(callback);
+                                               } else {
+                                                   callback(OXQRCodeScanResultDenied, NULL, 0);
+                                               }
+                                           });
+                                       }];
+                return;
+            default:
+                callback(OXQRCodeScanResultDenied, NULL, 0);
+                return;
+        }
+    });
+}
