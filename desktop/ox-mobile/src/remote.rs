@@ -15,10 +15,10 @@ use std::{
 };
 
 pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
-    crate::credentials::load()?
-        .as_ref()
-        .map(paired_client)
-        .transpose()
+    let credential = crate::credentials::load()?;
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    eprintln!("OX Mobile Keychain lookup succeeded");
+    credential.as_ref().map(paired_client).transpose()
 }
 
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
