@@ -4,6 +4,7 @@ mod credentials;
 mod mobile;
 mod probe;
 mod remote;
+mod updates;
 
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,

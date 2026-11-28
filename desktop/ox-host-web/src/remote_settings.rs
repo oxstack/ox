@@ -484,3 +484,40 @@ mod memory_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::host_updates::{self, Channel, Command, Mode};
+
+    #[test]
+    fn the_phone_update_envelope_is_the_signed_device_action_the_host_handles() {
+        // The phone sends `host_updates::request(...)` as the settings body.
+        let action: DeviceAction =
+            serde_json::from_value(host_updates::request(Command::SetMode {
+                mode: Mode::Automatic,
+            }))
+            .unwrap();
+        assert!(matches!(
+            action,
+            DeviceAction::HostUpdate {
+                command: Command::SetMode {
+                    mode: Mode::Automatic
+                }
+            }
+        ));
+        let action: DeviceAction =
+            serde_json::from_value(host_updates::request(Command::SetChannel {
+                channel: Channel::Dev,
+            }))
+            .unwrap();
+        assert!(matches!(
+            action,
+            DeviceAction::HostUpdate {
+                command: Command::SetChannel {
+                    channel: Channel::Dev
+                }
+            }
+        ));
+    }
+}

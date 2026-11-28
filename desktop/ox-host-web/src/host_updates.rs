@@ -1,4 +1,7 @@
-//! Operator controls shared by local administration and signed remote settings.
+//! Operator controls shared by local administration, signed remote settings
+//! and the phone. The host keeps every update decision: a client may read the
+//! status, choose the stored mode or channel, and ask for an update at the
+//! host's next idle point.
 use serde::{Deserialize, Serialize};
 #[path = "../../../src/update_preferences.rs"]
 pub mod preferences;
@@ -22,6 +25,83 @@ pub struct Status {
     pub scheduled: bool,
     pub message: String,
 }
+
+/// The body of the signed `settings` request that carries one [`Command`].
+///
+/// The desktop admin socket, the web settings page and the phone all use this
+/// one envelope, so the command cannot drift between them.
+pub fn request(command: Command) -> serde_json::Value {
+    serde_json::json!({"action": "host_update", "command": command})
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_command_is_the_json_the_host_settings_endpoint_reads() {
+        // The phone builds these from the same enum, so this is the whole
+        // contract: a changed tag here changes what every client sends.
+        for (command, expected) in [
+            (Command::Status, json!({"type": "status"})),
+            (
+                Command::SetMode {
+                    mode: Mode::Download,
+                },
+                json!({"type": "set_mode", "mode": "download"}),
+            ),
+            (
+                Command::SetChannel {
+                    channel: Channel::Dev,
+                },
+                json!({"type": "set_channel", "channel": "dev"}),
+            ),
+            (Command::UpdateWhenIdle, json!({"type": "update_when_idle"})),
+            (Command::Cancel, json!({"type": "cancel"})),
+        ] {
+            assert_eq!(serde_json::to_value(command).unwrap(), expected);
+            assert_eq!(
+                request(command),
+                json!({"action": "host_update", "command": expected})
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_status_reply_deserializes_and_newer_fields_are_ignored() {
+        let status: Status = serde_json::from_value(json!({
+            "installed": "1.2.3",
+            "managed": true,
+            "mode": "automatic",
+            "channel": "stable",
+            "scheduled": true,
+            "message": "Update scheduled for the next idle point",
+            // A newer host may report more than this client reads.
+            "download": {"progress": 0.5}
+        }))
+        .unwrap();
+        assert_eq!(status.installed, "1.2.3");
+        assert!(status.managed);
+        assert_eq!(status.mode, Mode::Automatic);
+        assert_eq!(status.channel, Channel::Stable);
+        assert!(status.scheduled);
+
+        let unmanaged: Status = serde_json::from_value(json!({
+            "installed": "1.2.3",
+            "managed": false,
+            "mode": "manual",
+            "channel": "dev",
+            "scheduled": false,
+            "message": "Install OX with install.sh --host or --desktop to manage updates."
+        }))
+        .unwrap();
+        assert!(!unmanaged.managed);
+        assert_eq!(unmanaged.mode, Mode::Manual);
+        assert_eq!(unmanaged.channel, Channel::Dev);
+    }
+}
+
 // Terminal sessions live in the web service, outside the agent engine's turn count.
 // The shared lease serializes starting a PTY with reserving an idle host for update.
 #[cfg(feature = "server")]
