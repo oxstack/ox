@@ -7,7 +7,9 @@ use crate::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::RopeExt;
-use ox_desk_core::actions::Action;
+use ox_desk_core::{
+    actions::Action, host_protocol::Scope, origin::LinkedWorkerSummary, store::Store,
+};
 use std::collections::HashMap;
 mod patch;
 use patch::{Cursor, Excerpt, Selection};
@@ -77,6 +79,100 @@ impl Workbench {
         )
     }
 
+    fn review_workers(
+        &self,
+        store: &Store,
+        owner: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let scope = Scope {
+            project: self.project.clone(),
+            route: self.route.clone(),
+        };
+        let key = (scope, owner.to_owned());
+        let workers = self
+            .workers
+            .read(cx)
+            .results
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let linked: Vec<LinkedWorkerSummary> = store
+            .session_mark(owner, "linked_workers")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        let represented: std::collections::HashSet<_> = workers
+            .iter()
+            .filter(|worker| worker.target.route.as_ref() == Some(&self.route))
+            .map(|worker| (worker.target.project.as_path(), worker.target.id.as_str()))
+            .collect();
+        let mut active = Vec::new();
+        let mut other = Vec::new();
+        for (position, worker) in workers.iter().enumerate() {
+            let rows = if worker.active {
+                &mut active
+            } else {
+                &mut other
+            };
+            rows.push(Self::worker_result(worker, position, p, cx));
+        }
+        for worker in linked {
+            let rows = if matches!(
+                worker.status.as_str(),
+                "preparing" | "starting" | "running" | "waiting_for_operator" | "returning_result"
+            ) {
+                &mut active
+            } else {
+                &mut other
+            };
+            rows.push(self.linked_worker_result(worker, p, cx));
+        }
+        for child in store.threads().iter().filter(|row| {
+            row.parent_thread_id.as_deref() == Some(owner)
+                && !represented.contains(&(row.cwd.as_path(), row.id.as_str()))
+        }) {
+            let id = child.id.clone();
+            let status = child.status.as_ref().and_then(|status| status.label());
+            let rows = if matches!(status, Some("Running" | "Needs you")) {
+                &mut active
+            } else {
+                &mut other
+            };
+            rows.push(
+                col()
+                    .gap_1()
+                    .child(button(
+                        p,
+                        SharedString::from(format!("review-native-worker-{id}")),
+                        child.title().to_owned(),
+                        false,
+                        true,
+                        cx.listener(move |s, _, _, cx| {
+                            s.action(cx, Action::SelectThread(id.clone()))
+                        }),
+                    ))
+                    .children(status.map(|status| small(p, status)))
+                    .into_any_element(),
+            );
+        }
+        if active.is_empty() && other.is_empty() {
+            return None;
+        }
+        Some(
+            col()
+                .id("review-workers")
+                .gap_2()
+                .when(!active.is_empty(), |section| {
+                    section.child(small(p, "Active workers")).children(active)
+                })
+                .when(!other.is_empty(), |section| {
+                    section.child(small(p, "Other workers")).children(other)
+                })
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn review_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.review.open {
             return None;
@@ -111,25 +207,7 @@ impl Workbench {
                         }),
                     ),
                 ));
-        let children = store
-            .threads()
-            .iter()
-            .filter(|r| r.parent_thread_id.as_deref() == Some(owner));
-        for (i, child) in children.enumerate() {
-            if i == 0 {
-                pane = pane.child(div().text_size(p.text(Step::Title)).child("Workers"));
-            }
-            let id = child.id.clone();
-            let title = child.title().to_owned();
-            pane = pane.child(button(
-                p,
-                ("review-worker", i),
-                title,
-                false,
-                true,
-                cx.listener(move |s, _, _, cx| s.action(cx, Action::SelectThread(id.clone()))),
-            ));
-        }
+        let workers = self.review_workers(store, owner, p, cx);
         if transcript.has_older() {
             let id = owner.to_owned();
             pane = pane.child(button(
@@ -151,6 +229,7 @@ impl Workbench {
         let Some(&(turn, review)) = turns.get(selected) else {
             return Some(
                 pane.child(small(p, "No changes or plan in the loaded turns."))
+                    .children(workers)
                     .into_any_element(),
             );
         };
@@ -196,6 +275,7 @@ impl Workbench {
         if !review.has_content() {
             return Some(
                 pane.child(small(p, "No changes or plan in this turn."))
+                    .children(workers)
                     .into_any_element(),
             );
         }
@@ -482,6 +562,7 @@ impl Workbench {
             }
             pane = pane.child(file);
         }
+        let pane = pane.children(workers);
         Some(if let Some(bar) = selection_bar {
             col()
                 .size_full()

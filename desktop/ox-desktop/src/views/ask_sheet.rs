@@ -1,4 +1,4 @@
-//! Requests keep their own input entities until Codex resolves them.
+//! Requests keep their own input entities until their runtime resolves them.
 use super::workbench::Workbench;
 use crate::appearance::Step;
 use crate::{
@@ -10,10 +10,30 @@ use crate::{
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
     button::{Button, ButtonVariant, ButtonVariants},
-    input::Input,
+    input::{Input, InputEvent, InputState},
 };
 use ox_desk_core::actions::Action as DeskAction;
+use ox_desk_core::runtime::{RequestId, Runtime};
 use ox_desk_core::{transcript::ItemKey, transcript::item::Item};
+
+pub(super) struct AnswerField {
+    input: Entity<InputState>,
+    selected: Vec<String>,
+}
+
+fn open_code_answers(selected: &[String], custom: &str, multiple: bool) -> Vec<String> {
+    if custom.trim().is_empty() {
+        return selected.to_vec();
+    }
+    if !multiple {
+        return vec![custom.to_owned()];
+    }
+    let mut answers = selected.to_vec();
+    if !answers.iter().any(|answer| answer == custom) {
+        answers.push(custom.to_owned());
+    }
+    answers
+}
 
 /// The "Needs you" marker: blinks once a second for ten seconds, then holds steady. Motion is off
 /// with reduced motion or a hidden window; the dot is then simply lit. Only this entity repaints.
@@ -107,6 +127,38 @@ fn code_block(p: Palette, id: impl Into<ElementId>, text: String) -> Stateful<Di
 }
 
 impl Workbench {
+    pub(super) fn submit_question_answers(&mut self, id: RequestId, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Some(fields) = self.answer_fields.get(&id) else {
+            return;
+        };
+        let action = if store.profile().route.runtime == Runtime::OpenCode {
+            let Some(ask) = store.asks().iter().find(|ask| ask.id == id) else {
+                return;
+            };
+            let answers = ask
+                .questions
+                .iter()
+                .zip(fields)
+                .map(|(q, field)| {
+                    let input = field.input.read(cx).value();
+                    let custom = if q.is_other { input.as_ref() } else { "" };
+                    open_code_answers(&field.selected, custom, q.multi_select)
+                })
+                .collect();
+            DeskAction::AnswerOpenCodeQuestions(id, answers)
+        } else {
+            let values = fields
+                .iter()
+                .map(|f| f.input.read(cx).value().to_string())
+                .collect();
+            DeskAction::AnswerQuestions(id, values)
+        };
+        self.action(cx, action);
+    }
+
     pub(super) fn visible_ask_index(&self, store: &ox_desk_core::store::Store) -> usize {
         let asks = store.asks();
         self.focused_ask
@@ -300,10 +352,26 @@ impl Workbench {
             ));
         }
         if !ask.questions.is_empty() {
+            let structured = store.profile().route.runtime == Runtime::OpenCode;
             let fields = self.answer_fields.entry(id.clone()).or_insert_with(|| {
                 ask.questions
                     .iter()
-                    .map(|q| crate::kit::field("", "", q.is_secret, window, cx))
+                    .map(|q| {
+                        let placeholder = if structured { "Custom answer" } else { "" };
+                        let input = crate::kit::field("", placeholder, q.is_secret, window, cx);
+                        if structured && q.is_other {
+                            cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    cx.notify();
+                                }
+                            })
+                            .detach();
+                        }
+                        AnswerField {
+                            input,
+                            selected: Vec::new(),
+                        }
+                    })
                     .collect()
             });
             for (i, (q, field)) in ask.questions.iter().zip(fields.iter()).enumerate() {
@@ -312,68 +380,112 @@ impl Workbench {
                 for (j, choice) in choices.iter().enumerate() {
                     let multi = q.multi_select;
                     let label = choice.label.clone();
-                    let field = field.clone();
+                    let input = field.input.clone();
+                    let request = structured.then(|| id.clone());
                     body = body.child(
                         col()
                             .child(button(
                                 p,
                                 SharedString::from(format!("question-{i}-{j}")),
                                 label.clone(),
-                                if multi {
-                                    field
+                                if structured {
+                                    field.selected.contains(&label)
+                                        && (multi || input.read(cx).value().trim().is_empty())
+                                } else if multi {
+                                    input
                                         .read(cx)
                                         .value()
                                         .split(", ")
                                         .any(|value| value == label)
                                 } else {
-                                    field.read(cx).value().as_ref() == label
+                                    input.read(cx).value().as_ref() == label
                                 },
                                 true,
-                                cx.listener(move |_, _, window, cx| {
-                                    field.update(cx, |f, cx| {
-                                        let value = if multi {
-                                            let current = f.value().to_string();
-                                            let mut values: Vec<_> = current
-                                                .split(", ")
-                                                .filter(|s| !s.is_empty())
-                                                .collect();
-                                            if let Some(pos) =
-                                                values.iter().position(|s| *s == label)
-                                            {
-                                                values.remove(pos);
-                                            } else {
-                                                values.push(&label);
-                                            }
-                                            values.join(", ")
-                                        } else {
-                                            label.clone()
+                                cx.listener(move |s, _, window, cx| {
+                                    if let Some(request) = &request {
+                                        let Some(field) = s
+                                            .answer_fields
+                                            .get_mut(request)
+                                            .and_then(|fields| fields.get_mut(i))
+                                        else {
+                                            return;
                                         };
-                                        f.set_value(value, window, cx)
-                                    });
+                                        if !multi {
+                                            let was_selected = field.selected.contains(&label)
+                                                && input.read(cx).value().trim().is_empty();
+                                            field.selected.clear();
+                                            if !was_selected {
+                                                field.selected.push(label.clone());
+                                            }
+                                            input.update(cx, |f, cx| f.set_value("", window, cx));
+                                        } else if let Some(pos) = field
+                                            .selected
+                                            .iter()
+                                            .position(|answer| *answer == label)
+                                        {
+                                            field.selected.remove(pos);
+                                        } else {
+                                            field.selected.push(label.clone());
+                                        }
+                                    } else {
+                                        input.update(cx, |f, cx| {
+                                            let value = if multi {
+                                                let current = f.value().to_string();
+                                                let mut values: Vec<_> = current
+                                                    .split(", ")
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                if let Some(pos) =
+                                                    values.iter().position(|s| *s == label)
+                                                {
+                                                    values.remove(pos);
+                                                } else {
+                                                    values.push(&label);
+                                                }
+                                                values.join(", ")
+                                            } else {
+                                                label.clone()
+                                            };
+                                            f.set_value(value, window, cx)
+                                        });
+                                    }
                                     cx.notify();
                                 }),
                             ))
                             .child(small(p, choice.description.clone())),
                     );
                 }
-                if choices.is_empty() || q.is_other {
-                    body = body.child(Input::new(field));
+                if q.is_other || (!structured && choices.is_empty()) {
+                    let input = Input::new(&field.input);
+                    body = if structured && crate::platform::layout_probe::active() {
+                        body.child(crate::platform::layout_probe::mark_element(
+                            div().relative().child(input),
+                            &SharedString::from(format!("question-custom-{i}")).into(),
+                            &"Custom answer".into(),
+                            true,
+                        ))
+                    } else {
+                        body.child(input)
+                    };
                 }
             }
+            let skip = structured
+                && fields.iter().zip(&ask.questions).all(|(field, q)| {
+                    field.selected.is_empty()
+                        && (!q.is_other || field.input.read(cx).value().trim().is_empty())
+                });
             body = body.child(row().child(button(
                 p,
                 "submit-answers",
-                "Submit answers",
+                if skip {
+                    "Skip questions"
+                } else {
+                    "Submit answers"
+                },
                 true,
                 true,
                 cx.listener(move |s, _, _, cx| {
-                    if let Some(fields) = s.answer_fields.get(&id) {
-                        let values: Vec<_> = fields
-                            .iter()
-                            .map(|f| f.read(cx).value().to_string())
-                            .collect();
-                        s.action(cx, DeskAction::AnswerQuestions(id.clone(), values));
-                    }
+                    s.submit_question_answers(id.clone(), cx);
                 }),
             )));
         }
@@ -403,7 +515,22 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_kicker, is_broad_grant, needs_you_label};
+    use super::{card_kicker, is_broad_grant, needs_you_label, open_code_answers};
+
+    #[test]
+    fn open_code_answers_keep_literal_labels_and_custom_text() {
+        let choices = ["North, East".into(), "South".into()];
+        assert_eq!(
+            open_code_answers(&choices, "From here, continue", true),
+            ["North, East", "South", "From here, continue"]
+        );
+        assert_eq!(open_code_answers(&choices, "South", true), choices);
+        assert_eq!(
+            open_code_answers(&choices[..1], " From here, continue ", false),
+            [" From here, continue "]
+        );
+        assert!(open_code_answers(&[], " ", false).is_empty());
+    }
 
     #[test]
     fn header_counts_pending_requests() {

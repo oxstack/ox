@@ -4,7 +4,7 @@ use crate::appearance::{AccentColor, Step};
 use crate::sidebar_state::{GroupingMode, SidebarState, ThreadMetaKey};
 mod discovery;
 use discovery::{Discovery, Location, Scope};
-pub(super) use discovery::{ParentLink, WorkerIndex};
+pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
 pub(crate) mod layout;
 mod palette;
 mod shortcuts;
@@ -26,7 +26,7 @@ use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::host_protocol::SessionOutcome;
 use ox_desk_core::runtime::{Billing, Runtime};
 use ox_desk_core::store::{Connection, Route, ThreadRow};
-use std::{ops::Range, path::PathBuf, time::Instant};
+use std::{collections::HashSet, ops::Range, path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 enum CatalogEntry {
@@ -178,6 +178,8 @@ pub struct Host {
     before_settings: Option<FocusHandle>,
     workers: Entity<WorkerIndex>,
     panes: Vec<Entity<Workbench>>,
+    /// Newly chosen OpenCode panes enter saved workspace state after the host is ready.
+    pending_opencode: HashSet<EntityId>,
     active: usize,
     models: Entity<Vec<String>>,
     // Replacing this task cancels delivery of older settings and provider results.
@@ -318,6 +320,7 @@ impl Host {
             before_settings: None,
             workers,
             panes: vec![pane],
+            pending_opencode: HashSet::new(),
             active: 0,
             models,
             route_refresh,
@@ -621,7 +624,7 @@ impl Host {
             return;
         }
         let pane = self.panes[self.active].clone();
-        let (entries, runtime, owner) = {
+        let (entries, runtime, project, owner) = {
             let workbench = pane.read(cx);
             let Some(store) = &workbench.store else {
                 return self.open_all_models(window, cx);
@@ -630,12 +633,14 @@ impl Host {
             (
                 super::route_chip::composer_entries(store, owner.as_deref()),
                 store.profile().route.runtime,
+                workbench.project.clone(),
                 owner,
             )
         };
         let picker = cx.new(|cx| {
             ModelPicker::new(self.link.clone(), entries, window, cx)
                 .with_runtime(runtime)
+                .with_local_opencode(project, cx)
                 .with_route_catalog(&self.models, cx)
         });
         let subscription = cx.subscribe_in(
@@ -1172,7 +1177,9 @@ impl Host {
                 let (project, same_route, carried) = owner.update(cx, |view, _| {
                     let same_route = view.route == event.0;
                     let carried = view.store.as_mut().and_then(|store| {
-                        if store.selected().is_some() {
+                        // Preserve the original draft while a newly chosen OpenCode
+                        // route starts and checks the installed runtime's protocol.
+                        if store.selected().is_some() || event.0.runtime == Runtime::OpenCode {
                             return None;
                         }
                         let text = store.draft(None).to_owned();
@@ -1235,7 +1242,19 @@ impl Host {
             },
         )
         .detach();
-        cx.subscribe(pane, |s, _, _: &CatalogChanged, cx| {
+        cx.subscribe(pane, |s, owner, _: &CatalogChanged, cx| {
+            if s.pending_opencode.contains(&owner.entity_id())
+                && owner
+                    .read(cx)
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.state() == &Connection::Ready)
+            {
+                s.pending_opencode.remove(&owner.entity_id());
+                if owner == s.panes[s.active] {
+                    s.save_active_route(cx);
+                }
+            }
             s.refresh_palette_search(cx);
             cx.notify();
         })
@@ -1332,7 +1351,17 @@ impl Host {
         self.choose_route = None;
         self.search(self.filter.read(cx).value().trim().to_owned(), cx);
         self.panes[index].update(cx, |p, cx| p.set_front_in(true, window, cx));
-        let p = self.panes[index].read(cx);
+        if !self
+            .pending_opencode
+            .contains(&self.panes[index].entity_id())
+        {
+            self.save_active_route(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_active_route(&mut self, cx: &mut Context<Self>) {
+        let p = self.panes[self.active].read(cx);
         self.recent.remember(&p.project, &p.route);
         if let Err(err) = LastWorkspace::save(
             self.link
@@ -1343,7 +1372,6 @@ impl Host {
         ) {
             self.message = Some(err.to_string());
         }
-        cx.notify();
     }
     fn open(
         &mut self,
@@ -1362,7 +1390,8 @@ impl Host {
                 p.project == project && p.route == route
             })
             .unwrap_or_else(|| {
-                self.panes.push(Self::pane(
+                let is_opencode = route.runtime == Runtime::OpenCode;
+                let pane = Self::pane(
                     self.link.clone(),
                     self.workers.clone(),
                     project,
@@ -1372,7 +1401,11 @@ impl Host {
                     self.models.clone(),
                     window,
                     cx,
-                ));
+                );
+                if is_opencode {
+                    self.pending_opencode.insert(pane.entity_id());
+                }
+                self.panes.push(pane);
                 self.panes.len() - 1
             });
         self.switch(i, window, cx);
@@ -3167,6 +3200,7 @@ impl Host {
                     Runtime::Codex => activity::Cartridge::Codex,
                     Runtime::Claude => activity::Cartridge::Claude,
                     Runtime::Antigravity => activity::Cartridge::Antigravity,
+                    Runtime::OpenCode => activity::Cartridge::Api,
                 }
             };
             let project_name = project
