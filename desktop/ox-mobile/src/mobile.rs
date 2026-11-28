@@ -741,6 +741,15 @@ impl Mobile {
                         )
                     })
             }))
+            .when(store.is_some_and(Store::has_more), |view| {
+                view.child(
+                    button("more-conversations", "Load more conversations").on_click(cx.listener(
+                        |app, _, window, cx| {
+                            app.action(Action::MoreThreads, window, cx);
+                        },
+                    )),
+                )
+            })
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
