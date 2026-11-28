@@ -135,8 +135,7 @@ impl SavedHost {
         path: &std::path::Path,
         route: &ox_desk_core::store::Route,
     ) -> io::Result<PathBuf> {
-        let reply = self.settings(json!({"action":"choose_project","path":path,"route":route}))?;
-        serde_json::from_value(reply["project"].clone()).map_err(io::Error::other)
+        client::runtime()?.block_on(self.client()?.choose_project(path, route))
     }
     pub fn folders(&self, path: Option<PathBuf>, after: Option<String>) -> io::Result<Folders> {
         Ok(serde_json::from_value(self.settings(
@@ -209,22 +208,7 @@ pub fn pair_window(origin: &str, label: &str) -> io::Result<SavedHost> {
 }
 /// The origin to ask for a pairing window. A bare host, or one with no port,
 /// is completed the way `ox host pair` prints it.
-pub(crate) fn window_origin(address: &str) -> io::Result<String> {
-    let address = address.trim().trim_end_matches('/');
-    let with_scheme = if address.contains("://") {
-        address.to_owned()
-    } else {
-        format!("https://{address}")
-    };
-    let with_port = if with_scheme.trim_start_matches("https://").contains(':') {
-        with_scheme
-    } else {
-        format!("{with_scheme}:{}", crate::access::DEFAULT_HTTPS_PORT)
-    };
-    crate::serve::origin(&with_port).ok_or_else(|| {
-        io::Error::other("Enter the HTTPS .ts.net address of a host that is waiting.")
-    })
-}
+pub(crate) use crate::pairing::window_origin;
 /// True when an address alone names a host that is waiting, with no invitation
 /// fragment and no typed code. An invitation link carries its code in
 /// `#pair=` and is redeemed as one.
