@@ -8,7 +8,7 @@ The hosted implementation uses the HTTP session API in stock OpenCode. The initi
 python3 desktop/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
 ```
 
-The fixture starts the real OpenCode server and passes an OX alias through the real Rust gateway to a temporary Messages provider. It uses isolated Git repositories, local authentication, and synthetic credentials. Run it against the installed executable and record the version with the results.
+The fixture starts the real OpenCode server and passes an OX alias through the Rust gateway to a temporary Messages provider. It uses isolated Git repositories, local authentication, and synthetic credentials. Run a fixed CI reference alongside the upstream stable release and record the supplied version.
 
 - **Session identity.** OpenCode's authenticated loopback server created, read, and reopened the same session after process restart. The project directory routes the request. The same authenticated client could read a known session ID using another repository directory in the same data store. An independent OpenCode store returned 404.
 - **History and events.** An asynchronous prompt streamed text. After disconnect, a bounded history query recovered the missed text and identified the same part. Reconnecting with `Last-Event-ID` did not replay the old delta before the next turn. History pagination supplied a cursor for the previous page. [OpenCode session API](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/server/routes/instance/httpapi/groups/session.ts) · [Event implementation](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/server/routes/instance/httpapi/handlers/event.ts)
@@ -38,10 +38,10 @@ The unit tests exercise authenticated routes against a bounded loopback fixture.
 
 `Hosted::start` launches the OX helper from an I/O worker. The helper reuses the catalog, gateway, and launch configuration from `ox opencode`. It binds gateway inference to the exact model alias in the host's route and gives OpenCode the profile's four XDG roots. An exclusive lock ensures one owner can start that profile. The helper scopes ephemeral credentials to the local launch. OX retains the upstream keys.
 
-The helper reports the actual loopback listener and fresh Basic password over a private inherited Unix socket. The adapter verifies the version and the project, config, and state paths. Closing the control peer asks OpenCode to dispose its instances, including tracked tool processes in separate groups. The final fallback reaps the helper's private group. The host must still persist and verify ownership and cancellation state across host restarts.
+The helper reports the actual loopback listener and fresh Basic password over a private inherited Unix socket. The adapter attests the project and profile and verifies the API responses it needs. Closing the control peer asks OpenCode to dispose its instances, including tracked tool processes in separate groups. The final fallback reaps the helper's private group. The route controller reconciles ownership and cancellation state across host restarts.
 
 ```sh
 python3 desktop/tests/opencode_host_bootstrap.py /path/to/opencode /path/to/ox
 ```
 
-The Linux fixture occupies OpenCode's default TCP port, verifies the selected profile and authentication, rejects a duplicate launch, approves Bash to check that configured provider keys are absent, then closes the owner socket while a detached stock tool is running. It confirms the helper, server, and tool have exited. A helper or stock process killed before it can dispose its instances is a separate abrupt-failure case. This slice leaves host dispatch, durable receipt reconciliation, desktop and phone projection, and macOS verification to the integration PR.
+The Linux fixture occupies OpenCode's default TCP port, verifies the selected profile and authentication, rejects a duplicate launch, and checks the approved Bash process for inherited provider credentials. It then closes the owner socket with an active detached tool and verifies all three processes exit. A helper or stock process killed before it can dispose its instances is a separate abrupt-failure case. The local enrollment and device rollout are covered in the [route controller design](opencode-host-runtime.md).
