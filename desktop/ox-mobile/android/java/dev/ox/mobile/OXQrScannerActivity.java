@@ -50,11 +50,11 @@ public final class OXQrScannerActivity extends Activity
     private static final int MAX_FRAME_PIXELS = 1280 * 960;
 
     private final AtomicBoolean finished = new AtomicBoolean();
+    private final Object cameraLock = new Object();
     private volatile boolean stopped = true;
     private volatile boolean opening;
     private boolean resumed;
     private boolean awaitingPermission;
-    private boolean decoding;
 
     private OXQrScanner.Request request;
     private TextureView preview;
@@ -249,61 +249,73 @@ public final class OXQrScannerActivity extends Activity
 
             cameraThread = new HandlerThread("ox-qr-camera");
             cameraThread.start();
-            cameraHandler = new Handler(cameraThread.getLooper());
+            Handler handler = new Handler(cameraThread.getLooper());
+            cameraHandler = handler;
             reader = ImageReader.newInstance(
                     frameSize.getWidth(), frameSize.getHeight(), ImageFormat.YUV_420_888, 2);
-            reader.setOnImageAvailableListener(this::onFrame, cameraHandler);
+            reader.setOnImageAvailableListener(this::onFrame, handler);
 
             manager.openCamera(id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice device) {
-                    opening = false;
-                    if (finished.get() || stopped) {
-                        device.close();
-                        return;
+                    synchronized (cameraLock) {
+                        if (finished.get() || stopped || cameraHandler != handler) {
+                            device.close();
+                            return;
+                        }
+                        opening = false;
+                        camera = device;
                     }
-                    camera = device;
-                    createSession(characteristics);
+                    createSession(characteristics, device, handler);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice device) {
-                    opening = false;
-                    device.close();
-                    if (camera == device) camera = null;
-                    finishWith(OXQrScanner.RESULT_UNAVAILABLE);
+                    cameraEnded(device, handler, OXQrScanner.RESULT_UNAVAILABLE);
                 }
 
                 @Override
                 public void onError(CameraDevice device, int error) {
-                    opening = false;
-                    device.close();
-                    if (camera == device) camera = null;
-                    finishWith(OXQrScanner.RESULT_FAILED);
+                    cameraEnded(device, handler, OXQrScanner.RESULT_FAILED);
                 }
-            }, cameraHandler);
+            }, handler);
         } catch (CameraAccessException | SecurityException error) {
             opening = false;
             finishWith(OXQrScanner.RESULT_FAILED);
         }
     }
 
-    private void createSession(CameraCharacteristics characteristics) {
-        CameraDevice device = camera;
-        ImageReader currentReader = reader;
-        SurfaceTexture texture = preview.getSurfaceTexture();
-        if (device == null || currentReader == null || texture == null) {
-            if (!finished.get() && !stopped) finishWith(OXQrScanner.RESULT_FAILED);
-            return;
+    private void cameraEnded(CameraDevice device, Handler handler, int result) {
+        device.close();
+        synchronized (cameraLock) {
+            if (cameraHandler != handler || stopped) return;
+            opening = false;
+            if (camera == device) camera = null;
         }
+        finishWith(result);
+    }
+
+    private void createSession(CameraCharacteristics characteristics, CameraDevice device,
+                               Handler handler) {
         try {
-            texture.setDefaultBufferSize(frameSize.getWidth(), frameSize.getHeight());
-            previewSurface = new Surface(texture);
-            List<Surface> surfaces = Arrays.asList(previewSurface, currentReader.getSurface());
+            Surface cameraPreview;
+            Surface frameTarget;
+            synchronized (cameraLock) {
+                if (stopped || cameraHandler != handler || device != camera) return;
+                SurfaceTexture texture = preview.getSurfaceTexture();
+                if (reader == null || texture == null) {
+                    finishWith(OXQrScanner.RESULT_FAILED);
+                    return;
+                }
+                texture.setDefaultBufferSize(frameSize.getWidth(), frameSize.getHeight());
+                cameraPreview = new Surface(texture);
+                previewSurface = cameraPreview;
+                frameTarget = reader.getSurface();
+            }
             CaptureRequest.Builder builder =
                     device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            builder.addTarget(previewSurface);
-            builder.addTarget(currentReader.getSurface());
+            builder.addTarget(cameraPreview);
+            builder.addTarget(frameTarget);
             int[] modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
             if (modes != null) {
                 for (int mode : modes) {
@@ -314,97 +326,86 @@ public final class OXQrScannerActivity extends Activity
                     }
                 }
             }
+            List<Surface> surfaces = Arrays.asList(cameraPreview, frameTarget);
             device.createCaptureSession(surfaces, new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession configured) {
-                    if (finished.get() || stopped) {
-                        configured.close();
-                        return;
+                    synchronized (cameraLock) {
+                        if (finished.get() || stopped || cameraHandler != handler) {
+                            configured.close();
+                            return;
+                        }
+                        session = configured;
                     }
-                    session = configured;
                     try {
-                        configured.setRepeatingRequest(builder.build(), null, cameraHandler);
+                        configured.setRepeatingRequest(builder.build(), null, handler);
                     } catch (CameraAccessException
                             | IllegalStateException
                             | IllegalArgumentException error) {
-                        configured.close();
-                        if (!finished.get() && !stopped) {
-                            finishWith(OXQrScanner.RESULT_FAILED);
-                        }
+                        onConfigureFailed(configured);
                     }
                 }
 
                 @Override
                 public void onConfigureFailed(CameraCaptureSession failed) {
                     failed.close();
-                    if (!finished.get() && !stopped) {
+                    if (!finished.get() && !stopped && cameraHandler == handler) {
                         finishWith(OXQrScanner.RESULT_FAILED);
                     }
                 }
-            }, cameraHandler);
+            }, handler);
         } catch (CameraAccessException
                 | IllegalStateException
                 | IllegalArgumentException error) {
-            if (!finished.get() && !stopped) finishWith(OXQrScanner.RESULT_FAILED);
+            if (!finished.get() && !stopped && cameraHandler == handler) {
+                finishWith(OXQrScanner.RESULT_FAILED);
+            }
         }
     }
 
     private void onFrame(ImageReader source) {
-        // A queued frame can arrive after the UI thread closed the reader.
-        if (finished.get() || stopped) return;
-        Image image;
-        try {
-            image = source.acquireLatestImage();
-        } catch (IllegalStateException closed) {
-            return;
-        }
-        if (image == null) return;
-        byte[] frame = luminance;
-        Size size = frameSize;
+        byte[] frame;
         int width;
         int height;
-        try {
-            if (finished.get() || stopped || decoding || frame == null || size == null) return;
-            width = image.getWidth();
-            height = image.getHeight();
-            if (width != size.getWidth() || height != size.getHeight()
-                    || frame.length < width * height) {
+        // Closing the reader invalidates even a plane buffer already acquired.
+        synchronized (cameraLock) {
+            if (finished.get() || stopped || source != reader) return;
+            frame = luminance;
+            Size size = frameSize;
+            if (frame == null || size == null) return;
+            try (Image image = source.acquireLatestImage()) {
+                if (image == null) return;
+                width = image.getWidth();
+                height = image.getHeight();
+                if (width != size.getWidth() || height != size.getHeight()
+                        || frame.length < width * height) {
+                    return;
+                }
+                if (!copyLuminance(image.getPlanes()[0], frame, width, height)) return;
+            } catch (IllegalStateException | UnsupportedOperationException invalidImage) {
                 return;
-            }
-            if (!copyLuminance(image.getPlanes()[0], frame, width, height)) return;
-        } catch (IllegalStateException closed) {
-            // stopCamera invalidated the image while this frame was copied.
-            return;
-        } finally {
-            try {
-                image.close();
-            } catch (IllegalStateException ignored) {
-                // The reader was closed while this frame was outstanding.
             }
         }
 
-        decoding = true;
+        // The copied bytes are owned by this reader's callback thread. Teardown
+        // can release the camera without waiting for the Rust decoder.
+        String result;
         try {
-            String result;
-            try {
-                result = nativeScanFrame(frame, width, height);
-            } catch (Throwable error) {
-                finishWith(OXQrScanner.RESULT_FAILED);
-                return;
-            }
-            if (result == null || finished.get() || stopped) return;
-            if (result.isEmpty()) {
-                runOnUiThread(() -> {
-                    if (!finished.get() && status != null) {
-                        status.setText("That code is for something else. Scan the pairing QR from OX Desktop or ox host pair.");
-                    }
-                });
-                return;
-            }
-            finishWith(OXQrScanner.RESULT_CODE, result);
-        } finally {
-            decoding = false;
+            result = nativeScanFrame(frame, width, height);
+        } catch (Throwable error) {
+            if (!stopped && source == reader) finishWith(OXQrScanner.RESULT_FAILED);
+            return;
         }
+        if (result == null || finished.get() || stopped || source != reader) return;
+        if (result.isEmpty()) {
+            runOnUiThread(() -> {
+                if (!finished.get() && !stopped && source == reader && status != null) {
+                    status.setText("That code is for something else. Scan the pairing QR from OX Desktop or ox host pair.");
+                }
+            });
+            return;
+        }
+        finishWith(OXQrScanner.RESULT_CODE, result);
     }
 
     private static boolean copyLuminance(Image.Plane plane, byte[] out, int width, int height) {
@@ -412,7 +413,9 @@ public final class OXQrScannerActivity extends Activity
         int rowStride = plane.getRowStride();
         int pixelStride = plane.getPixelStride();
         if (rowStride <= 0 || pixelStride <= 0 || rowStride < width) return false;
-        long last = (long) (height - 1) * rowStride + (long) (width - 1) * pixelStride;
+        int first = buffer.position();
+        long last = first + (long) (height - 1) * rowStride
+                + (long) (width - 1) * pixelStride;
         if (last >= buffer.limit()) return false;
         if (pixelStride == 1 && rowStride == width) {
             if (buffer.remaining() < width * height) return false;
@@ -420,18 +423,42 @@ public final class OXQrScannerActivity extends Activity
             return true;
         }
         for (int y = 0; y < height; y++) {
-            int source = y * rowStride;
+            int source = first + y * rowStride;
             int destination = y * width;
-            for (int x = 0; x < width; x++) {
-                out[destination + x] = buffer.get(source + x * pixelStride);
+            if (pixelStride == 1) {
+                buffer.position(source);
+                buffer.get(out, destination, width);
+            } else {
+                for (int x = 0; x < width; x++) {
+                    out[destination + x] = buffer.get(source + x * pixelStride);
+                }
             }
         }
         return true;
     }
 
     private void stopCamera() {
-        CameraCaptureSession currentSession = session;
-        session = null;
+        CameraCaptureSession currentSession;
+        CameraDevice currentCamera;
+        ImageReader currentReader;
+        Surface currentSurface;
+        HandlerThread thread;
+        synchronized (cameraLock) {
+            // Let the active frame copy finish before detaching its reader.
+            // Queued callbacks then see that their reader is no longer current.
+            currentSession = session;
+            currentCamera = camera;
+            currentReader = reader;
+            currentSurface = previewSurface;
+            thread = cameraThread;
+            session = null;
+            camera = null;
+            reader = null;
+            previewSurface = null;
+            cameraThread = null;
+            cameraHandler = null;
+            opening = false;
+        }
         if (currentSession != null) {
             try {
                 currentSession.stopRepeating();
@@ -440,27 +467,13 @@ public final class OXQrScannerActivity extends Activity
             }
             currentSession.close();
         }
-        CameraDevice currentCamera = camera;
-        camera = null;
         if (currentCamera != null) currentCamera.close();
-        ImageReader currentReader = reader;
-        reader = null;
         if (currentReader != null) {
-            try {
-                currentReader.setOnImageAvailableListener(null, null);
-            } catch (IllegalStateException ignored) {
-                // The reader was already closed.
-            }
+            currentReader.setOnImageAvailableListener(null, null);
             currentReader.close();
         }
-        Surface currentSurface = previewSurface;
-        previewSurface = null;
         if (currentSurface != null) currentSurface.release();
-        HandlerThread thread = cameraThread;
-        cameraThread = null;
-        cameraHandler = null;
         if (thread != null) thread.quitSafely();
-        opening = false;
     }
 
     private void finishWith(int result) {
