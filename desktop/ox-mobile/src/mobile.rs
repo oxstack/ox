@@ -2,6 +2,7 @@ use crate::{
     keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Session},
+    terminal::Terminal,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -32,6 +33,7 @@ enum Screen {
     Routes,
     Sessions,
     Conversation,
+    Terminal,
     Settings,
     InputTest,
 }
@@ -52,6 +54,8 @@ pub(crate) struct Mobile {
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
+    terminal: Option<Entity<Terminal>>,
+    terminal_back: Screen,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -113,6 +117,8 @@ impl Mobile {
             project: None,
             scope: None,
             session: None,
+            terminal: None,
+            terminal_back: Screen::Sessions,
             creating: false,
             list,
             list_owner: None,
@@ -162,6 +168,10 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.terminal = None;
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -401,6 +411,20 @@ impl Mobile {
         true
     }
 
+    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+            self.failure(
+                io::Error::other("Choose a project and route before opening the host terminal."),
+                cx,
+            );
+            return;
+        };
+        let back = self.screen;
+        self.terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
+        self.terminal_back = back;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
@@ -432,10 +456,10 @@ impl Mobile {
                 return;
             }
             Some(Command::Terminal) => {
-                self.failure(
-                    io::Error::other("Run this command on the host terminal."),
-                    cx,
-                );
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.open_terminal(window, cx);
                 return;
             }
             Some(_) => Action::ExecuteCommand(owner),
@@ -461,6 +485,7 @@ impl Mobile {
                         app.client = None;
                         app.session = None;
                         app.events = None;
+                        app.terminal = None;
                         app.scope = None;
                         app.origin.clear();
                         app.directory.projects.clear();
@@ -505,6 +530,7 @@ impl Render for Mobile {
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Terminal => ("Host terminal", Some(self.terminal_back)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -536,6 +562,10 @@ impl Render for Mobile {
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Terminal => self
+                .terminal
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::InputTest => self
                 .probe
@@ -708,6 +738,12 @@ impl Mobile {
                         app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
                     })),
+            )
+            .child(
+                button("host-terminal", "Host terminal")
+                    .disabled(self.busy)
+                    .accessibility_label("Open the reviewed host terminal for this project")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_terminal(window, cx))),
             )
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),

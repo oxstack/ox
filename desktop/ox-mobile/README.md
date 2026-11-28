@@ -21,6 +21,17 @@ on the host without shipping the host service or PTY implementation.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+5. Tap **Host terminal** on the Sessions screen, or type `/terminal` in a
+   conversation, to open the host shell for the selected project. The host
+   still shows its command review first; tap **Run** to start it. Type a
+   command and press the keyboard's Enter key or **Send**, and use
+   **Interrupt** for Ctrl-C. **Back** or **Disconnect** drops the operator
+   socket, so the host reaps the shell; **Reconnect** opens a new one.
+
+The native terminal needs terminal access enabled for this device on the
+host (`ox host terminal <device> on`, or an invitation paired with
+`ox host pair --terminal`). It shows the host's default 24×80 screen,
+soft-wrapped to the phone, and does not resize the PTY to the viewport yet.
 
 **Input test** opens the original multiline composer and long-list fixture
 without a host. It is available on the pairing screen and in host settings.
@@ -121,8 +132,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and the rest of the phone web
-app settings are outside this first remote-session build.
+Push, background approvals, native-session handoff and the rest of the phone
+web app settings are outside this build.
 
 ## Internal TestFlight setup
 
