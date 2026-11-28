@@ -1,5 +1,7 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
+#[cfg(target_os = "ios")]
+use crate::ios_qr as qr;
 use crate::{
     keyboard_on_tap,
     probe::Probe,
@@ -84,6 +86,10 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    qr_scanning: bool,
+    #[cfg(target_os = "ios")]
+    _qr_events: Task<()>,
 }
 
 impl Mobile {
@@ -133,6 +139,20 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
+        #[cfg(target_os = "ios")]
+        let qr_events = {
+            let events = qr::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| app.scanned(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -172,6 +192,10 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(target_os = "ios")]
+            qr_scanning: false,
+            #[cfg(target_os = "ios")]
+            _qr_events: qr_events,
         };
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
@@ -361,6 +385,57 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.qr_scanning {
+            return;
+        }
+        self.qr_scanning = true;
+        self.error = None;
+        window.blur(cx);
+        qr::start();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
+        self.qr_scanning = false;
+        if self.screen != Screen::Pair {
+            cx.notify();
+            return;
+        }
+        match event {
+            qr::Event::Cancelled => cx.notify(),
+            qr::Event::Denied => {
+                self.error = Some(
+                    "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link."
+                        .into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Unavailable => {
+                self.error = Some(
+                    "This device cannot open the pairing camera. Paste the pairing link.".into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Failed(message) => {
+                self.error = Some(message);
+                cx.notify();
+            }
+            qr::Event::Code(code) => {
+                if self.busy {
+                    return;
+                }
+                self.address
+                    .update(cx, |input, cx| input.set_value(code, window, cx));
+                self.code
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.start_pair(window, cx);
+            }
+        }
     }
 
     fn connected(
@@ -761,7 +836,7 @@ impl Mobile {
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("pair-form")
+        let form = scroll("pair-form")
             .child("Enable Remote access on the OX host and connect this phone to the same tailnet.")
             .child(keyboard_on_tap(
                 Input::new(&self.address).disabled(self.busy),
@@ -772,11 +847,37 @@ impl Mobile {
                 self.code.read(cx).focus_handle(cx),
             ))
             .child(div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("Paste a pairing link, enter an address and code, or enter the address of a host with an open pairing window."))
-            .child(button("pair", if self.busy { "Connecting…" } else { "Pair with host" })
-                .primary().disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))))
-            .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))))
+                .child("Paste a pairing link, enter an address and code, or enter the address of a host with an open pairing window."));
+        #[cfg(target_os = "ios")]
+        let form = form.child(
+            button(
+                "pair-scan",
+                if self.qr_scanning {
+                    "Opening camera…"
+                } else {
+                    "Scan pairing QR"
+                },
+            )
+            .disabled(self.busy || self.qr_scanning)
+            .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
+        );
+        form.child(
+            button(
+                "pair",
+                if self.busy {
+                    "Connecting…"
+                } else {
+                    "Pair with host"
+                },
+            )
+            .primary()
+            .disabled(self.busy)
+            .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))),
+        )
+        .child(
+            button("pair-input-test", "Input test")
+                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+        )
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {

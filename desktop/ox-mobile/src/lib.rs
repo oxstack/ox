@@ -3,6 +3,8 @@
 mod credentials;
 #[cfg(target_os = "ios")]
 mod ios_composer;
+#[cfg(target_os = "ios")]
+mod ios_qr;
 mod mobile;
 mod probe;
 mod remote;
