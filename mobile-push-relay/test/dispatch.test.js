@@ -532,6 +532,10 @@ test('validates dependencies and a bounded batch request without echoing input',
     dispatcher.dispatchBatch({ limit: 0 }),
     (error) => error instanceof InvalidInputError && error.field === 'limit',
   );
+  await assert.rejects(
+    dispatcher.dispatchBatch({ limit: 101 }),
+    (error) => error instanceof InvalidInputError && error.field === 'limit',
+  );
 });
 
 test('sanitizes an unexpected claim failure', async () => {

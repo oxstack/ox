@@ -2,6 +2,7 @@ import { InvalidInputError, StoreError } from './errors.js';
 import { Status } from './outcome.js';
 
 const DEFAULT_BATCH_LIMIT = 10;
+const MAX_BATCH_LIMIT = 100;
 const BATCH_FIELDS = new Set(['limit', 'hostId']);
 const STORE_METHODS = [
   'claimDeliveries',
@@ -89,7 +90,7 @@ export class PushDispatcher {
   }
 
   /**
-   * Claim and dispatch at most `limit` deliveries, one at a time, so every
+   * Claim and dispatch at most `limit` deliveries (1–100), one at a time, so every
    * delivery gets a fresh lease when its own send starts. `hostId` narrows the
    * batch to one host's work, as `claimDeliveries` does.
    *
@@ -352,14 +353,9 @@ function readBatchRequest(value) {
   for (const field of Object.keys(value)) {
     if (!BATCH_FIELDS.has(field)) throw new InvalidInputError('field');
   }
-  const limit =
-    value.limit === undefined
-      ? DEFAULT_BATCH_LIMIT
-      : positiveInteger(value.limit, 'limit');
+  const limit = value.limit === undefined ? DEFAULT_BATCH_LIMIT : value.limit;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH_LIMIT) {
+    throw new InvalidInputError('limit');
+  }
   return { limit, hostId: value.hostId };
-}
-
-function positiveInteger(value, field) {
-  if (!Number.isSafeInteger(value) || value <= 0) throw new InvalidInputError(field);
-  return value;
 }
