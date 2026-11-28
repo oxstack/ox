@@ -157,7 +157,7 @@ codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlemen
   --entitlements "$work/entitlements.plist" "$app"
 codesign --verify --strict --verbose=2 "$app"
 if [[ "${OX_IOS_REQUIRE_PRODUCTION_APNS:-}" == 1 ]]; then
-    codesign -d --entitlements - "$app" > "$work/signed-entitlements.plist"
+    codesign -d --entitlements - --xml "$app" > "$work/signed-entitlements.plist"
     python3 - "$work/signed-entitlements.plist" <<'PY'
 import plistlib
 import sys
