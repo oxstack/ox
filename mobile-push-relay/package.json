@@ -1,0 +1,14 @@
+{
+  "name": "ox-mobile-push-relay",
+  "private": true,
+  "version": "0.0.0",
+  "description": "APNs and FCM provider transport adapters for OX approval push",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": "./src/index.js",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

@@ -2,8 +2,11 @@ use crate::preferences::behavior::{Active, Behavior, ThemeSource};
 use gpui::{App, Global, Pixels, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
-use std::env;
-#[cfg(any(target_os = "linux", test))]
+use std::{
+    env,
+    io::{self, Read},
+    path::Path,
+};
 use toml_edit::DocumentMut;
 
 /// The six named OX Arcade accent colours for threads, project groups and user sections.
@@ -218,7 +221,6 @@ fn nudge_to_contrast(color: u32, bg: u32, fg: u32) -> Option<u32> {
 
 /// Keeps hairlines within 30% of the way from `bg` to `fg`, so a theme's muted text
 /// colour cannot become a loud border.
-#[cfg(any(target_os = "linux", test))]
 fn clamp_line(line: u32, bg: u32, fg: u32) -> u32 {
     let span = lightness(fg) - lightness(bg);
     if span.abs() < f32::EPSILON {
@@ -235,7 +237,6 @@ pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
     ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn parse_color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
     if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -291,7 +292,6 @@ impl Palette {
         mix(self.nav, self.fg, 7)
     }
 
-    #[cfg(any(target_os = "linux", test))]
     fn parse(text: &str) -> Option<Self> {
         let doc = text.parse::<DocumentMut>().ok()?;
         let color = |key| parse_color(doc.get(key)?.as_str()?);
@@ -349,7 +349,7 @@ impl Palette {
         })
     }
 
-    fn read(system_light: bool, prefs: Behavior) -> Self {
+    fn read(system_light: bool, prefs: Behavior, custom: Option<Self>) -> Self {
         let light = match prefs.theme {
             ThemeSource::Light => true,
             ThemeSource::Dark => false,
@@ -373,6 +373,10 @@ impl Palette {
                 }
             }
             palette.motion = !files.reduced_motion.is_file();
+        }
+        if let Some(mut custom) = custom.filter(|_| prefs.theme == ThemeSource::System) {
+            custom.motion = palette.motion;
+            palette = custom;
         }
         if let Ok(setting) = env::var("OXA_REDUCED_MOTION") {
             match setting.to_ascii_lowercase().as_str() {
@@ -460,10 +464,46 @@ fn settled(snapshot: ox_desk_core::desktop_behavior::Snapshot) -> Behavior {
     migrated
 }
 
+#[derive(Default)]
+struct CustomTheme(Option<Palette>);
+impl Global for CustomTheme {}
+
+fn read_custom_theme(path: &Path) -> io::Result<Option<Palette>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid ox theme");
+    let metadata = match path.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    const MAX_BYTES: u64 = 64 * 1024;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(invalid());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(invalid());
+    }
+    Palette::parse(&text)
+        .filter(|palette| contrast(palette.bg, palette.fg) >= 4.5)
+        .map(Some)
+        .ok_or_else(invalid)
+}
+
+fn current_palette(cx: &App) -> Palette {
+    Palette::read(
+        system_light(cx),
+        cx.global::<Active>().0,
+        cx.global::<CustomTheme>().0,
+    )
+}
+
 pub fn observe_window(window: &mut gpui::Window) {
     window
         .observe_window_appearance(|_, cx| {
-            let palette = Palette::read(system_light(cx), cx.global::<Active>().0);
+            let palette = current_palette(cx);
             if Palette::get(cx) != palette {
                 palette.apply(cx);
             }
@@ -472,16 +512,20 @@ pub fn observe_window(window: &mut gpui::Window) {
 }
 
 pub fn refresh(cx: &mut App) {
-    Palette::read(system_light(cx), cx.global::<Active>().0).apply(cx);
+    current_palette(cx).apply(cx);
     cx.refresh_windows();
 }
+
 pub fn init(cx: &mut App) {
     cx.set_global(Active(
         ox_desk_core::desktop_behavior::read()
             .map(settled)
             .unwrap_or_default(),
     ));
-    watch_behavior(cx);
+    let custom = ox_desk_core::desktop_behavior::directory()
+        .and_then(|dir| read_custom_theme(&dir.join("theme.toml")).ok().flatten());
+    cx.set_global(CustomTheme(custom));
+    watch_appearance(cx);
     refresh(cx);
     #[cfg(target_os = "linux")]
     if let Some(paths) = crate::platform::theme::ThemeFiles::discover() {
@@ -499,13 +543,27 @@ pub fn init(cx: &mut App) {
                         })
                     })
                     .await;
-                let (light, prefs) = cx.update(|cx| (system_light(cx), cx.global::<Active>().0));
+                let settings = cx.update(|cx| {
+                    (
+                        system_light(cx),
+                        cx.global::<Active>().0,
+                        cx.global::<CustomTheme>().0,
+                    )
+                });
+                let (light, prefs, custom) = settings;
                 let palette = cx
-                    .background_spawn(async move { Palette::read(light, prefs) })
+                    .background_spawn(async move { Palette::read(light, prefs, custom) })
                     .await;
                 cx.update(|cx| {
-                    if cx.global::<Active>().0 == prefs && Palette::get(cx) != palette {
+                    if (
+                        system_light(cx),
+                        cx.global::<Active>().0,
+                        cx.global::<CustomTheme>().0,
+                    ) == settings
+                        && Palette::get(cx) != palette
+                    {
                         palette.apply(cx);
+                        cx.refresh_windows();
                     }
                 });
                 let Ok(_watcher) = watcher else {
@@ -520,17 +578,18 @@ pub fn init(cx: &mut App) {
     }
 }
 
-// Include saves from the companion service. Watch the parent because both native and
-// phone clients replace preferences atomically.
-fn watch_behavior(cx: &mut App) {
+// Watch the directory so editors and the companion service can replace files atomically.
+fn watch_appearance(cx: &mut App) {
     use gpui::AppContext as _;
     use notify::Watcher as _;
     let Ok(path) = ox_desk_core::desktop_behavior::path() else {
         return;
     };
-    let Some(dir) = path.parent().map(std::path::Path::to_path_buf) else {
+    let Some(dir) = path.parent().map(Path::to_path_buf) else {
         return;
     };
+    let theme = dir.join("theme.toml");
+    let watch_theme = theme.clone();
     let (tx, rx) = flume::bounded(1);
     cx.spawn(async move |cx| {
         let watcher = cx
@@ -539,12 +598,14 @@ fn watch_behavior(cx: &mut App) {
                 let mut watcher =
                     notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
                         if e.is_ok_and(|ev| {
-                            matches!(
-                                ev.kind,
-                                notify::EventKind::Create(_)
-                                    | notify::EventKind::Modify(_)
-                                    | notify::EventKind::Remove(_)
-                            ) && ev.paths.contains(&path)
+                            ev.need_rescan()
+                                || (matches!(
+                                    ev.kind,
+                                    notify::EventKind::Create(_)
+                                        | notify::EventKind::Modify(_)
+                                        | notify::EventKind::Remove(_)
+                                ) && (ev.paths.contains(&path)
+                                    || ev.paths.contains(&watch_theme)))
                         }) {
                             let _ = tx.try_send(());
                         }
@@ -559,20 +620,36 @@ fn watch_behavior(cx: &mut App) {
         let Some(_watcher) = watcher else {
             return;
         };
-        let mut initial = true;
-        while initial || rx.recv_async().await.is_ok() {
-            initial = false;
-            let next = cx
-                .background_spawn(async { ox_desk_core::desktop_behavior::read() })
+        loop {
+            let path = theme.clone();
+            let (behavior, custom) = cx
+                .background_spawn(async move {
+                    (
+                        ox_desk_core::desktop_behavior::read(),
+                        read_custom_theme(&path),
+                    )
+                })
                 .await;
-            if let Ok(next) = next {
-                cx.update(|cx| {
-                    let next = settled(next);
-                    if cx.global::<Active>().0 != next {
-                        cx.set_global(Active(next));
-                        refresh(cx);
+            cx.update(|cx| {
+                let previous = cx.global::<Active>().0;
+                let next = behavior.map(settled).unwrap_or(previous);
+                let previous_theme = cx.global::<CustomTheme>().0;
+                let next_theme = custom.unwrap_or(previous_theme);
+                if previous != next {
+                    cx.set_global(Active(next));
+                }
+                if previous_theme != next_theme {
+                    cx.set_global(CustomTheme(next_theme));
+                }
+                if previous != next || previous_theme != next_theme {
+                    refresh(cx);
+                    if previous.live_weather != next.live_weather {
+                        crate::sky::reload(cx);
                     }
-                });
+                }
+            });
+            if rx.recv_async().await.is_err() {
+                break;
             }
         }
     })
@@ -582,6 +659,45 @@ fn watch_behavior(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_theme_accepts_atomic_replacements_and_rejects_bad_palettes() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("theme.toml");
+        let replacement = dir.path().join("next.toml");
+        assert_eq!(read_custom_theme(&theme).unwrap(), None);
+
+        std::fs::write(
+            &replacement,
+            "background = '#18202e'\nforeground = '#eaf1ff'\naccent = '#92bcf5'\n",
+        )
+        .unwrap();
+        std::fs::rename(&replacement, &theme).unwrap();
+        let palette = read_custom_theme(&theme).unwrap().unwrap();
+        assert_eq!(palette.accent, 0x92bcf5);
+        assert_eq!(
+            Palette::read(false, Behavior::default(), Some(palette)).bg,
+            palette.bg
+        );
+        let prefs = Behavior {
+            theme: ThemeSource::Dark,
+            ..Behavior::default()
+        };
+        assert_eq!(
+            Palette::read(false, prefs, Some(palette)).bg,
+            Palette::house(false).bg
+        );
+
+        for invalid in ["background = [", "background = '#111'\nforeground = '#222'"] {
+            std::fs::write(&theme, invalid).unwrap();
+            assert_eq!(
+                read_custom_theme(&theme).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        std::fs::remove_file(&theme).unwrap();
+        assert_eq!(read_custom_theme(&theme).unwrap(), None);
+    }
+
     #[test]
     fn legacy_font_size_is_saved_once_so_the_next_save_is_not_a_conflict() {
         let dir = tempfile::tempdir().unwrap();
