@@ -9,6 +9,7 @@ use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
+    runtime::Runtime,
     store::{Connection, Route, Store},
 };
 use std::{collections::HashMap, path::PathBuf, time::Instant};
@@ -1350,7 +1351,10 @@ impl Workbench {
                                             self.store
                                                 .as_ref()
                                                 .and_then(|store| store.selected())
-                                                .filter(|_| self.link.remote().is_none())
+                                                .filter(|_| {
+                                                    self.link.remote().is_none()
+                                                        && self.route.runtime != Runtime::OpenCode
+                                                })
                                                 .map(str::to_owned),
                                             |tools, thread| {
                                                 let title = title
