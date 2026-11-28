@@ -166,6 +166,9 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
+            self.provider_keys = None;
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();

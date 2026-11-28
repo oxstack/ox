@@ -216,12 +216,11 @@ impl ProviderKeys {
                             Some(Message::success(format!("{label} key saved on the host.")));
                         this.load(window, cx);
                     }
-                    Ok(Outcome::ChangedOnDisk { revision }) => {
-                        this.revision = revision;
+                    Ok(Outcome::ChangedOnDisk { .. }) => {
                         this.message = Some(Message::error(
-                            "Settings changed on the host. Review the provider list and save again.",
+                            "Settings changed on the host. Review the refreshed list before saving again.",
                         ));
-                        cx.notify();
+                        this.load(window, cx);
                     }
                     Err(error) => {
                         this.message = Some(Message::error(error.to_string()));
@@ -237,27 +236,31 @@ impl ProviderKeys {
 /// The API providers in the host's registry, in file order. Search settings and
 /// subscription accounts are not direct providers.
 fn direct(snapshot: &Snapshot) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (label, name) in direct_names(snapshot) {
-        // The host normalizes the destination and reports whether it still
-        // matches this provider. Use its scope, not the raw file text.
-        for credential in snapshot
-            .credentials
-            .iter()
-            .filter(|credential| credential.name == name)
-        {
-            rows.push(Row {
-                label: label.clone(),
-                detail: format!("{name} · {}", credential.scope),
-                name: name.clone(),
+    let names = direct_names(snapshot);
+    snapshot
+        .credentials
+        .iter()
+        .filter_map(|credential| {
+            let mut matches = names.iter().filter(|(_, name)| *name == credential.name);
+            let (provider, _) = matches.next()?;
+            // One environment name may serve more than one endpoint. Show each
+            // canonical host destination once and use its name when ambiguous.
+            let label = if matches.next().is_some() || !credential.configured {
+                credential.name.clone()
+            } else {
+                provider.clone()
+            };
+            Some(Row {
+                label,
+                detail: format!("{} · {}", credential.name, credential.scope),
+                name: credential.name.clone(),
                 scope: credential.scope.clone(),
                 configured: credential.configured,
                 saved: credential.saved,
                 environment: credential.environment,
-            });
-        }
-    }
-    rows
+            })
+        })
+        .collect()
 }
 
 fn direct_names(snapshot: &Snapshot) -> Vec<(String, String)> {
