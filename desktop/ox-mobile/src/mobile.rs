@@ -26,6 +26,10 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, ChatGptLogin, TerminalAccess};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
@@ -34,6 +38,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    ChatGpt,
     InputTest,
 }
 
@@ -69,6 +74,10 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    account: Account,
+    terminal: Option<TerminalAccess>,
+    login: Option<ChatGptLogin>,
+    status: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -131,6 +140,10 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            account: Account::default(),
+            terminal: None,
+            login: None,
+            status: None,
         };
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
@@ -171,6 +184,11 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        if screen != Screen::ChatGpt {
+            // Leaving the sign-in screen closes its operator socket, so the
+            // host reaps the process and no terminal output outlives the view.
+            self.login = None;
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -510,6 +528,9 @@ impl Mobile {
                 match result {
                     Ok(warning) => {
                         app.client = None;
+                        app.account = Account::default();
+                        app.terminal = None;
+                        app.status = None;
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -560,6 +581,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -580,9 +602,12 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(
-                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
-                ))
+                header.child(button("settings", "Settings").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Settings, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    },
+                )))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -591,6 +616,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -809,6 +835,29 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("ChatGPT"),
+                    )
+                    .child(div().text_sm().child(self.chatgpt_status()))
+                    .child(
+                        button("chatgpt-sign-in", "Sign in with ChatGPT")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::ChatGpt, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
