@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "ios", target_os = "android"))]
 
 mod credentials;
+mod devices;
 mod mobile;
 mod probe;
 mod remote;
