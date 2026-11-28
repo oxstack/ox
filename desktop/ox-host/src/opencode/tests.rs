@@ -80,6 +80,8 @@ fn listen(owner: Owner, exchanges: Vec<Exchange>) -> (SocketAddrV4, thread::Join
                     Err(error) => panic!("Missing {} {}: {error}", exchange.method, exchange.path),
                 }
             };
+            // On macOS an accepted socket can inherit the listener's nonblocking mode.
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut line = String::new();
