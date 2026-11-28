@@ -67,7 +67,7 @@ contract a Postgres deployment implements later with the same method
 semantics.
 
 ```js
-import { Provider, SqliteRelayStore } from './src/index.js';
+import { Provider, PushDispatcher, SqliteRelayStore } from './src/index.js';
 
 const store = new SqliteRelayStore({
   path: '/var/lib/ox-push-relay/relay.sqlite',
@@ -90,33 +90,49 @@ const accepted = await store.enqueueDelivery({
   expiresAt,
 });
 
-for (const lease of await store.claimDeliveries({ limit: 10 })) {
-  // lease.routingToken is the only secret a claim returns. Do not log it.
-  // Re-check the lease and the registration generation in the same step as
-  // the send: rotation, revocation or expiry can land while the claim is held.
-  if ((await store.validateLease({ leaseId: lease.leaseId })).status !== 'valid') {
-    continue;
-  }
-  const outcome = await apns.send({
-    routingToken: lease.routingToken,
-    approvalRef: lease.eventRef,
-    expiresAt: lease.expiresAt,
-  });
-  if (outcome.status === 'delivered') {
-    await store.completeDelivery({ leaseId: lease.leaseId });
-  } else if (outcome.status === 'transient') {
-    await store.failDelivery({
-      leaseId: lease.leaseId,
-      retryable: true,
-      retryAfterMs: outcome.retryAfterMs,
-    });
-  } else {
-    await store.failDelivery({ leaseId: lease.leaseId, retryable: false });
-  }
-}
+const dispatcher = new PushDispatcher({
+  store,
+  adapters: { apns, fcm }, // each is an adapter with async send(request)
+});
+
+const result = await dispatcher.dispatchBatch({ limit: 10 });
 
 await store.close();
 ```
+
+### Dispatching a batch
+
+`dispatchBatch` claims at most `limit` due deliveries one at a time, handles
+each through the adapter for its provider, and only then claims the next. A
+slow provider call therefore cannot consume the lease time of a later delivery
+in the same batch. It calls `validateLease` immediately before every adapter
+send, so a rotation, revocation, lease expiry or event deadline that landed
+after the claim stops the send.
+
+- `delivered` calls `completeDelivery`.
+- `transient` calls `failDelivery` with the provider's Retry-After when it
+  sent one. The store refuses a retry that would start at or after the event
+  deadline, and `maxAttempts` bounds the retries.
+- `provider_auth` is retryable. APNs drops its cached provider token, so the
+  next bounded attempt signs a fresh one.
+- `invalid_token`, `invalid_request` and `expired` settle that delivery as a
+  permanent failure. The dispatcher does not revoke the registration: the
+  provider answer may be for a token that a rotation already replaced, and
+  revoking then would destroy the newer registration. The phone re-registers
+  when it learns its token is dead.
+
+A throw from an adapter, a lease check or a settlement write is isolated. The
+lease stays outstanding and can be reclaimed after it expires; the aggregate
+result counts it as `errors`. A bad batch request is rejected before any claim
+with `InvalidInputError`; a storage failure while claiming reaches the caller
+as the store's sanitized `StoreError`.
+
+The returned object has `claimed`, `sent`, `delivered`, `retried`, `failed`,
+`expired`, `staleLeases`, `skipped`, `errors` and a `results` array. A result
+item carries only the opaque `deliveryId`, a fixed status word and, for an
+error or skip, a fixed code (`no_adapter`, `unexpected_outcome`,
+`lease_check_failed`, `send_failed`, `settle_failed`). It never carries the
+routing token, the event reference or a provider reason or message.
 
 The other constructor settings are `maxAttempts` (5), `leaseMs` (30 seconds),
 `retryDelayMs` (5 seconds) and an injectable `now` function. Tests move `now`
@@ -178,9 +194,9 @@ event.
   reopen does not reset it, and it is keyed only by host, so one host cannot
   rate-limit another.
 - `failDelivery` returns a retry to `queued` only while attempts remain and the
-  next attempt starts before the event expiry. A permanent token failure should
-  revoke that installation; this storage slice does not decide provider
-  outcomes on the caller's behalf.
+  next attempt starts before the event expiry. The dispatcher settles a
+  permanent token failure for that delivery alone; it does not revoke the
+  registration, because the rejected token may already be an old generation.
 
 For Postgres, implement `RelayStore` with a real transaction around
 `claimDeliveries` (`SELECT … FOR UPDATE SKIP LOCKED`), the same unique key and
