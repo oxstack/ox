@@ -272,16 +272,27 @@ impl Host {
     }
 
     pub(super) fn remember_layout(&mut self, window: &Window, cx: &App) {
+        if self
+            .pending_opencode
+            .contains(&self.panes[self.active].entity_id())
+        {
+            return;
+        }
         let bounds = window.window_bounds().get_bounds().size;
+        let active = self.panes[..self.active]
+            .iter()
+            .filter(|pane| !self.pending_opencode.contains(&pane.entity_id()))
+            .count();
         let saved = Layout {
             width: f32::from(bounds.width).round() as u32,
             height: f32::from(bounds.height).round() as u32,
             sidebar_width: self.sidebar_width,
             sidebar_hidden: !self.sidebar_visible,
-            active: self.active,
+            active,
             panes: self
                 .panes
                 .iter()
+                .filter(|pane| !self.pending_opencode.contains(&pane.entity_id()))
                 .map(|p| {
                     let p = p.read(cx);
                     let route = p
@@ -313,13 +324,30 @@ impl Host {
         }
     }
     pub(super) fn divider(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.resizing_sidebar;
+        let line = if active {
+            p.accent
+        } else {
+            crate::appearance::mix(p.nav, p.line, 72)
+        };
+        let accent = p.accent;
         div()
             .id("sidebar-divider")
+            .group("sidebar-divider")
             .w(px(DIVIDER_WIDTH))
             .h_full()
+            .flex()
+            .flex_row()
             .cursor_col_resize()
-            .bg(rgb(p.line))
-            .hover(move |d| d.bg(rgb(p.accent)))
+            .bg(rgb(p.bg))
+            .child(div().w(px(2.)).h_full().bg(rgb(p.nav)))
+            .child(
+                div()
+                    .w(px(if active { 2. } else { 1. }))
+                    .h_full()
+                    .bg(rgb(line))
+                    .group_hover("sidebar-divider", move |d| d.w(px(2.)).bg(rgb(accent))),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
