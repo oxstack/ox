@@ -9,25 +9,26 @@ use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, relative,
 };
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
 };
 use ox_desk_core::{
     actions::Action,
+    asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
     runtime::RequestId,
-    store::{Connection, Store},
+    store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
 use ox_host_web::client::PairedClient;
-use std::{io, path::PathBuf, time::Instant};
+use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 mod session_actions;
 
@@ -78,6 +79,7 @@ pub(crate) struct Mobile {
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
+    drafts: HashMap<Scope, ReplicaDrafts>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -167,6 +169,7 @@ impl Mobile {
             project: None,
             scope: None,
             session: None,
+            drafts: HashMap::new(),
             creating: false,
             list,
             list_owner: None,
@@ -431,8 +434,21 @@ impl Mobile {
                     route: scope.route,
                 };
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
-                if reconnecting && let Some(previous) = app.store_mut() {
-                    session.store.recover_from(previous);
+                if reconnecting {
+                    if let Some(previous) = app.store_mut() {
+                        session.store.recover_from(previous);
+                    }
+                } else {
+                    if let Some(previous_scope) = app.scope.clone()
+                        && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
+                    {
+                        app.drafts.insert(previous_scope, drafts);
+                    }
+                    if let Some(drafts) = app.drafts.remove(&resolved) {
+                        session.store.restore_replica_drafts(drafts);
+                    }
+                    app.question_fields = None;
+                    app.question_subscriptions.clear();
                 }
                 app.events = None;
                 app.session = Some(session);
@@ -669,6 +685,7 @@ impl Mobile {
                         app.session = None;
                         app.events = None;
                         app.scope = None;
+                        app.drafts.clear();
                         app.origin.clear();
                         app.directory.projects.clear();
                         app.directory.routes.clear();
@@ -1186,11 +1203,17 @@ impl Mobile {
                             .child(question.question.clone())
                             .children(choices.iter().enumerate().map(|(item, choice)| {
                                 let field = field.clone();
-                                let choice = choice.label.clone();
-                                button(("question-choice", index * 100 + item), choice.clone())
+                                let label = choice.label.clone();
+                                let multi = question.multi_select;
+                                let selected =
+                                    choice_selected(&field.read(cx).value(), &label, multi);
+                                button(("question-choice", index * 100 + item), label.clone())
+                                    .selected(selected)
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         field.update(cx, |input, cx| {
-                                            input.set_value(choice.clone(), window, cx)
+                                            let answer =
+                                                toggle_choice(&input.value(), &label, multi);
+                                            input.set_value(answer, window, cx)
                                         });
                                         cx.notify();
                                     }))
@@ -1225,7 +1248,11 @@ impl Mobile {
                         })),
                 );
         }
-        pane
+        column()
+            .id("approval")
+            .max_h(relative(0.5))
+            .overflow_y_scroll()
+            .child(pane.flex_shrink_0())
     }
 
     fn message_row(&self, index: usize) -> AnyElement {

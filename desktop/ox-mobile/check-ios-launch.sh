@@ -27,10 +27,15 @@ for runtime in reversed(runtimes):
         continue
     if not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
         continue
-    for device in runtime["supportedDeviceTypes"]:
-        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"):
-            print(device["identifier"], runtime["identifier"])
-            sys.exit(0)
+    phones = [
+        device["identifier"] for device in runtime["supportedDeviceTypes"]
+        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
+    ]
+    if phones:
+        # Prefer the conventional single-screen phone used by the launch check.
+        preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+        print(preferred if preferred in phones else phones[0], runtime["identifier"])
+        sys.exit(0)
 sys.exit("An iOS 27 runtime with a supported iPhone is required.")
 ')"
 read -r type runtime <<< "$config"
@@ -60,7 +65,7 @@ check_launch() {
     sleep 1
   done
   sleep 3
-  "${simctl[@]}" io "$device" screenshot "$artifacts/$mode.png"
+  "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png"
   if ! kill -0 "$pid" 2>/dev/null || ! grep -Fq "$marker" "$stderr"; then
     cat "$stderr" >&2
     echo "OX Mobile did not complete the $mode launch check." >&2
