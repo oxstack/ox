@@ -11,11 +11,15 @@ CREATE TABLE registrations (
   host_id TEXT NOT NULL,
   installation_id TEXT NOT NULL,
   provider TEXT NOT NULL CHECK (provider IN ('apns', 'fcm')),
-  routing_token TEXT NOT NULL,
+  routing_token TEXT,
   generation INTEGER NOT NULL CHECK (generation >= 1),
   state TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  CHECK (
+    (state = 'active' AND routing_token IS NOT NULL)
+    OR (state = 'revoked' AND routing_token IS NULL)
+  ),
   UNIQUE (host_id, installation_id)
 ) STRICT;
 

@@ -11,6 +11,8 @@ const DEFAULT_RETRY_DELAY_MS = 5_000;
 const DEFAULT_ENQUEUE_LIMIT = 60;
 const DEFAULT_ENQUEUE_WINDOW_MS = 60_000;
 const MAX_CLAIM_LIMIT = 1_000;
+const BUSY_RETRY_MS = 5_000;
+const BUSY_RETRY_SLEEP_MS = 10;
 
 const REGISTRATION_FIELDS = new Set(['hostId', 'installationId', 'provider', 'routingToken']);
 const REVOCATION_FIELDS = new Set(['hostId', 'installationId']);
@@ -18,6 +20,7 @@ const DELIVERY_FIELDS = new Set(['hostId', 'installationId', 'eventRef', 'expire
 const CLAIM_FIELDS = new Set(['limit', 'hostId']);
 const COMPLETION_FIELDS = new Set(['leaseId']);
 const FAILURE_FIELDS = new Set(['leaseId', 'retryable', 'retryAfterMs']);
+const LEASE_FIELDS = new Set(['leaseId']);
 
 const SELECT_REGISTRATION = `
 SELECT registration_id, host_id, installation_id, provider, routing_token,
@@ -80,6 +83,20 @@ WHERE d.state IN ('queued', 'leased')
   AND d.host_id = ?
 ORDER BY d.next_attempt_at, d.created_at, d.delivery_id
 LIMIT ?
+`;
+
+const VALIDATE_LEASE_SQL = `
+SELECT 1
+FROM deliveries d
+JOIN registrations r ON r.registration_id = d.registration_id
+WHERE d.lease_id = ?
+  AND d.state = 'leased'
+  AND d.lease_expires_at IS NOT NULL
+  AND d.lease_expires_at > ?
+  AND d.expires_at > ?
+  AND r.host_id = d.host_id
+  AND r.state = 'active'
+  AND r.generation = d.registration_generation
 `;
 
 /**
@@ -222,11 +239,15 @@ export class SqliteRelayStore extends RelayStore {
       const existing = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
       if (!existing) return { status: 'not_found', invalidatedDeliveries: 0 };
 
-      if (existing.state !== 'revoked') {
+      // The routing token is the only credential the store keeps, so revoking
+      // removes it from the logical row in this same transaction. A caller
+      // cannot recover it from the store afterwards; only a new registration
+      // can store a token for this binding again.
+      if (existing.state !== 'revoked' || existing.routing_token !== null) {
         this.#db
           .prepare(
             `UPDATE registrations
-             SET state = 'revoked', updated_at = ?
+             SET state = 'revoked', routing_token = NULL, updated_at = ?
              WHERE registration_id = ?`,
           )
           .run(now, existing.registration_id);
@@ -352,6 +373,17 @@ export class SqliteRelayStore extends RelayStore {
     });
   }
 
+  async validateLease(request) {
+    const input = readRequest(request, 'lease validation request');
+    rejectUnknown(input, LEASE_FIELDS);
+    const leaseId = readOpaqueId(input.leaseId, 'leaseId');
+    this.#ensureOpen();
+    const now = this.#timestamp();
+
+    const row = this.#db.prepare(VALIDATE_LEASE_SQL).get(leaseId, now, now);
+    return { status: row ? 'valid' : 'stale_lease' };
+  }
+
   async completeDelivery(request) {
     const input = readRequest(request, 'completion request');
     rejectUnknown(input, COMPLETION_FIELDS);
@@ -359,16 +391,39 @@ export class SqliteRelayStore extends RelayStore {
     this.#ensureOpen();
     const now = this.#timestamp();
 
-    const result = this.#db
-      .prepare(
-        `UPDATE deliveries
-         SET state = 'delivered', lease_id = NULL, lease_expires_at = NULL,
-             updated_at = ?, completed_at = ?
-         WHERE lease_id = ? AND state = 'leased'`,
-      )
-      .run(now, now, leaseId);
+    return this.#transaction(() => {
+      // Both checks are part of the write statement, so a lease that expired
+      // or an event that reached its deadline between the claim and this call
+      // cannot be recorded as delivered.
+      const delivered = this.#db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'delivered', lease_id = NULL, lease_expires_at = NULL,
+               updated_at = ?, completed_at = ?
+           WHERE lease_id = ? AND state = 'leased'
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at > ?
+             AND expires_at > ?`,
+        )
+        .run(now, now, leaseId, now, now);
+      if (delivered.changes === 1) return { status: 'delivered' };
 
-    return { status: result.changes === 1 ? 'delivered' : 'stale_lease' };
+      // The lease was still live, so the event deadline is what has passed.
+      // Settle it now instead of leaving a completion that can never succeed.
+      const expired = this.#db
+        .prepare(
+          `UPDATE deliveries
+           SET state = 'expired', lease_id = NULL, lease_expires_at = NULL,
+               updated_at = ?
+           WHERE lease_id = ? AND state = 'leased'
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at > ?
+             AND expires_at <= ?`,
+        )
+        .run(now, leaseId, now, now);
+
+      return { status: expired.changes === 1 ? 'expired' : 'stale_lease' };
+    });
   }
 
   async failDelivery(request) {
@@ -385,13 +440,18 @@ export class SqliteRelayStore extends RelayStore {
     const now = this.#timestamp();
 
     return this.#transaction(() => {
+      // The lease expiry is checked inside this write transaction, so a worker
+      // whose lease ran out cannot report a failure for a claim that belongs to
+      // nobody until the sweep reclaims it.
       const row = this.#db
         .prepare(
           `SELECT delivery_id, attempts, max_attempts, expires_at
            FROM deliveries
-           WHERE lease_id = ? AND state = 'leased'`,
+           WHERE lease_id = ? AND state = 'leased'
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at > ?`,
         )
-        .get(leaseId);
+        .get(leaseId, now);
       if (!row) return { status: 'stale_lease' };
 
       // An event past its deadline is expired whatever the failure was. This
@@ -456,22 +516,51 @@ export class SqliteRelayStore extends RelayStore {
   }
 
   #initialize() {
-    this.#db.exec('PRAGMA journal_mode = WAL;');
-    this.#db.exec('PRAGMA synchronous = FULL;');
-    this.#db.exec('PRAGMA foreign_keys = ON;');
-    this.#db.exec('PRAGMA busy_timeout = 5000;');
-    this.#db.exec('PRAGMA trusted_schema = OFF;');
+    try {
+      // Set the busy timeout before any pragma that takes a lock. Several relay
+      // processes can start against a fresh volume at once; each waits here
+      // instead of failing on "database is locked".
+      this.#db.exec('PRAGMA busy_timeout = 5000;');
+      this.#switchToWal();
+      this.#db.exec('PRAGMA synchronous = FULL;');
+      this.#db.exec('PRAGMA foreign_keys = ON;');
+      this.#db.exec('PRAGMA trusted_schema = OFF;');
 
-    const row = this.#db.prepare('PRAGMA user_version').get();
-    const version = Number(row?.user_version ?? 0);
-    if (version === 0) {
+      // Read the version under the write lock, after the lock is held, so a
+      // second process that also saw version 0 cannot create the schema again.
       this.#transaction(() => {
-        this.#db.exec(SCHEMA_SQL);
-        this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+        const row = this.#db.prepare('PRAGMA user_version').get();
+        const version = Number(row?.user_version ?? 0);
+        if (version === 0) {
+          this.#db.exec(SCHEMA_SQL);
+          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+          return;
+        }
+        if (version !== SCHEMA_VERSION) throw new StoreError('schema');
       });
-      return;
+    } catch (error) {
+      // Raw SQLite errors can contain the database path; report a sanitized
+      // code like every other storage failure.
+      if (error instanceof StoreError) throw error;
+      throw new StoreError('open');
     }
-    if (version !== SCHEMA_VERSION) throw new StoreError('schema');
+  }
+
+  #switchToWal() {
+    // Changing the journal mode needs exclusive access and SQLite answers
+    // SQLITE_BUSY rather than running the busy handler when another connection
+    // has the file open. Starting several relays on a fresh volume is the
+    // expected container case, so retry the transition briefly.
+    const deadline = Date.now() + BUSY_RETRY_MS;
+    for (;;) {
+      try {
+        this.#db.exec('PRAGMA journal_mode = WAL;');
+        return;
+      } catch (error) {
+        if (!isBusy(error) || Date.now() >= deadline) throw error;
+        sleepSync(BUSY_RETRY_SLEEP_MS);
+      }
+    }
   }
 
   #transaction(operation) {
@@ -590,6 +679,24 @@ export class SqliteRelayStore extends RelayStore {
 
 function newId() {
   return randomBytes(24).toString('base64url');
+}
+
+/** SQLITE_BUSY (5) and SQLITE_LOCKED (6) from node:sqlite. */
+function isBusy(error) {
+  if (error?.errcode === 5 || error?.errcode === 6) return true;
+  // Older node:sqlite builds expose only the code and SQLite's fixed message.
+  return (
+    error?.code === 'ERR_SQLITE_ERROR' &&
+    /database (?:table )?is locked/.test(error.message ?? '')
+  );
+}
+
+/**
+ * A synchronous sleep for retrying a pragma in the constructor. `Atomics` is a
+ * JavaScript global; no import is needed.
+ */
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 function registrationFrom(row) {

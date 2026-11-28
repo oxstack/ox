@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { InvalidInputError, StoreError } from '../src/errors.js';
 import { DeliveryState, EnqueueStatus, Provider, RelayStore } from '../src/store/relay-store.js';
+import { SCHEMA_VERSION } from '../src/store/schema.js';
 import { SqliteRelayStore } from '../src/store/sqlite-store.js';
 import { NOW } from './helpers.js';
 
@@ -15,6 +25,7 @@ const INSTALL_A = 'install-alpha';
 const INSTALL_B = 'install-bravo';
 const TOKEN_A = `apns-${'a'.repeat(59)}`;
 const TOKEN_B = `apns-${'b'.repeat(59)}`;
+const STORE_URL = new URL('../src/store/sqlite-store.js', import.meta.url).href;
 
 function eventRef(label) {
   return label.padEnd(24, 'A');
@@ -85,6 +96,54 @@ function enqueue(store, event, overrides = {}) {
     eventRef: event,
     expiresAt: NOW + 60_000,
     ...overrides,
+  });
+}
+
+/**
+ * Worker code for the simultaneous-initialization regression. Every worker
+ * loads the store module first, meets the others at an Atomics barrier, and
+ * only then constructs a store on the same fresh file. `Atomics` is a global,
+ * so worker code uses it directly.
+ */
+const INITIALIZE_WORKER = `
+import('node:worker_threads').then(async ({ workerData, parentPort }) => {
+  const barrier = new Int32Array(workerData.barrier);
+  const { SqliteRelayStore } = await import(workerData.storeUrl);
+  Atomics.add(barrier, 0, 1);
+  Atomics.notify(barrier, 0, workerData.count);
+  while (Atomics.load(barrier, 0) < workerData.count) {
+    Atomics.wait(barrier, 0, Atomics.load(barrier, 0), 5_000);
+  }
+  try {
+    const store = new SqliteRelayStore({ path: workerData.path });
+    await store.registerInstallation({
+      hostId: workerData.hostId,
+      installationId: workerData.installationId,
+      provider: 'apns',
+      routingToken: workerData.routingToken,
+    });
+    await store.close();
+    parentPort.postMessage({ status: 'ok' });
+  } catch (error) {
+    parentPort.postMessage({
+      status: 'error',
+      name: error && error.name,
+      code: error && error.code,
+      message: error && error.message,
+    });
+  }
+  parentPort.close();
+});
+`;
+
+function initializeConcurrently(data) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(INITIALIZE_WORKER, { eval: true, workerData: data });
+    worker.once('message', (message) => {
+      worker.terminate().catch(() => {});
+      resolve(message);
+    });
+    worker.once('error', reject);
   });
 }
 
@@ -182,6 +241,63 @@ test('revocation uses the same host and installation binding', async (t) => {
     (await enqueue(store, eventRef('after-revoke'))).status,
     EnqueueStatus.QUEUED,
   );
+});
+
+test('revocation removes the routing token from the logical row', async (t) => {
+  const { open, path } = workspace(t);
+  const store = open();
+  await register(store);
+
+  const db = new DatabaseSync(path);
+  try {
+    const read = () =>
+      db.prepare('SELECT state, routing_token FROM registrations').get();
+    assert.equal(read().state, 'active');
+    assert.equal(read().routing_token, TOKEN_A);
+
+    // A failure after the token update rolls it back with the invalidation:
+    // removing the token is part of the same transaction, not a second write.
+    await enqueue(store, eventRef('revoke-transaction'));
+    db.exec(
+      `CREATE TRIGGER fail_invalidation BEFORE UPDATE ON deliveries
+       BEGIN SELECT RAISE(ABORT, 'injected'); END`,
+    );
+    await assert.rejects(
+      store.revokeInstallation({ hostId: HOST_A, installationId: INSTALL_A }),
+    );
+    db.exec('DROP TRIGGER fail_invalidation');
+    assert.equal(read().state, 'active');
+    assert.equal(read().routing_token, TOKEN_A);
+
+    const revoked = await store.revokeInstallation({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+    });
+    assert.equal(revoked.status, 'revoked');
+    assert.equal(revoked.invalidatedDeliveries, 1);
+    assert.equal(read().state, 'revoked');
+    assert.equal(read().routing_token, null);
+
+    // Revocation is idempotent and cannot bring the old token back.
+    assert.equal(
+      (
+        await store.revokeInstallation({
+          hostId: HOST_A,
+          installationId: INSTALL_A,
+        })
+      ).status,
+      'revoked',
+    );
+    assert.equal(read().state, 'revoked');
+    assert.equal(read().routing_token, null);
+
+    // Only a fresh registration for the same binding stores a token again.
+    await register(store, { routingToken: TOKEN_B });
+    assert.equal(read().state, 'active');
+    assert.equal(read().routing_token, TOKEN_B);
+  } finally {
+    db.close();
+  }
 });
 
 test('reopen keeps registrations, deliveries, leases and dedup state', async (t) => {
@@ -395,6 +511,109 @@ test('the schema has no column for prompts, sessions, keys or decisions', async 
   }
 });
 
+test('simultaneous initialization of one fresh database creates one schema', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ox-relay-init-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const workers = 6;
+  const rounds = 4;
+  for (let round = 0; round < rounds; round += 1) {
+    const path = join(dir, `relay-${round}.sqlite`);
+    const barrier = new SharedArrayBuffer(8);
+    const results = await Promise.all(
+      Array.from({ length: workers }, (_, index) =>
+        initializeConcurrently({
+          barrier,
+          count: workers,
+          path,
+          storeUrl: STORE_URL,
+          hostId: `host-${round}-${index}`,
+          installationId: `install-${round}-${index}`,
+          routingToken: TOKEN_A,
+        }),
+      ),
+    );
+
+    for (const result of results) {
+      assert.equal(result.status, 'ok', `round ${round}: ${JSON.stringify(result)}`);
+    }
+
+    const db = new DatabaseSync(path);
+    try {
+      assert.equal(
+        db.prepare('PRAGMA user_version').get().user_version,
+        SCHEMA_VERSION,
+      );
+      assert.equal(
+        db.prepare('SELECT count(*) AS count FROM registrations').get().count,
+        workers,
+      );
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('the store writes only inside its private writable directory', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ox-relay-boundary-'));
+  const stateDir = join(dir, 'state');
+  mkdirSync(stateDir, { mode: 0o700 });
+  const readOnlyDir = join(dir, 'read-only');
+  mkdirSync(readOnlyDir, { mode: 0o500 });
+  t.after(() => {
+    chmodSync(readOnlyDir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const path = join(stateDir, 'relay.sqlite');
+  const store = new SqliteRelayStore({ path, now: () => NOW });
+  try {
+    assert.equal((statSync(stateDir).mode & 0o777).toString(8), '700');
+    await store.registerInstallation({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+    });
+  } finally {
+    await store.close();
+  }
+
+  // The database and its SQLite sidecar files are the only entries the store
+  // creates, and all of them stay in the directory the operator gave it.
+  assert.deepEqual(readdirSync(dir).sort(), ['read-only', 'state']);
+  const entries = readdirSync(stateDir).sort();
+  assert.ok(entries.includes('relay.sqlite'));
+  for (const entry of entries) {
+    assert.ok(entry.startsWith('relay.sqlite'), entry);
+  }
+
+  // A path outside an existing writable directory fails cleanly, names no
+  // path and creates no missing parent. That is the container boundary.
+  const outside = join(dir, 'missing', 'relay.sqlite');
+  assert.throws(
+    () => new SqliteRelayStore({ path: outside }),
+    (error) =>
+      error instanceof StoreError &&
+      error.code === 'open' &&
+      !error.message.includes(dir),
+  );
+  assert.equal(existsSync(join(dir, 'missing')), false);
+
+  // A directory the relay user cannot write fails at open, before a delivery
+  // or a registration can be half-written. Root ignores the mode bits.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    assert.throws(
+      () => new SqliteRelayStore({ path: join(readOnlyDir, 'relay.sqlite') }),
+      (error) =>
+        error instanceof StoreError &&
+        error.code === 'open' &&
+        !error.message.includes(readOnlyDir),
+    );
+    assert.deepEqual(readdirSync(readOnlyDir), []);
+  }
+});
+
 test('rejects an already expired event and expires queued and leased work', async (t) => {
   const { open, clock } = workspace(t);
   const store = open();
@@ -428,9 +647,9 @@ test('rejects an already expired event and expires queued and leased work', asyn
   );
 
   clock.set(NOW);
-  await enqueue(store, eventRef('terminal-expiry'), { expiresAt: NOW + 1_000 });
+  await enqueue(store, eventRef('terminal-expiry'), { expiresAt: NOW + 500 });
   const [terminal] = await store.claimDeliveries();
-  clock.advance(1_001);
+  clock.advance(501);
   assert.deepEqual(
     await store.failDelivery({ leaseId: terminal.leaseId, retryable: false }),
     { status: 'expired' },
@@ -455,6 +674,121 @@ test('a lease can be reclaimed before the first worker completes', async (t) => 
   });
   assert.deepEqual(await store.completeDelivery({ leaseId: second.leaseId }), {
     status: 'delivered',
+  });
+});
+
+test('completion rejects a lease that expired before the report', async (t) => {
+  const { open, clock } = workspace(t, { maxAttempts: 3, leaseMs: 1_000 });
+  const store = open();
+  await register(store);
+  await enqueue(store, eventRef('expired-lease-complete'), {
+    expiresAt: NOW + 60_000,
+  });
+
+  const [lease] = await store.claimDeliveries();
+  assert.equal(lease.attempt, 1);
+
+  // No claim or sweep runs in between: the old lease id must still be refused
+  // on its own, because the lease deadline passed.
+  clock.advance(1_001);
+  assert.deepEqual(await store.completeDelivery({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+  assert.deepEqual(await store.failDelivery({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+
+  const [reclaimed] = await store.claimDeliveries();
+  assert.equal(reclaimed.deliveryId, lease.deliveryId);
+  assert.equal(reclaimed.attempt, 2);
+  assert.deepEqual(await store.completeDelivery({ leaseId: reclaimed.leaseId }), {
+    status: 'delivered',
+  });
+});
+
+test('failure rejects a lease that expired before the report', async (t) => {
+  const { open, clock } = workspace(t, { maxAttempts: 3, leaseMs: 1_000 });
+  const store = open();
+  await register(store);
+  await enqueue(store, eventRef('expired-lease-failure'), {
+    expiresAt: NOW + 60_000,
+  });
+
+  const [lease] = await store.claimDeliveries();
+  clock.advance(1_001);
+  assert.deepEqual(await store.failDelivery({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+
+  const [reclaimed] = await store.claimDeliveries();
+  assert.equal(reclaimed.deliveryId, lease.deliveryId);
+  assert.equal(reclaimed.attempt, 2);
+  assert.deepEqual(
+    await store.failDelivery({ leaseId: reclaimed.leaseId, retryable: false }),
+    { status: 'failed' },
+  );
+});
+
+test('completion expires a live lease whose event deadline passed', async (t) => {
+  const { open, clock } = workspace(t, { leaseMs: 60_000 });
+  const store = open();
+  await register(store);
+  await enqueue(store, eventRef('expired-event-complete'), {
+    expiresAt: NOW + 1_000,
+  });
+
+  const [lease] = await store.claimDeliveries();
+  clock.advance(1_001);
+
+  // The lease is still live, so the event expiry is the reason to refuse it.
+  assert.deepEqual(await store.completeDelivery({ leaseId: lease.leaseId }), {
+    status: 'expired',
+  });
+  assert.deepEqual(await store.failDelivery({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+  assert.deepEqual(await store.claimDeliveries(), []);
+  assert.deepEqual(await store.expireDeliveries(), { expired: 0, failed: 0 });
+
+  const duplicate = await enqueue(store, eventRef('expired-event-complete'));
+  assert.equal(duplicate.status, EnqueueStatus.DUPLICATE);
+  assert.equal(duplicate.delivery.state, DeliveryState.EXPIRED);
+});
+
+test('a lease and generation are validated again before dispatch', async (t) => {
+  const { open, clock } = workspace(t, { leaseMs: 1_000 });
+  const store = open();
+  await register(store);
+  await enqueue(store, eventRef('validated-lease'), { expiresAt: NOW + 60_000 });
+
+  const [lease] = await store.claimDeliveries();
+  assert.deepEqual(await store.validateLease({ leaseId: lease.leaseId }), {
+    status: 'valid',
+  });
+
+  // A rotation invalidates the claim before a sender can use its token.
+  await register(store, { routingToken: TOKEN_B });
+  assert.deepEqual(await store.validateLease({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+  assert.deepEqual(await store.completeDelivery({ leaseId: lease.leaseId }), {
+    status: 'stale_lease',
+  });
+
+  // The same check covers an expired lease and an expired event.
+  clock.set(NOW);
+  await enqueue(store, eventRef('validated-expiry'), { expiresAt: NOW + 60_000 });
+  const [expiringLease] = await store.claimDeliveries();
+  assert.deepEqual(await store.validateLease({ leaseId: expiringLease.leaseId }), {
+    status: 'valid',
+  });
+  clock.advance(1_001);
+  assert.deepEqual(await store.validateLease({ leaseId: expiringLease.leaseId }), {
+    status: 'stale_lease',
+  });
+
+  assert.deepEqual(await store.validateLease({ leaseId: 'unknown-lease' }), {
+    status: 'stale_lease',
   });
 });
 
@@ -555,6 +889,14 @@ test('validates fields without echoing values or a provider token', async (t) =>
   await assert.rejects(
     store.failDelivery({ leaseId: 'lease', retryAfterMs: -1 }),
     (error) => error instanceof InvalidInputError && error.field === 'retryAfterMs',
+  );
+  await assert.rejects(
+    store.validateLease({ leaseId: 'bad\nlease' }),
+    (error) => error instanceof InvalidInputError && error.field === 'leaseId',
+  );
+  await assert.rejects(
+    store.validateLease({ leaseId: 'valid-lease-id', routingToken: TOKEN_A }),
+    (error) => error instanceof InvalidInputError && error.field === 'field',
   );
 
   await store.close();

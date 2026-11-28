@@ -15,6 +15,11 @@
  * time. If the worker dies after the provider accepted the send but before it
  * calls `completeDelivery`, the lease expires and the event is claimed again.
  * Deduplication prevents duplicate enqueue, never a duplicate provider send.
+ * A sender re-checks `validateLease` immediately before dispatch, because a
+ * rotation, revocation or expiry can land after the claim.
+ *
+ * Rows are kept until an operator purges them; terminal deliveries are also
+ * the enqueue deduplication record. See the retention section of README.md.
  */
 
 export const Provider = Object.freeze({
@@ -115,7 +120,9 @@ export class RelayStore {
 
   /**
    * Revoke the (hostId, installationId) binding. Idempotent. Invalidates every
-   * outstanding queued and leased delivery for that registration.
+   * outstanding queued and leased delivery for that registration and removes
+   * the provider routing token from the logical registration row in the same
+   * transaction.
    *
    * @param {{ hostId: string, installationId: string }} request
    * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration }>}
@@ -163,13 +170,32 @@ export class RelayStore {
   }
 
   /**
+   * Re-check a lease immediately before a sender dispatches the alert.
+   *
+   * A claim validates the registration generation when it leases the delivery,
+   * but the lease can expire, the registration can rotate or be revoked and the
+   * event can reach its deadline before the provider call. A sender must call
+   * this in the same step as the send and drop the lease on `stale_lease`, so a
+   * token that is no longer current is not used. The check narrows that window;
+   * it cannot close it, because delivery is at-least-once either way.
+   *
+   * @param {{ leaseId: string }} request
+   * @returns {Promise<{ status: 'valid'|'stale_lease' }>}
+   */
+  async validateLease(_request) {
+    throw new NotImplementedError('validateLease');
+  }
+
+  /**
    * Mark the delivery behind a live lease delivered. A stale lease (expired,
    * reclaimed, invalidated or already settled) returns `stale_lease`; the
    * provider may still have accepted the earlier send. That is the
-   * at-least-once boundary.
+   * at-least-once boundary. An expired lease is stale even before a claim
+   * sweeps it. If the lease is live but the event deadline has passed, the
+   * delivery becomes `expired` and this returns `expired`.
    *
    * @param {{ leaseId: string }} request
-   * @returns {Promise<{ status: 'delivered'|'stale_lease' }>}
+   * @returns {Promise<{ status: 'delivered'|'expired'|'stale_lease' }>}
    */
   async completeDelivery(_request) {
     throw new NotImplementedError('completeDelivery');
@@ -181,6 +207,7 @@ export class RelayStore {
    * last allowed attempt, becomes `failed`. A retry that would start at or
    * after the event expiry also becomes `expired`. Any other retry returns to
    * `queued` with `retryAt`, without exceeding the configured attempt bound.
+   * An expired lease is stale even before a claim sweeps it.
    *
    * @param {{ leaseId: string, retryable?: boolean, retryAfterMs?: number }} request
    * @returns {Promise<{ status: 'queued', retryAt: number } | { status: 'failed'|'expired'|'stale_lease' }>}
