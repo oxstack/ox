@@ -13,3 +13,19 @@ void gpui_ios_layout_view(void *window);
 bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
+
+// Native QR scanner results. Rust keeps matching values in src/mobile.rs.
+enum {
+    OXQRCodeScanResultCode = 0,
+    OXQRCodeScanResultCancelled = 1,
+    OXQRCodeScanResultDenied = 2,
+    OXQRCodeScanResultUnavailable = 3,
+    OXQRCodeScanResultFailed = 4,
+};
+
+// `payload` is a NUL-terminated UTF-8 string, valid only for the call.
+typedef void (*OXQRCodeScanCallback)(int result, const char *payload);
+
+// Presents the scanner from the foreground scene on the main queue. The
+// callback receives exactly one result; camera permission is requested first.
+void ox_qr_scan_start(OXQRCodeScanCallback callback);

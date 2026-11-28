@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #include <stdio.h>
 #import "Embedding.h"
+#import "QRScanner.h"
 
 @interface ProbeViewController : UIViewController
 - (void)startFrames;
@@ -112,6 +114,77 @@
     self.window = nil;
 }
 @end
+
+static UIViewController *OXTopViewController(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState != UISceneActivationStateForegroundActive) {
+            continue;
+        }
+        for (UIWindow *window in windowScene.windows) {
+            if (!window.isKeyWindow) {
+                continue;
+            }
+            UIViewController *top = window.rootViewController;
+            while (top.presentedViewController != nil) {
+                top = top.presentedViewController;
+            }
+            return top;
+        }
+    }
+    return nil;
+}
+
+static void OXPresentQRCodeScanner(OXQRCodeScanCallback callback) {
+    UIViewController *top = OXTopViewController();
+    if (top == nil) {
+        callback(OXQRCodeScanResultFailed,
+                 "The pairing camera cannot open right now. Paste the pairing link instead.");
+        return;
+    }
+    OXQRCodeScannerViewController *scanner =
+        [[OXQRCodeScannerViewController alloc] initWithCallback:callback];
+    [top presentViewController:scanner animated:YES completion:nil];
+}
+
+void ox_qr_scan_start(OXQRCodeScanCallback callback) {
+    if (callback == NULL) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo] == nil) {
+            callback(OXQRCodeScanResultUnavailable,
+                     "This device has no camera available. Paste the pairing link instead.");
+            return;
+        }
+        switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]) {
+            case AVAuthorizationStatusAuthorized:
+                OXPresentQRCodeScanner(callback);
+                return;
+            case AVAuthorizationStatusNotDetermined:
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                       completionHandler:^(BOOL granted) {
+                                           dispatch_async(dispatch_get_main_queue(), ^{
+                                               if (granted) {
+                                                   OXPresentQRCodeScanner(callback);
+                                               } else {
+                                                   callback(
+                                                       OXQRCodeScanResultDenied,
+                                                       "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link.");
+                                               }
+                                           });
+                                       }];
+                return;
+            default:
+                callback(OXQRCodeScanResultDenied,
+                         "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link.");
+                return;
+        }
+    });
+}
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
