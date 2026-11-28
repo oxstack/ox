@@ -151,6 +151,13 @@ The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
 the build, select it in an internal TestFlight group and add your
 App Store Connect user as a tester.
 
+## Parity and retirement
+
+[docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
+capability to a native screen and its place in the headless-first order, or
+to a specific reason it stays on the host or desktop. It also lists the
+production gates that are still unverified.
+
 - [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id/)
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)

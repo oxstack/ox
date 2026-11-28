@@ -109,6 +109,7 @@ To remove the login service, run `ox host uninstall`. It keeps your sessions and
 | Relay, CLI, speed, release channels | [docs/relay.md](docs/relay.md) |
 | Providers, models, search, API workers, install options | [docs/configuration.md](docs/configuration.md) |
 | Desktop features, keyboard, building from source | [desktop/README.md](desktop/README.md) |
+| Phone parity and PWA retirement checklist | [docs/mobile-parity.md](docs/mobile-parity.md) |
 | Session host, workers, handoffs, modes, remote access | [docs/design/desktop/host-notes.md](docs/design/desktop/host-notes.md) |
 | Home-server gateway for other machines | [docs/shared-gateway.md](docs/shared-gateway.md) |
 | Supported clients and API boundaries | [docs/compatibility.md](docs/compatibility.md) |
