@@ -325,7 +325,7 @@ impl Workbench {
                         .range
                         .as_ref()
                         .and_then(|range| range.excerpt(&patches, &page.lines));
-                    selection_bar = Some(Self::review_selection_bar(
+                    selection_bar = Some(self.review_selection_bar(
                         p,
                         &key,
                         path_label,
@@ -495,6 +495,7 @@ impl Workbench {
     }
 
     fn review_selection_bar(
+        &self,
         p: Palette,
         key: &FileKey,
         path_label: &str,
@@ -504,10 +505,15 @@ impl Workbench {
     ) -> Div {
         let key = key.clone();
         let path_label = path_label.to_owned();
-        let instruction = match &excerpt {
-            Some(_) => "Choose an end line in this hunk, or add the selection.",
-            None if had_range => "The diff changed. Select a line again.",
-            None => "Choose the first line.",
+        let move_locked = self.live_move_locked();
+        let instruction = if move_locked {
+            "This conversation is read-only on this host."
+        } else {
+            match &excerpt {
+                Some(_) => "Choose an end line in this hunk, or add the selection.",
+                None if had_range => "The diff changed. Select a line again.",
+                None => "Choose the first line.",
+            }
         };
         col()
             .gap_1()
@@ -530,7 +536,7 @@ impl Workbench {
                         "add-review-to-composer",
                         "Add to composer",
                         false,
-                        excerpt.is_some(),
+                        !move_locked && excerpt.is_some(),
                         cx.listener(move |s, _, window, cx| {
                             if let Some(excerpt) = &excerpt {
                                 s.add_review_excerpt(&key, &path_label, excerpt, window, cx);
@@ -570,6 +576,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live_move_locked() {
+            return;
+        }
         let Some(store) = self.store.as_ref() else {
             return;
         };
