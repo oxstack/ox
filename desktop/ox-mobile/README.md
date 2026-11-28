@@ -26,6 +26,22 @@ on the host without shipping the host service or PTY implementation.
 without a host. It is available on the pairing screen and in host settings.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Claude,
+Antigravity and a general terminal are later changes.
+
 ## Run on Android
 
 Use Rust 1.100.0, JDK 21, Android platform and build tools 36, NDK
