@@ -3,7 +3,9 @@
 //! The caller owns the file path and the platform protection around it. This
 //! module keeps the format, the pairing identity check, the exact scope and
 //! thread keys, and the bounds. It never stores attachments, questions,
-//! terminal input or anything except text typed in a conversation composer.
+//! terminal input or anything except text typed in a conversation composer and
+//! the identities of host draft restores already put in one, so the same
+//! restore is not applied twice across a relaunch.
 
 use crate::host_protocol::Scope;
 use serde::{Deserialize, Serialize};
@@ -17,8 +19,13 @@ use std::{
 pub const VERSION: u32 = 1;
 /// The most drafts kept across every project and route on this phone.
 pub const MAX_DRAFTS: usize = 32;
+/// The most host restore identities remembered for this pairing.
+pub const MAX_RESTORES: usize = 32;
 /// A longer composer is not persisted rather than truncated into different text.
 pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+/// A host identity is a session message id or a generation stamp. Anything
+/// longer is not one, so it is dropped rather than remembered forever.
+pub const MAX_MARKER_BYTES: usize = 256;
 /// The on-disk JSON is trimmed to this size before it is written.
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 
@@ -29,6 +36,10 @@ struct Saved {
     identity: String,
     next: u64,
     drafts: Vec<Entry>,
+    /// Added after the first draft file shipped. It is absent from older files
+    /// and empty here, so those files still load unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restored: Vec<Restored>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -37,6 +48,19 @@ struct Entry {
     scope: Scope,
     thread: Option<String>,
     text: String,
+    updated: u64,
+}
+
+/// One host draft restore this pairing already put in a composer. The host
+/// sends the same message identity again in every later snapshot, so a
+/// relaunch has to know it was already reviewed even when the composer text
+/// the user chose is gone.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restored {
+    scope: Scope,
+    thread: String,
+    message: String,
     updated: u64,
 }
 
@@ -63,11 +87,34 @@ impl SavedDraft {
     }
 }
 
+/// One restore identity that was already applied for a thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedRestore {
+    scope: Scope,
+    thread: String,
+    message: String,
+}
+
+impl SavedRestore {
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub fn thread(&self) -> &str {
+        &self.thread
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
 /// The drafts belonging to one paired credential.
 pub struct DraftFile {
     identity: String,
     next: u64,
     drafts: Vec<Entry>,
+    restored: Vec<Restored>,
 }
 
 impl DraftFile {
@@ -76,6 +123,7 @@ impl DraftFile {
             identity: identity.into(),
             next: 0,
             drafts: vec![],
+            restored: vec![],
         }
     }
 
@@ -106,6 +154,7 @@ impl DraftFile {
             identity: identity.to_owned(),
             next: saved.next,
             drafts: saved.drafts,
+            restored: saved.restored,
         };
         file.sanitize();
         Ok(file)
@@ -131,6 +180,53 @@ impl DraftFile {
         self.sanitize();
     }
 
+    /// Replace the restore identities already applied for `scope`. The markers
+    /// are kept outside the text entries, so editing, clearing or sending a
+    /// draft leaves them in place.
+    pub fn replace_restored(
+        &mut self,
+        scope: &Scope,
+        restored: impl IntoIterator<Item = (String, String)>,
+    ) {
+        let previous = std::mem::take(&mut self.restored);
+        let mut others = Vec::with_capacity(previous.len());
+        let mut same = Vec::new();
+        for entry in previous {
+            if &entry.scope == scope {
+                same.push(entry);
+            } else {
+                others.push(entry);
+            }
+        }
+        for (thread, message) in restored {
+            if !marker_is_valid(&thread, &message) {
+                continue;
+            }
+            match same.iter().position(|entry| entry.thread == thread) {
+                Some(position) => {
+                    let mut entry = same.remove(position);
+                    if entry.message != message {
+                        self.next = self.next.saturating_add(1);
+                        entry.message = message;
+                        entry.updated = self.next;
+                    }
+                    others.push(entry);
+                }
+                None => {
+                    self.next = self.next.saturating_add(1);
+                    others.push(Restored {
+                        scope: scope.clone(),
+                        thread,
+                        message,
+                        updated: self.next,
+                    });
+                }
+            }
+        }
+        self.restored = others;
+        self.sanitize();
+    }
+
     /// Clear one composer, leaving every other draft in the file.
     pub fn remove(&mut self, scope: &Scope, thread: Option<&str>) {
         self.drafts
@@ -148,37 +244,77 @@ impl DraftFile {
             })
     }
 
+    pub fn restored_for_scope<'a>(
+        &'a self,
+        scope: &'a Scope,
+    ) -> impl Iterator<Item = SavedRestore> + 'a {
+        self.restored
+            .iter()
+            .filter(move |entry| &entry.scope == scope)
+            .map(|entry| SavedRestore {
+                scope: entry.scope.clone(),
+                thread: entry.thread.clone(),
+                message: entry.message.clone(),
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.drafts.is_empty()
+        self.drafts.is_empty() && self.restored.is_empty()
     }
 
     pub fn len(&self) -> usize {
         self.drafts.len()
     }
 
+    pub fn restored_len(&self) -> usize {
+        self.restored.len()
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut drafts = self.drafts.clone();
+        let mut restored = self.restored.clone();
         loop {
             let saved = Saved {
                 version: VERSION,
                 identity: self.identity.clone(),
                 next: self.next,
                 drafts: drafts.clone(),
+                restored: restored.clone(),
             };
             let bytes = serde_json::to_vec(&saved)?;
             if bytes.len() <= MAX_FILE_BYTES {
                 return crate::state_file::write_json(path, &saved);
             }
-            let Some((oldest, _)) = drafts
+            let oldest_draft = drafts
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, entry)| entry.updated)
-            else {
-                return Err(io::Error::other(
-                    "The composer drafts are too large to save.",
-                ));
-            };
-            drafts.remove(oldest);
+                .map(|(index, entry)| (index, entry.updated));
+            let oldest_restored = restored
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.updated)
+                .map(|(index, entry)| (index, entry.updated));
+            match (oldest_draft, oldest_restored) {
+                (Some((draft, draft_updated)), Some((marker, marker_updated))) => {
+                    if marker_updated < draft_updated {
+                        restored.remove(marker);
+                    } else {
+                        drafts.remove(draft);
+                    }
+                }
+                (Some((draft, _)), None) => {
+                    drafts.remove(draft);
+                }
+                (None, Some((marker, _))) => {
+                    restored.remove(marker);
+                }
+                (None, None) => {
+                    return Err(io::Error::other(
+                        "The composer drafts are too large to save.",
+                    ));
+                }
+            }
         }
     }
 
@@ -201,14 +337,40 @@ impl DraftFile {
         if drafts.len() > MAX_DRAFTS {
             drafts.drain(..drafts.len() - MAX_DRAFTS);
         }
+
+        let mut newest: HashMap<(Scope, String), Restored> = HashMap::new();
+        for entry in std::mem::take(&mut self.restored) {
+            if !marker_is_valid(&entry.thread, &entry.message) {
+                continue;
+            }
+            let key = (entry.scope.clone(), entry.thread.clone());
+            match newest.get(&key) {
+                Some(current) if current.updated >= entry.updated => {}
+                _ => {
+                    newest.insert(key, entry);
+                }
+            }
+        }
+        let mut restored: Vec<_> = newest.into_values().collect();
+        restored.sort_by_key(|entry| entry.updated);
+        if restored.len() > MAX_RESTORES {
+            restored.drain(..restored.len() - MAX_RESTORES);
+        }
+
         self.next = drafts
             .iter()
             .map(|entry| entry.updated)
+            .chain(restored.iter().map(|entry| entry.updated))
             .max()
             .unwrap_or(self.next)
             .max(self.next);
         self.drafts = drafts;
+        self.restored = restored;
     }
+}
+
+fn marker_is_valid(thread: &str, message: &str) -> bool {
+    !thread.is_empty() && !message.is_empty() && message.len() <= MAX_MARKER_BYTES
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -400,5 +562,132 @@ mod tests {
         let path = dir.path().join("drafts.json");
         fs::write(&path, vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
         assert!(DraftFile::load(&path, "pairing-a").unwrap().is_empty());
+    }
+
+    fn markers(file: &DraftFile, scope: &Scope) -> Vec<(String, String)> {
+        file.restored_for_scope(scope)
+            .map(|entry| (entry.thread().to_owned(), entry.message().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_reviewed_restore_marker_outlives_the_text_it_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        let scope = scope("/p", Runtime::Codex, None);
+        let mut file = DraftFile::empty("pairing-a");
+        file.replace_restored(&scope, [("t00000".into(), "restore-1".into())]);
+        file.replace_scope(&scope, [(Some("t00000".into()), "edited by hand".into())]);
+        file.save(&path).unwrap();
+
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(
+            loaded.for_scope(&scope).map(|d| d.text).collect::<Vec<_>>(),
+            ["edited by hand"]
+        );
+        assert_eq!(
+            markers(&loaded, &scope),
+            [("t00000".into(), "restore-1".into())]
+        );
+
+        // A deliberate clear removes the text and keeps the marker.
+        let mut file = loaded;
+        file.replace_scope(&scope, []);
+        file.save(&path).unwrap();
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(loaded.for_scope(&scope).count(), 0);
+        assert_eq!(
+            markers(&loaded, &scope),
+            [("t00000".into(), "restore-1".into())]
+        );
+
+        // A send removes only its own composer entry.
+        let mut file = loaded;
+        file.replace_scope(&scope, [(Some("t00000".into()), "being sent".into())]);
+        file.remove(&scope, Some("t00000"));
+        file.save(&path).unwrap();
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(loaded.for_scope(&scope).count(), 0);
+        assert_eq!(
+            markers(&loaded, &scope),
+            [("t00000".into(), "restore-1".into())]
+        );
+    }
+
+    #[test]
+    fn restore_markers_are_keyed_by_pairing_scope_and_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        let a = scope("/a", Runtime::Codex, None);
+        let b = scope("/b", Runtime::Codex, None);
+        let mut file = DraftFile::empty("pairing-a");
+        file.replace_restored(&a, [("t1".into(), "on a".into())]);
+        file.replace_restored(&b, [("t1".into(), "on b".into())]);
+        file.save(&path).unwrap();
+
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(markers(&loaded, &a), [("t1".into(), "on a".into())]);
+        assert_eq!(markers(&loaded, &b), [("t1".into(), "on b".into())]);
+
+        let other = DraftFile::load(&path, "pairing-b").unwrap();
+        assert!(other.is_empty());
+        assert_eq!(markers(&other, &a).len(), 0);
+
+        // A new identity replaces the old one for that thread only.
+        let mut file = loaded;
+        file.replace_restored(&a, [("t1".into(), "on a again".into())]);
+        file.save(&path).unwrap();
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(markers(&loaded, &a), [("t1".into(), "on a again".into())]);
+        assert_eq!(markers(&loaded, &b), [("t1".into(), "on b".into())]);
+    }
+
+    #[test]
+    fn restore_markers_are_bounded_and_invalid_ones_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        let mut file = DraftFile::empty("pairing-a");
+        for index in 0..(MAX_RESTORES + 8) {
+            let scope = scope(&format!("/p{index}"), Runtime::Codex, None);
+            file.replace_restored(&scope, [("t1".into(), format!("restore-{index}"))]);
+        }
+        let long = scope("/long", Runtime::Codex, None);
+        file.replace_restored(&long, [("t1".into(), "x".repeat(MAX_MARKER_BYTES + 1))]);
+        file.save(&path).unwrap();
+
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(loaded.restored_len(), MAX_RESTORES);
+        assert_eq!(
+            markers(&loaded, &scope("/p0", Runtime::Codex, None)).len(),
+            0,
+            "the oldest marker is the one dropped"
+        );
+        assert_eq!(markers(&loaded, &long).len(), 0);
+        assert_eq!(
+            markers(
+                &loaded,
+                &scope(&format!("/p{}", MAX_RESTORES + 7), Runtime::Codex, None)
+            ),
+            [("t1".into(), format!("restore-{}", MAX_RESTORES + 7))]
+        );
+    }
+
+    #[test]
+    fn a_draft_file_without_restore_markers_keeps_the_old_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        let scope = scope("/p", Runtime::Codex, None);
+        save(&path, "pairing-a", &[(scope.clone(), None, "typed")]);
+
+        // No marker was ever applied, so the extra key is not written and an
+        // older build reads the file as it always did.
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("restored"));
+        let loaded = DraftFile::load(&path, "pairing-a").unwrap();
+        assert_eq!(
+            loaded.for_scope(&scope).map(|d| d.text).collect::<Vec<_>>(),
+            ["typed"]
+        );
+        assert_eq!(loaded.restored_len(), 0);
     }
 }

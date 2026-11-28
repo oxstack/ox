@@ -228,7 +228,8 @@ impl Mobile {
             return;
         };
         let drafts = session.store.unsent_drafts();
-        let _ = storage.replace_scope(scope, drafts);
+        let restored = session.store.applied_restores();
+        let _ = storage.replace_scope(scope, drafts, restored);
     }
 
     fn flush_drafts(&mut self) {
@@ -258,11 +259,20 @@ impl Mobile {
         let Some(storage) = &self.draft_storage else {
             return;
         };
-        for draft in storage.restore(scope) {
+        let (drafts, restored) = storage.restore(scope);
+        for draft in drafts {
             if store.draft(draft.thread()).is_empty() {
                 store.edit(draft.thread(), draft.text().to_owned());
             }
         }
+        // Before the first host snapshot is drained, remember which host
+        // restores this pairing already reviewed. Editing or clearing the text
+        // keeps its marker, so the snapshot cannot put the same text back.
+        store.seed_applied_restores(
+            restored
+                .into_iter()
+                .map(|restore| (restore.thread().to_owned(), restore.message().to_owned())),
+        );
     }
 
     /// Clear this composer from private storage before a send is queued. A

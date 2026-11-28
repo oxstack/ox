@@ -28,6 +28,9 @@ on the host without shipping the host service or PTY implementation.
    are not written to that file. The writes are best effort: if private
    storage refuses a write, sending still works, but a relaunch can restore
    text the host already received.
+   The file also records which host draft restores were already put in a
+   composer, so a relaunch does not apply the same restore again over text the
+   user edited or deliberately cleared. A newer host recovery still applies.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,

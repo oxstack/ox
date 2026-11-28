@@ -5,7 +5,7 @@
 //! protection and backup exclusion.
 
 use ox_desk_core::{
-    conversation_drafts::{self, DraftFile, SavedDraft},
+    conversation_drafts::{self, DraftFile, SavedDraft, SavedRestore},
     host_protocol::Scope,
 };
 use std::{io, path::PathBuf};
@@ -29,19 +29,27 @@ impl DraftStorage {
         &self.identity
     }
 
-    pub(crate) fn restore(&self, scope: &Scope) -> Vec<SavedDraft> {
-        DraftFile::load(&self.path, &self.identity)
-            .map(|file| file.for_scope(scope).collect())
-            .unwrap_or_default()
+    /// The saved composer texts and the host restore identities already
+    /// applied for `scope`, from one read of the file.
+    pub(crate) fn restore(&self, scope: &Scope) -> (Vec<SavedDraft>, Vec<SavedRestore>) {
+        match DraftFile::load(&self.path, &self.identity) {
+            Ok(file) => (
+                file.for_scope(scope).collect(),
+                file.restored_for_scope(scope).collect(),
+            ),
+            Err(_) => (vec![], vec![]),
+        }
     }
 
     pub(crate) fn replace_scope(
         &self,
         scope: &Scope,
         drafts: impl IntoIterator<Item = (Option<String>, String)>,
+        restored: impl IntoIterator<Item = (String, String)>,
     ) -> io::Result<()> {
         let mut file = DraftFile::load(&self.path, &self.identity)?;
         file.replace_scope(scope, drafts);
+        file.replace_restored(scope, restored);
         file.save(&self.path)?;
         if let Err(error) = crate::storage::protect(&self.path) {
             let _ = conversation_drafts::remove(&self.path);
