@@ -6,10 +6,10 @@ use crate::{
     remote::{self, Directory, Session},
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    list, prelude::FluentBuilder, px, relative,
 };
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
@@ -30,6 +30,7 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+mod file_change;
 mod session_actions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ enum Screen {
     Routes,
     Sessions,
     Conversation,
+    FileChange,
     Settings,
     InputTest,
 }
@@ -71,6 +73,7 @@ pub(crate) struct Mobile {
     _composer_events: Task<()>,
     question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
+    file_change: Option<file_change::Selection>,
     session_actions: session_actions::SessionActions,
     _subscriptions: Vec<Subscription>,
     client: Option<PairedClient>,
@@ -158,6 +161,7 @@ impl Mobile {
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
+            file_change: None,
             session_actions: session_actions::SessionActions::default(),
             _subscriptions: subscriptions,
             client: None,
@@ -349,6 +353,11 @@ impl Mobile {
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
         self.session_actions.navigate();
+        // The patch screen owns its selection; every other destination drops
+        // it, so a later change of scope or thread cannot revive a stale row.
+        if screen != Screen::FileChange {
+            self.file_change = None;
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -487,7 +496,12 @@ impl Mobile {
                                                 && store.archived_threads().contains(id)
                                         })
                                 });
-                                if archived_open && app.screen == Screen::Conversation {
+                                if archived_open
+                                    && matches!(
+                                        app.screen,
+                                        Screen::Conversation | Screen::FileChange
+                                    )
+                                {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
                                     app.session_actions.archived(requested);
@@ -504,6 +518,7 @@ impl Mobile {
                                     #[cfg(target_os = "ios")]
                                     app.continue_new_conversation();
                                 }
+                                app.reconcile_file_change(window, cx);
                                 app.refresh_conversation(window, cx);
                                 cx.notify();
                             })
@@ -513,6 +528,7 @@ impl Mobile {
                         }
                     }
                 }));
+                app.reconcile_file_change(window, cx);
                 app.refresh_conversation(window, cx);
                 cx.notify();
             });
@@ -739,6 +755,7 @@ impl Render for Mobile {
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::FileChange => ("File changes", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -770,6 +787,7 @@ impl Render for Mobile {
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::FileChange => self.file_change_screen(cx),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::InputTest => self
                 .probe
@@ -1129,7 +1147,7 @@ impl Mobile {
                 list(self.list.clone(), move |index, _, cx| {
                     weak.upgrade().map_or_else(
                         || div().into_any_element(),
-                        |app| app.read(cx).message_row(index),
+                        |app| app.read(cx).message_row(index, &weak, cx),
                     )
                 })
                 .min_h_0()
@@ -1262,20 +1280,33 @@ impl Mobile {
             .child(pane.flex_shrink_0())
     }
 
-    fn message_row(&self, index: usize) -> AnyElement {
+    fn message_row(&self, index: usize, weak: &WeakEntity<Self>, cx: &App) -> AnyElement {
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
             return div().into_any_element();
         };
         match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
-                .map(|entry| message(&key.item, &entry.item, &entry.output))
+                .map(|entry| match &entry.item {
+                    Item::FileChange { status, changes } => {
+                        file_change::transcript_row(self, key, status, changes, weak, cx.theme())
+                    }
+                    _ => message(&key.item, &entry.item, &entry.output),
+                })
                 .unwrap_or_else(|| div().into_any_element()),
             Some(Row::Tools(keys)) => column()
                 .children(keys.iter().filter_map(|key| {
-                    transcript
-                        .entry(key)
-                        .map(|entry| message(&key.item, &entry.item, &entry.output))
+                    transcript.entry(key).map(|entry| match &entry.item {
+                        Item::FileChange { status, changes } => file_change::transcript_row(
+                            self,
+                            key,
+                            status,
+                            changes,
+                            weak,
+                            cx.theme(),
+                        ),
+                        _ => message(&key.item, &entry.item, &entry.output),
+                    })
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
