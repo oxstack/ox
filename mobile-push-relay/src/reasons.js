@@ -20,6 +20,22 @@ export const APNS_AUTH_REASONS = new Set([
   'TooManyProviderTokenUpdates',
 ]);
 
+export const FCM_INVALID_TOKEN_REASONS = new Set(['UNREGISTERED', 'INVALID_REGISTRATION']);
+
+export const FCM_AUTH_REASONS = new Set([
+  'SENDER_ID_MISMATCH',
+  'THIRD_PARTY_AUTH_ERROR',
+  'UNAUTHENTICATED',
+  'PERMISSION_DENIED',
+]);
+
+export const FCM_TRANSIENT_REASONS = new Set([
+  'UNAVAILABLE',
+  'INTERNAL',
+  'QUOTA_EXCEEDED',
+  'TOO_MANY_REQUESTS',
+]);
+
 /**
  * Codes this package assigns itself, plus the network codes a transport may
  * report. A transport code that is not listed becomes `unknown`.
@@ -60,6 +76,9 @@ export const FIXED_REASONS = new Set([
 const KNOWN = new Set([
   ...APNS_INVALID_TOKEN_REASONS,
   ...APNS_AUTH_REASONS,
+  ...FCM_INVALID_TOKEN_REASONS,
+  ...FCM_AUTH_REASONS,
+  ...FCM_TRANSIENT_REASONS,
   ...FIXED_REASONS,
 ]);
 
