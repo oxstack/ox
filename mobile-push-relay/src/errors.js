@@ -1,3 +1,5 @@
+import { sanitizeReason } from './reasons.js';
+
 /** An invalid argument or configuration value. Never carries the value itself. */
 export class InvalidInputError extends Error {
   constructor(field) {
@@ -21,6 +23,8 @@ export class TransportError extends Error {
   }
 }
 
+const STORE_ERROR_CODES = new Set(['storage', 'open', 'schema', 'closed']);
+
 /**
  * The durable store could not open, is closed, or has a schema this build does
  * not understand. Like a transport error it carries only a sanitized code, so
@@ -28,13 +32,14 @@ export class TransportError extends Error {
  */
 export class StoreError extends Error {
   constructor(code = 'storage') {
-    super(`relay store failed: ${safeCode(code)}`);
+    const reason = STORE_ERROR_CODES.has(code) ? code : 'storage';
+    super(`relay store failed: ${reason}`);
     this.name = 'StoreError';
-    this.code = safeCode(code);
+    this.code = reason;
   }
 }
 
-/** Keep a provider or runtime code only when it is a short identifier. */
+/** Keep only recognized provider and runtime codes. */
 export function safeCode(value) {
-  return typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value) ? value : 'unknown';
+  return sanitizeReason(value);
 }
