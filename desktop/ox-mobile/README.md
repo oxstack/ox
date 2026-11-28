@@ -39,8 +39,19 @@ the process exits, and then reads the host's saved account again.
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
 `ox host terminal <device> on`. Device-code sign-in also has to be enabled in
-the ChatGPT account's security settings or workspace permissions. Claude,
-Antigravity and a general terminal are later changes.
+the ChatGPT account's security settings or workspace permissions. Antigravity
+and a general terminal are later changes.
+
+**Settings → Sign in with Claude** does the same for the host's stock
+`ox login claude`: review the command, tap Run, then open only the official
+Claude sign-in page the terminal printed. The phone accepts the same page as
+the browser operator: `https://claude.ai`, `https://platform.claude.com` or
+`https://console.anthropic.com` with a `/oauth/` path, and never opens a
+malformed, non-HTTPS or credential-bearing URL. When Claude Code asks for a
+code, paste it into the masked field; it is cleared when sent, when you go
+back and when the sign-in restarts. The terminal output, sign-in page and
+pasted code stay in memory only while the process runs and are discarded when
+it exits.
 
 ## Run on Android
 
