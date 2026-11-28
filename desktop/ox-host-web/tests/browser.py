@@ -263,8 +263,8 @@ class Host(socketserver.StreamRequestHandler):
                     }
                     state = {
                         "scope": f.scope,
-                        "connection": "ready",
-                        "capabilities": f.caps,
+                        "connection": "ready" if f.claude_signed_in else "sign_in_required",
+                        "capabilities": f.caps if f.claude_signed_in else [],
                         "sessions": f.sessions,
                         "asks": [] if f.answered else [ask],
                         "transcripts": {"parent": {"items": [item], "detail": {}},
@@ -891,6 +891,7 @@ def run(harness, screenshot=None):
         host.antigravity_scope = dict(host.scope, route={"runtime": "antigravity", "billing": "subscription"})
         host.antigravity_signed_in = False
         host.antigravity_session = None
+        host.claude_signed_in = True
         now = int(time.time())
         Path(host.scope["project"]).mkdir()
         host.caps = ["start", "access", "model_options", "native_commands"]
@@ -972,6 +973,8 @@ def run(harness, screenshot=None):
             from key_copy import receiver
             copy_fixture = receiver(d, stack)
         source_env = dict(os.environ, **(copy_fixture[0] if copy_fixture else {}), DBUS_SESSION_BUS_ADDRESS="unix:path="+str(d/"no-session-bus"), SHELL="/bin/sh", GARDEN_TOKEN="fixture-env-token", HOME=str(isolated), CODEX_HOME=str(codex), CLAUDE_CONFIG_DIR=str(isolated/".claude"), XDG_STATE_HOME=str(isolated/"state"), XDG_CONFIG_HOME=str(isolated/"config"), OX_TEST_REMOTE_DIR=str(d))
+        from operator_browser import check_terminal, install_login_fixture
+        source_env["PATH"] = os.pathsep.join((str(install_login_fixture(d)), source_env.get("PATH", os.defpath)))
         # Provider catalogs may be requested after the synthetic cloud key is imported.
         # Only the local fixtures and the paired destination should be reachable.
         for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
@@ -1073,7 +1076,6 @@ def run(harness, screenshot=None):
 
         from notification_browser import check_notification_links
         check_notification_links(js, wait, host.scope)
-        from operator_browser import check_terminal
         check_terminal(js,admin,wait,d,host)
         # Source silhouettes stay stable across approvals, active work, billing routes, and nesting.
         icons=js("""return Object.fromEntries([...document.querySelectorAll('.session')].map(b=>[
@@ -1450,7 +1452,19 @@ def run(harness, screenshot=None):
                 route.value=[...route.options].find(o=>o.text==='Claude subscription').value;
                 document.getElementById('new-form').requestSubmit();""")
 
+        host.claude_signed_in = False
         continue_on_claude()
+        wait(lambda: js("return !document.getElementById('runtime-setup').hidden && "
+                        "document.getElementById('runtime-setup-text').innerText.includes('Sign in with Claude on Laptop')"))
+        assert js("return document.getElementById('project-setup-starter').hidden")
+        type_draft("Keep this draft while I sign in.")
+        assert js("return document.getElementById('send').disabled")
+        host.claude_signed_in = True
+        js("document.getElementById('runtime-setup-reconnect').click()")
+        wait(lambda: js("return document.getElementById('runtime-setup').hidden && !document.getElementById('send').disabled"))
+        assert js("return document.getElementById('draft').value") == "Keep this draft while I sign in."
+        assert js("return !document.getElementById('project-setup-starter').hidden")
+        type_draft("")
         wait(
             lambda: js(
                 "return document.getElementById('network').innerText==='Connected' && document.getElementById('title').innerText==='New session'"
