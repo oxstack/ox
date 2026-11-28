@@ -5,29 +5,46 @@ app="${1:?Provide the simulator app bundle}"
 artifacts="${2:?Provide an absolute directory for launch logs}"
 mkdir -p "$artifacts"
 bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
-device="$(xcrun simctl list devices available -j | python3 -c '
+# Give each check a fresh, unpaired phone. The runner's default device set
+# can contain stale iPhone/Watch pairs that abort simctl before app launch.
+device_set="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ox-ios-device-set.XXXXXX")"
+simctl=(xcrun simctl --set "$device_set")
+device=
+cleanup() {
+  if [[ -n "$device" ]]; then
+    "${simctl[@]}" shutdown "$device" || true
+    "${simctl[@]}" delete "$device" || true
+  fi
+}
+trap cleanup EXIT
+config="$("${simctl[@]}" list runtimes -j | python3 -c '
 import json
 import sys
 
-for runtime, devices in json.load(sys.stdin)["devices"].items():
-    if runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-27-"):
-        for device in devices:
-            if device["isAvailable"] and device["name"].startswith("iPhone"):
-                print(device["udid"])
-                sys.exit(0)
-sys.exit("An iOS 27 iPhone simulator is required for the launch check.")
+runtimes = json.load(sys.stdin)["runtimes"]
+for runtime in reversed(runtimes):
+    if not runtime["isAvailable"] or not runtime["version"].startswith("27."):
+        continue
+    if not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+        continue
+    for device in runtime["supportedDeviceTypes"]:
+        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"):
+            print(device["identifier"], runtime["identifier"])
+            sys.exit(0)
+sys.exit("An iOS 27 runtime with a supported iPhone is required.")
 ')"
-xcrun simctl boot "$device"
-trap 'xcrun simctl shutdown "$device"' EXIT
-xcrun simctl bootstatus "$device" -b
-xcrun simctl install "$device" "$app"
+read -r type runtime <<< "$config"
+device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
+"${simctl[@]}" boot "$device"
+"${simctl[@]}" bootstatus "$device" -b
+"${simctl[@]}" install "$device" "$app"
 check_launch() {
   local mode="$1" marker="$2"
   shift 2
   local stdout="$artifacts/$mode-stdout.log" stderr="$artifacts/$mode-stderr.log"
   local launch pid
   touch "$stdout" "$stderr"
-  launch="$(xcrun simctl launch --terminate-running-process --stdout="$stdout" \
+  launch="$("${simctl[@]}" launch --terminate-running-process --stdout="$stdout" \
     --stderr="$stderr" "$device" "$bundle" "$@")"
   printf '%s\n' "$launch"
   pid="${launch##* }"
@@ -43,7 +60,7 @@ check_launch() {
     sleep 1
   done
   sleep 3
-  xcrun simctl io "$device" screenshot "$artifacts/$mode.png"
+  "${simctl[@]}" io "$device" screenshot "$artifacts/$mode.png"
   if ! kill -0 "$pid" 2>/dev/null || ! grep -Fq "$marker" "$stderr"; then
     cat "$stderr" >&2
     echo "OX Mobile did not complete the $mode launch check." >&2
