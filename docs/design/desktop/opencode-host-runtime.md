@@ -1,6 +1,8 @@
 # Hosted OpenCode route controller
 
-The route controller is a local proof that uses the stock OpenCode installed on the execution host. The private OX host socket accepts explicit subscription to one enrolled project and API alias. An operator starts the local host with `OX_EXPERIMENTAL_HOSTED_OPENCODE_PROJECT` set to the exact canonical path and `OX_EXPERIMENTAL_HOSTED_OPENCODE_ALIAS` set to the exact OX alias. Explicit subscriptions require wire protocol 3. The paired-device bridge rejects this runtime even when a client supports protocol 3. Public route discovery, catalog watches and broad subscriptions omit the route. The standalone `ox opencode` launcher has its own lifecycle and configuration.
+Open a trusted project in local OX Desktop, select **Agent**, choose **OpenCode** under **Run with**, and pick a configured OX API model. Desktop saves the selected runtime and alias as its normal project route. The option appears when the local host finds the installed CLI on its standard execution path. Checking availability never runs the CLI. Selecting the model starts the host's normal compatibility checks before accepting a prompt. Existing drafts stay on their original route when switching to OpenCode. The standalone `ox opencode` launcher has its own lifecycle and configuration.
+
+An explicit project subscription requires wire protocol 3 and a local Desktop connection. The paired-device bridge rejects both readiness queries and OpenCode subscriptions. Public route discovery, catalog watches and broad subscriptions omit the route.
 
 ## Authority
 
@@ -18,7 +20,7 @@ A terminal assistant must belong to the exact submitted user message. With defau
 
 The host runs controller I/O on one route worker with a bounded command queue. It opens one native event feed for the owner before the first send. In the stock 1.19.6 test, OpenCode emitted in-progress text before it persisted the completed part to history. The host coalesces fragments every 50 ms during an active turn and displays them only for an assistant part verified against exact native history for that turn. The feed carries no authoritative session or approval state. On loss or queue overflow, the worker discards incomplete fragments, reconciles history and resumes observing new native text parts. Approval, Stop, send receipts and final results still use the controller's exact native reads. The worker keeps its 250 ms active reconciliation as a watchdog and blocks on its command queue while idle. Benchmark active request volume and reconnect before public activation. The controller's native session IDs and permission tokens stay private. A device protocol client can reconnect to the same canonical session ID and read older pages through normal host actions.
 
-The enrolled capability set covers start, select, send text, page history, resolve a tool approval and stop a running turn. Cross-host move stays gated until an OpenCode continuity contract has been verified. Native command menus, terminal attachment, handoff, workers and managed permission presets have no activation path in this proof. The phone keeps protocol 2 and the existing desktop runtime discovery is unchanged.
+The capability set covers start, select, send text, page history, resolve a tool approval and stop a running turn. Cross-host move remains gated pending an OpenCode continuity contract. Native command menus, terminal attachment, handoff, workers and managed permission presets have no activation path. The phone keeps protocol 2.
 
 ## Subprocess credentials
 
@@ -26,7 +28,7 @@ Hosted stock reads the route-local relay token through a private temporary confi
 
 The tested 1.19.6 server reads its Basic credential from its startup environment. In a Linux fixture the default approved Bash tool, direct user shell, PTY and project-configured MCP subprocess inherited it. A managed and pre-provisioned `shell.env` hook blanked it for Bash, user shell and PTY, including one project-hook ordering. Local MCP still inherited it. Removing the environment variable during plugin initialization kept Basic authentication working in the tested server lifecycle and left credentials inherited by PTY. Stock attempted dependency installation before loading a first-use plugin unless the fixture pre-provisioned its dependency metadata. These checks log presence only. [Shell tool](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/tool/shell.ts) · [PTY handler](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/server/routes/instance/httpapi/handlers/pty.ts) · [Local MCP transport](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/mcp/index.ts)
 
-Project plugins run inside the stock process. Enroll only an explicitly trusted project. The [OX threat model](../../threat-model.md) grants the host user and its processes local trust. The native Basic credential authenticates a private loopback server for one enrolled owner. Provider keys and the route relay remain separately authenticated and bound to the configured provider. Verify these boundaries, local desktop lifecycle and reconnect, and the enrollment flow before exposing the local pilot. Paired activation requires separate device authorization and phone lifecycle tests. Additional verification should exercise `prompt_async` failures before a durable assistant record and the current bounded signal for ambiguous cancellation.
+Project plugins run inside the stock process. Choose OpenCode for projects you trust. The [OX threat model](../../threat-model.md) grants the host user and its processes local trust. The native Basic credential authenticates a private loopback server for one route owner. Provider keys and the route relay remain separately authenticated and bound to the configured provider. Paired activation requires separate device authorization and phone lifecycle tests. Additional verification should exercise `prompt_async` failures before a durable assistant record and the current bounded signal for ambiguous cancellation.
 
 ## Verification
 
@@ -45,7 +47,7 @@ python3 desktop/tests/opencode_host_runtime.py STOCK OX TEST_BINARY
 The fixture uses a mock localhost Messages provider. The project requests approval for Bash and file read and allows one exact Bash command. The test exercises send receipt duplication, stream loss with transcript recovery, history pages, explicit native ask and allow rules, typed question answers, foreground task approval and cancellation, session restart and a provider failure. Only fixture files are read or written.
 
 
-The host socket fixture also exercises enrollment and the devices' existing action protocol. Build the session host from this branch, then run the fixture with the same stock OpenCode and gateway helper.
+The host socket fixture also exercises local desktop selection and the existing scoped action protocol. Build the session host from this branch, then run the fixture with the same stock OpenCode and gateway helper.
 
 ```sh
 python3 desktop/tests/host_opencode_session.py STOCK OX OX_HOST

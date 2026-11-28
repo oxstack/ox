@@ -148,7 +148,7 @@ impl Access {
     }
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
     fn reachable(&self, app: &App, scope: &Scope) -> bool {
-        // The experimental OpenCode enrollment is local to the execution host.
+        // OpenCode routes are available only to desktop on the execution host.
         if scope.route.runtime == Runtime::OpenCode {
             return false;
         }
@@ -572,7 +572,13 @@ mod tests {
             host: None,
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
-        let experimental = Client::Subscribe {
+        assert!(!a.permit(
+            &app,
+            &Client::LocalOpenCodeAvailable {
+                project: scope.project.clone(),
+            }
+        ));
+        let opencode = Client::Subscribe {
             scope: Some(Scope {
                 project: scope.project.clone(),
                 route: Route {
@@ -583,8 +589,8 @@ mod tests {
             after: None,
             terminal: false,
         };
-        assert!(!a.permit(&app, &experimental));
-        assert!(a.invalid(&app, &experimental).is_some());
+        assert!(!a.permit(&app, &opencode));
+        assert!(a.invalid(&app, &opencode).is_some());
         assert!(!a.permit(
             &app,
             &Client::Subscribe {

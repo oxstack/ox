@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub const IDLE_UPDATE: &str = "idle_update";
+pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
 pub const VERSION: u32 = 3;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
@@ -92,6 +93,11 @@ pub enum Client {
     /// connection that declares nothing is stamped as an unknown OX client.
     Surface {
         surface: crate::surface::Surface,
+    },
+    /// Ask whether the local host has OpenCode for this checkout without launching it.
+    #[serde(rename = "local_opencode_available")]
+    LocalOpenCodeAvailable {
+        project: PathBuf,
     },
     /// Reserve a quiescent host until this same-user connection closes.
     ReserveIdleUpdate,
@@ -196,6 +202,9 @@ impl Client {
                 Some(scope)
             }
             Self::Subscribe { scope, .. } => scope.as_ref(),
+            Self::LocalOpenCodeAvailable { .. } => {
+                return supports_runtime(version, crate::runtime::Runtime::OpenCode);
+            }
             Self::PrepareRemoteHandoff { scope, start, .. } => {
                 if !supports_runtime(version, start.runtime) {
                     return false;
@@ -350,6 +359,10 @@ pub enum Server {
         /// The host's build version and boot epoch. Older hosts omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<HostInfo>,
+    },
+    #[serde(rename = "local_opencode_available")]
+    LocalOpenCodeAvailable {
+        available: bool,
     },
     Discovered {
         id: String,

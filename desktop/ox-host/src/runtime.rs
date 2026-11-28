@@ -135,14 +135,15 @@ impl RuntimeConfig {
     pub(crate) fn installed_runtimes(&self) -> Vec<Runtime> {
         Runtime::ALL
             .into_iter()
-            .filter(|r| {
-                env::split_paths(&self.path).any(|p| {
-                    p.join(r.executable())
-                        .metadata()
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                })
-            })
+            .filter(|r| self.installed(*r))
             .collect()
+    }
+    pub(crate) fn installed(&self, runtime: Runtime) -> bool {
+        env::split_paths(&self.path).any(|p| {
+            p.join(runtime.executable())
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
     }
     pub(crate) fn prepare(&self) -> io::Result<Prepared> {
         let before = route_inputs();

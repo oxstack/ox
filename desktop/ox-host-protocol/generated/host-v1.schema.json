@@ -1091,6 +1091,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "Ask whether the local host has OpenCode for this checkout without launching it.",
+          "properties": {
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "local_opencode_available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Reserve a quiescent host until this same-user connection closes.",
           "properties": {
             "type": {
@@ -2908,6 +2926,22 @@
             "capabilities",
             "routes",
             "projects"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "local_opencode_available",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "available"
           ],
           "type": "object"
         },

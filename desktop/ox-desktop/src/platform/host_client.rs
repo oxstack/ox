@@ -15,7 +15,7 @@ use std::{
     io::{self, BufReader, BufWriter, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -37,6 +37,30 @@ impl HostLink {
         match self {
             Self::Local => None,
             Self::Remote(host) => Some(host),
+        }
+    }
+    pub(crate) fn local_opencode_available(&self, project: &Path) -> io::Result<bool> {
+        use ox_desk_core::host_protocol::LOCAL_OPENCODE_AVAILABLE;
+        if self.remote().is_some() {
+            return Ok(false);
+        }
+        let (mut input, mut socket, capabilities, _) = self.handshake()?;
+        if !capabilities.iter().any(|c| c == LOCAL_OPENCODE_AVAILABLE) {
+            return Ok(false);
+        }
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write_frame(
+            &mut socket,
+            &Client::LocalOpenCodeAvailable {
+                project: project.to_owned(),
+            },
+        )?;
+        match read_frame(&mut input)? {
+            Server::LocalOpenCodeAvailable { available } => Ok(available),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Could not check the local OpenCode runtime",
+            )),
         }
     }
     pub fn open_shell(&self, project: PathBuf, cx: &mut gpui::App) -> Result<(), String> {
@@ -482,9 +506,10 @@ impl HostLink {
         };
         let (mut input, mut socket, caps, version) = self.handshake()?;
         if !ox_desk_core::host_protocol::supports_route(version, &scope.route) {
-            return Err(io::Error::other(
-                "Update this OX host to open Antigravity sessions.",
-            ));
+            return Err(io::Error::other(format!(
+                "Update this OX host to open {} sessions.",
+                scope.route.runtime.name()
+            )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
         write_frame(

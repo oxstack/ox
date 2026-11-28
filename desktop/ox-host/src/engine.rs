@@ -894,6 +894,9 @@ impl Engine {
                 if prepared.as_ref().is_some_and(|s| s.has_api_provider()) {
                     capabilities.push("worker_api_provider".into());
                 }
+                if wire::supports_runtime(version, Runtime::OpenCode) {
+                    capabilities.push(wire::LOCAL_OPENCODE_AVAILABLE.into());
+                }
                 let client = self.clients.get_mut(&id).unwrap();
                 client.version = Some(version);
                 client.prepared = prepared;
@@ -1008,10 +1011,27 @@ impl Engine {
                 after,
                 terminal,
             } => {
+                if scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.route.runtime == Runtime::OpenCode)
+                    && (!terminal
+                        || client.surface != Some(ox_desk_core::surface::Surface::Desktop))
+                {
+                    return Err(io::Error::other(
+                        "OpenCode is available only in local OX Desktop",
+                    ));
+                }
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.terminal = terminal;
                 }
                 self.subscribe(id, scope, after)
+            }
+            Client::LocalOpenCodeAvailable { project } => {
+                let available = client.surface == Some(ox_desk_core::surface::Surface::Desktop)
+                    && project.is_absolute()
+                    && project.is_dir()
+                    && self.config.installed(Runtime::OpenCode);
+                self.reply(id, Server::LocalOpenCodeAvailable { available })
             }
             Client::WatchHandoffReads { proof } => {
                 if self
@@ -1182,7 +1202,8 @@ impl Engine {
                 // A scope the host dropped while idle reopens for a client still subscribed to it.
                 if !self.running.contains_key(&scope)
                     && self.cold.contains_key(&scope)
-                    && let Err(e) = self.ensure(&scope, self.config.prepare().ok())
+                    && let Err(e) =
+                        self.ensure_for_client(&scope, self.config.prepare().ok(), Some(id))
                 {
                     return self.reply(id, fail(e.to_string()));
                 }
@@ -1417,7 +1438,7 @@ impl Engine {
         let same_subscription = old.as_ref().is_none_or(|previous| previous == &scope);
         let prepared = client.prepared.take();
         let fresh = if let Some(scope) = &scope {
-            match self.ensure(scope, prepared) {
+            match self.ensure_for_client(scope, prepared, Some(id)) {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     self.clients
@@ -1499,6 +1520,27 @@ impl Engine {
         scope: &Scope,
         prepared: Option<crate::runtime::Prepared>,
     ) -> io::Result<bool> {
+        self.ensure_for_client(scope, prepared, None)
+    }
+
+    fn ensure_for_client(
+        &mut self,
+        scope: &Scope,
+        prepared: Option<crate::runtime::Prepared>,
+        client: Option<u64>,
+    ) -> io::Result<bool> {
+        if scope.route.runtime == Runtime::OpenCode
+            && !client
+                .and_then(|id| self.clients.get(&id))
+                .is_some_and(|client| {
+                    client.terminal
+                        && client.surface == Some(ox_desk_core::surface::Surface::Desktop)
+                })
+        {
+            return Err(io::Error::other(
+                "OpenCode is available only in local OX Desktop",
+            ));
+        }
         if self.running.get(scope).is_some_and(|live| {
             !matches!(
                 live.store.state(),
@@ -1529,7 +1571,7 @@ impl Engine {
                 scope,
                 self.host_id.to_string(),
                 &self.state_dir,
-                self.config.ox.clone(),
+                &self.config,
                 move |event| into.push(event),
             )?
         } else {
@@ -4445,6 +4487,25 @@ mod tests {
             matches!(sent.as_slice(), [Server::Error { .. }, Server::Ack { .. }]),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn generic_host_flows_cannot_open_an_opencode_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: Runtime::OpenCode.route(Some("fixture/model".into())),
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let error = engine.ensure(&scope, None).unwrap_err();
+        assert!(error.to_string().contains("only in local OX Desktop"));
+        assert!(!engine.running.contains_key(&scope));
     }
 
     #[test]

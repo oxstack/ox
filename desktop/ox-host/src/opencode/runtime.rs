@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
@@ -94,7 +95,7 @@ impl Live {
 }
 
 impl RouteRuntime {
-    pub fn start(ox: &Path, profile: Profile) -> Result<Self> {
+    pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
         let ledger_path = profile.state_home().join("ox-host-sessions-v1.json");
         let owner = profile.owner().clone();
         let owner_key = owner.profile_key();
@@ -108,7 +109,7 @@ impl RouteRuntime {
             .custom_flags(libc::O_NOFOLLOW)
             .open(profile.root().join("controller.lock"))?;
         lock.try_lock().map_err(std::io::Error::from)?;
-        let hosted = Hosted::start(ox, profile)?;
+        let hosted = Hosted::start(ox, profile, path)?;
         hosted.adapter.question_requests()?;
         let ledger = Ledger::open(ledger_path, owner_key)?;
         Ok(Self {
@@ -390,18 +391,18 @@ impl RouteRuntime {
             .adapter
             .history(owner, &native, RECENT_MESSAGES, None)?;
         let tasks = projection::running_tasks(&page, &turn.native_message);
-        if turn.phase == Phase::Pending && self.hosted.adapter.is_idle(owner, &native)? {
-            if let Some(phase) = projection::terminal(&page, &turn.native_message)
-                && self
-                    .hosted
-                    .adapter
-                    .pending_turn(owner, &native, &tasks)?
-                    .is_empty()
-            {
-                turn.phase = phase;
-                self.store_turn(id, turn.clone())?;
-                return Ok(turn.receipt());
-            }
+        if turn.phase == Phase::Pending
+            && self.hosted.adapter.is_idle(owner, &native)?
+            && let Some(phase) = projection::terminal(&page, &turn.native_message)
+            && self
+                .hosted
+                .adapter
+                .pending_turn(owner, &native, &tasks)?
+                .is_empty()
+        {
+            turn.phase = phase;
+            self.store_turn(id, turn.clone())?;
+            return Ok(turn.receipt());
         }
         turn.phase = Phase::Cancelling;
         self.store_turn(id, turn.clone())?;

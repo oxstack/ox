@@ -1,5 +1,6 @@
 use super::{Adapter, Error, Profile, Result};
 use std::{
+    ffi::OsStr,
     io::{Read as _, Write as _},
     net::Shutdown,
     os::{
@@ -23,7 +24,7 @@ pub struct Hosted {
 }
 
 impl Hosted {
-    pub fn start(ox: &Path, profile: Profile) -> Result<Self> {
+    pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
         if !ox.is_absolute() {
             return Err(Error::InvalidInput(
                 "OpenCode host helper must have an absolute path",
@@ -35,6 +36,7 @@ impl Hosted {
         let child = Command::new(ox)
             .arg(protocol::COMMAND)
             .current_dir(profile.owner().project())
+            .env("PATH", path)
             .stdin(Stdio::from(OwnedFd::from(peer)))
             .stdout(Stdio::null())
             .process_group(0)

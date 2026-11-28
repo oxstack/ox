@@ -17,8 +17,8 @@ use ox_host::opencode::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    env, io,
-    path::{Path, PathBuf},
+    io,
+    path::Path,
     sync::mpsc::{Receiver, RecvTimeoutError, sync_channel},
     thread,
     time::{Duration, Instant},
@@ -27,14 +27,12 @@ use uuid::Uuid;
 
 const ACTIVE_REFRESH: Duration = Duration::from_millis(250);
 const DISPLAY_REFRESH: Duration = Duration::from_millis(50);
-const PROJECT: &str = "OX_EXPERIMENTAL_HOSTED_OPENCODE_PROJECT";
-const ALIAS: &str = "OX_EXPERIMENTAL_HOSTED_OPENCODE_ALIAS";
 
 pub(super) fn open(
     scope: &Scope,
     host_id: String,
     state: &Path,
-    ox: PathBuf,
+    config: &crate::runtime::RuntimeConfig,
     receive: impl Fn(LinkEvent) + Send + 'static,
 ) -> io::Result<Store> {
     let Billing::Api(alias) = &scope.route.billing else {
@@ -42,33 +40,39 @@ pub(super) fn open(
             "Hosted OpenCode requires an exact OX API alias",
         ));
     };
-    let configured = env::var_os(PROJECT).map(PathBuf::from);
-    if configured.as_deref() != Some(scope.project.as_path())
-        || env::var(ALIAS).as_deref() != Ok(alias.as_str())
-    {
-        return Err(io::Error::other(
-            "This project and API route are not enrolled in hosted OpenCode",
+    if !config.installed(ox_desk_core::runtime::Runtime::OpenCode) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Install OpenCode on this host, then try again.",
         ));
     }
     let owner = Owner::new(host_id, &scope.project, alias.clone()).map_err(io::Error::other)?;
     let profile = Profile::prepare(state, owner.clone()).map_err(io::Error::other)?;
+    let ox = config.ox.clone();
+    let path = config.path.clone();
     let (tx, rx) = sync_channel(32);
     thread::Builder::new()
         .name("ox-opencode-route".into())
         .spawn(move || {
             let deliver = |event| receive(LinkEvent::OpenCode(event));
-            let result = RouteRuntime::start(&ox, profile).and_then(|runtime| {
-                Worker {
-                    runtime,
-                    owner,
-                    active: HashSet::new(),
-                    cached: HashMap::new(),
-                    observer: Observer::default(),
-                    deliver: &deliver,
+            let runtime = match RouteRuntime::start(&ox, profile, &path) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    deliver(Event::Closed(format!(
+                        "Could not start OpenCode. Check the local CLI install and API route. {error}"
+                    )));
+                    return;
                 }
-                .run(&rx)
-            });
-            if let Err(error) = result {
+            };
+            let worker = Worker {
+                runtime,
+                owner,
+                active: HashSet::new(),
+                cached: HashMap::new(),
+                observer: Observer::default(),
+                deliver: &deliver,
+            };
+            if let Err(error) = worker.run(&rx) {
                 deliver(Event::Closed(error.to_string()));
             }
         })?;

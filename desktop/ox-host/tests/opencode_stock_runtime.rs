@@ -65,12 +65,26 @@ fn reconciles_stock_sessions_approvals_and_restart() {
     let other_project = project.parent().unwrap().join("other");
     let wrong_project =
         Owner::new("test-host".into(), &other_project, "fixture/local".into()).unwrap();
-    let start =
-        || RouteRuntime::start(&ox, Profile::prepare(&state, owner.clone()).unwrap()).unwrap();
+    let search = env::var_os("PATH").unwrap();
+    let start = || {
+        RouteRuntime::start(
+            &ox,
+            Profile::prepare(&state, owner.clone()).unwrap(),
+            &search,
+        )
+        .unwrap()
+    };
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
     let mut runtime = start();
-    assert!(RouteRuntime::start(&ox, Profile::prepare(&state, owner.clone()).unwrap()).is_err());
+    assert!(
+        RouteRuntime::start(
+            &ox,
+            Profile::prepare(&state, owner.clone()).unwrap(),
+            &search
+        )
+        .is_err()
+    );
     for (id, title) in [(first, "first"), (second, "second")] {
         runtime.create(&owner, id, title).unwrap();
         runtime.create(&owner, id, title).unwrap();

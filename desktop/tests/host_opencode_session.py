@@ -29,6 +29,20 @@ class Provider(RuntimeProvider):
         super().respond(case)
 
 
+class DesktopClient(Client):
+    def __init__(self, endpoint):
+        super().__init__(endpoint, 3)
+        self.send(type="surface", surface="desktop")
+
+    def open(self, scope, cursor=None):
+        self.send(type="subscribe", scope=scope, after=cursor, terminal=True)
+
+
+def available(client, project):
+    client.send(type="local_opencode_available", project=str(project))
+    return client.until(lambda frame: frame["type"] == "local_opencode_available")["available"]
+
+
 def await_result(client, key):
     reply = response(client, key, {"ack", "error"})
     assert reply["type"] == "ack", reply
@@ -90,7 +104,6 @@ def completed(timeline, rows, thread, prompt):
 
 def exercise(root, host, ox, stock, provider):
     env = setup(root, host, ox)
-    (root / "bin/opencode").symlink_to(stock)
     project = root / "project"
     (project / "opencode.json").write_text(json.dumps({
         "permission": {"bash": "ask", "question": "allow"},
@@ -109,26 +122,31 @@ def exercise(root, host, ox, stock, provider):
     route = {"project": str(project), "route": {"runtime": "opencode", "billing": {"api": MODEL}}}
     binary = root / "bin/ox-host"
     with (root / "host.log").open("w") as log:
-        with session_host(binary, root, env, log) as local, closing(Client(env["OX_HOST_SOCKET"], 3)) as client:
+        with session_host(binary, root, env, log) as local, closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
+            assert "local_opencode_available" in client.hello["capabilities"], client.hello
+            assert not available(client, project), "An uninstalled runtime was offered"
             client.open(route)
             error = client.until(lambda frame: frame["type"] == "error")
-            assert "not enrolled" in error["message"], error
+            assert "Install OpenCode on this host" in error["message"], error
+            (root / "bin/opencode").symlink_to(stock)
+            assert available(client, project), "The local host did not see the installed executable"
+            assert not available(client, root / "missing")
             assert route_worker_switches(local.pid) is None
             assert not (Path(env["OX_HOST_STATE_DIR"]) / "opencode").exists()
 
-        env.update(OX_EXPERIMENTAL_HOSTED_OPENCODE_PROJECT=str(project),
-                   OX_EXPERIMENTAL_HOSTED_OPENCODE_ALIAS=MODEL)
-        with session_host(binary, root, env, log) as local, closing(Client(env["OX_HOST_SOCKET"], 3)) as client:
+        with session_host(binary, root, env, log) as local, closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
             assert all(r["runtime"] != "opencode" for r in client.hello["routes"]), client.hello
+            with closing(Client(env["OX_HOST_SOCKET"], 3)) as undeclared:
+                assert not available(undeclared, project)
+                undeclared.send(type="subscribe", scope=route, terminal=True)
+                error = undeclared.until(lambda frame: frame["type"] == "error")
+                assert "only in local OX Desktop" in error["message"], error
+            client.send(type="subscribe", scope=route, terminal=False)
+            error = client.until(lambda frame: frame["type"] == "error")
+            assert "only in local OX Desktop" in error["message"], error
             client.open({"project": str(project), "route": dict(route["route"], billing="subscription")})
             error = client.until(lambda frame: frame["type"] == "error")
             assert "exact OX API alias" in error["message"], error
-            client.open({"project": str(project), "route": dict(route["route"], billing={"api": "other/model"})})
-            error = client.until(lambda frame: frame["type"] == "error")
-            assert "not enrolled" in error["message"], error
-            client.open(dict(route, project=str(root / "home")))
-            error = client.until(lambda frame: frame["type"] == "error")
-            assert "not enrolled" in error["message"], error
             ready(client, route)
             # The worker settles after signaling Ready. It must remain blocked
             # during an interval long enough for multiple scheduled refreshes.
@@ -143,6 +161,7 @@ def exercise(root, host, ox, stock, provider):
                 assert not any(s["scope"] == route for s in
                                unscoped.until(lambda f: f["type"] == "snapshot")["scopes"])
             with closing(Client(env["OX_HOST_SOCKET"], 2)) as legacy:
+                assert "local_opencode_available" not in legacy.hello["capabilities"], legacy.hello
                 legacy.open(None)
                 old = legacy.until(lambda frame: frame["type"] == "snapshot")
                 assert all(s["scope"]["route"]["runtime"] != "opencode" for s in old["scopes"]), old
@@ -166,9 +185,11 @@ def exercise(root, host, ox, stock, provider):
                 time.sleep(.35)
                 assert route_worker_switches(local.pid) > active_switches
 
-            with closing(Client(env["OX_HOST_SOCKET"], 3)) as second:
+            with closing(DesktopClient(env["OX_HOST_SOCKET"])) as second:
                 state = snapshot(second, route)
                 assert assistant(state["transcripts"][thread], "first"), state
+                wrong_route = dict(route, route=dict(route["route"], billing={"api": "other/model"}))
+                request_failure(second, wrong_route, "wrong-route", {"stop": thread}, "scope")
                 second.act(route, "new", {"send_text": [None, "reconnect"]})
                 assert response(second, "new", {"opened"})["thread"] == thread
                 await_result(second, "new")
@@ -211,7 +232,7 @@ def exercise(root, host, ox, stock, provider):
             state_with(client, route, thread, lambda tl, rows:
                        outcome(rows, thread) == "stopped" and not assistant(tl, "partial unwanted tail"))
 
-        with session_host(binary, root, env, log), closing(Client(env["OX_HOST_SOCKET"], 3)) as client:
+        with session_host(binary, root, env, log), closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
             ready(client, route)
             sessions = snapshot(client, route)["sessions"]
             assert [row["id"] for row in sessions] == [thread], sessions
@@ -228,7 +249,7 @@ def exercise(root, host, ox, stock, provider):
                 await_result(client, case)
                 state_with(client, route, thread, lambda tl, rows:
                            completed(tl, rows, thread, case))
-        with session_host(binary, root, env, log), closing(Client(env["OX_HOST_SOCKET"], 3)) as client:
+        with session_host(binary, root, env, log), closing(DesktopClient(env["OX_HOST_SOCKET"])) as client:
             ready(client, route)
             client.act(route, "known-recent", {"select_thread": thread})
             await_result(client, "known-recent")
@@ -238,7 +259,6 @@ def exercise(root, host, ox, stock, provider):
             await_result(client, "older")
             archive = snapshot(client, route)["transcripts"][thread]
             assert not archive["detail"]["older"] and assistant(archive, "first restored"), archive
-
             client.act(route, "native-question", {"send_text": [None, "native question"]})
             question_thread = response(client, "native-question", {"opened"})["thread"]
             await_result(client, "native-question")
@@ -259,7 +279,7 @@ def exercise(root, host, ox, stock, provider):
             state_with(client, route, question_thread, lambda tl, rows:
                        completed(tl, rows, question_thread, "native question"))
             request_failure(client, route, "stale-question-token", action, "already resolved", question["token"])
-    print("OpenCode socket enrollment, exact API billing, text before native text-end, transcript deltas, receipts, approval, Stop, restart and history paging passed")
+    print("Local OpenCode readiness, scoped API selection, text before native text-end, transcript deltas, receipts, approval, typed questions, Stop, restart and history paging passed")
     if Path("/proc").is_dir():
         print("Verified off route starts no worker and idle worker blocks without scheduled refreshes")
 
