@@ -424,15 +424,14 @@ error message.
 loop, and waits at most `shutdownTimeoutMs` for the current batch. It then waits
 for the listener to close, forcing remaining connections if that also runs past
 the deadline. Closing those connections has a final wait of up to one second.
-It returns `{ drained: true }` when the batch finished and
-`{ drained: false }` when an injected adapter blocked past the bound. In the
-second case the loop starts no new batch, and `stats().inFlight` turns false
-when the abandoned call finally settles.
+It returns `{ drained: true }` when the batch and all active HTTP handlers
+have finished. It returns `{ drained: false }` if either remains active at
+the deadline. When outstanding work settles, `stats().inFlight` turns false.
 
 The service owns only the listener, its timers and the loop. The injected
 `store` and `adapters` stay the caller's: the service never calls `store.close()`
-or an adapter's `close()`. After a timed-out stop, wait for the abandoned
-adapter call before closing the store, or let the process exit. The delivery
+or an adapter's `close()`. After a timed-out stop, wait for outstanding work
+before closing the store, or let the process exit. An abandoned delivery
 stays leased; the store reclaims it after the lease expires, and delivery is
 at-least-once, so the next worker may send the same approval again. The service
 itself never starts that duplicate batch.

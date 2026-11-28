@@ -57,12 +57,10 @@ const MAX_CONNECTIONS_CHECK_INTERVAL_MS = 1_000;
  * `start()` resolves with the bound address. `stop()` closes the listener,
  * wakes the loop, and waits at most `shutdownTimeoutMs` for the current batch
  * and for active connections. It resolves with `{ drained: true }` when the
- * batch finished and `{ drained: false }` when an injected adapter blocked
- * past the bound. In the second case the service started no new batch, and
- * the outstanding lease is reclaimed by the store after its lease expires;
- * at-least-once delivery makes that visible as a possible duplicate send on
- * the next start. A caller that must close the store after a timed-out stop
- * should wait for the abandoned adapter call first, or let the process exit.
+ * batch and all HTTP handlers finished. A timed-out stop returns
+ * `{ drained: false }`. A caller must wait for outstanding work to settle
+ * before closing the store, or let the process exit. An abandoned delivery
+ * lease can be reclaimed after its expiry, so the next worker may send again.
  *
  * @param {object} options
  * @param {import('./store/relay-store.js').RelayStore} options.store
@@ -140,6 +138,7 @@ class RelayService {
   #stopPromise;
   #loopPromise;
   #inFlight = false;
+  #requests = new Set();
   #sleepTimer;
   #wakeSleep;
 
@@ -198,10 +197,19 @@ class RelayService {
     });
 
     this.#server = createServer((request, response) => {
+      if (this.#stopping) {
+        response.statusCode = 503;
+        response.setHeader('connection', 'close');
+        response.end();
+        return;
+      }
       // `createHostApi` answers its own failures. This only keeps a broken
       // handler promise from becoming an unhandled rejection, and it never
       // writes the failure anywhere.
-      handle(request, response).catch(() => response.destroy());
+      const handler = handle(request, response).catch(() => response.destroy());
+      this.#requests.add(handler);
+      const settled = () => this.#requests.delete(handler);
+      void handler.then(settled, settled);
     });
     this.#server.headersTimeout = this.#headersTimeoutMs;
     this.#server.requestTimeout = this.#requestTimeoutMs;
@@ -278,7 +286,7 @@ class RelayService {
       deliveryErrors: this.#deliveryErrors,
       deliverySkips: this.#deliverySkips,
       serverErrors: this.#serverErrors,
-      inFlight: this.#inFlight,
+      inFlight: this.#inFlight || this.#requests.size !== 0,
     });
   }
 
@@ -351,10 +359,10 @@ class RelayService {
     this.#server.closeIdleConnections();
     const serverClosed = closeServer(this.#server);
 
-    // The loop checks `stopping` after every batch, so this never starts a
-    // second batch while the first is still blocked.
+    // No new handler or batch starts after `stopping`. Closing a socket does
+    // not cancel a store operation that the handler has already started.
     const drained = await settleWithin(
-      this.#loopPromise ?? Promise.resolve(),
+      Promise.allSettled([this.#loopPromise, ...this.#requests]),
       this.#shutdownTimeoutMs,
     );
 

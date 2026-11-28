@@ -460,6 +460,35 @@ test('bounds shutdown when an injected adapter blocks and starts no duplicate ba
   assert.equal(service.stats().inFlight, false);
 });
 
+test('reports an unfinished store request after closing the HTTP connection', async (t) => {
+  const ws = workspace(t);
+  const store = ws.openStore();
+  const register = store.registerInstallation.bind(store);
+  const { promise: blocked, resolve: release } = Promise.withResolvers();
+  let started = false;
+  store.registerInstallation = async (input) => {
+    started = true;
+    await blocked;
+    return register(input);
+  };
+
+  const { service, address } = await ws.start({ store, shutdownTimeoutMs: 50 });
+  const request = call(address.port, {
+    method: 'PUT',
+    headers: authHeaders(ws.credential),
+    body: registerBody(),
+  }).catch(() => null);
+  try {
+    await waitFor(() => started);
+    assert.deepEqual(await service.stop(), { drained: false });
+    assert.equal(await request, null);
+    assert.equal(service.stats().inFlight, true);
+  } finally {
+    release();
+  }
+  await waitFor(() => !service.stats().inFlight);
+});
+
 test('validates lifecycle settings before binding a socket', async (t) => {
   const ws = workspace(t);
   const store = ws.openStore();
