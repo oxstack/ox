@@ -9,7 +9,7 @@ use crate::{
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use ox_desk_core::runtime::Runtime;
-use std::{collections::HashSet, rc::Rc};
+use std::{collections::HashSet, path::PathBuf, rc::Rc};
 
 const ROW_HEIGHT: f32 = 28.;
 const VISIBLE_ROWS: usize = 10;
@@ -192,17 +192,25 @@ pub(super) fn arrange(
     favorites: &[String],
     query: &str,
     show_older: bool,
+    configured_api_only: Option<&HashSet<&str>>,
 ) -> Vec<Row> {
     let needle = query.trim().to_lowercase();
     let matches = |entry: &Entry| {
-        needle.is_empty()
-            || entry.id.to_lowercase().contains(&needle)
-            || entry.label.to_lowercase().contains(&needle)
-            || entry.note.to_lowercase().contains(&needle)
-            || entry
-                .section
-                .as_ref()
-                .is_some_and(|s| s.to_lowercase().contains(&needle))
+        let configured = configured_api_only.is_none_or(|models| {
+            entry
+                .id
+                .strip_prefix(API_PREFIX)
+                .is_some_and(|alias| models.contains(alias))
+        });
+        configured
+            && (needle.is_empty()
+                || entry.id.to_lowercase().contains(&needle)
+                || entry.label.to_lowercase().contains(&needle)
+                || entry.note.to_lowercase().contains(&needle)
+                || entry
+                    .section
+                    .as_ref()
+                    .is_some_and(|s| s.to_lowercase().contains(&needle)))
     };
     let show_older = show_older || !needle.is_empty();
     // A runtime row is starred only when no API row shares its bare id.
@@ -370,6 +378,9 @@ pub(super) struct ModelPicker {
     pending_stars: usize,
     /// The runtime API rows run with; none hides the control.
     runtime: Option<Runtime>,
+    source_runtime: Option<Runtime>,
+    local_opencode: Option<bool>,
+    route_catalog: Option<Entity<Vec<String>>>,
     /// Whether any API provider is configured; assumed until settings load.
     providers: bool,
     handoff: bool,
@@ -435,6 +446,9 @@ impl ModelPicker {
             show_older: false,
             pending_stars: 0,
             runtime: None,
+            source_runtime: None,
+            local_opencode: None,
+            route_catalog: None,
             providers: true,
             handoff: false,
             discovered_new_session: false,
@@ -454,11 +468,36 @@ impl ModelPicker {
 
     /// Show the "Run with" control, starting on `runtime`.
     pub(super) fn with_runtime(mut self, runtime: Runtime) -> Self {
-        self.runtime = Some(if runtime.supports_api() {
-            runtime
-        } else {
-            Runtime::Codex
-        });
+        self.source_runtime = Some(runtime);
+        self.runtime = Some(
+            if runtime.supports_api()
+                && (runtime != Runtime::OpenCode || self.link.remote().is_none())
+            {
+                runtime
+            } else {
+                Runtime::Codex
+            },
+        );
+        self
+    }
+
+    pub(super) fn with_local_opencode(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
+        if self.link.remote().is_some() {
+            return self;
+        }
+        let link = self.link.clone();
+        let task =
+            cx.background_spawn(
+                async move { link.local_opencode_available(&project).unwrap_or(false) },
+            );
+        cx.spawn(async move |picker, cx| {
+            let available = task.await;
+            let _ = picker.update(cx, |picker, cx| {
+                picker.local_opencode = Some(available);
+                cx.notify();
+            });
+        })
+        .detach();
         self
     }
 
@@ -476,6 +515,7 @@ impl ModelPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         self.discovered_new_session = true;
+        self.route_catalog = Some(catalog.clone());
         let native = self.entries.clone();
         self.add_aliases(catalog.read(cx).iter().cloned());
         self._subscriptions
@@ -520,11 +560,23 @@ impl ModelPicker {
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
+        let configured = if self.runtime == Some(Runtime::OpenCode) {
+            let Some(catalog) = &self.route_catalog else {
+                return vec![];
+            };
+            if self.local_opencode != Some(true) {
+                return vec![];
+            }
+            Some(catalog.read(cx).iter().map(String::as_str).collect())
+        } else {
+            None
+        };
         arrange(
             &self.entries,
             &self.favorites,
             &self.query(cx),
             self.show_older,
+            configured.as_ref(),
         )
     }
 
@@ -683,6 +735,11 @@ impl ModelPicker {
                 let plan = entry.is_plan();
                 let star = *starred;
                 let active = selected == Some(ix);
+                let opencode = self.runtime == Some(Runtime::OpenCode);
+                let current = entry.current && (!opencode || self.runtime == self.source_runtime);
+                let new_session = !current && (entry.new_session || opencode);
+                let handoff =
+                    self.handoff && !opencode && self.source_runtime != Some(Runtime::OpenCode);
                 let probe_id: gpui::ElementId = ("model-row", ix).into();
                 let probe_label: SharedString = format!("{} · {}", entry.label, id).into();
                 let row = kit::row()
@@ -726,7 +783,7 @@ impl ModelPicker {
                             .w(px(12.))
                             .flex_shrink_0()
                             .text_color(rgb(p.accent))
-                            .child(if entry.current { "✓" } else { "" }),
+                            .child(if current { "✓" } else { "" }),
                     )
                     .child(
                         div()
@@ -745,11 +802,11 @@ impl ModelPicker {
                                 .child(entry.note.clone()),
                         )
                     })
-                    .when(entry.current, |row| row.child(tag(p, "Current", p.quiet())))
-                    .when(entry.new_session && !entry.current, |row| {
+                    .when(current, |row| row.child(tag(p, "Current", p.quiet())))
+                    .when(new_session, |row| {
                         row.child(tag(p, "New session", p.warning))
                     })
-                    .when(entry.new_session && !entry.current && self.handoff, |row| {
+                    .when(new_session && handoff, |row| {
                         row.child(kit::toolbar_button(
                             p,
                             ("model-handoff", ix),
@@ -905,14 +962,24 @@ impl Render for ModelPicker {
             for (id, choice) in [
                 ("model-run-codex", Runtime::Codex),
                 ("model-run-claude", Runtime::Claude),
+                ("model-run-opencode", Runtime::OpenCode),
             ] {
+                let opencode = choice == Runtime::OpenCode;
+                let available = self.local_opencode == Some(true);
+                if opencode && !available && runtime != Runtime::OpenCode {
+                    continue;
+                }
                 control = control.child(kit::button(
                     p,
                     id,
                     choice.name(),
                     runtime == choice,
-                    true,
+                    !opencode || available,
                     cx.listener(move |this, _, _, cx| {
+                        if opencode || this.runtime == Some(Runtime::OpenCode) {
+                            this.cursor = 0;
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
                         this.runtime = Some(choice);
                         cx.notify();
                     }),
@@ -920,7 +987,15 @@ impl Render for ModelPicker {
             }
             view = view.child(control).child(small(
                 p,
-                "API models run with this runtime; subscription rows use their own.",
+                if runtime == Runtime::OpenCode {
+                    match self.local_opencode {
+                        None => "Checking OpenCode on this computer…",
+                        Some(true) => "OpenCode runs on this computer with OX API models.",
+                        Some(false) => "OpenCode is unavailable on this computer.",
+                    }
+                } else {
+                    "API models run with this runtime; subscription rows use their own."
+                },
             ));
         }
         if self.loading {
@@ -992,7 +1067,7 @@ mod tests {
         Entry, Favorites, Footer, Row, api_entry, apply_delta, arrange, dedup, footer, model_rows,
         star_delta,
     };
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
     /// A favourites document shared by several windows. `race` runs once between a read and
     /// the next write, standing for another window saving in that gap.
@@ -1101,6 +1176,25 @@ mod tests {
     }
 
     #[test]
+    fn opencode_offers_only_the_exact_configured_api_aliases() {
+        let entries = vec![
+            entry("fixture/local"),
+            api_entry("fixture/local"),
+            api_entry("fixture/other"),
+            api_entry("fixture/local-plus"),
+            entry("subscription"),
+        ];
+        let configured = HashSet::from(["fixture/local", "fixture/other"]);
+        let rows = arrange(&entries, &[], "local", false, Some(&configured));
+        assert_eq!(model_rows(&rows).len(), 1);
+        let selected = match &rows[model_rows(&rows)[0]] {
+            Row::Model { entry, .. } => &entries[*entry],
+            _ => unreachable!(),
+        };
+        assert_eq!(selected.id, "@api:fixture/local");
+    }
+
+    #[test]
     fn starred_first_then_providers() {
         let entries = vec![
             entry("openai/b"),
@@ -1113,7 +1207,7 @@ mod tests {
             "solo".to_owned(),
             "missing".to_owned(),
         ];
-        let rows = arrange(&entries, &favorites, "", false);
+        let rows = arrange(&entries, &favorites, "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             [
@@ -1144,7 +1238,7 @@ mod tests {
         .into_iter()
         .map(entry)
         .collect();
-        let rows = arrange(&entries, &[], "", false);
+        let rows = arrange(&entries, &[], "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             [
@@ -1165,12 +1259,12 @@ mod tests {
             .into_iter()
             .map(entry)
             .collect();
-        let rows = arrange(&entries, &[], "", false);
+        let rows = arrange(&entries, &[], "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             ["#API MODELS · x", "x/m-4", "x/m-3", "older2"]
         );
-        let rows = arrange(&entries, &[], "", true);
+        let rows = arrange(&entries, &[], "", true, None);
         assert_eq!(
             ids(&entries, &rows),
             [
@@ -1183,10 +1277,13 @@ mod tests {
             ]
         );
         // A search opens them, and a current model is never hidden.
-        assert_eq!(model_rows(&arrange(&entries, &[], "m-", false)).len(), 4);
+        assert_eq!(
+            model_rows(&arrange(&entries, &[], "m-", false, None)).len(),
+            4
+        );
         let mut entries = entries;
         entries[1].current = true;
-        let rows = arrange(&entries, &[], "", false);
+        let rows = arrange(&entries, &[], "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             ["#API MODELS · x", "x/m-4", "x/m-3", "x/m-1", "older1"]
@@ -1209,7 +1306,7 @@ mod tests {
             current: true,
             ..Entry::default()
         });
-        let rows = arrange(&entries, &[], "", false);
+        let rows = arrange(&entries, &[], "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             [
@@ -1235,7 +1332,7 @@ mod tests {
                 ..entry("x/b-9")
             },
         ];
-        let rows = arrange(&entries, &[], "", false);
+        let rows = arrange(&entries, &[], "", false, None);
         assert_eq!(ids(&entries, &rows), ["#API MODELS · x", "x/a-1", "x/b-9"]);
     }
 
@@ -1250,15 +1347,15 @@ mod tests {
             entry("anthropic/a"),
         ];
         let favorites = vec!["openai/b".to_owned(), "anthropic/a".to_owned()];
-        let rows = arrange(&entries, &favorites, "  BRA ", false);
+        let rows = arrange(&entries, &favorites, "  BRA ", false, None);
         assert_eq!(
             ids(&entries, &rows),
             ["#STARRED", "openai/b*", "#API MODELS · openai", "openai/b*"]
         );
-        assert!(arrange(&entries, &favorites, "zzz", false).is_empty());
+        assert!(arrange(&entries, &favorites, "zzz", false, None).is_empty());
         for query in ["argon", "opencode", "gemini", "Gemini 4"] {
             assert_eq!(
-                model_rows(&arrange(&entries, &[], query, false)).len(),
+                model_rows(&arrange(&entries, &[], query, false, None)).len(),
                 1,
                 "{query}"
             );
@@ -1273,7 +1370,7 @@ mod tests {
     fn duplicate_ids_are_listed_once() {
         let entries = dedup(vec![entry("x/1"), entry("x/1"), entry("y/2")]);
         assert_eq!(entries.len(), 2);
-        let rows = arrange(&entries, &["x/1".into(), "x/1".into()], "", false);
+        let rows = arrange(&entries, &["x/1".into(), "x/1".into()], "", false, None);
         assert_eq!(model_rows(&rows).len(), 3);
     }
 
@@ -1287,7 +1384,7 @@ mod tests {
         };
         let entries = vec![runtime, api_entry("shared")];
         assert_eq!(entries[1].id, "@api:shared");
-        let rows = arrange(&entries, &["shared".into()], "", false);
+        let rows = arrange(&entries, &["shared".into()], "", false, None);
         assert_eq!(
             ids(&entries, &rows),
             [

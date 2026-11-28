@@ -9,6 +9,7 @@ use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
+    runtime::Runtime,
     store::{Connection, Route, Store},
 };
 use std::{collections::HashMap, path::PathBuf, time::Instant};
@@ -145,7 +146,7 @@ pub struct Workbench {
     pub(super) editors: HashMap<Option<String>, Entity<gpui_component::input::TextareaState>>,
     pub(super) focused_ask: Option<ox_desk_core::runtime::RequestId>,
     pub(super) answer_fields:
-        HashMap<ox_desk_core::runtime::RequestId, Vec<Entity<gpui_component::input::InputState>>>,
+        HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
     pub(super) mascot_frame: u8,
@@ -1356,7 +1357,10 @@ impl Workbench {
                                             self.store
                                                 .as_ref()
                                                 .and_then(|store| store.selected())
-                                                .filter(|_| self.link.remote().is_none())
+                                                .filter(|_| {
+                                                    self.link.remote().is_none()
+                                                        && self.route.runtime != Runtime::OpenCode
+                                                })
                                                 .map(str::to_owned),
                                             |tools, thread| {
                                                 let title = title
