@@ -785,38 +785,38 @@ impl Mobile {
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.store().map(Store::state) {
-            Some(Connection::Connecting) => div().text_sm().child("Connecting…").into_any_element(),
+        let message = match self.store().map(Store::state) {
+            Some(Connection::Connecting) => {
+                return div().text_sm().child("Connecting…").into_any_element();
+            }
             Some(Connection::SignInRequired) => div()
                 .text_sm()
-                .child("Sign in to this runtime on the OX host.")
-                .into_any_element(),
-            Some(Connection::Closed(reason)) => column()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(reason.clone()),
+                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::Closed(reason)) => div()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(reason.clone()),
+            _ => return div().into_any_element(),
+        };
+        column()
+            .child(message)
+            .child(
+                button(
+                    "reconnect",
+                    if self.busy {
+                        "Reconnecting…"
+                    } else {
+                        "Reconnect"
+                    },
                 )
-                .child(
-                    button(
-                        "reconnect",
-                        if self.busy {
-                            "Reconnecting…"
-                        } else {
-                            "Reconnect"
-                        },
-                    )
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(scope) = app.scope.clone() {
-                            app.connect_scope(scope, window, cx);
-                        }
-                    })),
-                )
-                .into_any_element(),
-            _ => div().into_any_element(),
-        }
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    if let Some(scope) = app.scope.clone() {
+                        app.connect_scope(scope, window, cx);
+                    }
+                })),
+            )
+            .into_any_element()
     }
 
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
