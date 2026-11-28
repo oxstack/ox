@@ -197,6 +197,11 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             _qr_events: qr_events,
         };
+        #[cfg(target_os = "ios")]
+        if std::env::args_os().any(|arg| arg == "--input-test") {
+            app.open_probe(window, cx);
+            return app;
+        }
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
         app.request = Some(cx.spawn_in(window, async move |this, cx| {
