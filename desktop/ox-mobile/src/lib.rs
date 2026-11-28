@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "ios", target_os = "android"))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 mod credentials;
 #[cfg(target_os = "ios")]
 mod ios_composer;
@@ -7,6 +9,8 @@ mod ios_composer;
 mod ios_qr;
 mod mobile;
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 mod remote;
 
 use gpui::{
