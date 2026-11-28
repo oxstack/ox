@@ -368,5 +368,6 @@ carried it are never written down.
 
 - [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
 
+- [Host configuration](../docs/mobile-push-relay-host.md)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
