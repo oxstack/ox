@@ -15,7 +15,8 @@ use super::{Mobile, Screen, button, column};
 use crate::patch;
 use gpui::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme as _, Theme};
 use ox_desk_core::{
@@ -53,12 +54,8 @@ pub(super) fn transcript_row(
         1 => "1 file".to_owned(),
         count => format!("{count} files"),
     };
-    let action = if changes.is_empty() {
-        "View details"
-    } else {
-        "View patch"
-    };
-    let mut contents = column()
+    let action = "View patch";
+    let contents = column()
         .gap_1()
         .child(
             div()
@@ -72,12 +69,14 @@ pub(super) fn transcript_row(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child("Files"),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("{action} ›")),
-                ),
+                .when(!changes.is_empty(), |header| {
+                    header.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{action} ›")),
+                    )
+                }),
         )
         .child(
             div()
@@ -86,22 +85,23 @@ pub(super) fn transcript_row(
                 .child(format!("{status} · {files}")),
         );
     if changes.is_empty() {
-        contents = contents.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No files recorded."),
-        );
-    } else {
-        contents = contents.children(changes.iter().map(|change| {
-            div()
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .child(change.path.clone())
-        }));
+        return contents
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("No files recorded."),
+            )
+            .into_any_element();
     }
+    let contents = contents.children(changes.iter().map(|change| {
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_sm()
+            .child(change.path.clone())
+    }));
 
     let selection = app
         .scope
@@ -192,7 +192,9 @@ impl Mobile {
         }
         let transcript = self.store()?.transcript(&selection.thread)?;
         match &transcript.entry(&selection.key)?.item {
-            ox_desk_core::transcript::item::Item::FileChange { status, changes } => {
+            ox_desk_core::transcript::item::Item::FileChange { status, changes }
+                if !changes.is_empty() =>
+            {
                 Some((status.as_str(), changes.as_slice()))
             }
             _ => None,
@@ -248,21 +250,12 @@ impl Mobile {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(format!("Files · {status}")),
             );
-            if changes.is_empty() {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("This change records no files."),
-                );
-            } else {
-                view = view.children(
-                    changes
-                        .iter()
-                        .enumerate()
-                        .map(|(index, change)| patch_card(index, change, cx, muted)),
-                );
-            }
+            view = view.children(
+                changes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, change)| patch_card(index, change, cx, muted)),
+            );
         } else {
             view = view
                 .child(
