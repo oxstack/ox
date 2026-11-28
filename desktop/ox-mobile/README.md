@@ -22,8 +22,11 @@ on the host without shipping the host service or PTY implementation.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
 
-**Input test** opens the original multiline composer and long-list fixture
-without a host. It is available on the pairing screen and in host settings.
+**Input test** opens the multiline composer and long-list fixture without a
+host. It is available on the pairing screen and in host settings. On iPhone,
+the conversation and input test use a UIKit editor. Tap the transcript to
+dismiss the keyboard. In a conversation, Return inserts a line break and
+Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
 ## Run on Android
