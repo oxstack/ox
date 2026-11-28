@@ -1166,7 +1166,7 @@ impl Workbench {
         let review_width = px(self.review_width as f32 + 5.);
         let narrow_review = review.is_some() && self.pane_width - review_width < px(500.);
         let move_panel = self.live_move_panel(p, cx);
-        let (move_panel, review_move_panel) = if narrow_review {
+        let (move_panel, detail_move_panel) = if narrow_review || full_preview {
             (None, move_panel)
         } else {
             (move_panel, None)
@@ -1569,19 +1569,19 @@ impl Workbench {
                         .w(px(self.review_width as f32))
                         .flex_shrink_0()
                         .when(narrow_review, |pane| pane.w_full().min_w_0())
-                        .child(match review_move_panel {
-                            Some(panel) => col()
-                                .size_full()
-                                .min_h_0()
-                                .child(panel.flex_shrink_0())
-                                .child(div().w_full().flex_1().min_h_0().child(pane))
-                                .into_any_element(),
-                            None => pane,
-                        }),
+                        .child(pane),
                 )
             })
             .children(preview)
             .children(side_sheet)
+            .map(|layout| match detail_move_panel {
+                Some(panel) => col()
+                    .size_full()
+                    .min_h_0()
+                    .child(panel.flex_shrink_0())
+                    .child(layout.flex_1().min_h_0()),
+                None => layout,
+            })
     }
 }
 
