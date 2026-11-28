@@ -177,10 +177,11 @@ pub fn pair_with_ports(
         let window = reply
             .window
             .ok_or("The host did not open a pairing window")?;
-        println!(
-            "Waiting five minutes for a device to pair. On the other machine, choose this host under Add host, or paste {} as a worker host.",
-            reply.origin.as_deref().unwrap_or("its Serve address")
-        );
+        println!("Waiting five minutes for a device to pair.");
+        match reply.origin.as_deref() {
+            Some(origin) => println!("{}", window_output(origin)?),
+            None => println!("On the other machine, choose this host under Add host."),
+        }
         println!(
             "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
         );
@@ -212,22 +213,57 @@ pub fn pair_with_ports(
             pairing.url
         );
     } else {
-        let qr = qrcode::QrCode::new(&pairing.url).map_err(|e| e.to_string())?;
+        let manual = reply.origin.is_some() && pairing.short_code.is_some();
         println!(
-            "{}",
-            qr.render::<qrcode::render::unicode::Dense1x2>()
-                .module_dimensions(1, 1)
-                .build()
+            "Scan this invitation with OX on your phone, or {} below. It expires in five minutes.",
+            if manual {
+                "enter the address and code"
+            } else {
+                "paste the invitation link"
+            }
         );
-        println!(
-            "Scan on your phone or paste this invitation into Add host on your desktop. It expires in five minutes.\n{}",
-            pairing.url
-        );
-    }
-    if let (Some(origin), Some(code)) = (reply.origin, pairing.short_code) {
-        println!("Host  {origin}\nCode  {code}");
+        println!("{}", invitation_output(&pairing, reply.origin.as_deref())?);
     }
     Ok(())
+}
+
+/// A QR code for terminal output. It keeps the quiet zone the QR encoder adds,
+/// which is what lets a phone camera read the block characters on a screen.
+fn qr(text: &str) -> Result<String, String> {
+    let qr = qrcode::QrCode::new(text).map_err(|e| e.to_string())?;
+    Ok(qr
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .module_dimensions(1, 1)
+        .build())
+}
+
+/// One short-lived invitation in every form a headless operator can carry:
+/// the QR a phone scans, the full link to paste, and the address and manual
+/// code to type. All three redeem the same invitation.
+fn invitation_output(pairing: &admin::Pairing, origin: Option<&str>) -> Result<String, String> {
+    let mut out = qr(&pairing.url)?;
+    out.push_str("\n\nInvitation  ");
+    out.push_str(&pairing.url);
+    if let Some(origin) = origin {
+        out.push_str("\nAddress     ");
+        out.push_str(origin);
+    }
+    if let Some(code) = pairing.short_code.as_deref() {
+        out.push_str("\nCode        ");
+        out.push_str(code);
+    }
+    Ok(out)
+}
+
+/// A pairing window is the reusable path: any device that reaches this
+/// address may ask to pair until the window closes, and the operator accepts
+/// each request. The QR carries only the address, because a window has no
+/// code to carry.
+fn window_output(origin: &str) -> Result<String, String> {
+    Ok(format!(
+        "Scan this address with OX on your phone, or enter it under Add host.\n{}\nAddress     {origin}",
+        qr(origin)?
+    ))
 }
 
 pub fn pending(paths: &Paths) -> Result<(), String> {
@@ -533,5 +569,52 @@ mod tests {
         assert!(args(&["--listen-port", "80"]).is_err());
         assert!(args(&["--port", "9443", "--listen-port", "9443"]).is_err());
         assert!(args(&["--port"]).is_err());
+    }
+
+    fn invitation() -> admin::Pairing {
+        admin::Pairing {
+            short_code: Some("1A2B-3C4D-5E6F".into()),
+            url: "https://studio.fixture.ts.net:8443/#pair=secret".into(),
+            qr_svg: String::new(),
+            expires_at: 0,
+            invited_login: None,
+        }
+    }
+
+    #[test]
+    fn an_invitation_prints_one_qr_and_both_manual_forms() {
+        let pairing = invitation();
+        let origin = "https://studio.fixture.ts.net:8443";
+        let output = invitation_output(&pairing, Some(origin)).unwrap();
+
+        // The QR is the invitation itself, not the bare origin: scanning it
+        // carries the secret into the phone's pairing form.
+        assert!(output.contains(&qr(&pairing.url).unwrap()));
+        assert!(!output.contains(&qr(origin).unwrap()));
+        assert!(output.contains("\n\nInvitation  https://studio.fixture.ts.net:8443/#pair=secret"));
+        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:8443"));
+        assert!(output.contains("\nCode        1A2B-3C4D-5E6F"));
+    }
+
+    #[test]
+    fn an_invitation_without_a_short_code_or_origin_still_prints_its_link() {
+        let pairing = admin::Pairing {
+            short_code: None,
+            ..invitation()
+        };
+        let output = invitation_output(&pairing, None).unwrap();
+        assert!(output.contains(&qr(&pairing.url).unwrap()));
+        assert!(output.contains("\nInvitation  https://studio.fixture.ts.net:8443/#pair=secret"));
+        assert!(!output.contains("\nAddress"));
+        assert!(!output.contains("\nCode"));
+    }
+
+    #[test]
+    fn a_pairing_window_prints_its_address_as_a_qr_and_plain_text() {
+        let origin = "https://studio.fixture.ts.net:8443";
+        let output = window_output(origin).unwrap();
+        assert!(output.contains(&qr(origin).unwrap()));
+        assert!(output.contains("\nAddress     https://studio.fixture.ts.net:8443"));
+        assert!(output.contains("enter it under Add host"));
     }
 }
