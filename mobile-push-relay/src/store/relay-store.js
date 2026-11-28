@@ -1,0 +1,206 @@
+/**
+ * The durable relay storage contract.
+ *
+ * A relay host passes an already-authenticated, opaque host id to every call.
+ * The store never authenticates the host and never treats its ids as secrets.
+ * It also never sees prompts, session state, pairing private keys or approval
+ * decisions: the only values it keeps are opaque identifiers, the provider
+ * routing token, delivery state and timestamps.
+ *
+ * Every method is asynchronous so a Postgres implementation can use the same
+ * interface without changing a caller. `SqliteRelayStore` implements it for a
+ * single-container pilot.
+ *
+ * Provider delivery is at-least-once. A claim leases a delivery for a bounded
+ * time. If the worker dies after the provider accepted the send but before it
+ * calls `completeDelivery`, the lease expires and the event is claimed again.
+ * Deduplication prevents duplicate enqueue, never a duplicate provider send.
+ */
+
+export const Provider = Object.freeze({
+  APNS: 'apns',
+  FCM: 'fcm',
+});
+
+export const DeliveryState = Object.freeze({
+  QUEUED: 'queued',
+  LEASED: 'leased',
+  DELIVERED: 'delivered',
+  FAILED: 'failed',
+  EXPIRED: 'expired',
+  INVALIDATED: 'invalidated',
+});
+
+export const EnqueueStatus = Object.freeze({
+  QUEUED: 'queued',
+  DUPLICATE: 'duplicate',
+  EXPIRED: 'expired',
+  RATE_LIMITED: 'rate_limited',
+  NOT_REGISTERED: 'not_registered',
+  REVOKED: 'revoked',
+});
+
+/**
+ * @typedef {object} Registration
+ * @property {string} registrationId The store's opaque registration id.
+ * @property {string} hostId The caller's already-authenticated opaque host id.
+ * @property {string} installationId The opaque paired-installation id.
+ * @property {'apns'|'fcm'} provider
+ * @property {number} generation Incremented whenever the token rotates.
+ * @property {'active'|'revoked'} state
+ * @property {number} createdAt Epoch milliseconds.
+ * @property {number} updatedAt Epoch milliseconds.
+ */
+
+/**
+ * A delivery as exposed to a caller. It never carries the provider token.
+ *
+ * @typedef {object} Delivery
+ * @property {string} deliveryId
+ * @property {string} hostId
+ * @property {string} registrationId
+ * @property {string} eventRef The caller's opaque event reference.
+ * @property {'queued'|'leased'|'delivered'|'failed'|'expired'|'invalidated'} state
+ * @property {number} attempts
+ * @property {number} maxAttempts
+ * @property {number} expiresAt Epoch milliseconds.
+ * @property {number} nextAttemptAt Epoch milliseconds.
+ * @property {number} createdAt Epoch milliseconds.
+ * @property {number} updatedAt Epoch milliseconds.
+ */
+
+/**
+ * A lease is the only value that carries the provider routing token. Treat it
+ * as the secret needed to call APNs or FCM and never log it or put it in an
+ * error.
+ *
+ * @typedef {object} DeliveryLease
+ * @property {string} leaseId
+ * @property {string} deliveryId
+ * @property {string} hostId
+ * @property {string} registrationId
+ * @property {string} installationId
+ * @property {'apns'|'fcm'} provider
+ * @property {string} routingToken APNs device token or FCM registration token.
+ * @property {string} eventRef
+ * @property {number} expiresAt Epoch milliseconds; the event's deadline.
+ * @property {number} attempt 1-based attempt number for this claim.
+ * @property {number} maxAttempts
+ * @property {number} leaseExpiresAt Epoch milliseconds.
+ */
+
+class NotImplementedError extends Error {
+  constructor(method) {
+    super(`relay store does not implement ${method}`);
+    this.name = 'NotImplementedError';
+  }
+}
+
+/**
+ * The interface a Postgres deployment implements. The SQLite implementation
+ * below documents the exact behaviour every method must preserve.
+ */
+export class RelayStore {
+  /**
+   * Create or reactivate the (hostId, installationId) binding. A new provider
+   * token or provider increments the generation and invalidates outstanding
+   * queued and leased deliveries for that registration.
+   *
+   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string }} request
+   * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration }>}
+   */
+  async registerInstallation(_request) {
+    throw new NotImplementedError('registerInstallation');
+  }
+
+  /**
+   * Revoke the (hostId, installationId) binding. Idempotent. Invalidates every
+   * outstanding queued and leased delivery for that registration.
+   *
+   * @param {{ hostId: string, installationId: string }} request
+   * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration }>}
+   */
+  async revokeInstallation(_request) {
+    throw new NotImplementedError('revokeInstallation');
+  }
+
+  /**
+   * Queue one opaque event for one registration. The unique key is
+   * (hostId, registrationId, eventRef), so a repeated enqueue returns
+   * `duplicate` and the same delivery even after a reopen.
+   *
+   * A new delivery consumes one slot in the host's fixed enqueue window.
+   * Duplicates and rejected events do not. A delivery whose event has already
+   * expired is rejected with `expired`.
+   *
+   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number }} request
+   * @returns {Promise<
+   *   | { status: 'queued', delivery: Delivery }
+   *   | { status: 'duplicate', delivery: Delivery }
+   *   | { status: 'expired'|'not_registered'|'revoked' }
+   *   | { status: 'rate_limited', retryAfterMs: number }
+   * >}
+   */
+  async enqueueDelivery(_request) {
+    throw new NotImplementedError('enqueueDelivery');
+  }
+
+  /**
+   * Atomically lease up to `limit` deliveries that are due, unexpired, not
+   * revoked, still on the registration's current generation and either
+   * unleased or past their lease. Each claim increments `attempts`; a delivery
+   * is failed once `attempts` reaches the configured bound.
+   *
+   * Expired events and exhausted expired leases are settled first, inside the
+   * same transaction. `hostId` is an optional filter for one host's worker; a
+   * relay-wide worker omits it.
+   *
+   * @param {{ limit?: number, hostId?: string }} [request]
+   * @returns {Promise<DeliveryLease[]>}
+   */
+  async claimDeliveries(_request) {
+    throw new NotImplementedError('claimDeliveries');
+  }
+
+  /**
+   * Mark the delivery behind a live lease delivered. A stale lease (expired,
+   * reclaimed, invalidated or already settled) returns `stale_lease`; the
+   * provider may still have accepted the earlier send. That is the
+   * at-least-once boundary.
+   *
+   * @param {{ leaseId: string }} request
+   * @returns {Promise<{ status: 'delivered'|'stale_lease' }>}
+   */
+  async completeDelivery(_request) {
+    throw new NotImplementedError('completeDelivery');
+  }
+
+  /**
+   * Settle a failed claim. An event already past its deadline becomes
+   * `expired` whatever the failure. Otherwise a non-retryable failure, or the
+   * last allowed attempt, becomes `failed`. A retry that would start at or
+   * after the event expiry also becomes `expired`. Any other retry returns to
+   * `queued` with `retryAt`, without exceeding the configured attempt bound.
+   *
+   * @param {{ leaseId: string, retryable?: boolean, retryAfterMs?: number }} request
+   * @returns {Promise<{ status: 'queued', retryAt: number } | { status: 'failed'|'expired'|'stale_lease' }>}
+   */
+  async failDelivery(_request) {
+    throw new NotImplementedError('failDelivery');
+  }
+
+  /**
+   * Expire every queued or leased delivery whose event deadline has passed,
+   * and fail every expired lease whose attempts are exhausted.
+   *
+   * @returns {Promise<{ expired: number, failed: number }>}
+   */
+  async expireDeliveries() {
+    throw new NotImplementedError('expireDeliveries');
+  }
+
+  /** Close the backing store. Idempotent. */
+  async close() {
+    throw new NotImplementedError('close');
+  }
+}

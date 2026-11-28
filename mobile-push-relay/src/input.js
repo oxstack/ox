@@ -1,12 +1,7 @@
 import { InvalidInputError } from './errors.js';
+import { EVENT_REF_PATTERN, PROVIDER_TOKEN_PATTERN } from './values.js';
 
 const FIELDS = new Set(['routingToken', 'approvalRef', 'expiresAt']);
-// Printable, non-space ASCII. APNs device tokens are hex; FCM registration
-// tokens also contain `:` and `-`, both inside this range.
-const ROUTING_TOKEN = /^[\x21-\x7E]{8,4096}$/;
-// The relay mints this. Base64url keeps it safe in a payload and in logs that
-// only ever see the payload, not the token.
-const APPROVAL_REF = /^[A-Za-z0-9_-]{16,128}$/;
 
 /**
  * Validate the only input an adapter accepts: where to deliver, which opaque
@@ -26,10 +21,10 @@ export function readApprovalRequest(input) {
   }
 
   const { routingToken, approvalRef, expiresAt } = input;
-  if (typeof routingToken !== 'string' || !ROUTING_TOKEN.test(routingToken)) {
+  if (typeof routingToken !== 'string' || !PROVIDER_TOKEN_PATTERN.test(routingToken)) {
     throw new InvalidInputError('routingToken');
   }
-  if (typeof approvalRef !== 'string' || !APPROVAL_REF.test(approvalRef)) {
+  if (typeof approvalRef !== 'string' || !EVENT_REF_PATTERN.test(approvalRef)) {
     throw new InvalidInputError('approvalRef');
   }
 

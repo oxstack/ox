@@ -21,6 +21,19 @@ export class TransportError extends Error {
   }
 }
 
+/**
+ * The durable store could not open, is closed, or has a schema this build does
+ * not understand. Like a transport error it carries only a sanitized code, so
+ * a database path or a stored token cannot leak through an error message.
+ */
+export class StoreError extends Error {
+  constructor(code = 'storage') {
+    super(`relay store failed: ${safeCode(code)}`);
+    this.name = 'StoreError';
+    this.code = safeCode(code);
+  }
+}
+
 /** Keep a provider or runtime code only when it is a short identifier. */
 export function safeCode(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value) ? value : 'unknown';
