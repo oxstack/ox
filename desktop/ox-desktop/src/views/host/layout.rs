@@ -313,13 +313,30 @@ impl Host {
         }
     }
     pub(super) fn divider(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let active = self.resizing_sidebar;
+        let line = if active {
+            p.accent
+        } else {
+            crate::appearance::mix(p.nav, p.line, 72)
+        };
+        let accent = p.accent;
         div()
             .id("sidebar-divider")
+            .group("sidebar-divider")
             .w(px(DIVIDER_WIDTH))
             .h_full()
+            .flex()
+            .flex_row()
             .cursor_col_resize()
-            .bg(rgb(p.line))
-            .hover(move |d| d.bg(rgb(p.accent)))
+            .bg(rgb(p.bg))
+            .child(div().w(px(2.)).h_full().bg(rgb(p.nav)))
+            .child(
+                div()
+                    .w(px(if active { 2. } else { 1. }))
+                    .h_full()
+                    .bg(rgb(line))
+                    .group_hover("sidebar-divider", move |d| d.w(px(2.)).bg(rgb(accent))),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {

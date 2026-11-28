@@ -270,6 +270,7 @@ impl Host {
             if w.is_window_active() {
                 crate::sky::wake(cx);
             }
+            cx.notify();
         })
         .detach();
         let filter = crate::kit::field("", "Search threads…", false, window, cx);
@@ -3428,6 +3429,20 @@ impl Host {
         }
         let inline = !compact && self.sidebar_visible;
         let shown = inline || self.drawer_open;
+        let owns_top_chrome = !self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|ws| ws.read(cx).owns_top_chrome(cx));
+        let pane_top_chrome = owns_top_chrome && inline;
+        if let Some(preferences) = &self.preferences
+            && preferences.read(cx).top_chrome != pane_top_chrome
+        {
+            preferences.update(cx, |pref, cx| {
+                pref.top_chrome = pane_top_chrome;
+                cx.notify();
+            });
+        }
         self.running
             .update(cx, |r, cx| r.set_shown(shown && window.is_visible(), cx));
         let pane_width = window.viewport_size().width
@@ -3463,11 +3478,13 @@ impl Host {
         if pane.pane_width != pane_width
             || pane.host_caption != host_caption
             || pane.worker_update != worker_update
+            || pane.top_chrome != pane_top_chrome
         {
             self.panes[self.active].update(cx, |pane, cx| {
                 pane.pane_width = pane_width;
                 pane.host_caption = host_caption;
                 pane.worker_update = worker_update;
+                pane.top_chrome = pane_top_chrome;
                 cx.notify();
             });
         }
@@ -3635,27 +3652,95 @@ impl Host {
             | Some(SidebarInlineEdit::RenameSection { input, .. }) => Some(input.clone()),
             _ => None,
         };
-        let sidebar = col()
-            .w(sidebar_width)
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(p.nav))
-            // Signature header: the sky runs edge to edge, the OX mark and the borderless
-            // command button sit on the keyline.
-            .child(
-                row()
-                    .relative()
-                    .overflow_hidden()
-                    .h(px(56.))
-                    .flex_shrink_0()
-                    .px(gutter)
-                    .gap(px(SPACE_S))
-                    .justify_between()
-                    .child(activity::horizon(p, &crate::sky::now(cx)))
-                    .child(activity::marquee(p, hot, false))
-                    .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
-                        compact,
-                        |bar| {
+        let radii = gpui_component::window_corner_radii(window, cx);
+        let sidebar_toggle_key = if cfg!(target_os = "macos") {
+            "⌘B"
+        } else {
+            "Ctrl B"
+        };
+        let hide_sidebar_button = inline.then(|| {
+            crate::kit::icon(
+                p,
+                "hide-sidebar",
+                gpui_component::IconName::PanelLeftClose,
+                format!("Hide sidebar · {sidebar_toggle_key}"),
+                true,
+                cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+            )
+        });
+        let sidebar_leading = owns_top_chrome
+            .then(|| crate::chrome::leading_controls(p, window, cx))
+            .flatten();
+        let sidebar_header = if let Some(leading) = sidebar_leading {
+            // Continuous edge-to-edge Living Sky with native traffic lights (macOS) or
+            // left-side Linux CSD buttons floating cleanly in the upper 40 px drag band.
+            col()
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::SKY_HEADER_CHROME_HEIGHT))
+                .flex_shrink_0()
+                .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(
+                    crate::chrome::drag_strip("sidebar-titlebar", window, cx)
+                        .h(px(crate::chrome::TITLEBAR_HEIGHT))
+                        .w_full()
+                        .px(gutter)
+                        .gap(px(SPACE_S))
+                        .child(leading)
+                        .child(div().flex_1())
+                        .children(hide_sidebar_button),
+                )
+                .child(
+                    row()
+                        .flex_1()
+                        .w_full()
+                        .px(gutter)
+                        .gap(px(SPACE_S))
+                        .justify_between()
+                        .child(activity::marquee(p, hot, false))
+                        .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
+                            compact,
+                            |bar| {
+                                bar.child(crate::kit::icon_button(
+                                    p,
+                                    "close-threads",
+                                    "×",
+                                    "Close threads",
+                                    cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
+                                ))
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else {
+            let mut bar = if owns_top_chrome {
+                crate::chrome::drag_strip("sidebar-titlebar", window, cx)
+            } else {
+                div()
+                    .id("sidebar-titlebar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+            };
+            bar = bar
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::SKY_HEADER_HEIGHT))
+                .flex_shrink_0()
+                .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
+                .px(gutter)
+                .gap(px(SPACE_S))
+                .justify_between()
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::marquee(p, hot, false))
+                .child(div().flex_1())
+                .child(
+                    row()
+                        .gap(px(SPACE_XS))
+                        .children(hide_sidebar_button)
+                        .child(self.palette_button(cx))
+                        .when(compact, |bar| {
                             bar.child(crate::kit::icon_button(
                                 p,
                                 "close-threads",
@@ -3663,9 +3748,21 @@ impl Host {
                                 "Close threads",
                                 cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
                             ))
-                        },
-                    )),
-            )
+                        }),
+                );
+            bar.into_any_element()
+        };
+        let sidebar = col()
+            .w(sidebar_width)
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(p.nav))
+            .when(owns_top_chrome && inline, |d| {
+                d.rounded_tl(radii.top_left).rounded_bl(radii.bottom_left)
+            })
+            // Signature header: the sky runs edge to edge, the OX mark and the borderless
+            // command button sit on the keyline.
+            .child(sidebar_header)
             .child(col().pt(px(SPACE_M)).px(gutter).child(picker).child(route))
             .child(
                 div().pt(px(SPACE_M)).px(gutter).child(
@@ -3929,24 +4026,51 @@ impl Host {
                     .min_w_0()
                     .h_full()
                     .when(!inline, |pane| {
+                        let leading = owns_top_chrome
+                            .then(|| crate::chrome::leading_controls(p, window, cx))
+                            .flatten();
+                        let trailing = owns_top_chrome
+                            .then(|| crate::chrome::trailing_controls(p, window, cx))
+                            .flatten();
+                        let bar = if owns_top_chrome {
+                            crate::chrome::drag_strip("compact-titlebar", window, cx)
+                        } else {
+                            div()
+                                .id("compact-titlebar")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                        };
                         pane.child(
-                            row()
-                                .relative()
+                            bar.relative()
                                 .overflow_hidden()
-                                .px_2()
-                                .py_1()
-                                .gap_2()
+                                .flex_shrink_0()
+                                .h(px(44.))
+                                .w_full()
+                                .px(px(crate::kit::SPACE_M))
+                                .gap(px(SPACE_S))
                                 .bg(rgb(p.nav))
+                                .border_b_1()
+                                .border_color(rgb(crate::appearance::mix(p.nav, p.line, 55)))
+                                .when(owns_top_chrome, |d| {
+                                    d.rounded_tl(radii.top_left).rounded_tr(radii.top_right)
+                                })
                                 .child(activity::horizon(p, &crate::sky::now(cx)))
+                                .children(leading)
                                 .child(activity::marquee(p, hot, true))
-                                .child(crate::kit::toolbar_button(
-                                    p,
-                                    "show-threads",
-                                    threads_label,
-                                    true,
-                                    cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
-                                ))
-                                .child(div().child(self.palette_button(cx))),
+                                .child(
+                                    crate::kit::toolbar_button(
+                                        p,
+                                        "show-threads",
+                                        threads_label,
+                                        true,
+                                        cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+                                    )
+                                    .icon(gpui_component::IconName::PanelLeftOpen),
+                                )
+                                .child(div().child(self.palette_button(cx)))
+                                .child(div().flex_1())
+                                .children(trailing),
                         )
                     })
                     .child(
