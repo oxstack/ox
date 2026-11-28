@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import http2 from 'node:http2';
 import test from 'node:test';
 import { createApnsHttp2Transport } from '../src/apns/transport.js';
 import { InvalidInputError, TransportError } from '../src/errors.js';
@@ -150,7 +151,7 @@ test('APNs transport caps a large error body', async () => {
   assert.equal(response.bodyText.length, 64);
 });
 
-test('APNs transport destroys a stalled stream and connection on timeout', async () => {
+test('APNs transport destroys only the stalled stream on timeout', async () => {
   const { session, requests } = fakeSession(null);
   const transport = createApnsHttp2Transport({ connect: () => session, timeoutMs: 20 });
   await assert.rejects(apnsSend(transport), (error) => {
@@ -160,7 +161,7 @@ test('APNs transport destroys a stalled stream and connection on timeout', async
     return true;
   });
   assert.equal(requests[0].destroyed, true);
-  assert.equal(session.destroyed, true);
+  assert.equal(session.destroyed, false);
 });
 
 test('APNs transport reports a connection error code, not its message', async () => {
@@ -182,4 +183,59 @@ test('APNs transport refuses a device token that could rewrite the request path'
     transport.send({ deviceToken: '/3/device/other\nx-token: y', headers: {}, payload: '{}' }),
     (error) => error instanceof InvalidInputError,
   );
+});
+
+test('an expired stream leaves another send on the same HTTP/2 session running', async (t) => {
+  const server = http2.createServer();
+  let connections = 0;
+  let finishOther;
+  let cancelled = false;
+  const respondWhenReady = () => {
+    if (cancelled && finishOther) finishOther();
+  };
+  server.on('session', () => { connections += 1; });
+  server.on('stream', (stream, headers) => {
+    if (headers[':path'].endsWith('/expired')) {
+      stream.on('close', () => {
+        cancelled = true;
+        respondWhenReady();
+      });
+      return;
+    }
+    finishOther = () => {
+      stream.respond({ ':status': 200 });
+      stream.end();
+    };
+    respondWhenReady();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const transport = createApnsHttp2Transport({
+    connect: () => http2.connect(`http://127.0.0.1:${server.address().port}`),
+  });
+  t.after(() => {
+    transport.close();
+    server.close();
+  });
+  const send = (deviceToken, timeoutMs) =>
+    transport.send({ deviceToken, timeoutMs, headers: {}, payload: '{}' });
+  const results = await Promise.allSettled([send('expired', 100), send('other', 2_000)]);
+  assert.equal(results[0].status, 'rejected');
+  assert.equal(results[0].reason.code, 'timeout');
+  assert.equal(results[1].status, 'fulfilled');
+  assert.equal(results[1].value.status, 200);
+  assert.equal(connections, 1);
+});
+
+test('a peer reset before headers is a transient transport failure', async (t) => {
+  const server = http2.createServer();
+  server.on('stream', (stream) => stream.close(http2.constants.NGHTTP2_CANCEL));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const transport = createApnsHttp2Transport({
+    connect: () => http2.connect(`http://127.0.0.1:${server.address().port}`),
+  });
+  t.after(() => {
+    transport.close();
+    server.close();
+  });
+  await assert.rejects(apnsSend(transport), TransportError);
 });
