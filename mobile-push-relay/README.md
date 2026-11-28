@@ -379,7 +379,7 @@ const service = createRelayService({
 const { address, family, port } = await service.start();
 // ...
 const { drained } = await service.stop();
-await store.close(); // after the service has stopped and its batch has drained
+if (drained) await store.close();
 ```
 
 The listener defaults to `127.0.0.1` on an ephemeral port (`0`), so tests and a
@@ -400,7 +400,7 @@ start again; create another one over the same store instead.
 | `idleDelayMs` | 500 ms | wait after a claim that found nothing |
 | `minBackoffMs` | 1 s | first wait after a failed batch |
 | `maxBackoffMs` | 30 s | ceiling for the doubling failure wait |
-| `shutdownTimeoutMs` | 15 s | `stop()` waits at most this long |
+| `shutdownTimeoutMs` | 15 s | grace period for requests and the active batch |
 
 `headersTimeoutMs` must not exceed `requestTimeoutMs`. Node checks those timeouts
 on an interval; the service sets it to at most one second so a short bound is
@@ -423,7 +423,8 @@ error message.
 `stop()` closes the listener, closes idle keep-alive connections, wakes the
 loop, and waits at most `shutdownTimeoutMs` for the current batch. It then waits
 for the listener to close, forcing remaining connections if that also runs past
-the deadline. It returns `{ drained: true }` when the batch finished and
+the deadline. Closing those connections has a final wait of up to one second.
+It returns `{ drained: true }` when the batch finished and
 `{ drained: false }` when an injected adapter blocked past the bound. In the
 second case the loop starts no new batch, and `stats().inFlight` turns false
 when the abandoned call finally settles.
@@ -445,7 +446,20 @@ host credential travels in `Authorization` and a provider routing token travels
 in a request body. The service starts no socket until `start()` and logs
 nothing at all.
 
-- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+### Pilot hosting
 
+Run one long-lived relay process on a host or in a container with a private
+persistent volume for SQLite. Before accepting registrations, check outbound
+TLS to `api.push.apple.com:443` with HTTP/2 and to `fcm.googleapis.com:443`
+and `oauth2.googleapis.com:443` from the actual relay runtime. Then send a
+test alert to an opted-in signed iPhone and Android installation using the
+dedicated credentials for those builds.
+
+Vercel Functions provide writable scratch space and impose an invocation
+duration limit. Hosting the pilot there would require an external durable
+store and a bounded mechanism for dispatching queued work. Vercel Hobby also
+restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
+
+- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
