@@ -3,6 +3,7 @@
 mod credentials;
 mod mobile;
 mod probe;
+mod provider_key_prompt;
 mod provider_keys;
 mod remote;
 

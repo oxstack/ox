@@ -3,20 +3,19 @@
 //! This uses the same allowlisted `ReadRows` snapshot and signed `EditKey`
 //! request as OX Desktop. The host reports only whether a provider has a key;
 //! a saved value never comes back to the phone.
-use crate::keyboard_on_tap;
+use crate::provider_key_prompt;
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder, px,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
 };
 use ox_desk_core::settings_protocol::{
     self as protocol,
-    model::{Cell, Key, Outcome, Snapshot, Values},
+    model::{Cell, Key, Outcome, Secret, Snapshot, Values},
 };
 use ox_host_web::client::{self, PairedClient};
 use std::io;
@@ -25,8 +24,6 @@ pub(crate) struct ProviderKeys {
     client: PairedClient,
     rows: Vec<Row>,
     revision: String,
-    inputs: Vec<Entity<InputState>>,
-    subscriptions: Vec<Subscription>,
     message: Option<Message>,
     busy: bool,
     request: Option<Task<()>>,
@@ -40,6 +37,14 @@ struct Row {
     configured: bool,
     saved: bool,
     environment: bool,
+    replaces_scope: Option<String>,
+}
+
+#[derive(Clone)]
+struct SaveTarget {
+    revision: String,
+    name: String,
+    scope: String,
 }
 
 impl Row {
@@ -55,7 +60,7 @@ impl Row {
     }
 
     fn action(&self) -> &'static str {
-        if self.saved {
+        if self.saved || self.replaces_scope.is_some() {
             "Replace key"
         } else {
             "Save key"
@@ -90,8 +95,6 @@ impl ProviderKeys {
             client,
             rows: Vec::new(),
             revision: String::new(),
-            inputs: Vec::new(),
-            subscriptions: Vec::new(),
             message: None,
             busy: false,
             request: None,
@@ -117,14 +120,13 @@ impl ProviderKeys {
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
                         this.revision.clone_from(&snapshot.revisions.keys);
-                        let rows = direct(&snapshot);
+                        this.rows = direct(&snapshot);
                         let issues = snapshot.issues.join(" ");
-                        this.set_rows(rows, window, cx);
                         if !issues.is_empty() {
                             this.message = Some(Message::error(issues));
                         }
@@ -137,64 +139,82 @@ impl ProviderKeys {
         cx.notify();
     }
 
-    fn set_rows(&mut self, rows: Vec<Row>, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = std::mem::take(&mut self.rows);
-        let mut inputs = std::mem::take(&mut self.inputs);
-        let mut previous: Vec<_> = previous
-            .into_iter()
-            .zip(inputs.drain(..))
-            .map(Some)
-            .collect();
-        self.inputs = rows
+    fn destination(&self, target: &SaveTarget) -> Option<&Row> {
+        if target.revision != self.revision {
+            return None;
+        }
+        self.rows
             .iter()
-            .map(|row| {
-                let existing = previous.iter_mut().find(|slot| {
-                    slot.as_ref()
-                        .is_some_and(|(old, _)| old.name == row.name && old.scope == row.scope)
-                });
-                match existing {
-                    Some(slot) => slot.take().expect("matched provider key field").1,
-                    None => cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .masked(true)
-                            .placeholder("API key")
-                    }),
-                }
-            })
-            .collect();
-        self.rows = rows;
-        self.subscriptions.clear();
-        self.subscriptions.extend(self.inputs.iter().map(|input| {
-            cx.subscribe_in(input, window, |_, _, event, _, cx| {
-                keyboard(event);
+            .find(|row| row.configured && row.name == target.name && row.scope == target.scope)
+    }
+
+    fn prompt(&mut self, target: SaveTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(row) = self.destination(&target) else {
+            return;
+        };
+        let title = format!("{} for {}", row.action(), row.label);
+        let mut detail = row.detail.clone();
+        if let Some(scope) = &row.replaces_scope {
+            detail.push_str(&format!("\n\nThis replaces the key saved for {scope}."));
+        }
+        window.blur(cx);
+        let prompt = match provider_key_prompt::open(&title, &detail) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.message = Some(Message::error(error.to_string()));
                 cx.notify();
-            })
+                return;
+            }
+        };
+        self.busy = true;
+        self.message = None;
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let value = prompt.result().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                if let Some(value) = value {
+                    this.save(target, value, window, cx);
+                }
+                cx.notify();
+            });
         }));
         cx.notify();
     }
 
-    fn save(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let (Some(row), Some(input)) = (self.rows.get(index), self.inputs.get(index)) else {
+    fn save(
+        &mut self,
+        target: SaveTarget,
+        value: Secret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.destination(&target) else {
+            self.message = Some(Message::error(
+                "Provider settings changed. Refresh before saving.",
+            ));
             return;
         };
-        let value = input.read(cx).value().to_string();
-        if value.is_empty() {
+        let text = value.expose();
+        if text.is_empty() || text.len() > 8192 || !text.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            self.message = Some(Message::error(
+                "Enter an API key without spaces or line breaks.",
+            ));
             return;
         }
-        let request = protocol::Request::EditKey {
-            revision: self.revision.clone(),
-            name: row.name.clone(),
-            scope: row.scope.clone(),
-            value: Some(protocol::model::Secret::from(value)),
-        };
         let label = row.label.clone();
+        let request = protocol::Request::EditKey {
+            revision: target.revision,
+            name: target.name,
+            scope: target.scope,
+            value: Some(value),
+        };
         let client = self.client.clone();
         self.busy = true;
         self.message = None;
-        window.blur(cx);
         let task = cx.background_spawn(async move {
             let runtime = client::runtime()?;
             let request = serde_json::to_value(request).map_err(io::Error::other)?;
@@ -209,9 +229,6 @@ impl ProviderKeys {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Applied) => {
-                        if let Some(input) = this.inputs.get(index) {
-                            input.update(cx, |input, cx| input.set_value("", window, cx));
-                        }
                         this.message =
                             Some(Message::success(format!("{label} key saved on the host.")));
                         this.load(window, cx);
@@ -252,15 +269,28 @@ fn direct(snapshot: &Snapshot) -> Vec<Row> {
             };
             Some(Row {
                 label,
-                detail: format!("{} · {}", credential.name, credential.scope),
+                detail: format!("{} · {}", credential.name, display_scope(&credential.scope)),
                 name: credential.name.clone(),
                 scope: credential.scope.clone(),
                 configured: credential.configured,
                 saved: credential.saved,
                 environment: credential.environment,
+                replaces_scope: snapshot
+                    .credentials
+                    .iter()
+                    .find(|saved| {
+                        saved.saved
+                            && saved.name == credential.name
+                            && saved.scope != credential.scope
+                    })
+                    .map(|saved| display_scope(&saved.scope).to_owned()),
             })
         })
         .collect()
+}
+
+fn display_scope(scope: &str) -> &str {
+    scope.split_once('?').map_or(scope, |(url, _)| url)
 }
 
 fn direct_names(snapshot: &Snapshot) -> Vec<(String, String)> {
@@ -272,19 +302,20 @@ fn direct_names(snapshot: &Snapshot) -> Vec<(String, String)> {
                     text(&provider.fields, Key::Name)
                         .unwrap_or(&provider.id)
                         .to_owned(),
-                    name.to_owned(),
+                    name.trim().to_owned(),
                 ));
             }
         }
     }
-    if let Some(legacy) = &snapshot.legacy
+    if snapshot.revisions.registry.is_empty()
+        && let Some(legacy) = &snapshot.legacy
         && let Some(name) = text(&legacy.fields, Key::CredentialEnv)
     {
         names.push((
             text(&legacy.fields, Key::Name)
                 .unwrap_or(&legacy.id)
                 .to_owned(),
-            name.to_owned(),
+            name.trim().to_owned(),
         ));
     }
     names
@@ -294,14 +325,6 @@ fn text(fields: &Values, key: Key) -> Option<&str> {
     match fields.get(&key)? {
         Cell::Text(text) => Some(text),
         _ => None,
-    }
-}
-
-fn keyboard(event: &InputEvent) {
-    match event {
-        InputEvent::Focus => gpui_mobile::show_keyboard(),
-        InputEvent::Blur => gpui_mobile::hide_keyboard(),
-        _ => {}
     }
 }
 
@@ -358,27 +381,20 @@ impl Render for ProviderKeys {
                             .child(row.detail.clone()),
                     )
                     .child(div().text_sm().child(row.status()));
-                if row.configured
-                    && let Some(input) = self.inputs.get(index)
-                {
-                    card = card
-                        .child(keyboard_on_tap(
-                            Input::new(input).disabled(self.busy),
-                            input.read(cx).focus_handle(cx),
-                        ))
-                        .child(
-                            button(
-                                ("save-provider-key", index),
-                                if self.busy { "Saving…" } else { row.action() },
-                            )
+                if row.configured {
+                    let target = SaveTarget {
+                        revision: self.revision.clone(),
+                        name: row.name.clone(),
+                        scope: row.scope.clone(),
+                    };
+                    card = card.child(
+                        button(("save-provider-key", index), row.action())
                             .primary()
-                            .disabled(self.busy || input.read(cx).value().is_empty())
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.save(index, window, cx)
-                                }),
-                            ),
-                        );
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.prompt(target.clone(), window, cx)
+                            })),
+                    );
                 }
                 card
             }))
