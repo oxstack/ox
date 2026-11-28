@@ -42,14 +42,15 @@ jobs:
           persist-credentials: false
       - name: Install Rust for the iPhone simulator
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios-sim
-      - name: Build and launch OX Mobile
+      - name: Build for the iPhone simulator
         env:
           RUSTUP_TOOLCHAIN: 1.100.0
           CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-target
+        run: desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+      - name: Launch OX Mobile in the iPhone simulator
         run: |
-          desktop/ox-mobile/build.sh aarch64-apple-ios-sim
           bash desktop/ox-mobile/check-ios-launch.sh \
-            "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/OXGPUIProbe.app" "$RUNNER_TEMP/ox-ios-launch"
+            "$RUNNER_TEMP/ox-ios-target/aarch64-apple-ios-sim/OXGPUIProbe.app" "$RUNNER_TEMP/ox-ios-launch"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -82,26 +83,52 @@ jobs:
           unset ANDROID_NDK_HOME
           desktop/ox-mobile/build-android.sh x86_64-linux-android
       - name: Launch OX Mobile in a headless emulator
+        env:
+          ANDROID_SERIAL: emulator-5554
         run: |
           sudo chown "$(id -u):$(id -g)" /dev/kvm
+          emulator -accel-check
+          adb start-server
+          # Give avdmanager and the emulator the same registry on hosted runners.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/ox-android-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           printf 'no\n' | avdmanager create avd --name ox-mobile \
             --package 'system-images;android-35;default;x86_64'
-          emulator -avd ox-mobile -no-window -no-audio -no-snapshot -no-boot-anim \
-            -gpu swiftshader_indirect > "$RUNNER_TEMP/mobile-emulator.log" 2>&1 &
-          trap 'adb emu kill || true' EXIT
-          timeout 240 adb wait-for-device
-          for _ in {1..120}; do
-            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then
+          emulator -list-avds | grep -Fx ox-mobile
+          emulator_log="$RUNNER_TEMP/mobile-emulator.log"
+          # SwiftShader in emulator 37.3.10 can crash in the host Vulkan driver
+          # when the OX renderer creates its pipelines. Use the bundled Mesa ICD.
+          emulator -avd ox-mobile -port 5554 -accel on -no-window -no-audio \
+            -no-snapshot -no-boot-anim -gpu lavapipe > "$emulator_log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          booted=false
+          boot_deadline=$((SECONDS + 240))
+          while ((SECONDS < boot_deadline)); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              break
+            fi
+            if [[ "$(timeout 2 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then
+              booted=true
               break
             fi
             sleep 2
           done
-          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
-          adb install "$CARGO_TARGET_DIR/x86_64-linux-android/OXMobile-debug.apk"
-          adb shell am start -W -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity
+          if [[ "$booted" != true ]]; then
+            tail -60 "$emulator_log"
+            emulator_error="$(awk '/ERROR|FATAL|shared libraries/ { line=$0 } END { print line }' "$emulator_log")"
+            echo "::error::Android emulator did not boot. $emulator_error"
+            exit 1
+          fi
+          if ! timeout 60 adb install --no-incremental "$CARGO_TARGET_DIR/x86_64-linux-android/OXMobile-debug.apk" ||
+             ! timeout 30 adb shell am start -W -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity; then
+            tail -60 "$emulator_log"
+            exit 1
+          fi
           sleep 5
-          if ! adb shell pidof dev.ox.mobile; then
-            adb logcat -d -t 500
+          if ! timeout 5 adb shell pidof dev.ox.mobile; then
+            tail -60 "$emulator_log"
+            timeout 10 adb logcat -d -t 500 || true
             exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
