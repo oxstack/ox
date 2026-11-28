@@ -641,7 +641,14 @@ impl Workbench {
                     index,
                     t.entry(keys.back().expect("tool group has entries"))
                         .unwrap(),
-                    group_size,
+                    (group_size > 1).then(|| {
+                        cards::file_activity(
+                            group_size,
+                            keys.iter()
+                                .filter_map(|key| t.entry(key).map(|entry| &entry.item)),
+                        )
+                        .unwrap_or_else(|| format!("{group_size} tool calls"))
+                    }),
                     expanded,
                     p,
                     &mono,
