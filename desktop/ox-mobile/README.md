@@ -46,7 +46,12 @@ again** after reconnecting if an update could not reach the host.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Open **Settings → Host updates**. The card shows the installed version and
+5. Open **Actions** in a conversation to rename, fork or archive the
+   session. The host decides which of them the session offers; a button it
+   would refuse stays visible with the reason. A fork opens as the new
+   conversation, an archive returns every client to its session list, and a
+   message draft is still in the composer when the sheet closes.
+6. Open **Settings → Host updates**. The card shows the installed version and
    the host's own state message. Change the update mode and release channel,
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with

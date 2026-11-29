@@ -139,6 +139,7 @@ pub(crate) struct Mobile {
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
+    session_actions: session_actions::SessionActions,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -297,6 +298,7 @@ impl Mobile {
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
+            session_actions: session_actions::SessionActions::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -420,6 +422,16 @@ impl Mobile {
     #[cfg(target_os = "ios")]
     fn current_composer_owner(&self) -> ComposerOwner {
         match self.screen {
+            // The sheet carries its own editor; the message composer would cover
+            // it and its draft stays in the store until the sheet closes.
+            Screen::Conversation
+                if self
+                    .session_actions
+                    .thread()
+                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+            {
+                ComposerOwner::Hidden
+            }
             Screen::Conversation => {
                 ComposerOwner::Conversation(self.scope.clone(), self.owner().map(str::to_owned))
             }
@@ -541,6 +553,7 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_actions.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -972,6 +985,24 @@ impl Mobile {
                                 }
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                // An archived thread leaves every client's list. If it was
+                                // the open conversation, go back to the list the way the
+                                // browser client does, and say what happened.
+                                let archived_open = old_selection.as_deref().is_some_and(|id| {
+                                    !app.creating
+                                        && app.store().is_some_and(|store| {
+                                            store.selected().is_none()
+                                                && store.archived_threads().contains(id)
+                                        })
+                                });
+                                if archived_open && app.screen == Screen::Conversation {
+                                    let requested = app.session_actions.archive_requested();
+                                    app.navigate(Screen::Sessions, window, cx);
+                                    app.session_actions.archived(requested);
+                                }
+                                if let Some(session) = app.session.as_ref() {
+                                    app.session_actions.reconcile(&session.store);
                                 }
                                 if app.creating
                                     && was_opening
@@ -1786,6 +1817,17 @@ impl Render for Mobile {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(header)
+            .when_some(
+                self.session_actions.feedback().map(str::to_owned),
+                |root, feedback| {
+                    root.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(feedback),
+                    )
+                },
+            )
             .when_some(self.error.as_ref(), |root, error| {
                 root.child(
                     div()
@@ -2376,9 +2418,13 @@ impl Mobile {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
                     )
+                    .when_some(self.session_actions_button(cx), |row, actions| {
+                        row.child(actions)
+                    })
                     .when(owner.is_some() && !self.creating, |row| {
                         row.child(button("continue-in", "Continue in…").on_click(
                             cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
@@ -2428,6 +2474,9 @@ impl Mobile {
                                 .child(move_progress.detail),
                         ),
                 )
+            })
+            .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
             })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
@@ -2963,3 +3012,5 @@ fn excerpt(text: &str) -> String {
         None => text.to_owned(),
     }
 }
+
+mod session_actions;
