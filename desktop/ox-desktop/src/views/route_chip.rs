@@ -181,6 +181,20 @@ impl Workbench {
         let current = self.store.as_ref().map(|s| s.profile().route.clone());
         let runtime =
             runtime.unwrap_or_else(|| current.as_ref().map_or(self.route.runtime, |r| r.runtime));
+        if runtime == Runtime::OpenCode {
+            if self.link.remote().is_none()
+                && let Some(alias) = id.strip_prefix(model_picker::API_PREFIX)
+                && self.store.as_ref().and_then(|store| store.selected()) == owner.as_deref()
+            {
+                let route = runtime.route(Some(alias.to_owned()));
+                if route != self.route {
+                    cx.emit(NewModelRoute(route));
+                }
+            }
+            self.model_picker = None;
+            cx.notify();
+            return;
+        }
         let (new_route, id) = match self.store.as_ref() {
             Some(store) => model_choice(store, owner.as_deref(), &id, runtime),
             None => {
@@ -319,6 +333,7 @@ impl Workbench {
             let picker = cx.new(|cx| {
                 ModelPicker::new(self.link.clone(), entries, window, cx)
                     .with_runtime(runtime)
+                    .with_local_opencode(self.project.clone(), cx)
                     .with_handoff()
                     .with_route_catalog(&self.route_models, cx)
             });
@@ -383,7 +398,9 @@ impl Workbench {
                 (_, true) => name.to_owned(),
                 (_, false) => format!("{name} · {value}"),
             };
-            if store.has_command_schema() || self.route.runtime == Runtime::Antigravity {
+            if store.has_command_schema()
+                || matches!(self.route.runtime, Runtime::Antigravity | Runtime::OpenCode)
+            {
                 let caps = store.command_caps(owner);
                 if (kind == Kind::Speed && !caps.speed)
                     || (kind == Kind::Effort
@@ -543,7 +560,7 @@ mod tests {
             "{subscription:?}"
         );
         assert_eq!(api.note, "API");
-        let rows = model_picker::arrange(&all, &[], "", false);
+        let rows = model_picker::arrange(&all, &[], "", false, None);
         assert_eq!(
             rows.iter()
                 .filter(|r| matches!(r, model_picker::Row::Model { entry, .. }

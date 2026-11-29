@@ -11,24 +11,24 @@ use ox_host_web::terminal_protocol::{Event, Input, OpenTerminal};
 
 pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Result<(), String> {
     let title = format!("OX Terminal · {}", host.name);
+    let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
     cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(800.), px(490.)),
-                cx,
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        crate::chrome::window_options(
+            title.clone(),
+            bounds,
+            Some(size(px(360.), px(230.))),
+            Some("dev.ox.desktop"),
+        ),
         move |w, cx| {
+            crate::appearance::observe_window(w);
+            crate::chrome::observe_window(w);
             let panel = cx.new(|cx| {
+                cx.observe_window_activation(w, |_, _, cx| cx.notify())
+                    .detach();
                 let focus = cx.focus_handle();
                 focus.focus(w, cx);
                 let mut panel = Panel {
+                    title,
                     focus,
                     input: None,
                     preview: None,
@@ -47,6 +47,7 @@ pub(crate) fn open(host: SavedHost, request: OpenTerminal, cx: &mut App) -> Resu
     Ok(())
 }
 struct Panel {
+    title: String,
     focus: FocusHandle,
     input: Option<flume::Sender<Input>>,
     preview: Option<String>,
@@ -161,19 +162,18 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let mut view = col()
-            .size_full()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.fg))
+        let mut content = col()
+            .flex_1()
+            .min_h_0()
             .p_3()
             .gap_2()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key));
         if !self.status.is_empty() {
-            view = view.child(small(p, self.status.clone()));
+            content = content.child(small(p, self.status.clone()));
         }
         if let Some(preview) = self.preview.clone() {
-            view = view.child(preview).child(button(
+            content = content.child(preview).child(button(
                 p,
                 "start-remote-terminal",
                 "Run",
@@ -201,13 +201,27 @@ impl Render for Panel {
                 self.size = Some(sz);
             }
         }
-        view.child(
-            div()
-                .flex_1()
-                .font_family(FONT)
-                .text_size(px(13.))
-                .line_height(px(18.))
-                .child(self.screen.clone()),
-        )
+        col()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .child(crate::chrome::secondary_titlebar(
+                p,
+                "remote-terminal-titlebar",
+                self.title.clone(),
+                None,
+                w,
+                cx,
+            ))
+            .child(
+                content.child(
+                    div()
+                        .flex_1()
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .child(self.screen.clone()),
+                ),
+            )
     }
 }

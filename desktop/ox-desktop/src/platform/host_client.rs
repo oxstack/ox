@@ -7,7 +7,7 @@ use ox_desk_core::{
     links::LinkEvent,
     store::{Route, Store, ThreadRow, replica},
 };
-use ox_host_service::{Paths, ensure_running, is_running};
+use ox_host_service::{Paths, connect_running, ensure_running, is_running};
 #[cfg(test)]
 use std::io::BufRead as _;
 use std::{
@@ -15,7 +15,7 @@ use std::{
     io::{self, BufReader, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
@@ -33,6 +33,29 @@ impl HostLink {
         match self {
             Self::Local => None,
             Self::Remote(host) => Some(host),
+        }
+    }
+    pub(crate) fn local_opencode_available(&self, project: &Path) -> io::Result<bool> {
+        if self.remote().is_some() {
+            return Ok(false);
+        }
+        // The picker checks the running host without preparing a session subscription.
+        let Some(mut socket) = connect_running(&Paths::discover()?)? else {
+            return Ok(false);
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write_frame(
+            &mut socket,
+            &Client::LocalOpenCodeAvailable {
+                project: project.to_owned(),
+            },
+        )?;
+        match read_frame(&mut BufReader::new(socket))? {
+            Server::LocalOpenCodeAvailable { available } => Ok(available),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "Could not check the local OpenCode runtime",
+            )),
         }
     }
     pub fn open_shell(&self, project: PathBuf, cx: &mut gpui::App) -> Result<(), String> {
@@ -478,9 +501,10 @@ impl HostLink {
         };
         let (input, mut socket, caps, version) = self.handshake()?;
         if !ox_desk_core::host_protocol::supports_route(version, &scope.route) {
-            return Err(io::Error::other(
-                "Update this OX host to open Antigravity sessions.",
-            ));
+            return Err(io::Error::other(format!(
+                "Update this OX host to open {} sessions.",
+                scope.route.runtime.name()
+            )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
         write_frame(
