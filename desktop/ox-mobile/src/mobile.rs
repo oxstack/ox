@@ -329,9 +329,6 @@ pub(crate) struct Mobile {
     pub(crate) move_destinations: move_destinations::Review,
     move_control: Option<move_controls::MoveControlState>,
     pub(crate) move_review_task: Option<Task<()>>,
-    move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
-    move_offer_generation: u64,
-    move_offer_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     /// The debounced file search for the token under the caret. Dropping it
@@ -345,6 +342,9 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
+    move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
+    move_offer_generation: u64,
+    move_offer_task: Option<Task<()>>,
     /// A moved conversation opens without selecting a new startup host.
     temporary_host: bool,
     #[cfg(target_os = "ios")]
@@ -660,9 +660,6 @@ impl Mobile {
             move_destinations: move_destinations::Review::default(),
             move_control: None,
             move_review_task: None,
-            move_offer: None,
-            move_offer_generation: 0,
-            move_offer_task: None,
             #[cfg(target_os = "android")]
             composer,
             mention_task: None,
@@ -672,6 +669,9 @@ impl Mobile {
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
+            move_offer: None,
+            move_offer_generation: 0,
+            move_offer_task: None,
             temporary_host: false,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
