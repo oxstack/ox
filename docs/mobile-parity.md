@@ -113,7 +113,7 @@ Issue #95 requires these native capabilities before PWA retirement.
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. `mobile-push-relay` already provides APNs and FCM transports, durable SQLite registrations, and leased dispatch. The host has a signed relay client. Native enrollment, production deployment, and verified tap-through are pending. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `absent`. | G6 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in `OX_LIVE_ACTIVITY=1` simulator build has an explicit per-conversation, app-local preview driven by the replica's active turn and matching pending ask. It is not in the TestFlight build, has no push, and has not run on a device. | G7 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
 
 ## Stays elsewhere, with the reason
@@ -139,7 +139,7 @@ need a real run before this document can call anything complete.
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
 | G6 Approval push and tap-through | Verify production relay deployment and APNs/FCM credentials, native registration, delivery to physical devices, and cold-start tap-through. The iOS release pipeline can require and verify the production APNs entitlement, but an APNs-enabled pilot build still needs verification. |
-| G7 Live Activity and biometric gate | No code path. |
+| G7 Live Activity and biometric gate | The opt-in simulator build has the app-local session preview; it has not run on a device, is not in TestFlight, and there is no biometric gate. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
 | G9 A phone-only setup | The native client has no sign-in, API-key or device-management screens, and its provider screen only adds one endpoint and one static model. A user with only a headless host and a phone cannot yet finish setup from the phone. |
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
