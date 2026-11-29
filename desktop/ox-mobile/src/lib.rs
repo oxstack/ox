@@ -45,6 +45,7 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod key_transfer;
+mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_open;
