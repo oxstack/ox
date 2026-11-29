@@ -64,6 +64,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    Usage,
     Pair,
     TextSize,
     Projects,
@@ -72,7 +73,6 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
-    Usage,
     Terminal,
     Handoff,
     MoveDestinations,
@@ -174,10 +174,6 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
-    /// The exact conversation the Usage screen was opened for. The screen
-    /// reads the live store; this identity keeps a selection change, route
-    /// change or unpair from showing another conversation's numbers.
-    usage_open: Option<usage::Binding>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -192,6 +188,10 @@ pub(crate) struct Mobile {
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -357,7 +357,6 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
-            usage_open: None,
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -376,6 +375,7 @@ impl Mobile {
             },
             folders: None,
             details,
+            usage_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -839,11 +839,6 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.session_actions.navigate();
-        if self.screen == Screen::Usage && screen != Screen::Usage {
-            // The Usage screen is bound to the conversation it was opened
-            // from. Leaving it drops that binding with the view.
-            self.usage_open = None;
-        }
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -901,6 +896,12 @@ impl Mobile {
         self.notice = None;
         if returning_to_conversation {
             self.refresh_conversation(window, cx);
+        }
+        if screen != Screen::Usage {
+            let left_usage = self.usage_open.take().is_some();
+            if left_usage && screen == Screen::Conversation {
+                self.refresh_conversation(window, cx);
+            }
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
@@ -2188,6 +2189,7 @@ impl Render for Mobile {
         self.sync_native_composer();
 
         let (title, back) = match self.screen {
+            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
@@ -2196,7 +2198,6 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
-            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
@@ -2241,6 +2242,7 @@ impl Render for Mobile {
                 )))
             });
         let body: AnyElement = match self.screen {
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
@@ -2249,7 +2251,6 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
-            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
@@ -3091,7 +3092,6 @@ impl Mobile {
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))
-            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()
@@ -3116,6 +3116,7 @@ impl Mobile {
                         })),
                 )
             })
+            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
