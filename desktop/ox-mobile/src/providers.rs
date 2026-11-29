@@ -28,6 +28,7 @@ use ox_desk_core::settings_protocol::{
 use ox_host_web::client::{self, PairedClient};
 use std::io;
 
+mod edit;
 mod legacy;
 
 pub(crate) struct Providers {
@@ -35,6 +36,7 @@ pub(crate) struct Providers {
     rows: Vec<ProviderView>,
     presets: Vec<ProviderPreset>,
     model_editor: Option<ModelEditor>,
+    provider_editor: Option<edit::Editor>,
     legacy: Option<(Legacy, String)>,
     legacy_editor: Option<legacy::Editor>,
     revision: String,
@@ -73,6 +75,7 @@ struct ModelEditor {
 
 enum SaveKind {
     Add,
+    ProviderName,
     Model,
     Legacy,
 }
@@ -132,6 +135,7 @@ impl Providers {
             rows: Vec::new(),
             presets: Vec::new(),
             model_editor: None,
+            provider_editor: None,
             legacy: None,
             legacy_editor: None,
             revision: String::new(),
@@ -172,7 +176,7 @@ impl Providers {
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
@@ -187,6 +191,7 @@ impl Providers {
                         if !snapshot.issues.is_empty() {
                             this.message = Some(Message::error(snapshot.issues.join(" ")));
                         }
+                        this.discard_stale_provider_name(window, cx);
                     }
                     Err(error) => this.message = Some(Message::error(error.to_string())),
                 }
@@ -278,6 +283,7 @@ impl Providers {
         cx: &mut Context<Self>,
     ) {
         if self.busy
+            || self.provider_editor.is_some()
             || self.model_editor.is_some()
             || self.legacy_editor.is_some()
             || !self.registry_readable
@@ -424,6 +430,10 @@ impl Providers {
                         this.message = Some(Message::success(notice));
                         match kind {
                             SaveKind::Add => this.clear_form(window, cx),
+                            SaveKind::ProviderName => {
+                                window.blur(cx);
+                                this.provider_editor = None;
+                            }
                             SaveKind::Model => {
                                 window.blur(cx);
                                 this.model_editor = None;
@@ -436,11 +446,15 @@ impl Providers {
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
-                        if matches!(kind, SaveKind::Model) {
-                            this.model_editor = None;
-                            window.blur(cx);
+                        match kind {
+                            SaveKind::ProviderName => this.provider_editor = None,
+                            SaveKind::Model => this.model_editor = None,
+                            SaveKind::Add | SaveKind::Legacy => {}
+                        }
+                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model) {
                             this.loaded = false;
                             this.registry_readable = false;
+                            window.blur(cx);
                         }
                         this.message = Some(Message::error(
                             "Settings changed on the host. Review the refreshed list before saving again.",
@@ -464,7 +478,11 @@ impl Providers {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || !self.registry_readable || self.model_editor.is_some() {
+        if self.busy
+            || !self.registry_readable
+            || self.model_editor.is_some()
+            || self.provider_editor.is_some()
+        {
             return;
         }
         let Some(request) =
@@ -736,6 +754,9 @@ impl Render for Providers {
         if let Some(editor) = &self.legacy_editor {
             return view.child(self.legacy_form(editor, cx));
         }
+        if let Some(editor) = &self.provider_editor {
+            return view.child(self.provider_name_form(editor, cx));
+        }
         if self.legacy.is_some() && self.model_editor.is_none() {
             view = view.child(
                 button("edit-legacy-codex", "Legacy Codex settings")
@@ -797,6 +818,28 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
         .child(hint(format!("Endpoint: {endpoint}"), cx))
         .child(hint(format!("Protocol: {wire}"), cx))
         .child(hint(env_key, cx));
+    if provider_setup::display_name::visible_name(provider).is_some() {
+        let id = provider.id.clone();
+        let revision = view.revision.clone();
+        card = card.child(
+            button(
+                SharedString::from(format!("edit-provider-name-{id}")),
+                "Edit display name",
+            )
+            .accessibility_label(format!("Edit display name for {id}"))
+            .disabled(busy || revision.is_empty())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.begin_edit_provider_name(
+                    provider_setup::display_name::Target {
+                        id: id.clone(),
+                        revision: revision.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            })),
+        );
+    }
     if provider.models.is_empty() {
         card = card.child(hint("No static models listed", cx));
     }

@@ -15,6 +15,8 @@ use ox_desk_core::settings_protocol::{
 use std::net::IpAddr;
 use url::Url;
 
+pub(crate) mod display_name;
+
 /// The wire protocols the host accepts for a provider, in the order the screen
 /// offers them.
 pub(crate) const WIRE_CHOICES: [&str; 3] = ["responses", "chat_completions", "anthropic_messages"];
