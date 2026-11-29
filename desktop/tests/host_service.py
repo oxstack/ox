@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -178,7 +179,16 @@ else:
         assert conflict.returncode != 0 and "--port" in conflict.stderr, conflict
         paired = command("pair", "--port", "9443", "--listen-port", "49162")
         assert "https://workstation.fixture.ts.net:9443/#pair=" in paired.stdout, paired
+        assert "Invitation  https://workstation.fixture.ts.net:9443/#pair=" in paired.stdout, paired
+        assert "Address     https://workstation.fixture.ts.net:9443" in paired.stdout, paired
+        code = re.search(r"^Code        (\S+)$", paired.stdout, re.MULTILINE)
+        assert code and re.fullmatch(r"[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}", code.group(1)), paired
+        assert any(block in paired.stdout for block in "█▀▄"), f"no QR code in {paired.stdout!r}"
         assert "https://workstation.fixture.ts.net:9443 → 127.0.0.1:49162" in command("status").stdout
+        # A pairing window lets the phone enter a host address and wait for approval.
+        window = command("pair", "--window")
+        assert "enter this address to ask to pair: https://workstation.fixture.ts.net:9443" in window.stdout, window
+        assert "No device is waiting to pair." in command("pending").stdout
         # Subsequent pair without flags remembers the configured custom ports.
         paired_again = command("pair")
         assert "https://workstation.fixture.ts.net:9443/#pair=" in paired_again.stdout, paired_again
