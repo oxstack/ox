@@ -1,0 +1,400 @@
+//! App-local Live Activity session preview.
+//!
+//! The user can explicitly show one open conversation's generic status on the
+//! lock screen from the conversation screen. The choice lives in memory only:
+//! it is never persisted and nothing opts in by itself.
+//!
+//! The only values that reach the C shim are a phase name and a locally
+//! computed start time. The host, project, route, thread, turn and request
+//! identifiers stay in this process and are never encoded in a bridge call.
+//! The phase comes from the replica's authoritative active turn and its
+//! matching pending approval, never from a local "sending" guess.
+//!
+//! Calls are de-duplicated by absolute phase. A confirmed phase is refreshed
+//! about once a minute because the Swift bridge marks content stale two minutes
+//! after it was last written. If the link is lost the preview sends nothing, so
+//! the same stale window turns the widget into its neutral "Status
+//! unavailable" presentation instead of claiming an old phase.
+
+/// How long a confirmed phase may go without a refresh before the next sync
+/// rewrites it. The Swift bridge marks content stale after 120 seconds, so a
+/// one-minute refresh leaves room for a late sync.
+pub(crate) const REFRESH_AFTER: f64 = 60.0;
+
+/// The two active phases the preview can show. An idle conversation ends the
+/// activity instead of displaying a third phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Running,
+    NeedsApproval,
+}
+
+impl Phase {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::NeedsApproval => "needs_approval",
+        }
+    }
+}
+
+/// What the replica says about the tracked conversation.
+///
+/// `Running` and `NeedsApproval` carry a turn identifier for the local elapsed
+/// timer only. It never leaves `Preview`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Observation {
+    Running {
+        turn: String,
+    },
+    NeedsApproval {
+        turn: Option<String>,
+    },
+    /// The replica confirms no active turn and no matching pending ask.
+    Idle,
+    /// The link or the transcript cannot confirm anything right now.
+    Unknown,
+}
+
+/// One absolute request for the C shim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Command {
+    /// Start a running activity at `started_at` epoch seconds.
+    Start {
+        started_at: f64,
+    },
+    /// Write an absolute phase. The bridge starts an activity when none exists
+    /// yet, so the first `NeedsApproval` observation can use an update too.
+    Update {
+        phase: Phase,
+        started_at: Option<f64>,
+    },
+    End,
+}
+
+/// The single conversation the user opted in for.
+///
+/// `K` is the caller's scope identity. It stays on this side of the C bridge.
+pub(crate) struct Preview<K> {
+    scope: K,
+    thread: String,
+    phase: Option<Phase>,
+    run: Option<String>,
+    run_started_at: Option<f64>,
+    last_sent_at: Option<f64>,
+}
+
+impl<K: PartialEq> Preview<K> {
+    pub(crate) fn new(scope: K, thread: String) -> Self {
+        Self {
+            scope,
+            thread,
+            phase: None,
+            run: None,
+            run_started_at: None,
+            last_sent_at: None,
+        }
+    }
+
+    pub(crate) fn scope(&self) -> &K {
+        &self.scope
+    }
+
+    pub(crate) fn thread(&self) -> &str {
+        &self.thread
+    }
+
+    /// Whether an activity is currently shown, as opposed to only opted in
+    /// while the conversation is idle.
+    pub(crate) fn is_shown(&self) -> bool {
+        self.phase.is_some()
+    }
+
+    /// Turn one authoritative observation into the next C call.
+    ///
+    /// `Unknown` deliberately returns nothing: the last confirmed phase stays
+    /// on screen and goes stale on its own. `Idle` ends the activity once and
+    /// leaves the opt-in alive so a later turn can start a new activity.
+    pub(crate) fn observe(&mut self, observation: Observation, now: f64) -> Option<Command> {
+        match observation {
+            Observation::Unknown => None,
+            Observation::Idle => self.end(),
+            Observation::Running { turn } => {
+                if self.run.as_deref() != Some(turn.as_str()) {
+                    self.run = Some(turn);
+                    self.run_started_at = Some(now);
+                } else if self.run_started_at.is_none() {
+                    self.run_started_at = Some(now);
+                }
+                let started_at = self.run_started_at;
+                self.show(Phase::Running, started_at, now)
+            }
+            Observation::NeedsApproval { turn } => {
+                // An approval that names a different turn begins a new run; its
+                // elapsed anchor is unknown until that turn is observed running.
+                if let Some(turn) = turn
+                    && self.run.as_deref() != Some(turn.as_str())
+                {
+                    self.run = Some(turn);
+                    self.run_started_at = None;
+                }
+                self.show(Phase::NeedsApproval, None, now)
+            }
+        }
+    }
+
+    /// End the activity once. Ending an activity that is not shown does
+    /// nothing, so leaving and switching away can call this freely.
+    pub(crate) fn end(&mut self) -> Option<Command> {
+        self.phase.take()?;
+        self.run = None;
+        self.run_started_at = None;
+        self.last_sent_at = None;
+        Some(Command::End)
+    }
+
+    fn show(&mut self, phase: Phase, started_at: Option<f64>, now: f64) -> Option<Command> {
+        let refresh = self
+            .last_sent_at
+            .is_none_or(|last| now - last >= REFRESH_AFTER);
+        if self.phase == Some(phase) && !refresh {
+            return None;
+        }
+        let first = self.phase.is_none();
+        self.phase = Some(phase);
+        self.last_sent_at = Some(now);
+        if first && phase == Phase::Running {
+            Some(Command::Start {
+                started_at: started_at.unwrap_or(now),
+            })
+        } else {
+            Some(Command::Update { phase, started_at })
+        }
+    }
+}
+
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+unsafe extern "C" {
+    fn ox_live_activity_start(started_at_epoch: f64);
+    fn ox_live_activity_update(phase: *const std::ffi::c_char, started_at_epoch: f64);
+    fn ox_live_activity_end();
+}
+
+/// Issue one absolute request to the Objective-C/Swift C shim.
+///
+/// `started_at` is `None` for a phase whose elapsed time is unknown; the shim
+/// reads a non-positive value as "no timer". No other value crosses this
+/// boundary.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+pub(crate) fn issue(command: Command) {
+    use std::ffi::CString;
+
+    match command {
+        Command::Start { started_at } => unsafe { ox_live_activity_start(started_at) },
+        Command::Update { phase, started_at } => {
+            let phase = CString::new(phase.name()).expect("phase names contain no NUL");
+            unsafe {
+                ox_live_activity_update(phase.as_ptr(), started_at.unwrap_or(0.0));
+            }
+        }
+        Command::End => unsafe { ox_live_activity_end() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview() -> Preview<&'static str> {
+        Preview::new("scope", "thread".to_owned())
+    }
+
+    fn running(turn: &str) -> Observation {
+        Observation::Running {
+            turn: turn.to_owned(),
+        }
+    }
+
+    fn approval(turn: Option<&str>) -> Observation {
+        Observation::NeedsApproval {
+            turn: turn.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn tracks_only_the_opted_in_scope_and_thread() {
+        let preview = preview();
+        assert_eq!(preview.scope(), &"scope");
+        assert_eq!(preview.thread(), "thread");
+        assert_ne!(preview.scope(), &"other");
+        assert_ne!(preview.thread(), "other");
+        assert!(!preview.is_shown());
+    }
+
+    #[test]
+    fn starts_a_running_conversation_once() {
+        let mut preview = preview();
+        assert_eq!(
+            preview.observe(running("turn-1"), 1_000.0),
+            Some(Command::Start {
+                started_at: 1_000.0
+            })
+        );
+        assert!(preview.is_shown());
+        assert_eq!(preview.observe(running("turn-1"), 1_001.0), None);
+    }
+
+    #[test]
+    fn refreshes_a_confirmed_phase_before_it_goes_stale() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        assert_eq!(
+            preview.observe(running("turn-1"), 1_000.0 + REFRESH_AFTER - 0.001),
+            None
+        );
+        assert_eq!(
+            preview.observe(running("turn-1"), 1_000.0 + REFRESH_AFTER),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_000.0),
+            })
+        );
+    }
+
+    #[test]
+    fn shows_a_first_approval_without_a_timer() {
+        let mut preview = preview();
+        assert_eq!(
+            preview.observe(approval(Some("turn-1")), 2_000.0),
+            Some(Command::Update {
+                phase: Phase::NeedsApproval,
+                started_at: None,
+            })
+        );
+        assert_eq!(
+            preview.observe(running("turn-1"), 2_010.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(2_010.0),
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_the_run_anchor_across_an_approval() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        assert_eq!(
+            preview.observe(approval(Some("turn-1")), 1_100.0),
+            Some(Command::Update {
+                phase: Phase::NeedsApproval,
+                started_at: None,
+            })
+        );
+        assert_eq!(
+            preview.observe(running("turn-1"), 1_200.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_000.0),
+            })
+        );
+    }
+
+    #[test]
+    fn an_approval_for_a_new_turn_resets_the_elapsed_anchor() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(approval(Some("turn-2")), 1_100.0);
+        assert_eq!(
+            preview.observe(running("turn-2"), 1_200.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_200.0),
+            })
+        );
+    }
+
+    #[test]
+    fn ends_once_on_authoritative_idle() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        assert_eq!(
+            preview.observe(Observation::Idle, 1_010.0),
+            Some(Command::End)
+        );
+        assert!(!preview.is_shown());
+        assert_eq!(preview.observe(Observation::Idle, 1_020.0), None);
+    }
+
+    #[test]
+    fn an_idle_opt_in_waits_and_starts_with_the_next_turn() {
+        let mut preview = preview();
+        assert_eq!(preview.observe(Observation::Idle, 1_000.0), None);
+        assert_eq!(
+            preview.observe(running("turn-2"), 1_050.0),
+            Some(Command::Start {
+                started_at: 1_050.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_lost_link_neither_ends_nor_refreshes_the_preview() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        assert_eq!(preview.observe(Observation::Unknown, 1_100.0), None);
+        assert!(
+            preview.is_shown(),
+            "a lost link keeps the last confirmed phase visible"
+        );
+        assert_eq!(
+            preview.observe(running("turn-1"), 1_200.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_000.0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_different_turn_after_a_lost_link_gets_a_new_anchor() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(Observation::Unknown, 1_100.0);
+        assert_eq!(
+            preview.observe(running("turn-2"), 1_200.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_200.0),
+            })
+        );
+    }
+
+    #[test]
+    fn ending_and_restarting_uses_a_new_anchor() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        preview.observe(Observation::Idle, 1_100.0);
+        assert_eq!(
+            preview.observe(running("turn-2"), 1_200.0),
+            Some(Command::Start {
+                started_at: 1_200.0
+            })
+        );
+    }
+
+    #[test]
+    fn end_is_idempotent() {
+        let mut preview = preview();
+        assert_eq!(preview.end(), None);
+        preview.observe(approval(None), 1_000.0);
+        assert_eq!(preview.end(), Some(Command::End));
+        assert_eq!(preview.end(), None);
+    }
+
+    #[test]
+    fn phase_names_match_the_swift_model() {
+        assert_eq!(Phase::Running.name(), "running");
+        assert_eq!(Phase::NeedsApproval.name(), "needs_approval");
+    }
+}

@@ -7,6 +7,12 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+# The app-local Live Activity session preview calls the iOS C shim. Only the
+# opt-in OX_LIVE_ACTIVITY=1 Darwin simulator build turns it on; the default
+# build compiles no reference to those symbols.
+live-activity = []
+
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
 gpui-component.workspace = true

@@ -56,6 +56,15 @@ struct ReviewedAsk {
     token: String,
 }
 
+/// The host and scope the lock-screen preview was opted in for. This identity
+/// stays in memory and never crosses the C bridge.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    origin: String,
+    scope: Scope,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
@@ -95,6 +104,10 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    preview: Option<crate::live_activity::Preview<PreviewKey>>,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    _live_activity_tick: Task<()>,
 }
 
 impl Mobile {
@@ -142,6 +155,28 @@ impl Mobile {
                 }
             }),
         ];
+        // A confirmed Live Activity phase is rewritten once a minute so the
+        // Swift bridge's two-minute stale window does not turn a healthy run
+        // into the neutral stale presentation. The tick also notices an
+        // authoritative idle or a closed link without waiting for an event.
+        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+        let live_activity_tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(30))
+                    .await;
+                if this
+                    .update_in(cx, |app, _, cx| {
+                        if app.sync_live_activity() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let mut app = Self {
@@ -186,6 +221,10 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            preview: None,
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            _live_activity_tick: live_activity_tick,
         };
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
@@ -222,6 +261,180 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn preview_key(&self) -> Option<PreviewKey> {
+        Some(PreviewKey {
+            origin: self.origin.clone(),
+            scope: self.scope.clone()?,
+        })
+    }
+
+    /// Read the replica, not a local send: a matching pending ask first, then
+    /// the transcript's active turn, then a confirmed idle. Anything the
+    /// replica cannot confirm is `Unknown`, which leaves the widget to go
+    /// stale instead of claiming a phase.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_observation(&self) -> crate::live_activity::Observation {
+        use crate::live_activity::Observation;
+        let Some(store) = self.store() else {
+            return Observation::Unknown;
+        };
+        if store.state() != &Connection::Ready {
+            return Observation::Unknown;
+        }
+        let Some(thread) = self.owner() else {
+            return Observation::Unknown;
+        };
+        let Some(transcript) = store.transcript(thread) else {
+            return Observation::Unknown;
+        };
+        if let Some(ask) = store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == Some(thread))
+        {
+            return Observation::NeedsApproval {
+                turn: ask
+                    .turn
+                    .clone()
+                    .or_else(|| transcript.active_turn().map(str::to_owned)),
+            };
+        }
+        if let Some(turn) = transcript.active_turn() {
+            return Observation::Running {
+                turn: turn.to_owned(),
+            };
+        }
+        if transcript.is_ready() && !transcript.is_loading() && transcript.error().is_none() {
+            Observation::Idle
+        } else {
+            Observation::Unknown
+        }
+    }
+
+    /// Apply the current authoritative state to the one tracked conversation.
+    ///
+    /// The tracker de-duplicates absolute phases and refreshes a confirmed one
+    /// once a minute. It ends the activity when the user left the conversation,
+    /// changed host or scope, or the replica confirmed an idle thread; an
+    /// unreachable link only makes the widget stale.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn sync_live_activity(&mut self) -> bool {
+        let Some(preview) = self.preview.as_ref() else {
+            return false;
+        };
+        let tracked = self.screen == Screen::Conversation
+            && self.owner() == Some(preview.thread())
+            && self
+                .preview_key()
+                .is_some_and(|key| preview.scope() == &key);
+        if !tracked {
+            return self.stop_live_activity();
+        }
+        let observation = self.live_activity_observation();
+        let command = self
+            .preview
+            .as_mut()
+            .and_then(|preview| preview.observe(observation, epoch_seconds()));
+        match command {
+            Some(command) => {
+                crate::live_activity::issue(command);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// End the shown activity (if any) and forget the in-memory opt-in.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn stop_live_activity(&mut self) -> bool {
+        let Some(mut preview) = self.preview.take() else {
+            return false;
+        };
+        let Some(command) = preview.end() else {
+            return false;
+        };
+        crate::live_activity::issue(command);
+        true
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn toggle_live_activity(&mut self, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.stop_live_activity();
+        } else {
+            let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+            else {
+                return;
+            };
+            self.preview = Some(crate::live_activity::Preview::new(
+                PreviewKey {
+                    origin: self.origin.clone(),
+                    scope,
+                },
+                thread,
+            ));
+            self.sync_live_activity();
+        }
+        cx.notify();
+    }
+
+    /// The explicit, per-conversation opt-in. It is offered only for a real
+    /// open thread, and the wording says what the preview tracks and that it
+    /// is not saved.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.owner()?;
+        let showing = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.is_shown());
+        let opted_in = self.preview.is_some();
+        let caption = if showing {
+            "Showing this open conversation's status. Not saved; iOS Settings can turn Live Activities off."
+        } else if opted_in {
+            "Tracking this open conversation. The lock screen updates when it runs."
+        } else {
+            "Show this open conversation's running or approval status. Not saved."
+        };
+        Some(
+            column()
+                .child(
+                    button(
+                        "live-activity",
+                        if opted_in {
+                            "Stop lock-screen status"
+                        } else {
+                            "Show lock-screen status"
+                        },
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_live_activity(cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(caption),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn sync_live_activity(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn stop_live_activity(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn live_activity_control(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
     }
 
     #[cfg(target_os = "ios")]
@@ -344,6 +557,11 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        // The preview belongs to one open conversation. Leaving it ends the
+        // activity and clears the in-memory opt-in.
+        if screen != Screen::Conversation {
+            self.stop_live_activity();
+        }
         window.blur(cx);
         self.screen = screen;
         self.error = None;
@@ -389,6 +607,8 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A new host is a new scope even when a project path repeats.
+        self.stop_live_activity();
         self.origin = origin;
         self.client = Some(client);
         self.folders = None;
@@ -608,6 +828,7 @@ impl Mobile {
             }
             self.refresh_questions(window, cx);
         }
+        self.sync_live_activity();
     }
 
     fn refresh_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -755,6 +976,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.stop_live_activity();
                         app.client = None;
                         app.session = None;
                         app.events = None;
@@ -785,6 +1007,15 @@ fn keyboard(event: &InputEvent) {
         InputEvent::Blur => gpui_mobile::hide_keyboard(),
         _ => {}
     }
+}
+
+/// The wall-clock epoch the Live Activity timer is anchored to. The C API
+/// stores it as a start date; a non-positive value means "unknown".
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+fn epoch_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
@@ -1218,6 +1449,7 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        let live_activity = self.live_activity_control(cx);
 
         column()
             .flex_1()
@@ -1227,6 +1459,7 @@ impl Mobile {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title.to_owned()),
             )
+            .when_some(live_activity, |view, control| view.child(control))
             .child(self.connection(cx))
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(

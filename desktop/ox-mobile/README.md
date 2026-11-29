@@ -54,9 +54,13 @@ prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
 builds an app bundle with the extension in a separate output directory and
-links the app-side ActivityKit bridge and its C shim into the app binary. The
-standard app binary contains none of those symbols, and no host code calls them
-yet. See its [README](live-activity/README.md) and
+links the app-side ActivityKit bridge and its C shim into the app binary. That
+build also enables the Rust `live-activity` Cargo feature, which adds one
+explicit **Show lock-screen status** control to an open conversation. The
+control tracks only that conversation from the replica's active turn and
+matching pending ask, is never saved, and starts nothing by itself. The
+standard app binary and Android build contain none of those symbols or control.
+See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
 ## Run on Android
