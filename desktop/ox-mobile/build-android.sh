@@ -56,7 +56,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
-cargo_args=(rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target" "${profile_args[@]}")
+cargo_args=(rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target")
+cargo_args+=("${profile_args[@]}")
 if [[ "${OX_ANDROID_FCM_ADAPTER:-0}" == 1 ]]; then
     # Only build-android-fcm.sh sets this. The normal no-config build leaves
     # the Firebase adapter and its JNI symbols out of the library.

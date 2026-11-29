@@ -108,7 +108,9 @@ grep -Fq 'OX_ANDROID_NATIVE_ONLY' "$normal_build" || die "the pilot cannot build
 if grep -Fq 'fcm-pilot' "$normal_build"; then
     die "the normal no-config build must not include the Firebase pilot project"
 fi
-grep -Fq 'android/java/dev/ox/mobile/*.java' "$normal_build" || die "the normal build lost its own Java sources"
+for source in OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java; do
+    grep -Fq "android/java/dev/ox/mobile/$source" "$normal_build" || die "the normal build lost $source"
+done
 grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"' "$mobile/build-android-fcm.sh" || die "the pilot must build the adapter library explicitly"
 grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo feature is missing"
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
