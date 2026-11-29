@@ -116,9 +116,9 @@ impl SavedHost {
         client::runtime()?.block_on(c.settings(value))
     }
     pub fn updates(&self, command: host_updates::Command) -> io::Result<host_updates::Status> {
-        Ok(serde_json::from_value(self.settings(
-            json!({"action":"host_update","command":command}),
-        )?)?)
+        Ok(serde_json::from_value(
+            self.settings(host_updates::request(command))?,
+        )?)
     }
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         self.settings(json!({"action":"read_rows"}))
