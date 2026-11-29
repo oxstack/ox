@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -12,10 +14,13 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
