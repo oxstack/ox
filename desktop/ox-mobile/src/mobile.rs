@@ -197,6 +197,8 @@ pub(crate) struct Mobile {
     /// The debounced file search for the token under the caret. Dropping it
     /// cancels a reply that belongs to an older draft.
     mention_task: Option<Task<()>>,
+    #[cfg(target_os = "android")]
+    android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
@@ -322,16 +324,16 @@ impl Mobile {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
-                    let (value, cursor) = {
-                        let input = input.read(cx);
-                        (input.value().to_string(), input.cursor())
-                    };
+                    let value = input.read(cx).value().to_string();
                     if let Some(store) = this.store_mut() {
-                        store.edit(owner.as_deref(), value.clone());
+                        store.edit(owner.as_deref(), value);
                     }
-                    this.schedule_mention_search(value, cursor, cx);
                     cx.notify();
                 }
+            }),
+            #[cfg(target_os = "android")]
+            cx.observe_in(&composer, window, |this, input, _, cx| {
+                this.observe_android_mention(&input, cx);
             }),
         ];
         subscriptions.extend(details.subscriptions(window, cx));
@@ -382,6 +384,8 @@ impl Mobile {
             #[cfg(target_os = "android")]
             composer,
             mention_task: None,
+            #[cfg(target_os = "android")]
+            android_mention_query: None,
             provider_keys: None,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
@@ -959,6 +963,9 @@ impl Mobile {
         // activity and clears the in-memory opt-in.
         if screen != Screen::Conversation {
             self.stop_live_activity();
+            if self.mention_task.is_some() {
+                self.clear_mention_search();
+            }
         }
     }
 
@@ -1700,7 +1707,7 @@ impl Mobile {
     /// Rows above the composer. A slash draft owns the list; otherwise the
     /// token under the caret asks the Store for the exact answer it last
     /// received. Nothing here reads a file or sends a message.
-    fn suggestion_rows(&self, text: &str, cursor: usize) -> Vec<SuggestionRow> {
+    fn suggestion_rows(&self, text: &str, cursor: Option<usize>) -> Vec<SuggestionRow> {
         let commands = self.slash_suggestions();
         if !commands.is_empty() {
             return commands.into_iter().map(SuggestionRow::Command).collect();
@@ -1708,7 +1715,7 @@ impl Mobile {
         if text.trim_start().starts_with('/') || !self.can_mention() {
             return Vec::new();
         }
-        let Some(active) = composer_mentions::active(text, cursor) else {
+        let Some(active) = cursor.and_then(|cursor| composer_mentions::active(text, cursor)) else {
             return Vec::new();
         };
         if active.query.len() > composer_mentions::QUERY_LIMIT {
@@ -1722,6 +1729,31 @@ impl Mobile {
             .into_iter()
             .map(SuggestionRow::File)
             .collect()
+    }
+
+    #[cfg(target_os = "android")]
+    fn observe_android_mention(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
+        let input = input.read(cx);
+        let range = input.selected_range();
+        let text = input.value();
+        let query = (self.screen == Screen::Conversation
+            && self.can_mention()
+            && range.is_empty()
+            && !text.trim_start().starts_with('/'))
+        .then(|| composer_mentions::active(&text, range.start))
+        .flatten()
+        .filter(|active| active.query.len() <= composer_mentions::QUERY_LIMIT)
+        .map(|active| (self.owner().map(str::to_owned), active.query));
+        if self.android_mention_query == query {
+            return;
+        }
+        if query.is_some() {
+            self.android_mention_query = query;
+            self.schedule_mention_search(text.to_string(), range.start, cx);
+        } else {
+            self.clear_mention_search();
+        }
+        cx.notify();
     }
 
     /// Ask the host for the file rows of the token under `cursor`, once the
@@ -1740,13 +1772,23 @@ impl Mobile {
             return;
         }
         let owner = self.owner().map(str::to_owned);
+        let scope = self.scope.clone();
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let pairing_id = client.local_pairing_id().to_owned();
         self.mention_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.screen != Screen::Conversation
-                    || app.owner().map(str::to_owned) != owner
+                    || app.owner() != owner.as_deref()
+                    || app.scope != scope
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing_id)
                     || !app.can_mention()
                 {
                     return;
@@ -1764,6 +1806,10 @@ impl Mobile {
     /// Drop the file answer with the draft that asked for it.
     fn clear_mention_search(&mut self) {
         self.mention_task = None;
+        #[cfg(target_os = "android")]
+        {
+            self.android_mention_query = None;
+        }
         let owner = self.owner().map(str::to_owned);
         if let Some(store) = self.store_mut() {
             let _ = store.find_mention(owner.as_deref(), None);
@@ -1777,15 +1823,8 @@ impl Mobile {
     /// file row needs the caret the tap must still match.
     #[cfg(target_os = "ios")]
     fn ios_suggestions(&self, text: &str, caret: Option<usize>) -> Vec<ios_composer::Suggestion> {
-        let rows = match caret {
-            Some(caret) => self.suggestion_rows(text, caret),
-            None => self
-                .slash_suggestions()
-                .into_iter()
-                .map(SuggestionRow::Command)
-                .collect(),
-        };
-        rows.into_iter()
+        self.suggestion_rows(text, caret)
+            .into_iter()
             .filter_map(|row| match row {
                 SuggestionRow::Command(command) => Some(ios_composer::Suggestion {
                     command: command.command,
@@ -1877,7 +1916,11 @@ impl Mobile {
         }
         let (value, cursor) = {
             let input = self.composer.read(cx);
-            (input.value().to_string(), input.cursor())
+            let range = input.selected_range();
+            if !range.is_empty() {
+                return;
+            }
+            (input.value().to_string(), range.start)
         };
         let Some(inserted) = composer_mentions::insert(&value, cursor, &file.query, &file.path)
         else {
@@ -3234,11 +3277,9 @@ impl Mobile {
             self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
         #[cfg(target_os = "android")]
         let suggestions = {
-            let (value, cursor) = {
-                let input = self.composer.read(cx);
-                (input.value().to_string(), input.cursor())
-            };
-            self.suggestion_rows(&value, cursor)
+            let input = self.composer.read(cx);
+            let range = input.selected_range();
+            self.suggestion_rows(&input.value(), range.is_empty().then_some(range.start))
         };
         let older = owner
             .filter(|_| {
