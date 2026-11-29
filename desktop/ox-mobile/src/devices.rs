@@ -336,7 +336,8 @@ fn pairing_window(
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let busy = app.devices.busy;
     let snapshot = app.devices.snapshot.as_ref();
-    scroll("paired-devices")
+    let content = column()
+        .flex_shrink_0()
         .child(
             button(
                 "refresh-devices",
@@ -394,7 +395,8 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                             device_row(index, device, reply.this(device), busy, cx)
                         }),
                 )
-        })
+        });
+    scroll("paired-devices").child(content)
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {

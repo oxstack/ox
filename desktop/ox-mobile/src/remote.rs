@@ -1,8 +1,9 @@
-use crate::{host_status::ConnectionOverview, move_open};
+use crate::{host_status::ConnectionOverview, linked_worker_open, move_open};
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
-        Change, Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
+        Change, Client, ProcessView, ProjectQuery, Scope, ScopeState, Server, VERSION, read_frame,
+        write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -721,6 +722,7 @@ impl Link {
 
 pub(crate) struct Session {
     pub store: Store,
+    pub host_id: Option<String>,
     /// The host-wide capabilities this subscription's Hello listed. The
     /// destination review reads `session_moves` from here, as the browser
     /// reads it from its own Hello.
@@ -753,7 +755,7 @@ pub(crate) fn subscribe_approval(
     Ok((subscribe_link(link, scope, None)?, directory))
 }
 
-pub(crate) struct MovedSession {
+pub(crate) struct VerifiedSession {
     pub session: (Session, Receiver<LinkEvent>),
     pub client: PairedClient,
     pub directory: Directory,
@@ -764,15 +766,62 @@ pub(crate) struct MovedSession {
 pub(crate) fn subscribe_move(
     receipt: &move_open::Receipt,
     saved: &MovePairing,
-) -> io::Result<MovedSession> {
-    let (_, client) = paired_client(&saved.credential(&receipt.origin)?)?;
+) -> io::Result<VerifiedSession> {
+    subscribe_exact(
+        saved,
+        &receipt.origin,
+        &receipt.scope,
+        |hello| receipt.matches_host(hello),
+        &|snapshot| receipt.has_thread(snapshot),
+    )
+}
+
+pub(crate) fn worker_link_origin(
+    client: &PairedClient,
+    target: &linked_worker_open::Target,
+) -> io::Result<String> {
+    let links = client::runtime()?.block_on(client.settings(json!({"action":"worker_links"})))?;
+    target
+        .link_origin(&links)
+        .ok_or_else(exact_session_unavailable)
+}
+
+pub(crate) fn subscribe_worker(
+    parent: &linked_worker_open::Parent,
+    target: &linked_worker_open::Target,
+    origin: &str,
+    saved: &MovePairing,
+) -> io::Result<VerifiedSession> {
+    subscribe_exact(
+        saved,
+        origin,
+        &target.scope,
+        |hello| target.matches_host(hello),
+        &|snapshot| target.has_worker(parent, snapshot),
+    )
+}
+
+type SnapshotCheck<'a> = &'a dyn Fn(&ScopeState) -> bool;
+
+fn exact_session_unavailable() -> io::Error {
+    io::Error::other("Could not verify that conversation on the paired host.")
+}
+
+fn subscribe_exact(
+    saved: &MovePairing,
+    origin: &str,
+    scope: &Scope,
+    matches_host: impl FnOnce(Option<&str>) -> bool,
+    has_thread: SnapshotCheck<'_>,
+) -> io::Result<VerifiedSession> {
+    let (_, client) = paired_client(&saved.credential(origin)?)?;
     let link = Link::open(&client)?;
-    if !receipt.matches_host(link.host_id.as_deref()) {
-        return Err(moved_unavailable());
+    if !matches_host(link.host_id.as_deref()) {
+        return Err(exact_session_unavailable());
     }
     let directory = link.directory.clone();
-    let session = subscribe_link(link, receipt.scope.clone(), Some(receipt))?;
-    Ok(MovedSession {
+    let session = subscribe_link(link, scope.clone(), Some(has_thread))?;
+    Ok(VerifiedSession {
         session,
         client,
         directory,
@@ -790,47 +839,51 @@ fn request_snapshot(link: &mut Link, scope: &Scope) -> io::Result<()> {
     )
 }
 
-fn moved_snapshot(
+fn verified_snapshot(
     link: &mut Link,
-    receipt: &move_open::Receipt,
+    scope: &Scope,
+    has_thread: SnapshotCheck<'_>,
     mut frame: Server,
 ) -> io::Result<Server> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let connection = match &frame {
             Server::Snapshot { .. } => {
-                let snapshot = receipt.snapshot(&frame).ok_or_else(moved_unavailable)?;
+                let snapshot = move_open::scope_snapshot(&frame, scope)
+                    .ok_or_else(exact_session_unavailable)?;
                 if snapshot.connection == "ready" {
-                    return if receipt.has_thread(snapshot) {
+                    return if has_thread(snapshot) {
                         Ok(frame)
                     } else {
-                        Err(moved_unavailable())
+                        Err(exact_session_unavailable())
                     };
                 }
                 Some(snapshot.connection.as_str())
             }
-            Server::Delta { scope, changes, .. }
-                if move_open::same_scope(scope, &receipt.scope) =>
-            {
+            Server::Delta {
+                scope: received,
+                changes,
+                ..
+            } if move_open::same_scope(received, scope) => {
                 changes.iter().rev().find_map(|change| match change {
                     Change::State { connection, .. } => Some(connection.as_str()),
                     _ => None,
                 })
             }
-            Server::Error { .. } | Server::Delta { .. } => return Err(moved_unavailable()),
+            Server::Error { .. } | Server::Delta { .. } => return Err(exact_session_unavailable()),
             _ => None,
         };
         match connection {
-            // A receipt can name a route whose runtime has to start. Ask for
+            // An exact target can name a route whose runtime has to start. Ask for
             // a fresh exact snapshot after readiness, so queued deltas and
             // rows from the connecting snapshot cannot authorize the open.
-            Some("ready") => request_snapshot(link, &receipt.scope)?,
+            Some("ready") => request_snapshot(link, scope)?,
             Some("connecting") | None => {}
-            Some(_) => return Err(moved_unavailable()),
+            Some(_) => return Err(exact_session_unavailable()),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(moved_unavailable());
+            return Err(exact_session_unavailable());
         }
         link.socket.set_read_timeout(Some(remaining))?;
         frame = read_frame(&mut link.input)?;
@@ -840,7 +893,7 @@ fn moved_snapshot(
 fn subscribe_link(
     mut link: Link,
     scope: Scope,
-    receipt: Option<&move_open::Receipt>,
+    scope_check: Option<SnapshotCheck<'_>>,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
     if !ox_desk_core::host_protocol::supports_route(link.version, &scope.route) {
         return Err(io::Error::other("Update the OX host to use this route."));
@@ -851,8 +904,8 @@ fn subscribe_link(
     if let Server::Error { message, .. } = first {
         return Err(io::Error::other(message));
     }
-    let first = match receipt {
-        Some(receipt) => moved_snapshot(&mut link, receipt, first)?,
+    let first = match scope_check {
+        Some(has_thread) => verified_snapshot(&mut link, &scope, has_thread, first)?,
         None => first,
     };
     link.socket.set_read_timeout(None)?;
@@ -864,6 +917,7 @@ fn subscribe_link(
     let client_id = getrandom::u64().map_err(io::Error::other)?;
     let caps = link.caps.clone();
     let host_start = link.host_start;
+    let host_id = link.host_id;
     let mut store = ReplicaTransport {
         request_prefix: format!("mobile-{client_id:016x}"),
         native_commands: true,
@@ -877,6 +931,7 @@ fn subscribe_link(
         Session {
             store,
             caps,
+            host_id,
             socket: close,
         },
         incoming,

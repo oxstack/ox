@@ -19,6 +19,7 @@ APP_ROUTE = "/v1/apps"
 BUILD_ROUTE = "/v1/builds"
 BUNDLE_ID = "dev.ox.mobile"
 APP_QUERY = {"filter[bundleId]": BUNDLE_ID, "fields[apps]": "bundleId"}
+BUILD_NUMBER = re.compile(r"[0-9]{1,20}\.[0-9]{1,10}")
 MAX_REPLY = 256 * 1024
 PROCESSING_STATES = {"PROCESSING", "FAILED", "INVALID", "VALID"}
 
@@ -116,7 +117,7 @@ def build_number(ipa):
             raise ValueError("The signed Info.plist is too large")
         plist = plistlib.loads(archive.read(info))
     number = plist["CFBundleVersion"]
-    if plist["CFBundleIdentifier"] != BUNDLE_ID or not re.fullmatch(r"[0-9]+\.[0-9]+", number):
+    if plist["CFBundleIdentifier"] != BUNDLE_ID or not BUILD_NUMBER.fullmatch(number):
         raise ValueError("Unexpected OX Mobile build identity")
     return number
 
@@ -151,10 +152,15 @@ def processing_state(number, query, bearer):
     return state
 
 
-def check(ipa, key, key_id, issuer):
-    stage = "reading the signed IPA"
+def check(source, key, key_id, issuer, *, by_number=False):
+    stage = "reading the build number" if by_number else "reading the signed IPA"
     try:
-        number = build_number(ipa)
+        if by_number:
+            if not BUILD_NUMBER.fullmatch(source):
+                raise ValueError("Unexpected OX Mobile build number")
+            number = source
+        else:
+            number = build_number(source)
         stage = "signing the read-only API token"
         bearer = token(key, key_id, issuer, APP_ROUTE, APP_QUERY)
         stage = "looking up the OX Mobile app"
@@ -194,13 +200,17 @@ def timed_out(*_):
 
 
 def main():
-    if len(sys.argv) != 5:
-        print("App Store Connect processing check requires the signed IPA and API credentials.")
+    args = sys.argv[1:]
+    by_number = args[:1] == ["--build"]
+    if by_number:
+        args = args[1:]
+    if len(args) != 4:
+        print("Usage: check-testflight-processing.py IPA|--build NUMBER KEY KEY_ID ISSUER")
         return 1
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(110)
     try:
-        number, state = check(*sys.argv[1:])
+        number, state = check(*args, by_number=by_number)
     except VerificationError as error:
         print(f"App Store Connect processing status could not be verified while {error}.")
         return 1

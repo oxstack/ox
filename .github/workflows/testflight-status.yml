@@ -1,0 +1,43 @@
+name: Check existing TestFlight build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: The uploaded build number, such as 1463.1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    name: Read App Store Connect processing status
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: apple-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: desktop/ox-mobile
+      - name: Look up the exact uploaded build
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_API_KEY_P8:?Missing App Store Connect API private key}"
+          : "${APPLE_API_KEY_ID:?Missing App Store Connect API key ID}"
+          : "${APPLE_API_ISSUER_ID:?Missing App Store Connect issuer ID}"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/ox-testflight-status.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$work/key.p8"
+          unset APPLE_API_KEY_P8
+          python3 desktop/ox-mobile/check-testflight-processing.py --build "$BUILD_NUMBER" \
+            "$work/key.p8" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID" | tee -a "$GITHUB_STEP_SUMMARY"
