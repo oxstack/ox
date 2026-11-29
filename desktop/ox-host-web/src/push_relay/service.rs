@@ -29,8 +29,8 @@
 //!   installation-and-generation check settles an answer.
 //! - One background task reconciles one device at a time, so relay operations
 //!   for an installation are serialized and a restarted host picks up every
-//!   pending operation again. Per-device retries back off and every pass is
-//!   bounded by [`super::enrollment::MAX_ENROLLMENTS`].
+//!   pending operation again. Per-device retries back off, and every pass
+//!   visits only the records in the bounded enrollment file.
 //! - A relay request is never treated as success because it timed out or
 //!   because the local record was merely written. Only the matching
 //!   installation id and generation settle an operation.
