@@ -114,6 +114,8 @@ void ox_mobile_pick_image(uint64_t request, size_t budget, OXImageResult callbac
         picker.allowsMultipleSelection = NO;
         picker.modalInPresentation = YES;
         [presenter.view endEditing:YES];
-        [presenter presentViewController:picker animated:YES completion:nil];
+        [presenter presentViewController:picker
+                                animated:!UIAccessibilityIsReduceMotionEnabled()
+                              completion:nil];
     });
 }
