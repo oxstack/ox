@@ -1,9 +1,8 @@
 use super::{Mobile, Screen, button, scroll};
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _,
+    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, button::Button};
 use ox_desk_core::{
     slash::Capabilities,
     store::{
@@ -35,7 +34,7 @@ fn current_model<'a>(options: &'a Options, schema: &'a Capabilities) -> &'a str 
     }
 }
 
-pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<AnyElement> {
+pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
     let thread = app.owner()?;
     let client = app.client.as_ref()?;
     let binding = Binding::new(
@@ -55,14 +54,12 @@ pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<AnyElement
         return None;
     }
     Some(
-        button("conversation-model", "Model")
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if app.screen == Screen::Conversation && store_for(app, &binding).is_some() {
-                    app.model_open = Some(binding.clone());
-                    app.navigate(Screen::Model, window, cx);
-                }
-            }))
-            .into_any_element(),
+        button("conversation-model", "Model").on_click(cx.listener(move |app, _, window, cx| {
+            if app.screen == Screen::Conversation && store_for(app, &binding).is_some() {
+                app.model_open = Some(binding.clone());
+                app.navigate(Screen::Model, window, cx);
+            }
+        })),
     )
 }
 
