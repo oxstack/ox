@@ -44,6 +44,7 @@ void ox_ios_push_capture_registration_error(NSError *error);
 void ox_ios_push_request_authorization(uint64_t sequence, OXPushAuthorizationOptions options);
 void ox_ios_push_read_authorization(uint64_t sequence);
 void ox_ios_push_register_for_remote_notifications(void);
+void ox_ios_push_open_settings(void);
 
 // Implemented by Rust in src/push/mod.rs. Declared here so the Objective-C
 // bridge compiles without a generated bridging header.
@@ -56,5 +57,6 @@ void ox_ios_push_bridge_authorization(uint64_t sequence,
 void ox_ios_push_bridge_registration_token(const uint8_t *bytes, uintptr_t length);
 void ox_ios_push_bridge_registration_failed(int64_t error_code);
 void ox_ios_push_bridge_tap(const uint8_t *bytes, uintptr_t length);
+void ox_ios_push_bridge_activated(void);
 
 NS_ASSUME_NONNULL_END

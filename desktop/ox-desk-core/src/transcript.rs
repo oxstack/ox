@@ -309,6 +309,19 @@ impl Transcript {
             && self.goal_reached_turn == self.last_finished
     }
 
+    pub(crate) fn replace_reviews(&mut self, reviews: review::Reviews) {
+        let changed = self.reviews.changed_file_turns(&reviews);
+        if !changed.is_empty() {
+            self.remeasure
+                .extend(self.entries.iter().filter_map(|(key, entry)| {
+                    (changed.contains(key.turn.as_str())
+                        && matches!(entry.item, Item::FileChange { .. }))
+                    .then_some(entry.position)
+                }));
+        }
+        self.reviews = reviews;
+    }
+
     pub(crate) fn take_remeasure(&mut self) -> Vec<usize> {
         self.remeasure
             .drain()

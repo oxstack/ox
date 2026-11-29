@@ -223,6 +223,9 @@ pub(crate) struct Delivery {
     installation_id: InstallationId,
     provider: Provider,
     routing_token: RoutingToken,
+    /// The durable host generation the relay confirmed. A rotation keeps the
+    /// installation id and moves this forward.
+    generation: u64,
 }
 
 impl Delivery {
@@ -238,6 +241,11 @@ impl Delivery {
     pub(crate) fn routing_token(&self) -> &RoutingToken {
         &self.routing_token
     }
+
+    /// The confirmed operation generation for this binding.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl fmt::Debug for Delivery {
@@ -246,6 +254,7 @@ impl fmt::Debug for Delivery {
             .field("installation_id", &self.installation_id)
             .field("provider", &self.provider)
             .field("routing_token", &self.routing_token)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -577,6 +586,7 @@ impl Store {
             installation_id: record.installation_id.clone(),
             provider: record.provider,
             routing_token: record.routing_token.clone()?,
+            generation: record.generation,
         })
     }
 
