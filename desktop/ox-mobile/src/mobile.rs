@@ -19,6 +19,8 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
+#[cfg(target_os = "android")]
+use gpui::EntityInputHandler as _;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
@@ -52,7 +54,7 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, drafts::DraftStorage, file_change};
+use crate::{devices, drafts::DraftStorage, file_change, preferences::EnterKey};
 
 #[cfg(target_os = "ios")]
 use crate::push;
@@ -79,6 +81,7 @@ enum Screen {
     Pair,
     Appearance,
     TextSize,
+    EnterKey,
     Projects,
     Folders,
     Routes,
@@ -237,6 +240,8 @@ pub(crate) struct Mobile {
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
+    enter_key: EnterKey,
+    enter_key_back: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
@@ -378,6 +383,7 @@ impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
+        let enter_key = preferences::load_enter_key();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
         let code = cx.new(|cx| {
@@ -404,6 +410,8 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .submit_on_enter(enter_key == EnterKey::Send)
+                .input_action(gpui::TextInputAction::Enter)
                 .auto_grow(2, 5)
                 .placeholder("Message")
         });
@@ -438,6 +446,22 @@ impl Mobile {
                     }
                     this.schedule_draft_save(window, cx);
                     cx.notify();
+                }
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) && this.enter_key == EnterKey::Send
+                    && this.screen == Screen::Conversation
+                    && this.can_submit()
+                    && !input.read(cx).value().trim().is_empty()
+                    && input.update(cx, |state, cx| {
+                        state.marked_text_range(window, cx).is_none()
+                    })
+                {
+                    this.submit(window, cx);
                 }
             }),
             #[cfg(target_os = "android")]
@@ -524,6 +548,8 @@ impl Mobile {
             appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
+            enter_key,
+            enter_key_back: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
             catalog,
@@ -1033,6 +1059,7 @@ impl Mobile {
                 conversation,
                 can_submit,
                 running,
+                enter_sends: conversation && self.enter_key == EnterKey::Send,
             },
             text,
             &suggestions,
@@ -3207,6 +3234,7 @@ impl Render for Mobile {
             Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
+            Screen::EnterKey => ("Hardware Enter key", Some(self.enter_key_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
@@ -3272,6 +3300,7 @@ impl Render for Mobile {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
+            Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
@@ -3443,6 +3472,7 @@ impl Mobile {
             )
             .child(self.text_size_button(cx))
             .child(self.appearance_button(cx))
+            .child(self.enter_key_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -3660,6 +3690,45 @@ impl Mobile {
             return;
         }
         self.apply_appearance(cx);
+        cx.notify();
+    }
+
+    fn enter_key_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-enter-key", "Hardware Enter key").on_click(cx.listener(
+            |app, _, window, cx| {
+                app.enter_key_back = app.screen;
+                app.navigate(Screen::EnterKey, window, cx);
+            },
+        ))
+    }
+
+    fn enter_key_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("enter-key")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+            )
+            .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
+                button(("enter-key-choice", index), key.label())
+                    .selected(self.enter_key == key)
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
+            }))
+    }
+
+    fn set_enter_key(&mut self, key: EnterKey, cx: &mut Context<Self>) {
+        if self.enter_key == key {
+            return;
+        }
+        self.enter_key = key;
+        #[cfg(target_os = "android")]
+        self.composer.update(cx, |state, cx| {
+            state.set_submit_on_enter(key == EnterKey::Send, cx);
+        });
+        self.error = preferences::save_enter_key(key)
+            .err()
+            .map(|_| "Could not save the Enter key choice for the next launch.".into());
         cx.notify();
     }
 
@@ -4007,6 +4076,7 @@ impl Mobile {
             )
             .child(self.text_size_button(cx))
             .child(self.appearance_button(cx))
+            .child(self.enter_key_button(cx))
             .child(
                 button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
