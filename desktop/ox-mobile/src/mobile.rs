@@ -375,6 +375,18 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
                     }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        app.error = Some(
+                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
                     Err(error) => app.failure(error, cx),
                 }
             });
