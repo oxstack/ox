@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the code on `main` at `d608902`. The gates
+The status column reflects the code on `main` at `3aa43ac`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -56,15 +56,15 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `partial`. Live Sessions shows activity across projects, searches title or project, and opens the selected session on its exact route (#157). User-controlled sort and filters remain open. |
-| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change shows its path list, not a diff or review pane. |
+| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change keeps its path summary and each file's existing patch expands in place (`file_change_message`, `file_change.rs`). |
 | P12 | Send a prompt, steer a running turn, stop it. `app.js` composer and `#stop`. | native · 2 | `present` - Send/Steer and Stop dispatch through the shared `Store` (`conversation()`, `submit()`). |
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). There is no cross-session needs bar. |
 | P14 | Keep a draft over a reconnect and an app restart. `app.js` draft records in local storage, `restoreHostDrafts()`. | native · 2 | `partial` - drafts live in the shared `Store` and are recovered on reconnect (`connect_scope` calls `recover_from`). They are not written to disk, so they do not survive an app relaunch. |
 | P15 | Composer extras: slash-command suggestions, `@` file mentions, image attachments, model picker, Enter behaviour. `index.html` composer, `composer-tools.js`, `app.js` `commandSuggestions()`. | native · 2 | `partial`. The iPhone uses the UIKit editor from #100. Android keeps its editor visible above the keyboard on API 36 (#150). The shared store parses slash commands. Suggestions, file mentions, image attachments, and the model picker remain open. |
 | P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
-| P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
-| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial`. The iOS bridge reports permission and registration outcomes, token rotation, and taps carrying the approval reference. The host accepts signed enrollment changes from paired phones (#141). App enrollment controls, tap routing, and per-event preferences remain open. See N1–N2 and G6. |
+| P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `partial` - a file edit's signed-transcript patch expands in place with a bounded monospace page and added/removed colours. If the item carries no patch, the same turn's projected patch is used. There is no dedicated turn-level review pane, line selection or copy. |
+| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial`. The iOS bridge reports permission and registration outcomes, token rotation, and taps carrying the approval reference. The host accepts signed enrollment changes from paired phones (#141). The iPhone has approval alert enrollment controls (#143). Tap routing and preferences for other event types remain open. See N1–N2 and G6. |
 | P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `absent` - the native client follows GPUI defaults and has no phone preference screen. |
 
 ### 3. Terminal

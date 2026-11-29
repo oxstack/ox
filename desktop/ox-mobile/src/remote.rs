@@ -1,17 +1,25 @@
 use flume::Receiver;
 use ox_desk_core::{
-    host_protocol::{Client, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame},
+    host_protocol::{
+        Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
+    },
     links::LinkEvent,
+    live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
     runtime::Route,
     store::{Store, replica::ReplicaTransport},
 };
-use ox_host_web::client::{self, Credential, Invitation, PairedClient};
+use ox_host_web::{
+    client::{self, Credential, Invitation, Operator, PairedClient},
+    terminal_protocol::OpenTerminal,
+};
 use serde::Deserialize;
+use serde_json::json;
 use std::{
     io::{self, BufReader},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
+    thread,
     time::Duration,
 };
 
@@ -47,6 +55,8 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
 pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     crate::credentials::clear()?;
+    #[cfg(target_os = "ios")]
+    let _ = crate::push::settings::clear_intent();
     Ok(revoked.err().map(|_| {
         "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
     }))
@@ -55,6 +65,55 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
+}
+
+/// What the host says about its ChatGPT sign-in and this device's terminal grant.
+pub(crate) struct SignInStatus {
+    /// The host's saved Codex account, from the settings `ReadRows` snapshot.
+    pub account: Option<String>,
+    /// Why the snapshot could not be read, once the device facts were known.
+    pub account_error: Option<String>,
+    pub terminal: bool,
+    /// This device's ID, as the host names it in `ox host devices`.
+    pub device: Option<String>,
+}
+
+pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
+    let runtime = client::runtime()?;
+    runtime.block_on(async {
+        let devices = client.settings(json!({"action":"devices"})).await?;
+        let device = devices["self"].as_str().map(str::to_owned);
+        let terminal = device.as_deref().is_some_and(|id| {
+            devices["devices"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["id"].as_str() == Some(id) && row["terminal"].as_bool() == Some(true)
+                })
+            })
+        });
+        // The grant decides whether the sign-in can start, so an unreadable
+        // account snapshot is reported without discarding it.
+        let (account, account_error) = match client.settings(json!({"action":"read_rows"})).await {
+            Ok(rows) => (rows["chatgpt_account"].as_str().map(str::to_owned), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Ok(SignInStatus {
+            account,
+            account_error,
+            terminal,
+            device,
+        })
+    })
+}
+
+pub(crate) fn chatgpt_account(client: PairedClient) -> io::Result<Option<String>> {
+    let runtime = client::runtime()?;
+    let rows = runtime.block_on(client.settings(json!({"action":"read_rows"})))?;
+    Ok(rows["chatgpt_account"].as_str().map(str::to_owned))
+}
+
+pub(crate) fn codex_login(client: PairedClient) -> io::Result<Operator> {
+    let runtime = client::runtime()?;
+    runtime.block_on(client.operator(OpenTerminal::CodexLogin))
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
@@ -126,6 +185,41 @@ struct Link {
     caps: Vec<String>,
     version: u32,
     directory: Directory,
+}
+
+/// The request id for the one process listing this phone asks for. The host
+/// echoes it, so a frame answering another request is not taken as this answer.
+const PROCESSES_REQUEST: &str = "mobile-processes";
+
+/// The host's live processes, read only. The answer is the same `ProcessView`
+/// list the desktop sidebar and the web running page draw. A host that predates
+/// the `processes` capability never answers `ListProcesses`, so say so instead
+/// of waiting out the read timeout.
+pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host does not offer a process list. Update OX on the host, then try again.",
+        ));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::ListProcesses {
+            id: PROCESSES_REQUEST.into(),
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Processes { id, processes } if id == PROCESSES_REQUEST => return Ok(processes),
+            Server::Error { id, message }
+                if id.as_deref().is_none_or(|id| id == PROCESSES_REQUEST) =>
+            {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Link {
@@ -214,4 +308,109 @@ pub(crate) fn subscribe(
         },
         incoming,
     ))
+}
+
+pub(crate) enum CatalogEvent {
+    Live(Box<LiveCatalogEvent>),
+    Disconnected(String),
+}
+
+/// A closed UI channel is how the screen asks the reader thread to stop.
+fn send_catalog(sender: &flume::Sender<CatalogEvent>, event: LiveCatalogEvent) -> io::Result<()> {
+    sender
+        .send(CatalogEvent::Live(Box::new(event)))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+}
+
+/// A read-only link that follows the host's live multi-project catalog.
+///
+/// Dropping it shuts the socket down, which wakes the reader thread even while
+/// it waits on an idle stream. The reader also stops as soon as its bounded
+/// channel has no receiver.
+pub(crate) struct CatalogWatch {
+    socket: UnixStream,
+    events: Receiver<CatalogEvent>,
+}
+
+impl CatalogWatch {
+    pub(crate) fn events(&self) -> Receiver<CatalogEvent> {
+        self.events.clone()
+    }
+}
+
+impl Drop for CatalogWatch {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// Follow `Client::WatchCatalog` on its own authenticated link.
+///
+/// The host answers with a snapshot once. That frame is read under the
+/// handshake's timeout; only a successful snapshot clears it for the idle
+/// stream. There is no polling and no reconnection here: the caller decides
+/// when to retry.
+pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "live_catalog") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Update OX on the host to list sessions across projects.",
+        ));
+    }
+    write_frame(&mut link.socket, &Client::WatchCatalog)?;
+    let first = read_frame(&mut link.input)?;
+    let scopes = match first {
+        Server::Snapshot { scopes, .. } => scopes,
+        Server::Error { message, .. } => return Err(io::Error::other(message)),
+        _ => {
+            return Err(io::Error::other(
+                "This host did not send the live session list.",
+            ));
+        }
+    };
+    // The watch answers only the snapshot above, then stays idle.
+    link.socket.set_read_timeout(None)?;
+    let (sender, events) = flume::bounded::<CatalogEvent>(256);
+    let mut input = link.input;
+    thread::Builder::new()
+        .name("ox-mobile-catalog".into())
+        .spawn(move || {
+            // The UI consumes this channel as soon as `watch_catalog` returns,
+            // so the snapshot can be decoded here without blocking the caller.
+            if decode_snapshot(scopes, |event| send_catalog(&sender, event)).is_err() {
+                return;
+            }
+            loop {
+                let result = match read_frame(&mut input) {
+                    Ok(Server::Snapshot { scopes, .. }) => {
+                        decode_snapshot(scopes, |event| send_catalog(&sender, event))
+                    }
+                    Ok(Server::Delta {
+                        scope,
+                        changes,
+                        cursor,
+                    }) => {
+                        decode_delta(scope, cursor, changes, |event| send_catalog(&sender, event))
+                    }
+                    Ok(Server::Error { message, .. }) => {
+                        let _ = sender.send(CatalogEvent::Disconnected(message));
+                        break;
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let _ = sender.send(CatalogEvent::Disconnected(error.to_string()));
+                        break;
+                    }
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(io::Error::other)?;
+    Ok(CatalogWatch {
+        socket: link.socket,
+        events,
+    })
 }
