@@ -98,6 +98,7 @@ grep -Fq 'MAX_RECENT_APPROVAL_REFS: usize = 16' "$mobile/src/android_fcm.rs" || 
 grep -Fq 'MAX_PENDING_EVENTS: usize = 64' "$mobile/src/android_fcm.rs" || die "the event queue is not bounded"
 grep -Fq 'RegistrationId(<redacted>)' "$mobile/src/android_fcm.rs" || die "registration IDs are not redacted"
 grep -Fq 'ApprovalRef(<redacted>)' "$mobile/src/android_fcm.rs" || die "approval refs are not redacted"
+grep -Fq 'Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult' "$mobile/src/android_fcm.rs" || die "the permission result JNI callback is missing"
 if grep -Eq 'getToken|onNewToken|deleteToken' "$mobile/src/android_fcm.rs"; then
     die "the Android adapter must use the installation ID API, not a legacy token"
 fi
@@ -130,10 +131,18 @@ fi
 grep -Fq 'Build.VERSION_CODES.TIRAMISU' "$fcm_java/OXNotificationPermission.java" || die "the Android 13 permission gate is missing"
 grep -Fq 'Manifest.permission.POST_NOTIFICATIONS' "$fcm_java/OXNotificationPermission.java" || die "the notification permission request is missing"
 grep -Fq 'requestPermissions' "$fcm_java/OXNotificationPermissionActivity.java" || die "the permission prompt Activity is missing"
+grep -Fq 'REQUEST_TIMEOUT_MS' "$fcm_java/OXNotificationPermission.java" || die "the permission request has no bounded completion"
+grep -Fq 'EXTRA_TICKET' "$fcm_java/OXNotificationPermission.java" || die "the permission request is not ticket bound"
+grep -Fq 'nativeOnResult' "$fcm_java/OXNotificationPermission.java" || die "the permission result callback is missing"
+if grep -Fq 'CountDownLatch' "$fcm_java/OXNotificationPermission.java"; then
+    die "the permission request must not block a worker thread on the OS prompt"
+fi
 grep -Fq 'ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL"' "$fcm_java/OXApprovalIntents.java" || die "the typed approval action is missing"
 grep -Fq 'REF_LENGTH = 43' "$fcm_java/OXApprovalIntents.java" || die "the intent ref length is not 43"
 grep -Fq 'MAX_STORED = 16' "$fcm_java/OXApprovalIntents.java" || die "the intent ref store is not bounded"
 grep -Fq 'ClassCastException' "$fcm_java/OXApprovalIntents.java" || die "a non-String approval extra must be rejected"
+grep -Fq 'Base64.getUrlDecoder()' "$fcm_java/OXApprovalIntents.java" || die "the intent ref is not decoded as base64url"
+grep -Fq 'withoutPadding()' "$fcm_java/OXApprovalIntents.java" || die "the intent ref is not re-encoded canonically"
 
 # Exercise the configuration guard with synthetic fixtures.
 check_root="$(mktemp -d "${TMPDIR:-/tmp}/ox-android-fcm-check.XXXXXX")"

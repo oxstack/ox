@@ -12,18 +12,22 @@ import android.os.Bundle;
  * <p>GpuiInputActivity cannot be changed from this pilot without editing the
  * shared GPUI host, so this small Activity supplies the missing
  * {@code onRequestPermissionsResult} callback and finishes immediately.</p>
+ *
+ * <p>The ticket comes from the Intent. It completes only the request that
+ * started this Activity, so a stale or recreated instance cannot answer a
+ * retry or a later prompt.</p>
  */
 public final class OXNotificationPermissionActivity extends Activity {
     private static final int REQUEST_NOTIFICATIONS = 9411;
 
-    private OXNotificationPermission.Request request;
+    private long ticket = -1;
     private boolean answered;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        request = OXNotificationPermission.take();
-        if (request == null) {
+        ticket = getIntent().getLongExtra(OXNotificationPermission.EXTRA_TICKET, -1L);
+        if (!OXNotificationPermission.claim(ticket)) {
             finish();
             return;
         }
@@ -63,9 +67,7 @@ public final class OXNotificationPermissionActivity extends Activity {
     private void finishWith(int result) {
         if (answered) return;
         answered = true;
-        OXNotificationPermission.Request current = request;
-        request = null;
-        if (current != null) current.complete(result);
+        OXNotificationPermission.complete(ticket, result);
         finish();
     }
 }

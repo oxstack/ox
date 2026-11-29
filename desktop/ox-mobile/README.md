@@ -103,17 +103,20 @@ Rust receives typed events (`Registered`, `Unregistered`,
 bounded queue, matching the GPUI activity/JNI style used by the QR bridge.
 `android_fcm::events()` is the single subscription; a future settings screen
 consumes it. `android_fcm::notification_permission()` reads the Android 13+
-state and `android_fcm::request_notification_permission()` shows the system
-prompt on a worker thread. The prompt runs in a small pilot-only transparent
-Activity because the shared GPUI host does not forward
-`onRequestPermissionsResult`.
+state and `android_fcm::request_notification_permission()` asks Java to show
+the system prompt. Java keeps one ticket-bound request in flight, reports its
+result through a native callback and reports `Unknown` on a bounded timeout or
+Activity destruction, so no worker waits on a prompt that may never answer.
+The prompt runs in a small pilot-only transparent Activity because the shared
+GPUI host does not forward `onRequestPermissionsResult`.
 
 An explicit launch intent with action `dev.ox.mobile.action.APPROVAL` and a
 String extra `dev.ox.mobile.extra.APPROVAL_REF` is captured at app start.
-Only a canonical 43-character base64url value is accepted; the pilot keeps a
-deduplicated 16-entry store. Other extras, notification bodies and malformed
-refs are ignored. Nothing acts on an approval, displays a notification or
-opens host settings, and the static checks use synthetic configuration only.
+Only the canonical 43-character base64url spelling of a 32-byte SHA-256 value
+is accepted, matching the host lookup; the pilot keeps a deduplicated 16-entry
+store. Other extras, notification bodies and malformed refs are ignored.
+Nothing acts on an approval, displays a notification or opens host settings,
+and the static checks use synthetic configuration only.
 
 The pilot's debug manifest disables automatic Messaging registration, so
 launching it does not register with Firebase. A later change must call

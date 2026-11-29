@@ -22,6 +22,10 @@ use std::{collections::VecDeque, fmt};
 
 /// The canonical opaque approval reference length carried by a typed intent.
 pub const APPROVAL_REF_LEN: usize = 43;
+/// Final base64url characters whose two spare bits are zero. A canonical
+/// 32-byte SHA-256 reference re-encodes unchanged only when the last sextet
+/// has these low bits clear, matching `ox_host_web::approval_ref::is_ref`.
+const CANONICAL_REF_TAILS: &[u8] = b"AEIMQUYcgkosw048";
 /// Keep only the most recent refs when deduplicating launch intents.
 pub const MAX_RECENT_APPROVAL_REFS: usize = 16;
 /// Keep at most this many events until the Rust caller drains them.
@@ -64,12 +68,22 @@ pub struct ApprovalRef(String);
 
 impl ApprovalRef {
     pub fn parse(value: &str) -> Option<Self> {
-        if value.len() != APPROVAL_REF_LEN {
+        let bytes = value.as_bytes();
+        if bytes.len() != APPROVAL_REF_LEN {
             return None;
         }
-        value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        if !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        // 43 base64url characters carry 256 bits plus two spare bits. Only a
+        // final character whose spare bits are zero is the canonical spelling
+        // of the 32-byte digest; `a` repeated 43 times, for example, decodes to
+        // 32 bytes but re-encodes differently.
+        CANONICAL_REF_TAILS
+            .contains(&bytes[APPROVAL_REF_LEN - 1])
             .then(|| Self(value.to_owned()))
     }
 
@@ -310,16 +324,16 @@ mod android {
         }
     }
 
-    /// Show the Android 13+ permission prompt on a worker thread and deliver
-    /// its outcome as an event.
+    /// Ask Java to show the Android 13+ permission prompt once. Java keeps one
+    /// ticket in flight, bounds the wait and reports the result (or `Unknown`
+    /// on timeout or lifecycle cancellation) through `nativeOnResult`, so no
+    /// worker thread waits on an OS prompt that may never answer.
     pub fn request_notification_permission() {
-        std::thread::spawn(|| {
-            let permission = match notification_permission_request() {
-                Ok(code) => NotificationPermission::from_code(code),
-                Err(_) => NotificationPermission::Unknown,
-            };
-            hub().publish(Event::NotificationPermission(permission));
-        });
+        if request_permission().is_err() {
+            hub().publish(Event::NotificationPermission(
+                NotificationPermission::Unknown,
+            ));
+        }
     }
 
     /// Capture only a typed approval intent on the activity that launched the
@@ -384,7 +398,7 @@ mod android {
         })
     }
 
-    fn notification_permission_request() -> Result<i32, String> {
+    fn request_permission() -> Result<(), String> {
         gpui_mobile::android::jni::with_env(|env| {
             let activity = gpui_mobile::android::jni::activity(env)?;
             let class = gpui_mobile::android::jni::find_app_class(
@@ -394,10 +408,10 @@ mod android {
             env.call_static_method(
                 &class,
                 jni::jni_str!("request"),
-                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                jni::jni_sig!("(Landroid/app/Activity;)V"),
                 &[JValue::Object(&activity)],
             )
-            .and_then(|value| value.i())
+            .map(|_| ())
             .map_err(|error| {
                 env.exception_clear();
                 error.to_string()
@@ -474,6 +488,17 @@ mod android {
     ) {
         hub().publish(Event::RegistrationFailed(FcmError { code }));
     }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+        code: jni::sys::jint,
+    ) {
+        hub().publish(Event::NotificationPermission(
+            NotificationPermission::from_code(code),
+        ));
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -486,14 +511,64 @@ pub use android::{
 mod tests {
     use super::*;
 
-    fn reference(value: &str) -> ApprovalRef {
-        ApprovalRef::parse(value).expect("valid fixture ref")
+    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    /// Encode a reference fixture exactly as the host's SHA-256 ref is encoded.
+    fn base64url(bytes: &[u8]) -> String {
+        let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let first = chunk[0] as u32;
+            let second = chunk.get(1).copied().unwrap_or(0) as u32;
+            let third = chunk.get(2).copied().unwrap_or(0) as u32;
+            let value = (first << 16) | (second << 8) | third;
+            encoded.push(B64URL[((value >> 18) & 0x3f) as usize] as char);
+            encoded.push(B64URL[((value >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                encoded.push(B64URL[((value >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                encoded.push(B64URL[(value & 0x3f) as usize] as char);
+            }
+        }
+        encoded
+    }
+
+    fn canonical_ref(seed: u8) -> String {
+        base64url(&[seed; 32])
+    }
+
+    fn reference(seed: u8) -> ApprovalRef {
+        ApprovalRef::parse(&canonical_ref(seed)).expect("valid fixture ref")
     }
 
     #[test]
     fn approval_refs_accept_only_canonical_43_character_base64url() {
-        assert!(ApprovalRef::parse(&"a".repeat(43)).is_some());
-        assert!(ApprovalRef::parse(&format!("{}-_", "A".repeat(41))).is_some());
+        let zero = canonical_ref(0);
+        assert_eq!(zero.len(), APPROVAL_REF_LEN);
+        assert!(ApprovalRef::parse(&zero).is_some());
+        assert!(ApprovalRef::parse(&canonical_ref(0xff)).is_some());
+        assert!(ApprovalRef::parse(&format!("{}A", "A".repeat(42))).is_some());
+        let with_url_chars = format!("{}-_A", "A".repeat(40));
+        assert!(ApprovalRef::parse(&with_url_chars).is_some());
+
+        // Every canonical tail has its two spare bits clear.
+        for tail in CANONICAL_REF_TAILS {
+            let value = format!("{}{}", "A".repeat(42), *tail as char);
+            assert!(ApprovalRef::parse(&value).is_some(), "{value:?}");
+        }
+        for tail in B64URL {
+            if CANONICAL_REF_TAILS.contains(tail) {
+                continue;
+            }
+            let value = format!("{}{}", "A".repeat(42), *tail as char);
+            assert!(
+                ApprovalRef::parse(&value).is_none(),
+                "accepted noncanonical tail in {value:?}"
+            );
+        }
+
+        // Same length, alphabet and decoded bytes, but nonzero padding bits.
+        assert!(ApprovalRef::parse(&"a".repeat(43)).is_none());
         assert!(ApprovalRef::parse(&"a".repeat(42)).is_none());
         assert!(ApprovalRef::parse(&"a".repeat(44)).is_none());
         assert!(ApprovalRef::parse("").is_none());
@@ -528,8 +603,8 @@ mod tests {
 
     #[test]
     fn approval_refs_are_deduplicated_within_a_bounded_window() {
-        let first = reference(&"a".repeat(43));
-        let second = reference(&"b".repeat(43));
+        let first = reference(b'a');
+        let second = reference(b'b');
         let mut seen = RecentRefs::default();
         assert!(seen.insert(first.clone()));
         assert!(!seen.insert(first.clone()));
@@ -537,8 +612,7 @@ mod tests {
         assert_eq!(seen.refs.len(), 2);
 
         for index in 0..MAX_RECENT_APPROVAL_REFS {
-            let value = format!("{index:0>43}");
-            seen.insert(reference(&value));
+            seen.insert(reference(index as u8));
         }
         assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
         assert!(
@@ -554,7 +628,7 @@ mod tests {
         for _ in 0..MAX_PENDING_EVENTS {
             assert!(inbox.push(Event::RegistrationFailed(FcmError { code: 1 })));
         }
-        let tap = reference(&"c".repeat(43));
+        let tap = reference(b'c');
         assert!(inbox.push(Event::ApprovalRef(tap.clone())));
         assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
         let drained = inbox.drain();
@@ -565,8 +639,7 @@ mod tests {
 
         let mut inbox = Inbox::new();
         for index in 0..MAX_PENDING_EVENTS {
-            let value = format!("{index:0>43}");
-            inbox.push(Event::ApprovalRef(reference(&value)));
+            inbox.push(Event::ApprovalRef(reference(index as u8)));
         }
         assert!(
             !inbox.push(Event::RegistrationFailed(FcmError { code: 2 })),
@@ -578,7 +651,7 @@ mod tests {
     #[test]
     fn a_duplicate_launch_ref_does_not_enter_the_inbox() {
         let mut inbox = Inbox::new();
-        let value = reference(&"d".repeat(43));
+        let value = reference(b'd');
         assert!(inbox.push(Event::ApprovalRef(value.clone())));
         assert!(!inbox.push(Event::ApprovalRef(value)));
         assert_eq!(inbox.len(), 1);
@@ -587,11 +660,10 @@ mod tests {
     #[test]
     fn a_ref_still_queued_is_not_readded_after_the_recent_window_moves() {
         let mut inbox = Inbox::new();
-        let old = reference(&"e".repeat(43));
+        let old = reference(b'e');
         assert!(inbox.push(Event::ApprovalRef(old.clone())));
         for index in 0..MAX_RECENT_APPROVAL_REFS {
-            let value = format!("{index:0>43}");
-            assert!(inbox.push(Event::ApprovalRef(reference(&value))));
+            assert!(inbox.push(Event::ApprovalRef(reference(index as u8))));
         }
         assert!(!inbox.push(Event::ApprovalRef(old)));
         assert_eq!(inbox.len(), MAX_RECENT_APPROVAL_REFS + 1);

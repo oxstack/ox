@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 
 /**
@@ -26,6 +27,8 @@ public final class OXApprovalIntents {
 
     private static final String PREFS = "ox-approval-intents";
     private static final String STORED = "refs";
+    private static final Base64.Decoder REF_DECODER = Base64.getUrlDecoder();
+    private static final Base64.Encoder REF_ENCODER = Base64.getUrlEncoder().withoutPadding();
 
     /**
      * Return newly captured refs, or an empty array when the intent is not a
@@ -58,15 +61,15 @@ public final class OXApprovalIntents {
 
     static boolean canonical(String reference) {
         if (reference == null || reference.length() != REF_LENGTH) return false;
-        for (int index = 0; index < reference.length(); index++) {
-            char value = reference.charAt(index);
-            boolean accepted = value >= 'A' && value <= 'Z'
-                    || value >= 'a' && value <= 'z'
-                    || value >= '0' && value <= '9'
-                    || value == '-' || value == '_';
-            if (!accepted) return false;
+        try {
+            // Re-encoding rejects a non-canonical spelling such as a final
+            // character with nonzero padding bits, exactly like the host's
+            // approval_ref::is_ref check of one 32-byte SHA-256 digest.
+            byte[] digest = REF_DECODER.decode(reference);
+            return digest.length == 32 && REF_ENCODER.encodeToString(digest).equals(reference);
+        } catch (IllegalArgumentException malformed) {
+            return false;
         }
-        return true;
     }
 
     private static List<String> stored(SharedPreferences preferences) {
