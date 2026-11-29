@@ -1,0 +1,1135 @@
+//! Private model for the phone's multi-host credentials store.
+//!
+//! One phone may pair with several hosts. This module owns the versioned
+//! envelope, the pure operations on it, and the migration and update rules that
+//! the platform layer drives through [`Storage`].
+//!
+//! A credential is kept in its serialized form so unknown fields survive a
+//! read and a write, and [`Credential`] is the only source of its origin.
+//!
+//! A stored envelope is authoritative once it exists, even when empty, so a
+//! legacy single-host record never brings back a removed host. While an
+//! envelope is valid, nothing reads that legacy record except a best-effort
+//! delete: an unreadable stale record must not block pairing or startup.
+//! Migration deletes the record only after the envelope is durable; rolling
+//! back to an older build therefore needs a fresh pairing, and the old key is
+//! not kept as a duplicate. Credentials, extras and parser messages are
+//! redacted from `Debug` and errors alike.
+//!
+//! A decode failure is reported as [`io::ErrorKind::InvalidData`], separately
+//! from a temporary storage-access failure, so the UI can offer an explicit
+//! [`reset`] only for data this build cannot read.
+
+use ox_host_web::client::{Credential, canonical_origin};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error as StdError,
+    fmt, io,
+};
+
+/// The only envelope version this build writes and accepts.
+pub(crate) const VERSION: u64 = 1;
+
+/// Pairing references are the 16 random bytes the platform generates, written
+/// as 32 lowercase hexadecimal digits.
+const PAIRING_ID_LEN: usize = 32;
+
+/// Fields this version does not know, kept so a later version's metadata is
+/// not erased by a downgrade and re-save.
+type Extras = BTreeMap<String, Value>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Error {
+    InvalidJson,
+    Encode,
+    UnknownVersion(u64),
+    InvalidPairingId,
+    InvalidOrigin,
+    DuplicatePairing,
+    DuplicateOrigin,
+    MissingActive,
+    UnknownActive,
+    UnknownPairing,
+    InvalidCredential,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson => f.write_str("paired-host storage is not valid JSON"),
+            Self::Encode => f.write_str("could not encode paired-host storage"),
+            Self::UnknownVersion(version) => write!(
+                f,
+                "paired-host storage version {version} is not supported by this build"
+            ),
+            Self::InvalidPairingId => f.write_str("invalid pairing reference"),
+            Self::InvalidOrigin => f.write_str("invalid host origin"),
+            Self::DuplicatePairing => f.write_str("duplicate pairing reference"),
+            Self::DuplicateOrigin => f.write_str("duplicate host origin"),
+            Self::MissingActive => f.write_str("paired-host storage has no active pairing"),
+            Self::UnknownActive => f.write_str("active pairing is not in the envelope"),
+            Self::UnknownPairing => f.write_str("pairing is not in the envelope"),
+            Self::InvalidCredential => f.write_str("invalid device credential"),
+        }
+    }
+}
+
+impl StdError for Error {}
+
+/// The stored form. `version`, `active` and `hosts` are the model's; every
+/// other key is preserved in `extras`.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Envelope {
+    version: u64,
+    #[serde(default)]
+    active: Option<String>,
+    hosts: Vec<Entry>,
+    #[serde(default, flatten)]
+    extras: Extras,
+}
+
+/// One pairing. Its origin is read from `credential`; keeping a second copy
+/// would let the two disagree.
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry {
+    pairing: String,
+    credential: Value,
+    #[serde(default, flatten)]
+    extras: Extras,
+}
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Envelope")
+            .field("version", &self.version)
+            .field("active", &self.active)
+            .field("host_count", &self.hosts.len())
+            .field("extras", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Envelope {
+    pub(crate) fn empty() -> Self {
+        Self {
+            version: VERSION,
+            active: None,
+            hosts: Vec::new(),
+            extras: Extras::new(),
+        }
+    }
+
+    /// Read a stored envelope and enforce every invariant before it is used.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let envelope: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
+    /// Validate, then serialize. Extras and the serialized credentials are
+    /// emitted unchanged.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        serde_json::to_vec(self).map_err(|_| Error::Encode)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.version != VERSION {
+            return Err(Error::UnknownVersion(self.version));
+        }
+        let mut pairings = BTreeSet::new();
+        let mut origins = BTreeSet::new();
+        for entry in &self.hosts {
+            check_pairing(&entry.pairing)?;
+            let origin = credential_origin(&entry.credential)?;
+            if !pairings.insert(entry.pairing.as_str()) {
+                return Err(Error::DuplicatePairing);
+            }
+            if !origins.insert(origin) {
+                return Err(Error::DuplicateOrigin);
+            }
+        }
+        match &self.active {
+            None if self.hosts.is_empty() => Ok(()),
+            None => Err(Error::MissingActive),
+            Some(active) if self.hosts.iter().any(|entry| &entry.pairing == active) => Ok(()),
+            Some(_) => Err(Error::UnknownActive),
+        }
+    }
+
+    pub(crate) fn active_pairing(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub(crate) fn credential(&self, pairing: &str) -> Option<&Value> {
+        self.hosts
+            .iter()
+            .find(|entry| entry.pairing == pairing)
+            .map(|entry| &entry.credential)
+    }
+
+    /// Add a pairing. Its origin comes from the credential; the first pairing
+    /// becomes active and later ones leave the user's choice alone.
+    pub(crate) fn insert(&mut self, pairing: &str, credential: Value) -> Result<(), Error> {
+        check_pairing(pairing)?;
+        let origin = credential_origin(&credential)?;
+        if self.hosts.iter().any(|entry| entry.pairing == pairing) {
+            return Err(Error::DuplicatePairing);
+        }
+        if self.hosts.iter().any(|entry| {
+            credential_origin(&entry.credential).is_ok_and(|existing| existing == origin)
+        }) {
+            return Err(Error::DuplicateOrigin);
+        }
+        self.hosts.push(Entry {
+            pairing: pairing.to_owned(),
+            credential,
+            extras: Extras::new(),
+        });
+        if self.active.is_none() {
+            self.active = Some(pairing.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&mut self, pairing: &str) -> Result<(), Error> {
+        if !self.hosts.iter().any(|entry| entry.pairing == pairing) {
+            return Err(Error::UnknownPairing);
+        }
+        self.active = Some(pairing.to_owned());
+        Ok(())
+    }
+
+    /// Remove a pairing and return its credential, so the caller can discard
+    /// the key. Removing the active pairing selects the next entry in list
+    /// order, or the previous one when it was last; removing the last host
+    /// leaves the envelope empty and inactive.
+    pub(crate) fn remove(&mut self, pairing: &str) -> Result<Value, Error> {
+        let index = self
+            .hosts
+            .iter()
+            .position(|entry| entry.pairing == pairing)
+            .ok_or(Error::UnknownPairing)?;
+        let removed = self.hosts.remove(index);
+        if self.active.as_deref() == Some(pairing) {
+            self.active = self
+                .hosts
+                .get(index)
+                .or_else(|| self.hosts.last())
+                .map(|entry| entry.pairing.clone());
+        }
+        Ok(removed.credential)
+    }
+
+    /// Store a freshly paired credential and make it active. Pairing the same
+    /// host again replaces its credential in place, because the host issued a
+    /// new device key and a second entry for one origin is invalid.
+    pub(crate) fn save_pairing(&mut self, pairing: &str, credential: Value) -> Result<(), Error> {
+        check_pairing(pairing)?;
+        let origin = credential_origin(&credential)?;
+        if let Some(entry) = self.hosts.iter_mut().find(|entry| entry.pairing == pairing) {
+            entry.credential = credential;
+            return self.activate(pairing);
+        }
+        if let Some(entry) = self.hosts.iter_mut().find(|entry| {
+            credential_origin(&entry.credential).is_ok_and(|existing| existing == origin)
+        }) {
+            entry.credential = credential;
+            let pairing = entry.pairing.clone();
+            return self.activate(&pairing);
+        }
+        self.insert(pairing, credential)?;
+        self.activate(pairing)
+    }
+
+    /// Leave the envelope in place but with no hosts. Used by the one-host UI's
+    /// "forget" so no hidden pairing can be selected later.
+    pub(crate) fn clear_hosts(&mut self) {
+        while let Some(pairing) = self.hosts.first().map(|entry| entry.pairing.clone()) {
+            if self.remove(&pairing).is_err() {
+                break;
+            }
+        }
+        self.active = None;
+    }
+}
+
+/// What a startup migration decided. `write` is true when the legacy record
+/// must be folded in; the caller persists `envelope` and then removes the
+/// record best-effort. `Debug` comes from the envelope, which redacts
+/// credentials and extras.
+#[derive(Debug)]
+pub(crate) struct Migration {
+    pub(crate) envelope: Envelope,
+    pub(crate) write: bool,
+}
+
+/// Fold the single-host record of an older build into an empty envelope.
+///
+/// This only runs when no envelope is stored: a stored envelope wins even when
+/// empty, because importing the legacy record again would resurrect a removed
+/// host. Deletion is local; it revokes nothing on the host.
+pub(crate) fn migrate(legacy: Option<&[u8]>, pairing: &str) -> Result<Migration, Error> {
+    let mut envelope = Envelope::empty();
+    let Some(bytes) = legacy else {
+        return Ok(Migration {
+            envelope,
+            write: false,
+        });
+    };
+    let credential: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+    envelope.insert(pairing, credential)?;
+    Ok(Migration {
+        envelope,
+        write: true,
+    })
+}
+
+/// How much a successful [`Storage::write`] proved about the new record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Committed {
+    /// The record is replaced and its directory entry is durable.
+    Durable,
+    /// The record is replaced and visible now, but the platform could not
+    /// confirm the directory entry (a rename whose directory sync failed). The
+    /// write succeeded for this session and must not be reported as a failure;
+    /// the older legacy record is kept until a later write is durable.
+    Visible,
+}
+
+/// The whole-record storage a platform supplies. Reads return the record's
+/// bytes; a write must replace the record atomically, because a half-written
+/// envelope would be authoritative on the next start.
+pub(crate) trait Storage {
+    fn envelope(&mut self) -> io::Result<Option<Vec<u8>>>;
+    fn legacy(&mut self) -> io::Result<Option<Vec<u8>>>;
+    fn write(&mut self, bytes: &[u8]) -> io::Result<Committed>;
+    fn delete_legacy(&mut self) -> io::Result<()>;
+}
+
+/// A decode failure is unreadable stored data, not a temporary access problem.
+/// Access failures from [`Storage`] keep their own `io::ErrorKind`.
+fn unreadable(error: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Retry removing the legacy record, but never let it block a valid envelope.
+///
+/// The legacy record is authoritative only when no envelope exists, so an
+/// access failure here merely means the stale record may need another attempt.
+fn retry_legacy_delete(storage: &mut impl Storage) {
+    match storage.legacy() {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => {
+            let _ = storage.delete_legacy();
+        }
+    }
+}
+
+/// Startup: fold in a legacy single-host record, then return the active
+/// credential.
+///
+/// A stored envelope is authoritative on its own: it is decoded before the
+/// legacy record is consulted, and an unreadable legacy record cannot fail the
+/// load. Deleting that stale record is retried best-effort. A stored envelope
+/// that does not parse is reported as [`io::ErrorKind::InvalidData`] before
+/// anything is written, so corrupt data is never overwritten. Without an
+/// envelope, a failed write leaves the legacy record in place for the next
+/// start.
+pub(crate) fn load(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<Value>> {
+    if let Some(bytes) = storage.envelope()? {
+        let envelope = Envelope::decode(&bytes).map_err(unreadable)?;
+        retry_legacy_delete(storage);
+        return Ok(active_credential(&envelope));
+    }
+    let legacy = storage.legacy()?;
+    let migration = migrate(legacy.as_deref(), pairing).map_err(unreadable)?;
+    if migration.write {
+        let bytes = migration.envelope.encode().map_err(io::Error::other)?;
+        if storage.write(&bytes)? == Committed::Durable {
+            let _ = storage.delete_legacy();
+        }
+    }
+    Ok(active_credential(&migration.envelope))
+}
+
+fn active_credential(envelope: &Envelope) -> Option<Value> {
+    let active = envelope.active_pairing().map(str::to_owned);
+    active.and_then(|pairing| envelope.credential(&pairing).cloned())
+}
+
+/// Persist a freshly paired credential and make it active.
+///
+/// The existing envelope is decoded before anything is written, so an
+/// unreadable envelope is reported and left untouched. A stale legacy record
+/// is deleted only after a durable write; a write that is merely visible is
+/// still a success, so a post-rename fsync failure does not make the caller
+/// revoke the key it just stored.
+pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value) -> io::Result<()> {
+    let mut envelope = match storage.envelope()? {
+        Some(bytes) => Envelope::decode(&bytes).map_err(unreadable)?,
+        None => Envelope::empty(),
+    };
+    envelope
+        .save_pairing(pairing, credential)
+        .map_err(io::Error::other)?;
+    let bytes = envelope.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? == Committed::Durable {
+        retry_legacy_delete(storage);
+    }
+    Ok(())
+}
+
+/// Forget every pairing while keeping the envelope authoritative.
+///
+/// The envelope is rewritten empty instead of deleted: without a stored
+/// envelope, a legacy record would be imported again on the next start. An
+/// envelope that cannot be decoded is left untouched, and a legacy record is
+/// removed only after a durable write.
+pub(crate) fn clear(storage: &mut impl Storage) -> io::Result<()> {
+    let mut envelope = match storage.envelope()? {
+        Some(stored) => Envelope::decode(&stored).map_err(unreadable)?,
+        None if storage.legacy()?.is_none() => return Ok(()),
+        None => Envelope::empty(),
+    };
+    envelope.clear_hosts();
+    finish_removal(storage, &envelope)
+}
+
+/// Explicitly discard stored data this build cannot read.
+///
+/// Callers hold the storage lock, so this revalidates the same bytes the
+/// failed load saw: a valid envelope is preserved and nothing is written, and
+/// a temporary access failure is reported rather than treated as corruption.
+/// Otherwise an empty authoritative envelope becomes durable before removing
+/// the legacy record. The Pair screen calls this only on explicit request.
+/// Returns whether unreadable data was reset.
+pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
+    match storage.envelope()? {
+        Some(bytes) => {
+            if let Ok(envelope) = Envelope::decode(&bytes) {
+                if envelope.active_pairing().is_none() {
+                    // Retry cleanup if an earlier reset left a valid empty
+                    // envelope with a legacy record still present.
+                    remove_legacy(storage)?;
+                }
+                return Ok(false);
+            }
+        }
+        None => {
+            let Some(legacy) = storage.legacy()? else {
+                return Ok(false);
+            };
+            // A readable legacy record would migrate on the next load; it is
+            // not unreadable stored data and must not be discarded here.
+            if migrate(Some(&legacy), RESET_PAIRING).is_ok() {
+                return Ok(false);
+            }
+        }
+    }
+    finish_removal(storage, &Envelope::empty())?;
+    Ok(true)
+}
+
+fn finish_removal(storage: &mut impl Storage, empty: &Envelope) -> io::Result<()> {
+    let bytes = empty.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? != Committed::Durable {
+        return Err(io::Error::other(
+            "Could not confirm the pairing removal on this phone. Try again.",
+        ));
+    }
+    remove_legacy(storage)
+}
+
+fn remove_legacy(storage: &mut impl Storage) -> io::Result<()> {
+    storage
+        .delete_legacy()
+        .map_err(|_| io::Error::other("Could not remove the previous pairing data. Try again."))
+}
+
+/// A syntactically valid pairing reference used only to revalidate a legacy
+/// record with the same rules startup migration applies.
+const RESET_PAIRING: &str = "00000000000000000000000000000000";
+
+fn check_pairing(pairing: &str) -> Result<(), Error> {
+    let valid = pairing.len() == PAIRING_ID_LEN
+        && pairing
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidPairingId)
+    }
+}
+
+/// Validate a credential with the format's own deserializer and require its
+/// origin to be the canonical HTTPS Tailscale origin the repository accepts.
+fn credential_origin(value: &Value) -> Result<String, Error> {
+    let credential: Credential =
+        serde_json::from_value(value.clone()).map_err(|_| Error::InvalidCredential)?;
+    let origin = credential.origin();
+    canonical_origin(origin)
+        .filter(|canonical| canonical.as_str() == origin)
+        .ok_or(Error::InvalidOrigin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io;
+
+    const A: &str = "https://alpha.example.ts.net";
+    const B: &str = "https://bravo.example.ts.net";
+    const TOKEN: &str = "synthetic-token-4f1c";
+    const KEY: &str = "c3ludGhldGlj";
+    const EXTRA: &str = "future-metadata-9a2e";
+
+    fn id(n: u8) -> String {
+        format!("{n:02x}").repeat(PAIRING_ID_LEN / 2)
+    }
+
+    fn cred(origin: &str, token: &str) -> Value {
+        json!({ "origin": origin, "key": { "Software": KEY }, "token": token })
+    }
+
+    fn entry(pairing: &str, origin: &str, token: &str) -> Value {
+        json!({ "pairing": pairing, "credential": cred(origin, token) })
+    }
+
+    fn bytes(value: Value) -> Vec<u8> {
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    fn stored(active: &str, hosts: Vec<Value>) -> Vec<u8> {
+        bytes(json!({ "version": VERSION, "active": active, "hosts": hosts }))
+    }
+
+    fn decoded(value: Value) -> Result<Envelope, Error> {
+        Envelope::decode(&bytes(value))
+    }
+
+    fn insert_error(pairing: &str, origin: &str) -> Error {
+        Envelope::empty()
+            .insert(pairing, cred(origin, TOKEN))
+            .unwrap_err()
+    }
+
+    #[test]
+    fn insert_reads_the_origin_from_the_credential() {
+        let (one, two) = (id(1), id(2));
+        let mut envelope = Envelope::empty();
+        envelope.insert(&one, cred(A, TOKEN)).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(one.as_str()));
+        assert_eq!(envelope.credential(&one), Some(&cred(A, TOKEN)));
+
+        let written: Value = serde_json::from_slice(&envelope.encode().unwrap()).unwrap();
+        assert_eq!(written["hosts"][0], entry(&one, A, TOKEN));
+
+        envelope.insert(&two, cred(B, "second")).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(one.as_str()));
+        envelope.activate(&two).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(two.as_str()));
+
+        assert_eq!(
+            envelope.insert(&one, cred(B, "two")).unwrap_err(),
+            Error::DuplicatePairing
+        );
+        assert_eq!(
+            envelope.insert(&id(3), cred(A, "two")).unwrap_err(),
+            Error::DuplicateOrigin
+        );
+        assert!(envelope.credential(&id(3)).is_none());
+    }
+
+    #[test]
+    fn pairing_ids_and_origins_are_exactly_canonical() {
+        let invalids = [
+            String::new(),
+            "0".repeat(PAIRING_ID_LEN - 1),
+            "0".repeat(PAIRING_ID_LEN + 1),
+            "A".repeat(PAIRING_ID_LEN),
+            format!("{}g", "0".repeat(PAIRING_ID_LEN - 1)),
+        ];
+        for pairing in invalids {
+            assert_eq!(insert_error(&pairing, A), Error::InvalidPairingId);
+        }
+        for origin in [
+            "",
+            "http://alpha.example.ts.net",
+            "https://alpha.example.com",
+            "https://alpha.example.ts.net/",
+            "https://alpha.example.ts.net/path",
+            "https://alpha.example.ts.net?x=1",
+        ] {
+            assert_eq!(insert_error(&id(1), origin), Error::InvalidOrigin);
+        }
+    }
+
+    #[test]
+    fn remove_promotes_next_then_previous_and_empties() {
+        let (one, two, three) = (id(1), id(2), id(3));
+        let mut e = Envelope::empty();
+        for (pairing, origin, token) in [
+            (&one, A, TOKEN),
+            (&two, B, "two"),
+            (&three, "https://charlie.example.ts.net", "three"),
+        ] {
+            e.insert(pairing, cred(origin, token)).unwrap();
+        }
+
+        e.activate(&two).unwrap();
+        assert_eq!(e.remove(&one).unwrap(), cred(A, TOKEN));
+        assert_eq!(e.active_pairing(), Some(two.as_str()));
+
+        e.activate(&two).unwrap();
+        assert_eq!(e.remove(&two).unwrap(), cred(B, "two"));
+        assert_eq!(e.active_pairing(), Some(three.as_str()));
+
+        assert_eq!(
+            e.remove(&three).unwrap(),
+            cred("https://charlie.example.ts.net", "three")
+        );
+        assert_eq!(e.active_pairing(), None);
+
+        assert_eq!(e.activate(&id(9)).unwrap_err(), Error::UnknownPairing);
+        assert_eq!(e.remove(&id(9)).unwrap_err(), Error::UnknownPairing);
+    }
+
+    #[test]
+    fn decode_enforces_every_invariant() {
+        let (one, two) = (id(1), id(2));
+        let upper = id(0xab).to_uppercase();
+        let cases = [
+            (
+                bytes(json!({ "version": VERSION + 1, "active": null, "hosts": [] })),
+                Error::UnknownVersion(VERSION + 1),
+            ),
+            (
+                bytes(
+                    json!({ "version": VERSION, "active": null, "hosts": [entry(&one, A, TOKEN)] }),
+                ),
+                Error::MissingActive,
+            ),
+            (
+                bytes(
+                    json!({ "version": VERSION, "active": two, "hosts": [entry(&one, A, TOKEN)] }),
+                ),
+                Error::UnknownActive,
+            ),
+            (
+                stored(&upper, vec![entry(&upper, A, TOKEN)]),
+                Error::InvalidPairingId,
+            ),
+            (
+                stored(&one, vec![entry(&one, A, TOKEN), entry(&one, B, "b")]),
+                Error::DuplicatePairing,
+            ),
+            (
+                stored(&one, vec![entry(&one, A, TOKEN), entry(&two, A, "b")]),
+                Error::DuplicateOrigin,
+            ),
+            (
+                stored(
+                    &one,
+                    vec![json!({ "pairing": one, "credential": { "origin": A } })],
+                ),
+                Error::InvalidCredential,
+            ),
+            (b"not json".to_vec(), Error::InvalidJson),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(Envelope::decode(&bytes).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_survive_a_round_trip_unchanged() {
+        let one = id(1);
+        let original = json!({
+            "version": VERSION,
+            "active": one,
+            "hosts": [{
+                "pairing": one,
+                "credential": cred(A, TOKEN),
+                "label": EXTRA,
+            }],
+            "future_envelope_field": { "nested": EXTRA },
+        });
+
+        let mut envelope = decoded(original.clone()).unwrap();
+        let again: Value = serde_json::from_slice(&envelope.encode().unwrap()).unwrap();
+        assert_eq!(again, original);
+
+        envelope.insert(&id(2), cred(B, "second")).unwrap();
+        envelope.activate(&id(2)).unwrap();
+        envelope.remove(&id(2)).unwrap();
+        let again: Value = serde_json::from_slice(&envelope.encode().unwrap()).unwrap();
+        assert_eq!(again, original);
+    }
+
+    #[test]
+    fn debug_and_errors_redact_values() {
+        let one = id(1);
+        let envelope = decoded(json!({
+            "version": VERSION,
+            "active": one,
+            "hosts": [{
+                "pairing": one,
+                "credential": cred(A, TOKEN),
+                "label": EXTRA,
+            }],
+            "future_envelope_field": EXTRA,
+        }))
+        .unwrap();
+        let shown = format!("{envelope:?}");
+        assert!(
+            [TOKEN, KEY, EXTRA]
+                .iter()
+                .all(|secret| !shown.contains(secret)),
+            "{shown}"
+        );
+
+        let bad_key = json!({
+            "origin": "https://SECRET-host.example.ts.net",
+            "key": "SECRET-KEY",
+            "token": "SECRET-TOKEN",
+        });
+        let errors = [
+            insert_error("SECRET-PAIRING", A),
+            Envelope::empty().insert(&one, bad_key).unwrap_err(),
+            insert_error(&one, "https://SECRET.example.com"),
+            Envelope::decode(b"{\"secret\":\"SECRET-JSON\"}").unwrap_err(),
+            decoded(json!({
+                "version": VERSION,
+                "active": "SECRET-ACTIVE",
+                "hosts": [entry(&one, A, TOKEN)],
+            }))
+            .unwrap_err(),
+        ];
+        let secrets = [
+            "SECRET-PAIRING",
+            "SECRET-host",
+            "SECRET-KEY",
+            "SECRET-TOKEN",
+            "SECRET-JSON",
+            "SECRET-ACTIVE",
+        ];
+        for error in errors {
+            let shown = format!("{error} {error:?}");
+            assert!(
+                secrets.iter().all(|secret| !shown.contains(secret)),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_imports_only_without_an_envelope() {
+        let one = id(1);
+        let m = migrate(Some(&bytes(cred(A, TOKEN))), &one).unwrap();
+        assert!(m.write);
+        assert_eq!(m.envelope.active_pairing(), Some(one.as_str()));
+        assert_eq!(m.envelope.credential(&one), Some(&cred(A, TOKEN)));
+
+        // No legacy record at all is a no-op.
+        let none = migrate(None, &one).unwrap();
+        assert!(!none.write);
+        assert!(none.envelope.active_pairing().is_none());
+    }
+
+    #[test]
+    fn migration_refuses_inputs_it_cannot_read() {
+        let good = bytes(cred(A, TOKEN));
+        let cases = [
+            (Some(b"not json".to_vec()), Error::InvalidJson),
+            (
+                Some(bytes(json!({ "origin": A }))),
+                Error::InvalidCredential,
+            ),
+            (
+                Some(bytes(cred("https://alpha.example.com", TOKEN))),
+                Error::InvalidOrigin,
+            ),
+        ];
+        for (legacy, expected) in cases {
+            assert_eq!(migrate(legacy.as_deref(), &id(1)).unwrap_err(), expected);
+        }
+        assert_eq!(
+            migrate(Some(&good), "SHORT").unwrap_err(),
+            Error::InvalidPairingId
+        );
+    }
+
+    /// In-memory storage that records the order of mutations. Nothing here is
+    /// real: no Keychain, no Android file.
+    struct Memory {
+        envelope: Option<Vec<u8>>,
+        legacy: Option<Vec<u8>>,
+        writes: usize,
+        deletes: usize,
+        fail_write: bool,
+        fail_delete: bool,
+        fail_read_envelope: bool,
+        fail_read_legacy: bool,
+        visible_write: bool,
+        order: Vec<&'static str>,
+    }
+
+    impl Memory {
+        fn new(envelope: Option<Vec<u8>>, legacy: Option<Vec<u8>>) -> Self {
+            Self {
+                envelope,
+                legacy,
+                writes: 0,
+                deletes: 0,
+                fail_write: false,
+                fail_delete: false,
+                fail_read_envelope: false,
+                fail_read_legacy: false,
+                visible_write: false,
+                order: Vec::new(),
+            }
+        }
+    }
+
+    impl Storage for Memory {
+        fn envelope(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.fail_read_envelope {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic access failure",
+                ));
+            }
+            Ok(self.envelope.clone())
+        }
+
+        fn legacy(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.fail_read_legacy {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic access failure",
+                ));
+            }
+            Ok(self.legacy.clone())
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
+            self.order.push("write");
+            if self.fail_write {
+                return Err(io::Error::other("synthetic write failure"));
+            }
+            self.writes += 1;
+            self.envelope = Some(bytes.to_vec());
+            Ok(if self.visible_write {
+                Committed::Visible
+            } else {
+                Committed::Durable
+            })
+        }
+
+        fn delete_legacy(&mut self) -> io::Result<()> {
+            self.order.push("delete_legacy");
+            if self.fail_delete {
+                return Err(io::Error::other("synthetic delete failure"));
+            }
+            self.deletes += 1;
+            self.legacy = None;
+            Ok(())
+        }
+    }
+
+    fn legacy() -> Option<Vec<u8>> {
+        Some(bytes(cred(A, TOKEN)))
+    }
+
+    #[test]
+    fn load_writes_the_envelope_before_deleting_the_legacy_record() {
+        let one = id(1);
+        let mut storage = Memory::new(None, legacy());
+        assert_eq!(load(&mut storage, &one).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(storage.order, ["write", "delete_legacy"]);
+        assert!(storage.legacy.is_none());
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(one.as_str()));
+    }
+
+    #[test]
+    fn load_never_overwrites_an_unreadable_envelope() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        let error = load(&mut storage, &id(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn load_keeps_the_legacy_record_when_the_envelope_write_fails() {
+        let mut storage = Memory::new(None, legacy());
+        storage.fail_write = true;
+        assert!(load(&mut storage, &id(1)).is_err());
+        assert!(storage.envelope.is_none());
+        assert!(storage.legacy.is_some());
+        assert_eq!(storage.deletes, 0);
+    }
+
+    #[test]
+    fn load_retries_a_stale_legacy_delete_without_rewriting_the_envelope() {
+        let one = id(1);
+        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+        let mut storage = Memory::new(Some(stored), legacy());
+        storage.fail_delete = true;
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert!(storage.legacy.is_some());
+        assert_eq!(storage.writes, 0);
+
+        storage.fail_delete = false;
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn load_never_resurrects_a_host_removed_from_an_empty_envelope() {
+        let empty = bytes(json!({ "version": VERSION, "active": null, "hosts": [] }));
+        let mut storage = Memory::new(Some(empty), legacy());
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), None);
+        assert!(storage.legacy.is_none());
+        assert_eq!(storage.writes, 0);
+    }
+
+    #[test]
+    fn save_replaces_the_same_origin_and_activates_the_paired_host() {
+        let (one, two) = (id(1), id(2));
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, "old")])), None);
+        save(&mut storage, &two, cred(A, "new")).unwrap();
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(one.as_str()));
+        assert_eq!(envelope.credential(&one), Some(&cred(A, "new")));
+        assert!(envelope.credential(&two).is_none());
+
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
+        save(&mut storage, &two, cred(B, "second")).unwrap();
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(envelope.active_pairing(), Some(two.as_str()));
+        assert_eq!(envelope.credential(&one), Some(&cred(A, TOKEN)));
+    }
+
+    #[test]
+    fn save_never_overwrites_an_unreadable_envelope() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        let error = save(&mut storage, &id(1), cred(A, TOKEN)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert_eq!(storage.writes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn save_deletes_the_legacy_record_only_after_a_durable_write() {
+        let mut storage = Memory::new(None, Some(bytes(cred(B, "legacy"))));
+        storage.fail_write = true;
+        assert!(save(&mut storage, &id(1), cred(A, TOKEN)).is_err());
+        assert!(storage.legacy.is_some());
+        assert_eq!(storage.deletes, 0);
+
+        storage.fail_write = false;
+        save(&mut storage, &id(1), cred(A, TOKEN)).unwrap();
+        assert!(storage.legacy.is_none());
+        assert_eq!(storage.order, ["write", "write", "delete_legacy"]);
+    }
+
+    #[test]
+    fn clear_writes_an_empty_authoritative_envelope() {
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), legacy());
+        clear(&mut storage).unwrap();
+        assert!(storage.legacy.is_none());
+        assert_eq!(storage.writes, 1);
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(envelope.active_pairing().is_none());
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn clear_with_only_a_legacy_record_cannot_be_undone_by_migration() {
+        let mut storage = Memory::new(None, legacy());
+        clear(&mut storage).unwrap();
+        assert!(storage.legacy.is_none());
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), None);
+    }
+
+    #[test]
+    fn clear_refuses_an_unreadable_envelope_and_does_nothing_when_empty() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        let error = clear(&mut storage).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert_eq!(storage.writes, 0);
+        assert!(storage.legacy.is_some());
+
+        let mut empty = Memory::new(None, None);
+        clear(&mut empty).unwrap();
+        assert_eq!(empty.writes, 0);
+    }
+
+    #[test]
+    fn a_valid_envelope_ignores_an_unreadable_legacy_record() {
+        let one = id(1);
+        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+        let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(storage.writes, 0);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn save_and_clear_do_not_let_an_unreadable_legacy_record_block_them() {
+        let one = id(1);
+        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+
+        let mut storage = Memory::new(Some(stored.clone()), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        save(&mut storage, &id(2), cred(B, "second")).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 1);
+
+        let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        clear(&mut storage).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 1);
+    }
+
+    #[test]
+    fn access_failures_are_not_mistaken_for_corruption() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), None);
+        assert_eq!(
+            load(&mut storage, &id(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
+        storage.fail_read_envelope = true;
+        let error = load(&mut storage, &id(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_visible_write_succeeds_without_removing_the_legacy_record() {
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        save(&mut storage, &id(1), cred(A, TOKEN)).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        assert!(clear(&mut storage).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_preserves_a_valid_envelope_and_a_readable_legacy_record() {
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), legacy());
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!(storage.writes, 0);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        // Without an envelope, a readable legacy record would migrate on the
+        // next load; reset must not discard it.
+        let mut storage = Memory::new(None, legacy());
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!(storage.writes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_does_nothing_when_nothing_is_stored() {
+        let mut storage = Memory::new(None, None);
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+    }
+
+    #[test]
+    fn reset_reports_an_access_failure_without_writing() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        storage.fail_read_envelope = true;
+        let error = reset(&mut storage).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_writes_an_empty_envelope_before_dropping_unreadable_data() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        assert!(reset(&mut storage).unwrap());
+        assert_eq!(storage.order, ["write", "delete_legacy"]);
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(envelope.active_pairing().is_none());
+        assert!(storage.legacy.is_none());
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), None);
+    }
+
+    #[test]
+    fn reset_clears_an_unreadable_legacy_record_without_an_envelope() {
+        for legacy in [b"not json".to_vec(), bytes(json!({ "origin": A }))] {
+            let mut storage = Memory::new(None, Some(legacy));
+            assert!(reset(&mut storage).unwrap());
+            assert_eq!(storage.order, ["write", "delete_legacy"]);
+            let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+            assert!(envelope.active_pairing().is_none());
+            assert!(storage.legacy.is_none());
+        }
+    }
+
+    #[test]
+    fn reset_keeps_the_legacy_record_when_the_empty_envelope_is_only_visible() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        storage.visible_write = true;
+        assert!(reset(&mut storage).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+        assert_eq!(storage.order, ["write"]);
+
+        storage.visible_write = false;
+        assert!(!reset(&mut storage).unwrap());
+        assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn forget_reports_failed_legacy_cleanup_and_can_retry_it() {
+        let mut storage = Memory::new(None, legacy());
+        storage.fail_delete = true;
+        assert!(clear(&mut storage).is_err());
+        assert!(storage.legacy.is_some());
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(envelope.active_pairing().is_none());
+
+        storage.fail_delete = false;
+        clear(&mut storage).unwrap();
+        assert!(storage.legacy.is_none());
+    }
+}
