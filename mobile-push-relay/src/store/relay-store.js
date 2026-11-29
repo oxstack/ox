@@ -145,8 +145,9 @@ export class RelayStore {
    * first and reports the same `revoked` success, so a retry is identical and
    * a delayed older register cannot create the binding. The result carries
    * `version` when the request was versioned. An active register fence is
-   * never pruned; a revoke fence may be pruned after the operation lifetime,
-   * but the registration row keeps an `ordered` finality marker and no token.
+   * never pruned. A revoke fence may be pruned after the operation lifetime
+   * when a revoked registration retains its `ordered` marker and no token.
+   * A tombstone without a registration row remains durable.
    *
    * @param {{ hostId: string, installationId: string, version?: number, operationExpiresAt?: number }} request
    * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration, version?: number }>}

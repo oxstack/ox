@@ -1363,75 +1363,49 @@ test('a pruned revoke fence leaves a known revoked binding final', async (t) => 
   }
 });
 
-test('an unknown-id revoke tombstone expires with the operation lifetime', async (t) => {
-  const { open, clock, path } = workspace(t, { maxFencesPerHost: 1 });
+test('a missing-binding revocation keeps its finality and capacity slot', async (t) => {
+  const { open, clock } = workspace(t, { maxFencesPerHost: 1 });
   const store = open();
   const missing = 'install-missing';
-  const firstExpiry = NOW + MAX_OPERATION_LIFETIME_MS;
 
   const revoked = await store.revokeInstallation({
     hostId: HOST_A,
     installationId: missing,
     version: 5,
-    operationExpiresAt: firstExpiry,
+    operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
   });
   assert.equal(revoked.status, 'revoked');
 
-  await assert.rejects(
-    store.registerInstallation({
-      hostId: HOST_A,
-      installationId: 'install-other',
-      provider: Provider.APNS,
-      routingToken: TOKEN_A,
-      version: 1,
-      operationExpiresAt: firstExpiry,
-    }),
-    (error) =>
-      error instanceof FenceCapacityError &&
-      error.retryAfterMs === MAX_OPERATION_LIFETIME_MS,
-  );
-
   clock.advance(MAX_OPERATION_LIFETIME_MS);
-  const fresh = NOW + 2 * MAX_OPERATION_LIFETIME_MS;
-  const other = await store.registerInstallation({
+  const expiresAt = NOW + 2 * MAX_OPERATION_LIFETIME_MS;
+  const registration = {
     hostId: HOST_A,
-    installationId: 'install-other',
+    installationId: missing,
     provider: Provider.APNS,
     routingToken: TOKEN_A,
-    version: 1,
-    operationExpiresAt: fresh,
-  });
-  assert.equal(other.created, true);
-
-  // A delayed register created before the tombstone and carrying the old
-  // deadline is expired even though the tombstone is gone. That admission
-  // lifetime is the bound for an unknown id.
+  };
+  await assert.rejects(
+    store.registerInstallation(registration),
+    (error) => error instanceof StaleOperationError,
+  );
   await assert.rejects(
     store.registerInstallation({
-      hostId: HOST_A,
-      installationId: missing,
-      provider: Provider.APNS,
-      routingToken: TOKEN_A,
-      version: 4,
-      operationExpiresAt: firstExpiry,
+      ...registration,
+      installationId: 'install-other',
+      version: 1,
+      operationExpiresAt: expiresAt,
+    }),
+    (error) =>
+      error instanceof FenceCapacityError && error.retryAfterMs === undefined,
+  );
+  await assert.rejects(
+    store.registerInstallation({
+      ...registration,
+      version: 6,
+      operationExpiresAt: expiresAt,
     }),
     (error) => error instanceof StaleOperationError,
   );
-
-  const db = new DatabaseSync(path);
-  try {
-    assert.equal(
-      db
-        .prepare(
-          'SELECT COUNT(*) AS count FROM registrations WHERE installation_id = ?',
-        )
-        .get(missing).count,
-      0,
-      'an unknown id never gains a registration from a tombstone',
-    );
-  } finally {
-    db.close();
-  }
 });
 
 test('opens a version 1 database without rewriting its rows', async (t) => {

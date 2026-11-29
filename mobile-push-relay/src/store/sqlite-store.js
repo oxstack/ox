@@ -913,10 +913,9 @@ export class SqliteRelayStore extends RelayStore {
    * active register fence is kept indefinitely: an old operation with a
    * freshly computed deadline must not roll back a live rotation.
    *
-   * A revoke fence that is pruned still leaves the registration row in place.
-   * When that row is `ordered`, it keeps a known binding final; when it is a
-   * tombstone with no row, the operation deadline above is the whole bound.
-   * A row that is active or still legacy is never used to justify pruning.
+   * Prune only when a revoked ordered registration still keeps the binding
+   * final. A tombstone for a missing row stays durable because legacy
+   * operations have no deadline.
    */
   #pruneFences(hostId, now) {
     this.#db
@@ -925,11 +924,11 @@ export class SqliteRelayStore extends RelayStore {
          WHERE host_id = ?
            AND operation = 'revoke'
            AND retain_until <= ?
-           AND NOT EXISTS (
+           AND EXISTS (
              SELECT 1 FROM registrations r
              WHERE r.host_id = registration_fences.host_id
                AND r.installation_id = registration_fences.installation_id
-               AND (r.state = 'active' OR r.ordered = 0)
+               AND r.state = 'revoked' AND r.ordered = 1
            )`,
       )
       .run(hostId, now);
@@ -938,8 +937,8 @@ export class SqliteRelayStore extends RelayStore {
   /**
    * Bound fences per host without evicting a row that a delayed operation
    * could still collide with. `Retry-After` is offered only when at least one
-   * revoke fence will actually become prunable; a host that is full of active
-   * register fences has no time at which capacity frees.
+   * revoke fence will actually become prunable. Active registrations and
+   * tombstones without a registration keep their slots indefinitely.
    */
   #reserveFence(hostId, now) {
     this.#pruneFences(hostId, now);
@@ -957,11 +956,11 @@ export class SqliteRelayStore extends RelayStore {
          FROM registration_fences f
          WHERE f.host_id = ?
            AND f.operation = 'revoke'
-           AND NOT EXISTS (
+           AND EXISTS (
              SELECT 1 FROM registrations r
              WHERE r.host_id = f.host_id
                AND r.installation_id = f.installation_id
-               AND (r.state = 'active' OR r.ordered = 0)
+               AND r.state = 'revoked' AND r.ordered = 1
            )`,
       )
       .get(hostId);

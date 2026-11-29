@@ -409,28 +409,20 @@ still holds an old token can compute a fresh `operationExpiresAt`, so pruning
 the fence would let that older generation roll back a live rotation. The fence
 for an active binding stays for as long as the registration row does.
 
-Only a revoke fence is pruned, and only after five minutes from its last
-accepted operation, the longest lifetime an operation can claim. Within that
-window, an operation created before the fence was recorded has already expired
-by the time the row can disappear. When it is pruned:
+A revoke fence for a known binding can be pruned five minutes after its last
+accepted operation. The registration row stays `revoked` and `ordered`, with
+no routing token. It continues to refuse every register for that binding and
+keeps revoke retries idempotent without consuming a fence slot.
 
-- A known binding still has a registration row in state `revoked` with its
-  `ordered` marker set and no routing token. That row keeps the binding final:
-  a versioned or unversioned `PUT` is stale, and a retry of the revoke is
-  idempotent without recreating a fence or consuming capacity.
-- An unknown-id tombstone has no registration row, so it expires with the
-  admission lifetime. That lifetime is its bound: a delayed operation created
-  before the tombstone has already expired and is refused by the deadline
-  check. A brand-new operation with a fresh deadline for that never-registered
-  id is a new binding. A host that starts a fresh pairing uses a new
-  `installationId`; it does not reuse a revoked one.
+A revoke of a missing binding keeps its tombstone indefinitely. It has no
+registration row to preserve finality, and an unversioned request has no
+operation deadline. A fresh pairing needs a new `installationId`.
 
 When the host's set is full, the new operation is refused with
-`429 {"error":"fence_capacity"}`. If at least one revoke fence will age out,
-the answer carries `Retry-After` derived from the earliest such fence. If every
-fence is an active register fence, there is no time at which capacity frees, so
-the answer carries no `Retry-After`. Nothing is evicted early: the per-host
-count is the intended growth bound, and an operator raises it deliberately.
+`429 {"error":"fence_capacity"}`. If a revoke fence for a known binding will
+age out, the reply carries a `Retry-After` based on the earliest such fence.
+Active bindings and missing-binding tombstones keep their slots. The
+per-host cap bounds retained fences, and an operator raises it deliberately.
 
 ### Body limits
 
@@ -474,8 +466,8 @@ a value copied from the request.
 
 `429` carries `Retry-After` in whole seconds, derived from the store's
 `retryAfterMs`: the remainder of the enqueue window, or the earliest revoke
-fence that will age out. A `fence_capacity` whose slots are all active register
-fences carries no `Retry-After`, because no time frees one. A store error is
+fence that will age out. When no fence will age out, `fence_capacity` omits
+`Retry-After`. A store error is
 logged nowhere and reported only as `503`; the handler never includes the
 store's message, a database path or request input. The handler logs nothing at
 all, so a rejected credential and the request that carried it are never written
