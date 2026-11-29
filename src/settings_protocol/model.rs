@@ -119,6 +119,10 @@ pub struct Revisions {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
+    /// An input-modalities cell is absent only when its key is absent. Lists
+    /// keep every visible string in order and other values are private.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lossless_input_modalities: bool,
     pub revisions: Revisions,
     pub registry: Option<Registry>,
     pub favorites: Vec<String>,
@@ -218,5 +222,36 @@ impl Secret {
 impl Drop for Secret {
     fn drop(&mut self) {
         self.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn older_read_rows_replies_do_not_advertise_lossless_input_modalities() {
+        // Older helpers could return this same list from ["text", 1] by
+        // dropping a non-string value, so the cell alone is not evidence.
+        let wire = json!({
+            "version": 1,
+            "revisions": {"registry": "r1", "favorites": "", "legacy": "", "keys": ""},
+            "registry": {"providers": [{
+                "id": "fixture", "fields": {}, "models": [{
+                    "input_modalities": {"type": "list", "value": ["text"]}
+                }]
+            }], "search": {}},
+            "favorites": [], "credentials": [], "models": [], "presets": [], "issues": [],
+            "claude_account": false
+        });
+        let snapshot: Snapshot = serde_json::from_value(wire).unwrap();
+        assert!(!snapshot.lossless_input_modalities);
+        let roundtrip = serde_json::to_value(snapshot).unwrap();
+        assert!(roundtrip.get("lossless_input_modalities").is_none());
+        assert_eq!(
+            roundtrip["registry"]["providers"][0]["models"][0]["input_modalities"],
+            json!({"type": "list", "value": ["text"]})
+        );
     }
 }
