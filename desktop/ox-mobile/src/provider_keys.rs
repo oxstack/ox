@@ -51,7 +51,7 @@ struct SaveTarget {
 /// One row's pending confirmation. Everything the confirmation shows and the
 /// request it authorizes is captured here, so a stale row, a refreshed
 /// revision or a reordered list cannot remove a key the user did not see.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RemoveTarget {
     revision: String,
     name: String,
@@ -252,8 +252,8 @@ impl ProviderKeys {
         cx.notify();
     }
 
-    fn cancel_remove(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+    fn cancel_remove(&mut self, target: &RemoveTarget, cx: &mut Context<Self>) {
+        if self.busy || self.remove.as_ref() != Some(target) {
             return;
         }
         self.remove = None;
@@ -261,7 +261,7 @@ impl ProviderKeys {
     }
 
     fn remove(&mut self, target: RemoveTarget, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.remove.as_ref() != Some(&target) {
             return;
         }
         // The confirmation is consumed once. Compare the live snapshot again,
@@ -276,6 +276,7 @@ impl ProviderKeys {
                     && row.name == target.name
                     && row.scope == target.scope
                     && row.label == target.label
+                    && row.detail == target.detail
                     && row.configured == target.configured
                     && row.environment == target.environment
             });
@@ -505,6 +506,7 @@ impl Render for ProviderKeys {
                 });
                 if let Some(target) = pending {
                     let name = target.name.clone();
+                    let cancel_target = target.clone();
                     card = card
                         .child(
                             div()
@@ -542,8 +544,8 @@ impl Render for ProviderKeys {
                                 .child(
                                     button(("cancel-remove-provider-key", index), "Cancel")
                                         .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_remove(cx)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_remove(&cancel_target, cx)
                                         })),
                                 ),
                         );
