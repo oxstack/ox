@@ -17,9 +17,11 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the shipped native client from #97 and production
-evidence through #112. Update it as features land and record device
-verification in the gates below.
+The status column reflects the code on `main` at `baa59f1`: the shipped
+native client from #97, host folder browsing from #108, the approval bridge
+and relay pieces from #132-#135 and #139, Android direct-distribution tooling
+from #146, and TestFlight evidence through #112. Update it as features land
+and record device verification in the gates below.
 
 ### Status words
 
@@ -48,9 +50,9 @@ memory, 6 advanced configuration.
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `absent`. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `absent`. |
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
-| P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `partial` - projects and routes are listed (`mobile.rs` `projects_screen`, `routes_screen`). The phone cannot browse or add a project, and cannot start in a project the host has not registered. |
+| P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `present` - the Projects screen lists the projects the host reports and browses host folders through the signed `browse_folders` settings request, with parent navigation and paging (`mobile.rs` `projects_screen`, `folders_screen`; `remote.rs` `folders`). Choosing a folder opens it through `choose_project`, which makes the folder a reachable project after the host's directory and route checks and adds it to the phone's project list; the route screen then starts the subscription. There is no separate project-name form. |
 | P8 | Start a new conversation on a route. `index.html` `#create`. | native · 1 | `present` - New conversation in `sessions_screen`, then the shared composer. |
-| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial` - the signed TestFlight upload from `main` succeeded. App Store Connect processing, internal tester access, and device installation still need verification. See G1. |
+| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial` - another signed TestFlight upload from `main` succeeded ([run 46212259438, job 141192292612](https://github.com/oxstack/ox/actions/runs/46212259438/job/141192292612)), including the #132 app bridge. App Store Connect processing, internal tester access, and device installation still need verification. See G1. |
 
 ### 2. Daily sessions
 
@@ -65,7 +67,7 @@ memory, 6 advanced configuration.
 | P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
-| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - see N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
+| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - #132 adds an iOS bridge that reports permission and registration outcomes, token rotation and taps carrying only the opaque approval reference; there is no enrollment, tap routing or per-event preference screen. See N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
 | P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `absent` - the native client follows GPUI defaults and has no phone preference screen. |
 
 ### 3. Terminal
@@ -111,7 +113,7 @@ Issue #95 requires these native capabilities before PWA retirement.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
-| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. `mobile-push-relay` already provides APNs and FCM transports, durable SQLite registrations, and leased dispatch. The host has a signed relay client. Native enrollment, production deployment, and verified tap-through are pending. | G6, G1, G2 |
+| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. On `main`, `mobile-push-relay` provides APNs and FCM transports, durable SQLite registrations, leased dispatch and ordered register/revoke protections (#135, #139). #132 adds an iOS registration and tap-intent bridge only: permission and registration outcomes, token rotation, and taps that carry the opaque `ox.approval_ref`, with no enrollment, full app routing or approval decision. #133 adds a signed read-only lookup from that reference to a scope and thread, #134 reads an optional host relay configuration file that nothing yet wires into the server, and the host has a signed relay wire client. Still unverified: native enrollment, routing a tap to the host and ask from a cold launch or for a resolved or offline request, a deployed relay with provider credentials, and the production APNs entitlement. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
 | N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `absent`. | G6 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
@@ -133,12 +135,12 @@ need a real run before this document can call anything complete.
 
 | Gate | Why it is unverified |
 | --- | --- |
-| G1 TestFlight processing and tester access | The [first signed upload from `main`](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) succeeded for OX Mobile 0.1.0 (661.1). App Store Connect processing, internal tester availability, and installation remain to be verified. |
-| G2 A signed app that can receive push | The signing job supports `OX_IOS_REQUIRE_PRODUCTION_APNS=1` and verifies `aps-environment=production` in the profile and signed app. Enable that path for the pilot, verify the resulting signed build, and confirm native registration on a physical iPhone. |
+| G1 TestFlight processing and tester access | [The first signed upload from `main`](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) succeeded for OX Mobile 0.1.0 (661.1), and [another signed upload](https://github.com/oxstack/ox/actions/runs/46212259438/job/141192292612) succeeded with the #132 approval bridge included. App Store Connect processing, internal tester availability, and installation on a device remain to be verified. |
+| G2 A signed app that can receive push | The signing job supports `OX_IOS_REQUIRE_PRODUCTION_APNS=1` and verifies `aps-environment=production` in the profile and signed app. #132 adds the bridge that can request authorization and register for remote notifications, but the production-entitlement path has not been enabled and verified for the pilot, and native registration on a physical iPhone is unconfirmed. |
 | G3 Camera QR scanning | `Info.plist` has no `NSCameraUsageDescription`, and the native app has no camera code. The browser scanner (`pair-camera.js`) does not carry over. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
-| G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
-| G6 Approval push and tap-through | Verify production relay deployment and APNs/FCM credentials, native registration, delivery to physical devices, and cold-start tap-through. The iOS release pipeline can require and verify the production APNs entitlement, but an APNs-enabled pilot build still needs verification. |
+| G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. #146 adds an unsigned release build and a signing script for direct distribution; the signer checks that the APK is non-debuggable, 16 KiB aligned, and signed with the expected certificate. That path has not produced a delivered APK, and keyboard, camera, notification and input-fixture checks on a physical Android device remain open. |
+| G6 Approval push and tap-through | The pieces on `main` stop short of a working path: #132 bridges iOS registration and tap intents, #133 looks up the tapped reference on the host, #134 reads an optional relay configuration file, and #135/#139 order relay registrations and bind delivery to the confirmed one. Still to verify: enrollment, routing a tap to the host and ask (including cold start, resolved and offline asks), production relay deployment and APNs/FCM credentials, the production APNs entitlement in a pilot build, and delivery to physical devices. |
 | G7 Live Activity and biometric gate | No code path. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
 | G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
