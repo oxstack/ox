@@ -1,11 +1,15 @@
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
+ * The schema as shipped in version 1. A database that already has it is moved
+ * to version 2 by adding the `ordered` marker and `registration_fences` below;
+ * no existing row is rewritten and no fence is invented for a registration.
+ *
  * Only opaque identifiers, the provider routing token, delivery bookkeeping
  * and the per-host enqueue window are stored. Prompts, session content,
  * pairing private keys and approval decisions have no column here.
  */
-export const SCHEMA_SQL = `
+export const SCHEMA_V1_SQL = `
 CREATE TABLE registrations (
   registration_id TEXT PRIMARY KEY,
   host_id TEXT NOT NULL,
@@ -61,3 +65,55 @@ CREATE TABLE enqueue_windows (
   enqueue_count INTEGER NOT NULL CHECK (enqueue_count >= 1)
 ) STRICT;
 `;
+
+/**
+ * The version-2 marker on a registration. It records that a binding has seen
+ * at least one versioned operation and must never be changed by an unversioned
+ * one again. The default exists so a migrated version-1 row reads as legacy
+ * until its first versioned operation.
+ */
+export const ORDERED_COLUMN_SQL = `
+ALTER TABLE registrations
+  ADD COLUMN ordered INTEGER NOT NULL DEFAULT 0 CHECK (ordered IN (0, 1));
+`;
+
+/**
+ * The ordering fence added in version 2.
+ *
+ * One row per `(host_id, installation_id)` records the newest versioned
+ * register or revoke the relay has applied. An active register row carries no
+ * copy of the provider or routing token: a same-version `PUT` compares those
+ * against the registration row itself. A revoke row can exist without a
+ * registration row: it is the tombstone that makes a versioned revoke of a
+ * missing binding final.
+ *
+ * `retain_until` is the earliest time the row may be pruned. It is never
+ * shorter than the maximum operation lifetime measured from the last accepted
+ * operation, so a delayed operation that was created before this revoke fence
+ * was recorded has already expired when the row disappears. Active register
+ * fences are never pruned by time; a registration row marked `ordered` keeps a
+ * known revoked binding final after its revoke fence is pruned.
+ */
+export const REGISTRATION_FENCES_SQL = `
+CREATE TABLE registration_fences (
+  host_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  operation TEXT NOT NULL CHECK (operation IN ('register', 'revoke')),
+  recorded_at INTEGER NOT NULL,
+  retain_until INTEGER NOT NULL,
+  PRIMARY KEY (host_id, installation_id)
+) STRICT;
+
+CREATE INDEX registration_fences_retention
+  ON registration_fences (host_id, retain_until);
+`;
+
+export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;
+
+/**
+ * Add the marker and the fence table without reading or rewriting any existing
+ * row. Every version-1 registration starts as `ordered = 0` and keeps its
+ * generation, token and timestamps exactly as they were.
+ */
+export const MIGRATION_1_TO_2_SQL = `${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;

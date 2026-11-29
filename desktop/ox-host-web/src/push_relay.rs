@@ -703,3 +703,7 @@ fn unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+// The server wiring that calls this lands separately.
+#[allow(dead_code)]
+pub(crate) mod host_config;
