@@ -8,6 +8,7 @@ import {
   APPROVAL_REF,
   DEVICE_TOKEN,
   NOW,
+  PAIRING_HINT,
   approvalRequest,
   scriptedTransport,
 } from './helpers.js';
@@ -95,13 +96,13 @@ test('sends a Firebase installation ID as the only FCM destination', async () =>
   const installationId = 'c123456789AbCDef_-mnoP';
   const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
   const outcome = await adapter(transport, { targetField: 'fid' })
-    .send(approvalRequest({ routingToken: installationId }));
+    .send(approvalRequest({ routingToken: installationId, pairingHint: PAIRING_HINT }));
 
   assert.equal(outcome.status, Status.DELIVERED);
   assert.deepEqual(JSON.parse(transport.calls[0].body).message, {
     fid: installationId,
     notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
-    data: { approval_ref: APPROVAL_REF },
+    data: { approval_ref: APPROVAL_REF, pairing_hint: PAIRING_HINT },
     android: {
       priority: 'high',
       ttl: '600s',
@@ -140,6 +141,30 @@ test('refuses an oversized payload without asking for an access token', async ()
   });
   assert.equal(asked, 0);
   assert.equal(transport.calls.length, 0);
+});
+
+test('counts the optional pairing hint toward the FCM body limit', async () => {
+  const emptyMessage = buildFcmMessage({ routingToken: '', approvalRef: APPROVAL_REF, ttlSeconds: 2_419_200 });
+  const routingToken = 'a'.repeat(4096 - Buffer.byteLength(JSON.stringify(emptyMessage)));
+  const request = approvalRequest({ routingToken, expiresAt: NOW + 2_419_200_000 });
+  let asked = 0;
+  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
+  const push = adapter(transport, {
+    accessTokenProvider: async () => {
+      asked += 1;
+      return ACCESS_TOKEN;
+    },
+  });
+
+  assert.equal((await push.send(request)).status, Status.DELIVERED);
+  assert.equal(Buffer.byteLength(transport.calls[0].body), 4096);
+  assert.deepEqual({ ...await push.send({ ...request, pairingHint: PAIRING_HINT }) }, {
+    provider: 'fcm',
+    status: Status.INVALID_REQUEST,
+    reason: 'payload_too_large',
+  });
+  assert.equal(asked, 1);
+  assert.equal(transport.calls.length, 1);
 });
 
 test('returns the FCM message id on delivery', async () => {
