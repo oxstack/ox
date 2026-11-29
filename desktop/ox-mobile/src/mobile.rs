@@ -423,6 +423,8 @@ impl Mobile {
             }
             self.catalog.stop();
         }
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
@@ -431,6 +433,9 @@ impl Mobile {
         }
         self.screen = screen;
         self.error = None;
+        if returning_to_conversation {
+            self.refresh_conversation(window, cx);
+        }
         cx.notify();
     }
 
