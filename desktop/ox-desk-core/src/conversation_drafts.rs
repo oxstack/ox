@@ -360,9 +360,10 @@ fn marker_is_valid(thread: &str, message: &str) -> bool {
     !thread.is_empty() && !message.is_empty() && message.len() <= MAX_MARKER_BYTES
 }
 
-/// The bounded read shared by `load` and the identity-checked removal. A
-/// missing, oversized or malformed file reads as `None`, exactly as `load`
-/// treats it, so neither operation can act on bytes it did not fully parse.
+/// The bounded read shared by `load`, the identity check and the
+/// identity-checked removal. A missing, oversized or malformed file reads as
+/// `None`, exactly as `load` treats it, so no caller can act on bytes it did
+/// not fully parse.
 fn read_saved(path: &Path) -> io::Result<Option<Saved>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -376,6 +377,18 @@ fn read_saved(path: &Path) -> io::Result<Option<Saved>> {
         return Ok(None);
     }
     Ok(serde_json::from_slice::<Saved>(&bytes).ok())
+}
+
+/// The pairing identity recorded in a readable draft file, even when it holds
+/// no drafts. Missing, oversized, malformed and unknown-version files have
+/// none.
+///
+/// This lets a caller move the single file an older build wrote to that
+/// credential's own file, and only for the credential that wrote it.
+pub fn stored_identity(path: &Path) -> io::Result<Option<String>> {
+    Ok(read_saved(path)?
+        .filter(|saved| saved.version == VERSION)
+        .map(|saved| saved.identity))
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -741,5 +754,32 @@ mod tests {
             ["typed"]
         );
         assert_eq!(loaded.restored_len(), 0);
+    }
+
+    #[test]
+    fn stored_identity_reads_the_envelope_without_exposing_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        assert_eq!(stored_identity(&path).unwrap(), None);
+
+        let scope = scope("/p", Runtime::Codex, None);
+        save(&path, "pairing-a", &[(scope, None, "typed")]);
+        assert_eq!(
+            stored_identity(&path).unwrap().as_deref(),
+            Some("pairing-a")
+        );
+
+        // An empty file still names its pairing: adoption must not depend on
+        // there being text left.
+        let empty = dir.path().join("empty.json");
+        DraftFile::empty("pairing-a").save(&empty).unwrap();
+        assert_eq!(
+            stored_identity(&empty).unwrap().as_deref(),
+            Some("pairing-a")
+        );
+
+        let malformed = dir.path().join("malformed.json");
+        fs::write(&malformed, b"{").unwrap();
+        assert_eq!(stored_identity(&malformed).unwrap(), None);
     }
 }

@@ -28,7 +28,7 @@ mod credentials_store;
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
