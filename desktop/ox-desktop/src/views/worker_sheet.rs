@@ -710,7 +710,11 @@ impl Workbench {
                     .child(self.model_row(p, &choice, cx));
             }
             Launch::Handoff(draft) => {
-                body = body.child(self.runtime_row(p, &choice, cx));
+                // The request is the one field every handoff needs, so it leads.
+                // Below a long list of destination checkouts it was off screen.
+                body = body
+                    .child(field(p, "Request", Textarea::new(&draft.request)))
+                    .child(self.runtime_row(p, &choice, cx));
                 let targets = self.handoff_destinations(cx);
                 if !targets.is_empty() || draft.destination.is_some() {
                     let mut chips = row().flex_wrap().gap_1().child(button(
@@ -759,7 +763,17 @@ impl Workbench {
                             }),
                         ));
                     }
-                    body = body.child(field(p, "Host", chips));
+                    // A host with many checkouts of this repository must not push
+                    // the model and permission fields out of the sheet.
+                    body = body.child(field(
+                        p,
+                        "Host",
+                        div()
+                            .id("handoff-hosts")
+                            .max_h(px(132.))
+                            .overflow_y_scrollbar()
+                            .child(chips),
+                    ));
                 }
                 body = body.child(self.model_row(p, &choice, cx));
             }
@@ -777,8 +791,7 @@ impl Workbench {
         body = body.child(self.permission_row(p, &choice, cx));
         match launch {
             Launch::Worker(_) => {}
-            Launch::Handoff(draft) => {
-                body = body.child(field(p, "Request", Textarea::new(&draft.request)));
+            Launch::Handoff(_) => {
                 let route = choice.runtime.route(choice.model.clone());
                 if let Some(notice) = self.store.as_ref().and_then(|store| {
                     let source = store.thread_route(Some(&choice.owner));
