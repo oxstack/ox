@@ -1,0 +1,957 @@
+//! Opt-in Android Firebase Cloud Messaging adapter.
+//!
+//! The Firebase SDK is packaged only by `build-android-fcm.sh`, and this
+//! module is compiled only with the `android-fcm` feature that the pilot
+//! build enables. The Java side owns every Firebase call. Rust receives typed
+//! events through the same `#[no_mangle]` JNI callbacks that the QR camera
+//! bridge uses, and exposes one bounded subscription to the GPUI caller.
+//!
+//! Nothing here starts registration, requests permission or reads an intent
+//! at import time. `register`, `unregister`, `request_notification_permission`
+//! and `capture_launch_intent` are the explicit entry points a settings screen
+//! or launch path will call.
+//!
+//! The hub keeps one bounded inbox as its only event store. Publishing
+//! appends to it and signals a one-slot wake channel; a subscription reads
+//! from the inbox itself when it receives, so a full wake slot cannot strand
+//! an event. Subscribing again replaces the previous subscription.
+//!
+//! Firebase Messaging 26.0.2 calls `onRegistered(String)` with a Firebase
+//! installation ID. That identifier is not the legacy FCM registration
+//! token, and no legacy token API is used here. The identifier is opaque,
+//! bounded and redacted from `Debug`; it is never logged.
+
+#![allow(dead_code)] // The settings UI that consumes this API is a follow-up.
+
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+/// The canonical opaque approval reference length carried by a typed intent.
+pub const APPROVAL_REF_LEN: usize = 43;
+/// Final base64url characters whose two spare bits are zero. A canonical
+/// 32-byte SHA-256 reference re-encodes unchanged only when the last sextet
+/// has these low bits clear, matching `ox_host_web::approval_ref::is_ref`.
+const CANONICAL_REF_TAILS: &[u8] = b"AEIMQUYcgkosw048";
+/// Keep only the most recent refs when deduplicating launch intents.
+pub const MAX_RECENT_APPROVAL_REFS: usize = 16;
+/// Keep at most this many events until the Rust caller drains them.
+pub const MAX_PENDING_EVENTS: usize = 64;
+/// The relay's routing-token pattern bounds a Firebase installation ID.
+pub const REGISTRATION_ID_MAX_LEN: usize = 512;
+
+/// A Firebase installation ID from `FirebaseMessagingService.onRegistered`.
+///
+/// This is deliberately a different type from a legacy registration token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistrationId(String);
+
+impl RegistrationId {
+    fn parse(value: &str) -> Option<Self> {
+        let len = value.len();
+        if !(8..=REGISTRATION_ID_MAX_LEN).contains(&len) {
+            return None;
+        }
+        value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+            .then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RegistrationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RegistrationId(<redacted>)")
+    }
+}
+
+/// A canonical 43-character base64url approval reference from a typed intent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalRef(String);
+
+impl ApprovalRef {
+    pub fn parse(value: &str) -> Option<Self> {
+        let bytes = value.as_bytes();
+        if bytes.len() != APPROVAL_REF_LEN {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        // 43 base64url characters carry 256 bits plus two spare bits. Only a
+        // final character whose spare bits are zero is the canonical spelling
+        // of the 32-byte digest; `a` repeated 43 times, for example, decodes to
+        // 32 bytes but re-encodes differently.
+        CANONICAL_REF_TAILS
+            .contains(&bytes[APPROVAL_REF_LEN - 1])
+            .then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApprovalRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ApprovalRef(<redacted>)")
+    }
+}
+
+/// The Android 13+ notification permission as the settings UI will show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPermission {
+    NotRequired,
+    NotRequested,
+    Granted,
+    Denied,
+    Unknown,
+}
+
+impl NotificationPermission {
+    pub(crate) fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::NotRequired,
+            1 => Self::NotRequested,
+            2 => Self::Granted,
+            3 => Self::Denied,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn allows_alerts(self) -> bool {
+        matches!(self, Self::NotRequired | Self::Granted)
+    }
+}
+
+/// A Firebase failure reduced to a stable category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FcmError {
+    pub code: i32,
+}
+
+/// Typed events handed from the Java adapter to the Rust caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Registered(RegistrationId),
+    Unregistered,
+    RegistrationFailed(FcmError),
+    NotificationPermission(NotificationPermission),
+    ApprovalRef(ApprovalRef),
+}
+
+#[derive(Debug, Default)]
+struct RecentRefs {
+    refs: VecDeque<ApprovalRef>,
+}
+
+impl RecentRefs {
+    /// Remember a ref and report whether it is new.
+    fn insert(&mut self, value: ApprovalRef) -> bool {
+        if self.refs.iter().any(|seen| seen == &value) {
+            return false;
+        }
+        self.refs.push_back(value);
+        if self.refs.len() > MAX_RECENT_APPROVAL_REFS {
+            self.refs.pop_front();
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Inbox {
+    events: VecDeque<Event>,
+    refs: RecentRefs,
+}
+
+impl Inbox {
+    pub(crate) const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            refs: RecentRefs {
+                refs: VecDeque::new(),
+            },
+        }
+    }
+
+    /// Buffer an event and report whether it was accepted.
+    ///
+    /// Approval refs are deduplicated against the bounded recent set. When the
+    /// queue is full, a non-ref event is dropped before any approval ref, and
+    /// an incoming ref evicts the oldest ref only when the queue holds refs
+    /// only. Every structure stays bounded.
+    pub(crate) fn push(&mut self, event: Event) -> bool {
+        if let Event::ApprovalRef(reference) = &event {
+            if self
+                .events
+                .iter()
+                .any(|pending| matches!(pending, Event::ApprovalRef(seen) if seen == reference))
+            {
+                return false;
+            }
+            if !self.refs.insert(reference.clone()) {
+                return false;
+            }
+        }
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            match self
+                .events
+                .iter()
+                .position(|pending| !matches!(pending, Event::ApprovalRef(_)))
+            {
+                Some(index) => {
+                    self.events.remove(index);
+                }
+                None if matches!(event, Event::ApprovalRef(_)) => {
+                    self.events.pop_front();
+                }
+                None => return false,
+            }
+        }
+        self.events.push_back(event);
+        true
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<Event> {
+        self.events.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.events.len()
+    }
+}
+
+/// Bounded hand-off from Java callbacks to the one active GPUI subscription.
+///
+/// The inbox is the source of truth. Publishing only appends to it and then
+/// signals the one-slot wake channel, so a full wake slot never holds back an
+/// event. Subscribing again replaces the previous subscription: the old
+/// wrapper cannot take anything afterwards, and events still buffered belong
+/// to the replacement.
+#[derive(Debug)]
+pub(crate) struct Hub {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    inbox: Inbox,
+    generation: u64,
+    wake: Option<flume::Sender<()>>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Hub {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    inbox: Inbox::new(),
+                    generation: 0,
+                    wake: None,
+                }),
+            }),
+        }
+    }
+
+    /// Buffer one event and wake the active subscription.
+    pub(crate) fn publish(&mut self, event: Event) {
+        let wake = {
+            let mut state = self.shared.lock();
+            if !state.inbox.push(event) {
+                return;
+            }
+            state.wake.clone()
+        };
+        if let Some(wake) = wake {
+            // A full slot means a wake is already pending; a disconnected
+            // receiver has nobody to wake. Either way the inbox keeps the
+            // event for the next subscription.
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// Create the one active subscription and hand it everything buffered.
+    ///
+    /// Calling this again disconnects the previous subscription, which can
+    /// never take an event again. Anything left in the inbox is delivered to
+    /// this new subscription.
+    pub(crate) fn subscribe(&mut self) -> Subscription {
+        let (wake, receiver) = flume::bounded(1);
+        let (generation, previous) = {
+            let mut state = self.shared.lock();
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
+            let previous = state.wake.replace(wake);
+            (generation, previous)
+        };
+        // Dropping the old sender wakes a receiver waiting on it. Do it
+        // outside the lock so no waker can re-enter the hub while it is held.
+        drop(previous);
+        Subscription {
+            shared: Arc::clone(&self.shared),
+            wake: receiver,
+            generation,
+        }
+    }
+}
+
+/// The one active event subscription returned by [`Hub::subscribe`].
+///
+/// It reads directly from the hub's bounded inbox, so the wake slot can never
+/// hold an event back. A wrapper whose subscription has been replaced reports
+/// `Disconnected` and never consumes an event again.
+#[derive(Debug)]
+pub struct Subscription {
+    shared: Arc<Shared>,
+    wake: flume::Receiver<()>,
+    generation: u64,
+}
+
+impl Subscription {
+    /// Take the oldest retained event, or report that none is waiting.
+    pub fn try_recv(&self) -> Result<Event, flume::TryRecvError> {
+        self.take()?.ok_or(flume::TryRecvError::Empty)
+    }
+
+    /// Wait for the oldest retained event.
+    ///
+    /// The inbox lock is released before awaiting the wake slot. A replaced
+    /// subscription returns `Disconnected` instead of handing events to the
+    /// old caller.
+    pub async fn recv_async(&self) -> Result<Event, flume::RecvError> {
+        loop {
+            match self.take() {
+                Ok(Some(event)) => return Ok(event),
+                Ok(None) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            if self.wake.recv_async().await.is_err() {
+                return Err(flume::RecvError::Disconnected);
+            }
+        }
+    }
+
+    fn take(&self) -> Result<Option<Event>, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        Ok(state.inbox.pop_front())
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::{
+        ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId, Subscription,
+    };
+    use jni::{
+        EnvUnowned,
+        errors::ThrowRuntimeExAndDefault,
+        objects::{JClass, JObject, JObjectArray, JString, JValue},
+    };
+    use std::sync::{LazyLock, Mutex, MutexGuard};
+
+    static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(|| Mutex::new(Hub::new()));
+
+    fn hub() -> MutexGuard<'static, Hub> {
+        HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Subscribe to typed registration, permission and approval-ref events.
+    pub fn events() -> Subscription {
+        hub().subscribe()
+    }
+
+    /// Ask Firebase to register, only because Rust called this.
+    pub fn register() {
+        if call_cloud_method("register").is_err() {
+            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+        }
+    }
+
+    /// Ask Firebase to unregister, only because Rust called this.
+    pub fn unregister() {
+        if call_cloud_method("unregister").is_err() {
+            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+        }
+    }
+
+    /// Read the current notification permission without prompting.
+    pub fn notification_permission() -> NotificationPermission {
+        match notification_permission_code() {
+            Ok(code) => NotificationPermission::from_code(code),
+            Err(_) => NotificationPermission::Unknown,
+        }
+    }
+
+    /// Ask Java to show the Android 13+ permission prompt once. Java keeps one
+    /// ticket in flight, bounds the wait and reports the result (or `Unknown`
+    /// on timeout or lifecycle cancellation) through `nativeOnResult`, so no
+    /// worker thread waits on an OS prompt that may never answer.
+    pub fn request_notification_permission() {
+        if request_permission().is_err() {
+            hub().publish(Event::NotificationPermission(
+                NotificationPermission::Unknown,
+            ));
+        }
+    }
+
+    /// Capture only a typed approval intent on the activity that launched the
+    /// app. The Java side validates the action, the extra's type and the
+    /// canonical 43-character ref, then deduplicates a bounded store.
+    pub fn capture_launch_intent() {
+        let Ok(refs) = approval_refs_from_launch_intent() else {
+            return;
+        };
+        let mut hub = hub();
+        for value in refs {
+            if let Some(reference) = ApprovalRef::parse(&value) {
+                hub.publish(Event::ApprovalRef(reference));
+            }
+        }
+    }
+
+    fn call_cloud_method(method: &'static str) -> Result<(), String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let class =
+                gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXCloudMessaging")?;
+            let result = match method {
+                "register" => env.call_static_method(
+                    &class,
+                    jni::jni_str!("register"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                ),
+                "unregister" => env.call_static_method(
+                    &class,
+                    jni::jni_str!("unregister"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                ),
+                _ => return Err("unknown Cloud Messaging method".into()),
+            };
+            result.map(|_| ()).map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn notification_permission_code() -> Result<i32, String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class = gpui_mobile::android::jni::find_app_class(
+                env,
+                "dev.ox.mobile.OXNotificationPermission",
+            )?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("status"),
+                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.i())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn request_permission() -> Result<(), String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class = gpui_mobile::android::jni::find_app_class(
+                env,
+                "dev.ox.mobile.OXNotificationPermission",
+            )?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("request"),
+                jni::jni_sig!("(Landroid/app/Activity;)V"),
+                &[JValue::Object(&activity)],
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn approval_refs_from_launch_intent() -> Result<Vec<String>, String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class =
+                gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXApprovalIntents")?;
+            let value = env
+                .call_static_method(
+                    &class,
+                    jni::jni_str!("capture"),
+                    jni::jni_sig!("(Landroid/app/Activity;)[Ljava/lang/String;"),
+                    &[JValue::Object(&activity)],
+                )
+                .and_then(|value| value.l())
+                .map_err(|error| {
+                    env.exception_clear();
+                    error.to_string()
+                })?;
+            if value.is_null() {
+                return Ok(Vec::new());
+            }
+            let array = unsafe { JObjectArray::<JObject>::from_raw(env, value.as_raw()) };
+            let len = array.len(env).map_err(|error| error.to_string())?;
+            let mut refs = Vec::with_capacity(len);
+            for index in 0..len {
+                let item = array
+                    .get_element(env, index)
+                    .map_err(|error| error.to_string())?;
+                let value = gpui_mobile::android::jni::get_string(env, &item);
+                if !value.is_empty() {
+                    refs.push(value);
+                }
+            }
+            Ok(refs)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistered<'local>(
+        mut env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        value: JString<'local>,
+    ) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            if let Ok(value) = value.try_to_string(env)
+                && let Some(registration_id) = RegistrationId::parse(&value)
+            {
+                hub().publish(Event::Registered(registration_id));
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) {
+        hub().publish(Event::Unregistered);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationFailed(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+        code: jni::sys::jint,
+    ) {
+        hub().publish(Event::RegistrationFailed(FcmError { code }));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+        code: jni::sys::jint,
+    ) {
+        hub().publish(Event::NotificationPermission(
+            NotificationPermission::from_code(code),
+        ));
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android::{
+    capture_launch_intent, events, notification_permission, register,
+    request_notification_permission, unregister,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{Arc, Condvar, Mutex},
+        task::{Context, Poll, Wake, Waker},
+        time::{Duration, Instant},
+    };
+
+    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    /// Encode a reference fixture exactly as the host's SHA-256 ref is encoded.
+    fn base64url(bytes: &[u8]) -> String {
+        let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let first = chunk[0] as u32;
+            let second = chunk.get(1).copied().unwrap_or(0) as u32;
+            let third = chunk.get(2).copied().unwrap_or(0) as u32;
+            let value = (first << 16) | (second << 8) | third;
+            encoded.push(B64URL[((value >> 18) & 0x3f) as usize] as char);
+            encoded.push(B64URL[((value >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                encoded.push(B64URL[((value >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                encoded.push(B64URL[(value & 0x3f) as usize] as char);
+            }
+        }
+        encoded
+    }
+
+    fn canonical_ref(seed: u8) -> String {
+        base64url(&[seed; 32])
+    }
+
+    fn reference(seed: u8) -> ApprovalRef {
+        ApprovalRef::parse(&canonical_ref(seed)).expect("valid fixture ref")
+    }
+
+    #[test]
+    fn approval_refs_accept_only_canonical_43_character_base64url() {
+        let zero = canonical_ref(0);
+        assert_eq!(zero.len(), APPROVAL_REF_LEN);
+        assert!(ApprovalRef::parse(&zero).is_some());
+        assert!(ApprovalRef::parse(&canonical_ref(0xff)).is_some());
+        assert!(ApprovalRef::parse(&format!("{}A", "A".repeat(42))).is_some());
+        let with_url_chars = format!("{}-_A", "A".repeat(40));
+        assert!(ApprovalRef::parse(&with_url_chars).is_some());
+
+        // Every canonical tail has its two spare bits clear.
+        for tail in CANONICAL_REF_TAILS {
+            let value = format!("{}{}", "A".repeat(42), *tail as char);
+            assert!(ApprovalRef::parse(&value).is_some(), "{value:?}");
+        }
+        for tail in B64URL {
+            if CANONICAL_REF_TAILS.contains(tail) {
+                continue;
+            }
+            let value = format!("{}{}", "A".repeat(42), *tail as char);
+            assert!(
+                ApprovalRef::parse(&value).is_none(),
+                "accepted noncanonical tail in {value:?}"
+            );
+        }
+
+        // Same length, alphabet and decoded bytes, but nonzero padding bits.
+        assert!(ApprovalRef::parse(&"a".repeat(43)).is_none());
+        assert!(ApprovalRef::parse(&"a".repeat(42)).is_none());
+        assert!(ApprovalRef::parse(&"a".repeat(44)).is_none());
+        assert!(ApprovalRef::parse("").is_none());
+        for value in [
+            format!("{} ", "a".repeat(42)),
+            format!("{}.", "a".repeat(42)),
+            format!("{}/", "a".repeat(42)),
+            format!("{}+", "a".repeat(42)),
+            format!("{}é", "a".repeat(42)),
+            format!("{}\n", "a".repeat(42)),
+        ] {
+            assert!(ApprovalRef::parse(&value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn registration_ids_are_bounded_and_debug_redacts_them() {
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        assert_eq!(id.as_str(), "fixture-fid-123456");
+        assert!(RegistrationId::parse("short").is_none());
+        assert!(RegistrationId::parse(&"a".repeat(REGISTRATION_ID_MAX_LEN + 1)).is_none());
+        assert!(RegistrationId::parse("has space").is_none());
+        let formatted = format!("{id:?}");
+        assert!(!formatted.contains(id.as_str()));
+        assert!(formatted.contains("<redacted>"));
+
+        let event = Event::Registered(id);
+        let formatted = format!("{event:?}");
+        assert!(!formatted.contains("fixture-fid-123456"));
+        assert!(formatted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn approval_refs_are_deduplicated_within_a_bounded_window() {
+        let first = reference(b'a');
+        let second = reference(b'b');
+        let mut seen = RecentRefs::default();
+        assert!(seen.insert(first.clone()));
+        assert!(!seen.insert(first.clone()));
+        assert!(seen.insert(second.clone()));
+        assert_eq!(seen.refs.len(), 2);
+
+        for index in 0..MAX_RECENT_APPROVAL_REFS {
+            seen.insert(reference(index as u8));
+        }
+        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+        assert!(
+            seen.insert(first),
+            "the oldest ref aged out, so it may be captured again"
+        );
+        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+    }
+
+    #[test]
+    fn inbox_stays_bounded_and_keeps_approval_refs() {
+        let mut inbox = Inbox::new();
+        for _ in 0..MAX_PENDING_EVENTS {
+            assert!(inbox.push(Event::RegistrationFailed(FcmError { code: 1 })));
+        }
+        let tap = reference(b'c');
+        assert!(inbox.push(Event::ApprovalRef(tap.clone())));
+        assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
+        let drained = inbox.drain();
+        assert!(matches!(
+            drained.last(),
+            Some(Event::ApprovalRef(value)) if value == &tap
+        ));
+
+        let mut inbox = Inbox::new();
+        for index in 0..MAX_PENDING_EVENTS {
+            inbox.push(Event::ApprovalRef(reference(index as u8)));
+        }
+        assert!(
+            !inbox.push(Event::RegistrationFailed(FcmError { code: 2 })),
+            "a non-ref event is discarded rather than evicting a ref"
+        );
+        assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
+    }
+
+    #[test]
+    fn a_duplicate_launch_ref_does_not_enter_the_inbox() {
+        let mut inbox = Inbox::new();
+        let value = reference(b'd');
+        assert!(inbox.push(Event::ApprovalRef(value.clone())));
+        assert!(!inbox.push(Event::ApprovalRef(value)));
+        assert_eq!(inbox.len(), 1);
+    }
+
+    #[test]
+    fn a_ref_still_queued_is_not_readded_after_the_recent_window_moves() {
+        let mut inbox = Inbox::new();
+        let old = reference(b'e');
+        assert!(inbox.push(Event::ApprovalRef(old.clone())));
+        for index in 0..MAX_RECENT_APPROVAL_REFS {
+            assert!(inbox.push(Event::ApprovalRef(reference(index as u8))));
+        }
+        assert!(!inbox.push(Event::ApprovalRef(old)));
+        assert_eq!(inbox.len(), MAX_RECENT_APPROVAL_REFS + 1);
+    }
+
+    #[test]
+    fn a_subscriber_receives_events_buffered_before_it_subscribed() {
+        let mut hub = Hub::new();
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::Registered(id.clone()));
+        let receiver = hub.subscribe();
+        assert_eq!(receiver.try_recv(), Ok(Event::Registered(id)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_wake_slot_cannot_strand_the_latest_event() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        for code in 0..=MAX_PENDING_EVENTS as i32 {
+            hub.publish(Event::RegistrationFailed(FcmError { code }));
+        }
+
+        let mut received = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(received.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            received.first(),
+            Some(&Event::RegistrationFailed(FcmError { code: 1 })),
+            "the oldest retained event is delivered first"
+        );
+        assert_eq!(
+            received.last(),
+            Some(&Event::RegistrationFailed(FcmError {
+                code: MAX_PENDING_EVENTS as i32
+            })),
+            "the newest event is delivered without a later publish"
+        );
+    }
+
+    #[test]
+    fn overflow_keeps_an_approval_ref_for_the_subscriber() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        for code in 0..MAX_PENDING_EVENTS as i32 {
+            hub.publish(Event::RegistrationFailed(FcmError { code }));
+        }
+        let tap = reference(b'g');
+        hub.publish(Event::ApprovalRef(tap.clone()));
+
+        let received: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(received.len(), MAX_PENDING_EVENTS);
+        assert_eq!(received.last(), Some(&Event::ApprovalRef(tap)));
+    }
+
+    #[test]
+    fn replacing_a_subscription_hands_its_buffered_events_to_the_replacement() {
+        let mut hub = Hub::new();
+        hub.publish(Event::Unregistered);
+        let superseded = hub.subscribe();
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::Registered(id.clone()));
+
+        let replacement = hub.subscribe();
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected),
+            "a replaced subscription must not consume buffered events"
+        );
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        );
+        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
+        assert_eq!(replacement.try_recv(), Ok(Event::Registered(id)));
+
+        hub.publish(Event::RegistrationFailed(FcmError { code: 9 }));
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected),
+            "a replaced subscription must never consume new events"
+        );
+        assert_eq!(
+            replacement.try_recv(),
+            Ok(Event::RegistrationFailed(FcmError { code: 9 }))
+        );
+        assert_eq!(replacement.try_recv(), Err(flume::TryRecvError::Empty));
+    }
+
+    #[derive(Default)]
+    struct Woken {
+        flag: Mutex<bool>,
+        ready: Condvar,
+    }
+
+    impl Woken {
+        fn wait(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut flag = self.flag.lock().unwrap();
+            while !*flag {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, timeout) = self.ready.wait_timeout(flag, deadline - now).unwrap();
+                flag = guard;
+                if timeout.timed_out() && !*flag {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.flag.lock().unwrap() = true;
+            self.ready.notify_all();
+        }
+    }
+
+    #[test]
+    fn recv_async_awaits_a_wake_and_reads_the_inbox() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        let mut pending = Box::pin(receiver.recv_async());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+
+        hub.publish(Event::Unregistered);
+        assert!(woken.wait(), "publishing did not wake the pending receive");
+        assert_eq!(
+            pending.as_mut().poll(&mut context),
+            Poll::Ready(Ok(Event::Unregistered))
+        );
+    }
+
+    #[test]
+    fn replacing_a_subscription_disconnects_a_pending_receive() {
+        let mut hub = Hub::new();
+        let superseded = hub.subscribe();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        let mut pending = Box::pin(superseded.recv_async());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+
+        hub.publish(Event::Unregistered);
+        let replacement = hub.subscribe();
+        assert!(
+            woken.wait(),
+            "replacing the subscription did not wake the old receive"
+        );
+        assert_eq!(
+            pending.as_mut().poll(&mut context),
+            Poll::Ready(Err(flume::RecvError::Disconnected))
+        );
+        drop(pending);
+        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
+    }
+
+    #[test]
+    fn permission_codes_map_to_a_typed_status() {
+        assert_eq!(
+            NotificationPermission::from_code(0),
+            NotificationPermission::NotRequired
+        );
+        assert_eq!(
+            NotificationPermission::from_code(1),
+            NotificationPermission::NotRequested
+        );
+        assert_eq!(
+            NotificationPermission::from_code(2),
+            NotificationPermission::Granted
+        );
+        assert_eq!(
+            NotificationPermission::from_code(3),
+            NotificationPermission::Denied
+        );
+        assert_eq!(
+            NotificationPermission::from_code(99),
+            NotificationPermission::Unknown
+        );
+        assert!(NotificationPermission::Granted.allows_alerts());
+        assert!(NotificationPermission::NotRequired.allows_alerts());
+        assert!(!NotificationPermission::Denied.allows_alerts());
+        assert!(!NotificationPermission::NotRequested.allows_alerts());
+    }
+}

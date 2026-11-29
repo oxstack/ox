@@ -7,7 +7,8 @@ use crate::ios_composer;
 use crate::ios_qr as qr;
 use crate::preferences::{self, TextSize};
 use crate::{
-    catalog, handoff, host_connection, key_transfer, keyboard_on_tap, move_status,
+    catalog, destination_review, handoff, host_connection, key_transfer, keyboard_on_tap,
+    move_destinations, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
@@ -73,6 +74,7 @@ enum Screen {
     Conversation,
     Terminal,
     Handoff,
+    MoveDestinations,
     Settings,
     Connection,
     ChatGpt,
@@ -187,6 +189,9 @@ pub(crate) struct Mobile {
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
     handoff: Option<HandoffForm>,
+    /// The open read-only destination review and the one request that owns it.
+    pub(crate) move_destinations: move_destinations::Review,
+    pub(crate) move_review_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     provider_keys: Option<Entity<ProviderKeys>>,
@@ -218,12 +223,12 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
-    directory: Directory,
+    pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
-    scope: Option<Scope>,
+    pub(crate) scope: Option<Scope>,
     session: Option<Session>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
@@ -238,6 +243,10 @@ pub(crate) struct Mobile {
     list_prepended: usize,
     busy: bool,
     error: Option<String>,
+    /// Set only when stored pairing data cannot be decoded. A temporary
+    /// access failure leaves this false, so the reset action is not offered.
+    unreadable_storage: bool,
+    notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -364,6 +373,8 @@ impl Mobile {
             code,
             handoff_request,
             handoff: None,
+            move_destinations: move_destinations::Review::default(),
+            move_review_task: None,
             #[cfg(target_os = "android")]
             composer,
             provider_keys: None,
@@ -396,6 +407,7 @@ impl Mobile {
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
+                host_name: None,
             },
             folders: None,
             details,
@@ -414,6 +426,8 @@ impl Mobile {
             list_prepended: 0,
             busy: false,
             error: None,
+            unreadable_storage: false,
+            notice: None,
             request: None,
             events: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -479,14 +493,14 @@ impl Mobile {
                 match result {
                     Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
                     Ok(None) => cx.notify(),
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => app.load_failed(error, cx),
                 }
             });
         }));
         app
     }
 
-    fn store(&self) -> Option<&Store> {
+    pub(crate) fn store(&self) -> Option<&Store> {
         self.session.as_ref().map(|session| &session.store)
     }
 
@@ -494,7 +508,7 @@ impl Mobile {
         self.session.as_mut().map(|session| &mut session.store)
     }
 
-    fn owner(&self) -> Option<&str> {
+    pub(crate) fn owner(&self) -> Option<&str> {
         if self.creating {
             None
         } else {
@@ -811,6 +825,49 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The cached load failed before a screen was shown. Only unreadable bytes
+    /// offer the reset; a temporary access failure keeps the data and shows
+    /// the error alone.
+    fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.failure(error, cx);
+    }
+
+    /// Explicitly discard stored pairing data this build cannot read, then let
+    /// the user pair again. Never runs on its own and needs no confirmation.
+    fn reset_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::reset() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.unreadable_storage = false;
+                        app.notice = Some(
+                            "Unreadable pairing data was reset. Pair with the host again.".into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.unreadable_storage = false;
+                        app.notice =
+                            Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
@@ -868,8 +925,15 @@ impl Mobile {
         if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
             self.key_transfer.cancel();
         }
+        // The destination list is a read for the conversation that was left.
+        // Its reply must not land on a later review.
+        if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
+            self.move_destinations.close();
+            self.move_review_task = None;
+        }
         self.screen = screen;
         self.error = None;
+        self.notice = None;
         if returning_to_conversation {
             self.refresh_conversation(window, cx);
         }
@@ -899,6 +963,7 @@ impl Mobile {
         self.discard_taps();
         self.busy = true;
         self.error = None;
+        self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -930,7 +995,12 @@ impl Mobile {
                         );
                         cx.notify();
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            app.unreadable_storage = true;
+                        }
+                        app.failure(error, cx);
+                    }
                 }
             });
         }));
@@ -1007,6 +1077,8 @@ impl Mobile {
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
+        self.move_destinations.close();
+        self.move_review_task = None;
         self.devices = devices::Devices::default();
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
@@ -1254,6 +1326,9 @@ impl Mobile {
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
+                // A destination review belongs to the connection that read it.
+                app.move_destinations.close();
+                app.move_review_task = None;
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting && !from_tap {
@@ -1667,6 +1742,58 @@ impl Mobile {
         }
     }
 
+    /// The opened conversation may be reviewed for a move only when the host's
+    /// signed capabilities say so. This is the same test the browser's move
+    /// controls use before they show the move menu.
+    fn can_review_move_destinations(&self) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        if store.state() != &Connection::Ready {
+            return false;
+        }
+        let Some(thread) = self.owner() else {
+            return false;
+        };
+        let Some(row) = store.threads().iter().find(|row| row.id == thread) else {
+            return false;
+        };
+        let route = store.thread_route(Some(thread));
+        let session_moves = self.session.as_ref().is_some_and(|session| {
+            session
+                .caps
+                .iter()
+                .any(|capability| capability == "session_moves")
+        });
+        move_destinations::eligible(&move_destinations::Source::read(
+            store,
+            thread,
+            row.parent_thread_id.is_some(),
+            row.worker,
+            &route,
+            session_moves,
+        ))
+    }
+
+    /// Open the read-only review for the selected conversation. It binds to
+    /// this exact scope, thread and paired host.
+    fn open_move_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_review_move_destinations() {
+            return;
+        }
+        let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+        else {
+            return;
+        };
+        self.move_destinations.open(handoff::Binding {
+            scope,
+            thread,
+            origin: self.origin.clone(),
+        });
+        self.navigate(Screen::MoveDestinations, window, cx);
+        destination_review::load(self, window, cx);
+    }
+
     /// Open "Continue in…" for the selected conversation. The form records the
     /// exact scope, thread and paired host it was opened against.
     fn open_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1826,6 +1953,8 @@ impl Mobile {
                         app.events = None;
                         app.host_terminal = None;
                         app.scope = None;
+                        app.move_destinations.close();
+                        app.move_review_task = None;
                         app.handoff = None;
                         app.drafts.clear();
                         app.question_fields = None;
@@ -1838,6 +1967,7 @@ impl Mobile {
                         }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
+                        app.directory.host_name = None;
                         app.folders = None;
                         app.details.reset(window, cx);
                         app.browsing_unavailable = false;
@@ -2163,6 +2293,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
+            Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
@@ -2218,6 +2349,7 @@ impl Render for Mobile {
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
+            Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
@@ -2302,6 +2434,14 @@ impl Render for Mobile {
                         .child(error.clone()),
                 )
             })
+            .when_some(self.notice.as_ref(), |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice.clone()),
+                )
+            })
             .child(body)
     }
 }
@@ -2375,6 +2515,20 @@ impl Mobile {
                 .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
         )
         .child(pair)
+        .when(self.unreadable_storage, |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
+            )
+            .child(
+                button(
+                    "reset-pairing",
+                    if self.busy { "Resetting…" } else { "Reset pairing data" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
@@ -3256,6 +3410,7 @@ impl Mobile {
                     .child(
                         div()
                             .flex_1()
+                            .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
                     )
@@ -3263,9 +3418,24 @@ impl Mobile {
                         row.child(actions)
                     })
                     .when(owner.is_some() && !self.creating, |row| {
-                        row.child(button("continue-in", "Continue in…").on_click(
-                            cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
-                        ))
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .when(self.can_review_move_destinations(), |actions| {
+                                    actions.child(
+                                        button("review-move-destinations", "Review destinations")
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                app.open_move_destinations(window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(button("continue-in", "Continue in…").on_click(
+                                    cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                                )),
+                        )
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))

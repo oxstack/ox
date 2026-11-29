@@ -1,80 +1,263 @@
+//! Durable storage for the phone's paired hosts.
+//!
+//! [`crate::credentials_store`] owns the versioned envelope, migration and
+//! update rules. This module supplies the platform record, serializes migration
+//! and updates within the process, and turns the active entry back into a
+//! [`Credential`].
+//!
+//! The new record is a separate account (iOS) or file (Android) from the legacy
+//! single-host record. Once it exists it is authoritative: startup folds the
+//! legacy record in only when no envelope is stored, and otherwise removes a
+//! stale one best-effort without letting a read failure block the load. An
+//! envelope that does not parse is never overwritten; [`reset`] is the explicit
+//! recovery for it.
+//!
+//! Decode failures surface as [`io::ErrorKind::InvalidData`], so the Pair
+//! screen can offer that reset only for unreadable data and not for a
+//! temporary access failure.
+
+use crate::credentials_store::{self, Storage};
+use ox_host_web::client::Credential;
+use std::{
+    io,
+    sync::{Mutex, MutexGuard},
+};
+
+/// Migration and every update share this lock: two tasks must not read the same
+/// envelope and then write it back in the other order.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    // A panic in a background task must not wedge every later read or write.
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A fresh pairing reference: 16 random bytes as 32 lowercase hex digits.
+fn pairing_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(target_os = "ios")]
+fn storage() -> ios::PlatformStorage {
+    ios::PlatformStorage
+}
+
+#[cfg(target_os = "android")]
+fn storage() -> android::PlatformStorage {
+    android::PlatformStorage
+}
+
+pub(crate) fn load() -> io::Result<Option<Credential>> {
+    let _guard = lock();
+    credentials_store::load(&mut storage(), &pairing_id()?)?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid saved device credential.",
+            )
+        })
+}
+
+pub(crate) fn save(credential: &Credential) -> io::Result<()> {
+    let _guard = lock();
+    credentials_store::save(
+        &mut storage(),
+        &pairing_id()?,
+        serde_json::to_value(credential)?,
+    )
+}
+
+pub(crate) fn clear() -> io::Result<()> {
+    let _guard = lock();
+    credentials_store::clear(&mut storage())
+}
+
+/// Explicit recovery for stored data this build cannot read. The Pair screen
+/// only offers it after a decode failure; it never runs on its own. Returns
+/// whether anything was reset.
+pub(crate) fn reset() -> io::Result<bool> {
+    let _guard = lock();
+    credentials_store::reset(&mut storage())
+}
+
 #[cfg(target_os = "ios")]
 mod ios {
-    use ox_host_web::client::Credential;
+    use super::Storage;
+    use crate::credentials_store::Committed;
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
     };
     use std::io;
 
     const SERVICE: &str = "dev.ox.mobile.pairing";
-    const ACCOUNT: &str = "host";
+    // The versioned envelope sits beside the legacy single-host `host` account.
+    // security-framework 3.7.0 saves with SecItemAdd and, on errSecDuplicateItem,
+    // SecItemUpdate with the data attribute only, so re-saving this account
+    // replaces the item atomically.
+    const ACCOUNT: &str = "hosts";
+    const LEGACY_ACCOUNT: &str = "host";
     const NOT_FOUND: i32 = -25300;
 
-    pub(crate) fn load() -> io::Result<Option<Credential>> {
-        match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    pub(crate) struct PlatformStorage;
+
+    fn read(account: &str) -> io::Result<Option<Vec<u8>>> {
+        match get_generic_password(SERVICE, account) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.code() == NOT_FOUND => Ok(None),
             Err(error) => Err(io::Error::other(error)),
         }
     }
 
-    pub(crate) fn save(credential: &Credential) -> io::Result<()> {
-        set_generic_password(SERVICE, ACCOUNT, &serde_json::to_vec(credential)?)
-            .map_err(io::Error::other)
-    }
+    impl Storage for PlatformStorage {
+        fn envelope(&mut self) -> io::Result<Option<Vec<u8>>> {
+            read(ACCOUNT)
+        }
 
-    pub(crate) fn clear() -> io::Result<()> {
-        match delete_generic_password(SERVICE, ACCOUNT) {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == NOT_FOUND => Ok(()),
-            Err(error) => Err(io::Error::other(error)),
+        fn legacy(&mut self) -> io::Result<Option<Vec<u8>>> {
+            read(LEGACY_ACCOUNT)
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
+            set_generic_password(SERVICE, ACCOUNT, bytes)
+                .map(|()| Committed::Durable)
+                .map_err(io::Error::other)
+        }
+
+        fn delete_legacy(&mut self) -> io::Result<()> {
+            match delete_generic_password(SERVICE, LEGACY_ACCOUNT) {
+                Ok(()) => Ok(()),
+                Err(error) if error.code() == NOT_FOUND => Ok(()),
+                Err(error) => Err(io::Error::other(error)),
+            }
         }
     }
 }
 
-#[cfg(target_os = "ios")]
-pub(crate) use ios::{clear, load, save};
-
 #[cfg(target_os = "android")]
 pub(crate) mod android {
-    use ox_host_web::client::Credential;
-    use std::{fs, io, path::PathBuf, sync::OnceLock};
+    use super::Storage;
+    use crate::credentials_store::Committed;
+    use std::{
+        fs,
+        io::{self, Write},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        path::{Path, PathBuf},
+        sync::OnceLock,
+    };
 
-    // NativeActivity returns its UID-private files directory. The manifest disables backup,
-    // and the shared atomic writer creates the replacement with mode 0600.
-    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    // NativeActivity returns its UID-private files directory. The manifest
+    // disables backup.
+    static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+
+    const ENVELOPE: &str = "paired-hosts.json";
+    const LEGACY: &str = "paired-host.json";
+    const PRIVATE: u32 = 0o600;
 
     pub(crate) fn initialize(directory: Option<PathBuf>) {
         if let Some(directory) = directory {
-            let _ = FILE.set(directory.join("paired-host.json"));
+            let _ = DIRECTORY.set(directory);
         }
     }
 
-    fn path() -> io::Result<&'static PathBuf> {
-        FILE.get()
+    fn directory() -> io::Result<&'static Path> {
+        DIRECTORY
+            .get()
+            .map(PathBuf::as_path)
             .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
     }
 
-    pub(crate) fn load() -> io::Result<Option<Credential>> {
-        match fs::read(path()?) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    fn path(name: &str) -> io::Result<PathBuf> {
+        directory().map(|directory| directory.join(name))
+    }
+
+    fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    pub(crate) fn save(credential: &Credential) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(path()?, credential)
-    }
-
-    pub(crate) fn clear() -> io::Result<()> {
-        match fs::remove_file(path()?) {
+    fn remove(path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
     }
-}
 
-#[cfg(target_os = "android")]
-pub(crate) use android::{clear, load, save};
+    /// Replace `path` with one rename in the same directory, after the bytes
+    /// and the directory entry reach the device. The temporary file is forced
+    /// to 0600, and the rename keeps that mode on the result.
+    ///
+    /// The rename is visible as soon as it returns, so a failed directory sync
+    /// is reported as [`Committed::Visible`] rather than as a failed save: the
+    /// caller must not revoke a credential the phone now holds. Only
+    /// [`Committed::Durable`] lets the caller remove the legacy record.
+    fn write_private(path: &Path, bytes: &[u8]) -> io::Result<Committed> {
+        let directory = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Storage path has no directory."))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("Storage path has no file name."))?;
+        fs::create_dir_all(directory)?;
+        let nonce = getrandom::u64().map_err(io::Error::other)?;
+        let temp = directory.join(format!(".{}.{nonce:016x}.tmp", name.to_string_lossy()));
+        let written = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(PRIVATE)
+                .open(&temp)?;
+            // `mode` is filtered by the umask; set it explicitly as well.
+            file.set_permissions(fs::Permissions::from_mode(PRIVATE))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            let durable = fs::File::open(directory)
+                .and_then(|dir| dir.sync_all())
+                .is_ok();
+            Ok(if durable {
+                Committed::Durable
+            } else {
+                Committed::Visible
+            })
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
+    }
+
+    pub(crate) struct PlatformStorage;
+
+    impl Storage for PlatformStorage {
+        fn envelope(&mut self) -> io::Result<Option<Vec<u8>>> {
+            read(&path(ENVELOPE)?)
+        }
+
+        fn legacy(&mut self) -> io::Result<Option<Vec<u8>>> {
+            read(&path(LEGACY)?)
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
+            write_private(&path(ENVELOPE)?, bytes)
+        }
+
+        fn delete_legacy(&mut self) -> io::Result<()> {
+            // A prior launch may have seen the rename before its directory
+            // reached durable storage. Sync it again before removing the
+            // only copy that survived the previous write.
+            let directory = fs::File::open(directory()?)?;
+            directory.sync_all()?;
+            remove(&path(LEGACY)?)?;
+            directory.sync_all()
+        }
+    }
+}
