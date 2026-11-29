@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column includes changes merged through `1a0b921`. The gates
+The status column includes changes merged through `dbeff22`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -89,7 +89,7 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P28 | Open another host from the host list, with each host keeping its own device pairing. Browser `#open-hosts`, `settings.js` `hosts()`; adding a host from a phone remains a desktop/CLI step in the browser flow. | native · 5 | `partial` - versioned pairing storage preserves separate host records during migration and recovery (#165). Opening and adding multiple hosts from the app remain open. |
-| P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `absent`. |
+| P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `partial` - review the eligible destination and selected records in **Host settings** (#172). Sending keys and device authentication for the transfer remain open. |
 | P30 | Start a worker: placement host, hardware needs, task, runtime, model, mode and permission; read worker results. `index.html` `#worker-sheet`, `#worker-results`, `app.js` worker handlers. | native · 5 | `partial` - an open mobile conversation shows the linked workers reported for its route and session (#168). Worker launch and result access remain open. |
 | P31 | Continue in another runtime or model with a handoff request. `index.html` `#handoff-form`, `app.js` `handoffRoutes()`. | native · 5 | `present` - **Continue in…** offers supported runtime routes and waits for the paired host to confirm the requested handoff (#169). |
 | P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial` - **Move destinations** shows the paired host’s linked destinations and route and grant eligibility (#179). While a turn is running, **Schedule move to …** requests a move after the turn, then shows the signed progress for that operation (#185). Immediate move, cancel, status refresh, retries and receipt links remain open. |
