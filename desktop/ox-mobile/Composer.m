@@ -9,13 +9,15 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
 };
 
 @interface OXComposer () <UITextViewDelegate>
+- (void)setAppearanceStyle:(int32_t)style;
 - (void)showWithEpoch:(uint64_t)epoch
              revision:(uint64_t)revision
               visible:(BOOL)visible
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
-                 text:(NSString *)text;
+                 text:(NSString *)text
+          suggestions:(NSArray<NSArray<NSString *> *> *)suggestions;
 @end
 
 // OX embeds a single GPUI window and composer on the main thread.
@@ -28,10 +30,16 @@ static __weak OXComposer *composer;
     UIButton *_stop;
     UIStackView *_actions;
     UIStackView *_footer;
+    UIScrollView *_suggestionsScroll;
+    UIStackView *_suggestionsStack;
+    UIStackView *_content;
+    NSArray<NSArray<NSString *> *> *_suggestions;
     NSString *_deliveredText;
     NSLayoutConstraint *_editorHeight;
+    NSLayoutConstraint *_suggestionsHeight;
     uint64_t _epoch;
     uint64_t _revision;
+    uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
     BOOL _showingInputTest;
@@ -87,27 +95,55 @@ static __weak OXComposer *composer;
     _footer.spacing = 8;
     _footer.alignment = UIStackViewAlignmentBottom;
     _footer.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:_footer];
+
+    // A bounded list sits between the transcript and the editor. Rows are
+    // easier to read at thumb width than wrapped chips, and a fixed height
+    // keeps the editor and Send in place while the list scrolls.
+    _suggestionsStack = [[UIStackView alloc] init];
+    _suggestionsStack.axis = UILayoutConstraintAxisVertical;
+    _suggestionsStack.spacing = 6;
+    _suggestionsStack.translatesAutoresizingMaskIntoConstraints = NO;
+    _suggestionsScroll = [[UIScrollView alloc] init];
+    _suggestionsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    _suggestionsScroll.showsVerticalScrollIndicator = YES;
+    _suggestionsScroll.hidden = YES;
+    [_suggestionsScroll addSubview:_suggestionsStack];
+    _suggestionsHeight = [_suggestionsScroll.heightAnchor constraintEqualToConstant:0];
+    // The keyboard and the transcript still win when space is tight; the list
+    // is scrollable, so a shorter window keeps every row reachable.
+    _suggestionsHeight.priority = UILayoutPriorityRequired - 1;
+
+    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_suggestionsScroll, _footer]];
+    _content.axis = UILayoutConstraintAxisVertical;
+    _content.spacing = 8;
+    _content.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_content];
 
     UILayoutGuide *margins = self.layoutMarginsGuide;
     // When a stack hides the composer or its buttons, UIKit gives them a
     // zero-size constraint. Let those views collapse without breaking layout.
-    NSLayoutConstraint *footerBottom = [_footer.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
+    NSLayoutConstraint *footerBottom = [_content.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
     NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     footerBottom.priority = UILayoutPriorityRequired - 1;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
-        [_footer.topAnchor constraintEqualToAnchor:margins.topAnchor],
+        [_content.topAnchor constraintEqualToAnchor:margins.topAnchor],
         footerBottom,
-        [_footer.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
-        [_footer.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+        [_content.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:10],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:12],
         sendHeight,
         stopHeight,
         _editorHeight,
+        _suggestionsHeight,
+        [_suggestionsStack.topAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.topAnchor],
+        [_suggestionsStack.bottomAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.bottomAnchor],
+        [_suggestionsStack.leadingAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.leadingAnchor],
+        [_suggestionsStack.trailingAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.trailingAnchor],
+        [_suggestionsStack.widthAnchor constraintEqualToAnchor:_suggestionsScroll.frameLayoutGuide.widthAnchor],
     ]];
     return self;
 }
@@ -161,6 +197,81 @@ static __weak OXComposer *composer;
     _placeholder.hidden = _editor.text.length != 0;
     _send.enabled = _canSubmit && _pendingSubmit == 0 && _editor.markedTextRange == nil &&
         [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0;
+    [self updateSuggestions];
+}
+
+- (void)rebuildSuggestions:(NSArray<NSArray<NSString *> *> *)suggestions {
+    if (_suggestions == suggestions || [_suggestions isEqualToArray:suggestions]) {
+        return;
+    }
+    _suggestions = [suggestions copy];
+    for (UIView *row in [_suggestionsStack.arrangedSubviews copy]) {
+        [_suggestionsStack removeArrangedSubview:row];
+        [row removeFromSuperview];
+    }
+    for (NSUInteger index = 0; index < suggestions.count; index++) {
+        NSString *command = suggestions[index][0];
+        NSString *label = suggestions[index][1];
+        UIButtonConfiguration *configuration = [UIButtonConfiguration grayButtonConfiguration];
+        configuration.title = command;
+        configuration.subtitle = label;
+        configuration.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
+        configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;
+        configuration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
+        configuration.contentInsets = NSDirectionalEdgeInsetsMake(4, 12, 4, 12);
+        configuration.titleTextAttributesTransformer =
+            ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+                NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
+                updated[NSFontAttributeName] =
+                    [UIFont monospacedSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize
+                                                 weight:UIFontWeightRegular];
+                return updated;
+            };
+        configuration.subtitleTextAttributesTransformer =
+            ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+                NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
+                updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+                updated[NSForegroundColorAttributeName] = UIColor.secondaryLabelColor;
+                return updated;
+            };
+        UIButton *row = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
+        row.tag = (NSInteger)index;
+        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+        row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", command, label];
+        [row addTarget:self action:@selector(useSuggestion:) forControlEvents:UIControlEventTouchUpInside];
+        [row.heightAnchor constraintEqualToConstant:44].active = YES;
+        [_suggestionsStack addArrangedSubview:row];
+    }
+    [self updateSuggestions];
+}
+
+- (void)updateSuggestions {
+    // Composing with marked text owns the editor; a suggestion must never
+    // replace the marked range. The list returns when composition ends.
+    BOOL hidden = _suggestions.count == 0 || _suggestionsRevision != _revision ||
+        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden;
+    _suggestionsScroll.hidden = hidden;
+    NSUInteger visible = MIN(_suggestions.count, (NSUInteger)4);
+    _suggestionsHeight.constant = hidden || visible == 0 ? 0 : visible * 50 - 6;
+}
+
+- (void)useSuggestion:(UIButton *)sender {
+    if (_suggestionsScroll.hidden || sender.superview != _suggestionsStack) {
+        return;
+    }
+    NSInteger index = sender.tag;
+    if (index < 0 || index >= (NSInteger)_suggestions.count) {
+        return;
+    }
+    NSString *command = _suggestions[index][0];
+    // Fill the draft and keep the editor ready; submitting stays the person's
+    // decision, so no command leaves the phone from this tap.
+    _editor.text = command;
+    _editor.selectedRange = NSMakeRange(command.length, 0);
+    [_editor becomeFirstResponder];
+    [self updateActions];
+    [self updateEditorHeight];
+    [self deliverCommittedText];
 }
 
 - (void)showWithEpoch:(uint64_t)epoch
@@ -169,7 +280,8 @@ static __weak OXComposer *composer;
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
-                 text:(NSString *)text {
+                 text:(NSString *)text
+          suggestions:(NSArray<NSArray<NSString *> *> *)suggestions {
     if (_epoch != epoch) {
         if (!visible) {
             [_editor resignFirstResponder];
@@ -197,6 +309,10 @@ static __weak OXComposer *composer;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     [_send setTitle:running ? @"Steer" : @"Send" forState:UIControlStateNormal];
+    if (revision == _revision) {
+        _suggestionsRevision = revision;
+        [self rebuildSuggestions:conversation ? suggestions : @[]];
+    }
     [self updateActions];
     [self updateEditorHeight];
 }
@@ -235,9 +351,32 @@ static __weak OXComposer *composer;
     [self emit:OXComposerStop text:nil];
 }
 
+// The editor's colours are dynamic system colours, so the view's interface
+// style decides its contrast. Following it explicitly keeps the message box
+// legible when the app's Light or Dark choice differs from the phone's.
+- (void)setAppearanceStyle:(int32_t)style {
+    switch (style) {
+        case 1:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+            _editor.keyboardAppearance = UIKeyboardAppearanceLight;
+            break;
+        case 2:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            _editor.keyboardAppearance = UIKeyboardAppearanceDark;
+            break;
+        default:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+            _editor.keyboardAppearance = UIKeyboardAppearanceDefault;
+            break;
+    }
+}
+
 - (void)emit:(OXComposerAction)action text:(NSString *)text {
     if (action != OXComposerStop) {
+        // A new edit invalidates suggestions for the previous draft until Rust
+        // renders this revision.
         ++_revision;
+        [self updateSuggestions];
     }
     if (action == OXComposerSubmit) {
         _pendingSubmit = _revision;
@@ -249,11 +388,31 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len) {
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
+                          const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
+    // Copy every string now: Rust owns the buffers only for this call, and the
+    // presentation is applied later on the main queue.
+    NSMutableArray<NSArray<NSString *> *> *rows =
+        [NSMutableArray arrayWithCapacity:suggestion_count];
+    for (size_t index = 0; index < suggestion_count; index++) {
+        NSString *command = [[NSString alloc] initWithBytes:suggestions[index].command
+                                                    length:suggestions[index].command_len
+                                                  encoding:NSUTF8StringEncoding];
+        NSString *label = [[NSString alloc] initWithBytes:suggestions[index].label
+                                                   length:suggestions[index].label_len
+                                                 encoding:NSUTF8StringEncoding];
+        [rows addObject:@[command ?: @"", label ?: @""]];
+    }
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
-                      canSubmit:can_submit running:running text:value ?: @""];
+                      canSubmit:can_submit running:running text:value ?: @"" suggestions:rows];
+    });
+}
+
+void ox_ios_composer_set_appearance(int32_t style) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer setAppearanceStyle:style];
     });
 }

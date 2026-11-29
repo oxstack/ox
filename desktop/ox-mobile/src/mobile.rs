@@ -7,13 +7,16 @@ use crate::host_details;
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
-use crate::preferences::{self, TextSize};
+use crate::preferences::{self, Appearance, TextSize};
 use crate::{
-    catalog, handoff, host_connection, keyboard_on_tap, move_status,
+    catalog, destination_review, handoff, host_connection, keyboard_on_tap, move_destinations,
+    move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
-    running, updates,
+    running,
+    terminal::Terminal,
+    turn_review, updates,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -24,7 +27,7 @@ use gpui::{
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -34,6 +37,7 @@ use ox_desk_core::{
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
     runtime::{RequestId, Route},
+    slash::{self, Suggestion},
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{
         Entry, ItemKey, Row, Transcript,
@@ -63,6 +67,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
+    Appearance,
     TextSize,
     Projects,
     Folders,
@@ -70,7 +75,10 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    TurnReview,
+    Terminal,
     Handoff,
+    MoveDestinations,
     Settings,
     Connection,
     ChatGpt,
@@ -78,6 +86,7 @@ enum Screen {
     Updates,
     HostDetails,
     Running,
+    Claude,
     Providers,
     InputTest,
     ProviderKeys,
@@ -138,6 +147,9 @@ struct PreviewKey {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    /// This phone's choice, applied to the GPUI theme and the native surfaces.
+    appearance: Appearance,
+    appearance_back: Screen,
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
@@ -149,6 +161,9 @@ pub(crate) struct Mobile {
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
     handoff: Option<HandoffForm>,
+    /// The open read-only destination review and the one request that owns it.
+    pub(crate) move_destinations: move_destinations::Review,
+    pub(crate) move_review_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     provider_keys: Option<Entity<ProviderKeys>>,
@@ -160,15 +175,19 @@ pub(crate) struct Mobile {
     composer_revision: u64,
     #[cfg(target_os = "ios")]
     probe_text: String,
+    /// Wakes when UIKit reports a new phone appearance.
+    #[cfg(target_os = "ios")]
+    _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
+    access_picker: access_picker::AccessPicker,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
-    login: Option<ChatGptLogin>,
+    login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) devices: devices::Devices,
@@ -176,17 +195,22 @@ pub(crate) struct Mobile {
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
-    directory: Directory,
+    pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
-    scope: Option<Scope>,
+    pub(crate) scope: Option<Scope>,
     session: Option<Session>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    /// The turn-level review the person opened, bound to the exact host,
+    /// scope, thread and turn it was opened for.
+    turn_review: Option<turn_review::State>,
+    host_terminal: Option<Entity<Terminal>>,
+    host_terminal_back: Screen,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -194,6 +218,10 @@ pub(crate) struct Mobile {
     list_prepended: usize,
     busy: bool,
     error: Option<String>,
+    /// Set only when stored pairing data cannot be decoded. A temporary
+    /// access failure leaves this false, so the reset action is not offered.
+    unreadable_storage: bool,
+    notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -223,10 +251,11 @@ pub(crate) struct Mobile {
 
 #[path = "signin.rs"]
 mod signin;
-use signin::{Account, ChatGptLogin, TerminalAccess};
+use signin::{Account, SubscriptionLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
@@ -312,6 +341,23 @@ impl Mobile {
                 }
             })
         };
+        // UIKit reports a phone appearance change that happens while OX Mobile
+        // is on screen through the trait handler, which has no GPUI integration
+        // of its own. The pinned platform never calls its appearance callback.
+        #[cfg(target_os = "ios")]
+        let appearance_events = {
+            let changes = ios_appearance::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, _, cx| app.sync_platform_appearance(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         let alert_events = {
             let events = crate::android_fcm::events();
@@ -333,6 +379,8 @@ impl Mobile {
         };
         let mut app = Self {
             screen: Screen::Pair,
+            appearance,
+            appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -343,6 +391,8 @@ impl Mobile {
             code,
             handoff_request,
             handoff: None,
+            move_destinations: move_destinations::Review::default(),
+            move_review_task: None,
             #[cfg(target_os = "android")]
             composer,
             provider_keys: None,
@@ -355,10 +405,13 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             probe_text: String::new(),
             #[cfg(target_os = "ios")]
+            _appearance_events: appearance_events,
+            #[cfg(target_os = "ios")]
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
+            access_picker: access_picker::AccessPicker::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -373,6 +426,7 @@ impl Mobile {
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
+                host_name: None,
             },
             folders: None,
             details,
@@ -382,6 +436,9 @@ impl Mobile {
             session: None,
             drafts: HashMap::new(),
             file_patch: None,
+            turn_review: None,
+            host_terminal: None,
+            host_terminal_back: Screen::Sessions,
             creating: false,
             list,
             list_owner: None,
@@ -389,6 +446,8 @@ impl Mobile {
             list_prepended: 0,
             busy: false,
             error: None,
+            unreadable_storage: false,
+            notice: None,
             request: None,
             events: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -433,11 +492,23 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
-        // Root copies the theme's base font size into the window's rem size
-        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
-        // the app follows this choice. Setting it before the first render also
-        // means a large-text user never sees a frame at the default size.
-        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
+        // Paint the stored appearance before the first frame, so a dark-mode
+        // phone never shows a light frame at launch.
+        app.apply_appearance(cx);
+        // Android reports a night-mode change as a window appearance change.
+        // The pinned iOS platform registers that callback but never calls it,
+        // so iOS arrives two other ways: the trait handler in App.m while the
+        // app is on screen, and this activation hook for a change made while
+        // OX Mobile was in the background.
+        let appearance_changed =
+            cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
+        let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.sync_platform_appearance(cx);
+            }
+        });
+        app._subscriptions.push(appearance_changed);
+        app._subscriptions.push(scene_activated);
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -458,14 +529,14 @@ impl Mobile {
                 match result {
                     Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
                     Ok(None) => cx.notify(),
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => app.load_failed(error, cx),
                 }
             });
         }));
         app
     }
 
-    fn store(&self) -> Option<&Store> {
+    pub(crate) fn store(&self) -> Option<&Store> {
         self.session.as_ref().map(|session| &session.store)
     }
 
@@ -473,7 +544,7 @@ impl Mobile {
         self.session.as_mut().map(|session| &mut session.store)
     }
 
-    fn owner(&self) -> Option<&str> {
+    pub(crate) fn owner(&self) -> Option<&str> {
         if self.creating {
             None
         } else {
@@ -662,7 +733,8 @@ impl Mobile {
                 if self
                     .session_actions
                     .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner()) =>
             {
                 ComposerOwner::Hidden
             }
@@ -694,6 +766,13 @@ impl Mobile {
             ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
             ComposerOwner::Hidden => (false, false, false, false, ""),
         };
+        // The phone editor runs below the GPUI view, so UIKit draws the
+        // command list above it. The input test has no conversation commands.
+        let suggestions = if conversation {
+            self.slash_suggestions()
+        } else {
+            Vec::new()
+        };
         ios_composer::show(
             self.composer_epoch,
             self.composer_revision,
@@ -704,6 +783,7 @@ impl Mobile {
                 running,
             },
             text,
+            &suggestions,
         );
     }
 
@@ -782,12 +862,56 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The cached load failed before a screen was shown. Only unreadable bytes
+    /// offer the reset; a temporary access failure keeps the data and shows
+    /// the error alone.
+    fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.failure(error, cx);
+    }
+
+    /// Explicitly discard stored pairing data this build cannot read, then let
+    /// the user pair again. Never runs on its own and needs no confirmation.
+    fn reset_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::reset() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.unreadable_storage = false;
+                        app.notice = Some(
+                            "Unreadable pairing data was reset. Pair with the host again.".into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.unreadable_storage = false;
+                        app.notice =
+                            Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.session_actions.navigate();
+        self.access_picker.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -798,18 +922,23 @@ impl Mobile {
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
         }
-        let returning_to_conversation =
-            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
+            && screen == Screen::Conversation;
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.host_terminal = None;
+        }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
         // Leaving it drops the wait and the form.
         if self.screen == Screen::Providers && screen != Screen::Providers {
             self.providers = None;
         }
-        if screen != Screen::ChatGpt {
+        if !matches!(screen, Screen::ChatGpt | Screen::Claude) {
             // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output outlives the view.
-            self.login = None;
+            // host reaps the process and no terminal output or pasted code
+            // outlives the view.
+            self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
         // it, so no later sample lands on another screen.
@@ -829,8 +958,15 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        // The destination list is a read for the conversation that was left.
+        // Its reply must not land on a later review.
+        if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
+            self.move_destinations.close();
+            self.move_review_task = None;
+        }
         self.screen = screen;
         self.error = None;
+        self.notice = None;
         if returning_to_conversation {
             self.refresh_conversation(window, cx);
         }
@@ -860,6 +996,7 @@ impl Mobile {
         self.discard_taps();
         self.busy = true;
         self.error = None;
+        self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -891,7 +1028,12 @@ impl Mobile {
                         );
                         cx.notify();
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            app.unreadable_storage = true;
+                        }
+                        app.failure(error, cx);
+                    }
                 }
             });
         }));
@@ -966,9 +1108,12 @@ impl Mobile {
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
+        self.move_destinations.close();
+        self.move_review_task = None;
         self.devices = devices::Devices::default();
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
+        self.turn_review = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
@@ -1208,6 +1353,7 @@ impl Mobile {
                     }
                     app.question_fields = None;
                     app.question_subscriptions.clear();
+                    app.turn_review = None;
                 }
                 app.events = None;
                 app.session = Some(session);
@@ -1215,6 +1361,9 @@ impl Mobile {
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
+                // A destination review belongs to the connection that read it.
+                app.move_destinations.close();
+                app.move_review_task = None;
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting && !from_tap {
@@ -1246,11 +1395,22 @@ impl Mobile {
                                     .and_then(|id| {
                                         events.iter().find_map(|event| handoff::reply(id, event))
                                     });
+                                // Only the source host's answer to this move's
+                                // own request settles a scheduled move.
+                                let move_reply =
+                                    app.move_destinations.request_id().and_then(|id| {
+                                        events
+                                            .iter()
+                                            .find_map(|event| move_destinations::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
                                 }
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = move_reply {
+                                    app.move_destinations.finish(reply);
                                 }
                                 // An archived thread leaves every client's list. If it was
                                 // the open conversation, go back to the list the way the
@@ -1278,6 +1438,15 @@ impl Mobile {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
                                     app.continue_new_conversation();
+                                }
+                                let owner = app.owner().map(str::to_owned);
+                                let scope = app.scope.clone();
+                                if let Some(session) = app.session.as_ref() {
+                                    app.access_picker.reconcile(
+                                        &session.store,
+                                        scope.as_ref(),
+                                        owner.as_deref(),
+                                    );
                                 }
                                 app.refresh_conversation(window, cx);
                                 if from_catalog {
@@ -1520,10 +1689,25 @@ impl Mobile {
         true
     }
 
+    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+            self.failure(
+                io::Error::other("Choose a project and route before opening the host terminal."),
+                cx,
+            );
+            return;
+        };
+        let back = self.screen;
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
+        self.host_terminal_back = back;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
+            self.turn_review = None;
             self.navigate(Screen::Conversation, window, cx);
             self.refresh_conversation(window, cx);
         }
@@ -1534,6 +1718,45 @@ impl Mobile {
         self.store().is_some_and(|store| {
             store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
         })
+    }
+
+    /// Slash commands the phone can run from the conversation itself. The
+    /// Store decides what this particular thread supports; `/terminal` and
+    /// informational hints stay out because only the host can act on them.
+    fn slash_suggestions(&self) -> Vec<Suggestion> {
+        let owner = self.owner();
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let caps = store.command_caps(owner);
+        slash::suggestions(store.draft(owner), &caps, |command| {
+            matches!(
+                store.parse_command(owner, command),
+                Some(action)
+                    if !matches!(action, slash::Action::Terminal | slash::Action::Hint(_))
+            )
+        })
+    }
+
+    /// A suggestion only fills the composer; the person still presses Send.
+    #[cfg(target_os = "android")]
+    fn insert_suggestion(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), command.clone());
+        }
+        // Commands are one line, so the caret belongs after the text a person
+        // may still extend. `set_value` emits no change event, so the draft was
+        // written above.
+        let end = gpui_component::input::Position {
+            line: 0,
+            character: command.chars().count() as u32,
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_value(command, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1560,10 +1783,11 @@ impl Mobile {
                 return;
             }
             Some(Command::Terminal) => {
-                self.failure(
-                    io::Error::other("Run this command on the host terminal."),
-                    cx,
-                );
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.refresh_conversation(window, cx);
+                self.open_terminal(window, cx);
                 return;
             }
             Some(_) => Action::ExecuteCommand(owner),
@@ -1572,6 +1796,58 @@ impl Mobile {
         if self.action(action, window, cx) {
             self.list.scroll_to_end();
         }
+    }
+
+    /// The opened conversation may be reviewed for a move only when the host's
+    /// signed capabilities say so. This is the same test the browser's move
+    /// controls use before they show the move menu.
+    pub(crate) fn can_review_move_destinations(&self) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        if store.state() != &Connection::Ready {
+            return false;
+        }
+        let Some(thread) = self.owner() else {
+            return false;
+        };
+        let Some(row) = store.threads().iter().find(|row| row.id == thread) else {
+            return false;
+        };
+        let route = store.thread_route(Some(thread));
+        let session_moves = self.session.as_ref().is_some_and(|session| {
+            session
+                .caps
+                .iter()
+                .any(|capability| capability == "session_moves")
+        });
+        move_destinations::eligible(&move_destinations::Source::read(
+            store,
+            thread,
+            row.parent_thread_id.is_some(),
+            row.worker,
+            &route,
+            session_moves,
+        ))
+    }
+
+    /// Open the read-only review for the selected conversation. It binds to
+    /// this exact scope, thread and paired host.
+    fn open_move_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_review_move_destinations() {
+            return;
+        }
+        let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+        else {
+            return;
+        };
+        self.move_destinations.open(handoff::Binding {
+            scope,
+            thread,
+            origin: self.origin.clone(),
+        });
+        self.navigate(Screen::MoveDestinations, window, cx);
+        destination_review::load(self, window, cx);
     }
 
     /// Open "Continue in…" for the selected conversation. The form records the
@@ -1734,8 +2010,12 @@ impl Mobile {
                         app.running.reset();
                         app.session = None;
                         app.events = None;
+                        app.host_terminal = None;
                         app.scope = None;
+                        app.move_destinations.close();
+                        app.move_review_task = None;
                         app.handoff = None;
+                        app.turn_review = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
@@ -1747,6 +2027,7 @@ impl Mobile {
                         }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
+                        app.directory.host_name = None;
                         app.folders = None;
                         app.details.reset(window, cx);
                         app.browsing_unavailable = false;
@@ -2004,6 +2285,98 @@ pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
+/// Whether the phone itself is in dark appearance right now.
+#[cfg(target_os = "android")]
+fn platform_is_dark() -> bool {
+    // The pinned Android platform starts its window at Light and only learns
+    // the night-mode configuration after a config change, so ask the system.
+    gpui_mobile::android::jni::query_night_mode_via_jni()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_is_dark() -> bool {
+    ios_appearance::system_is_dark()
+}
+
+/// The UIKit surfaces behind the GPUI view: the window's interface style and
+/// the native composer's keyboard. Both use system colours, so they need the
+/// same choice the GPUI theme uses to stay legible.
+#[cfg(target_os = "ios")]
+mod ios_appearance {
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        /// UIKit's `UIUserInterfaceStyle`: 0 follows the system, 1 light, 2 dark.
+        fn ox_ios_set_appearance(style: i32);
+        /// The same value for the native composer's editor and keyboard.
+        fn ox_ios_composer_set_appearance(style: i32);
+        fn ox_ios_system_is_dark() -> bool;
+    }
+
+    /// The latest subscriber, woken by the UIKit trait handler. Only one view
+    /// exists, so a new subscriber replaces the previous one.
+    static CHANGES: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
+
+    /// Starts listening before the first frame, so a change that lands during
+    /// launch is still read once the app is up.
+    pub(super) fn watch() -> flume::Receiver<()> {
+        let (sender, receiver) = flume::unbounded();
+        *CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// UIKit reports the phone's new light or dark appearance on the main
+    /// thread. Sending wakes the GPUI task, which re-reads the phone setting
+    /// on its own turn instead of running inside UIKit's trait change.
+    #[unsafe(no_mangle)]
+    extern "C" fn ox_mobile_appearance_changed() {
+        let changes = CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(changes) = changes.as_ref() {
+            let _ = changes.send(());
+        }
+    }
+
+    pub(super) fn apply(style: i32) {
+        // GPUI renders on the UIKit main thread, and the launch path needs the
+        // value before the first frame, so this is not deferred.
+        unsafe {
+            ox_ios_set_appearance(style);
+            ox_ios_composer_set_appearance(style);
+        }
+    }
+
+    pub(super) fn system_is_dark() -> bool {
+        // Read `UIScreen` rather than the window: the window inherits the
+        // override above, while the screen keeps reporting the phone's own
+        // setting. The GPUI view is also not in the window hierarchy yet when
+        // the stored choice is applied during launch.
+        unsafe { ox_ios_system_is_dark() }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
+    use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+
+    let rgb = Theme::global(cx).background.to_rgb();
+    let color = ((rgb.r * 255.).round() as u32) << 16
+        | ((rgb.g * 255.).round() as u32) << 8
+        | ((rgb.b * 255.).round() as u32);
+    gpui_mobile::set_system_chrome(&SystemChromeStyle {
+        status_bar_color: Some(color),
+        status_bar_style: if dark {
+            StatusBarContentStyle::Light
+        } else {
+            StatusBarContentStyle::Dark
+        },
+        navigation_bar_color: Some(color),
+    });
+}
+
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
@@ -2011,6 +2384,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
+            Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
@@ -2018,7 +2392,10 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
+            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
+            Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
@@ -2026,9 +2403,10 @@ impl Render for Mobile {
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
-            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
+            Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
         let header = div()
             .flex()
@@ -2060,6 +2438,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
@@ -2067,7 +2446,13 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
+            Screen::Terminal => self
+                .host_terminal
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
+            Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
@@ -2075,6 +2460,7 @@ impl Render for Mobile {
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Providers => self
                 .providers
                 .clone()
@@ -2150,6 +2536,14 @@ impl Render for Mobile {
                         .child(error.clone()),
                 )
             })
+            .when_some(self.notice.as_ref(), |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice.clone()),
+                )
+            })
             .child(body)
     }
 }
@@ -2191,6 +2585,7 @@ impl Mobile {
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -2223,6 +2618,20 @@ impl Mobile {
                 .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
         )
         .child(pair)
+        .when(self.unreadable_storage, |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
+            )
+            .child(
+                button(
+                    "reset-pairing",
+                    if self.busy { "Resetting…" } else { "Reset pairing data" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
@@ -2304,6 +2713,90 @@ impl Mobile {
             app.text_size_back = app.screen;
             app.navigate(Screen::TextSize, window, cx);
         }))
+    }
+
+    fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-appearance", "Appearance").on_click(cx.listener(|app, _, window, cx| {
+            app.appearance_back = app.screen;
+            app.navigate(Screen::Appearance, window, cx);
+        }))
+    }
+
+    fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("appearance")
+            .child(
+                div()
+                    .text_sm()
+                    .child("System follows this phone's light or dark setting."),
+            )
+            .children(
+                Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let selected = self.appearance == appearance;
+                        button(("phone-appearance", index), appearance.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(appearance.accessibility_label())
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| {
+                                    app.set_appearance(appearance, cx)
+                                }),
+                            )
+                    }),
+            )
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.apply_appearance(cx);
+        self.error = preferences::save_appearance(appearance)
+            .err()
+            .map(|_| "Could not save appearance for the next launch.".into());
+        cx.notify();
+    }
+
+    /// Repaints the app, the native surfaces and the system bars for the
+    /// current choice. The theme's base font size is part of the theme load,
+    /// so it is restored here as well.
+    fn apply_appearance(&self, cx: &mut Context<Self>) {
+        let dark = self.appearance.resolves_dark(platform_is_dark());
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply(self.appearance.ios_style_code());
+        Theme::change(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice.
+        Theme::update(cx, |theme| {
+            theme.font_size = px(self.text_size.base_font_px())
+        });
+        #[cfg(target_os = "android")]
+        set_android_system_chrome(cx, dark);
+    }
+
+    /// Applies a new phone appearance only while the System choice is active,
+    /// so an explicit Light or Dark choice stays fixed.
+    fn sync_platform_appearance(&mut self, cx: &mut Context<Self>) {
+        if self.appearance != Appearance::System {
+            return;
+        }
+        if cx.theme().is_dark() == platform_is_dark() {
+            return;
+        }
+        self.apply_appearance(cx);
+        cx.notify();
     }
 
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2465,6 +2958,12 @@ impl Mobile {
                         app.refresh_conversation(window, cx);
                     })),
             )
+            .child(
+                button("host-terminal", "Host terminal")
+                    .disabled(self.busy)
+                    .accessibility_label("Open the reviewed host terminal for this project")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_terminal(window, cx))),
+            )
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
                 |view| view.child("No conversations on this route yet."),
@@ -2562,6 +3061,29 @@ impl Mobile {
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Claude Code"),
+                    )
+                    .child(div().text_sm().child(self.claude_status()))
+                    .child(
+                        button("claude-sign-in", "Sign in with Claude")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Claude, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-claude", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .children(alert_controls)
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -2597,8 +3119,9 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
-                button("provider-keys", "Provider API keys")
+                button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
@@ -2791,6 +3314,8 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let can_send =
             self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        #[cfg(target_os = "android")]
+        let suggestions = self.slash_suggestions();
         let older = owner
             .filter(|_| {
                 transcript
@@ -2822,16 +3347,35 @@ impl Mobile {
                     .child(
                         div()
                             .flex_1()
+                            .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
                     )
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
                     })
+                    .when_some(self.access_picker_button(cx), |row, permissions| {
+                        row.child(permissions)
+                    })
                     .when(owner.is_some() && !self.creating, |row| {
-                        row.child(button("continue-in", "Continue in…").on_click(
-                            cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
-                        ))
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .when(self.can_review_move_destinations(), |actions| {
+                                    actions.child(
+                                        button("review-move-destinations", "Review destinations")
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                app.open_move_destinations(window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(button("continue-in", "Continue in…").on_click(
+                                    cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                                )),
+                        )
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))
@@ -2882,6 +3426,9 @@ impl Mobile {
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
+            .when_some(self.access_picker_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
@@ -2924,9 +3471,15 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: [AnyElement; 0] = [];
+                let controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]
-                let controls = [
+                let mut controls: Vec<AnyElement> = Vec::new();
+                #[cfg(target_os = "android")]
+                if !suggestions.is_empty() {
+                    controls.push(self.suggestion_list(suggestions, cx).into_any_element());
+                }
+                #[cfg(target_os = "android")]
+                controls.extend([
                     keyboard_on_tap(
                         Textarea::new(&self.composer),
                         self.composer.read(cx).focus_handle(cx),
@@ -2950,9 +3503,54 @@ impl Mobile {
                                 .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
                         )
                         .into_any_element(),
-                ];
+                ]);
                 controls
             })
+    }
+
+    /// A bounded vertical list directly above the composer: rows are easier to
+    /// read at thumb width than wrapped chips, and the height stays fixed while
+    /// the list scrolls.
+    #[cfg(target_os = "android")]
+    fn suggestion_list(&self, rows: Vec<Suggestion>, cx: &mut Context<Self>) -> impl IntoElement {
+        const ROW: f32 = 44.;
+        const GAP: f32 = 6.;
+        const VISIBLE: f32 = 4.;
+        let mut list = column()
+            .id("slash-suggestions")
+            .gap_1()
+            .max_h(px(ROW * VISIBLE + GAP * (VISIBLE - 1.)))
+            .overflow_y_scroll();
+        for (index, row) in rows.into_iter().enumerate() {
+            let command = row.command.clone();
+            let accessible = format!("{}, {}", row.command, row.label);
+            list = list.child(
+                Button::new(("slash-suggestion", index))
+                    .w_full()
+                    .h(px(ROW))
+                    .accessibility_label(accessible)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.insert_suggestion(command.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .w_full()
+                            .min_w_0()
+                            .child(div().text_sm().child(row.command))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(row.label),
+                            ),
+                    ),
+            );
+        }
+        list
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3250,6 +3848,34 @@ impl Mobile {
             );
         }
 
+        if let Some(binding) =
+            self.scope
+                .clone()
+                .zip(self.owner().map(str::to_owned))
+                .map(|(scope, thread)| turn_review::Binding {
+                    scope,
+                    thread,
+                    origin: self.origin.clone(),
+                    turn: key.turn.clone(),
+                })
+        {
+            card = card.child(
+                button(
+                    SharedString::from(format!("review-turn-{}", key.item)),
+                    "Review this turn",
+                )
+                .w_full()
+                .accessibility_label("Review changed files in this turn")
+                .on_click(window.listener_for(
+                    entity,
+                    move |app, _, window, cx| {
+                        app.turn_review = Some(turn_review::State::new(binding.clone()));
+                        app.navigate(Screen::TurnReview, window, cx);
+                    },
+                )),
+            );
+        }
+
         for (file_index, change) in changes.iter().enumerate() {
             let use_turn_patch = !file_change::has_text(change.diff.as_ref());
             let patches: Vec<&FileChange> = if use_turn_patch {
@@ -3331,32 +3957,7 @@ impl Mobile {
                             .child("From this turn's transcript patch."),
                     );
                 }
-                let mut block = column()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_sm();
-                let page = file_change::page(
-                    patches.iter().map(|patch| patch.diff.as_ref()),
-                    shown,
-                    file_change::PAGE_LINES,
-                );
-                block = block.children(page.lines.into_iter().map(|line| {
-                    let color = match line.kind {
-                        file_change::Kind::Added => Some(cx.theme().success),
-                        file_change::Kind::Removed => Some(cx.theme().danger),
-                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                        file_change::Kind::Other => None,
-                    };
-                    let row = div().w_full().child(line.text);
-                    if let Some(color) = color {
-                        row.text_color(color)
-                    } else {
-                        row
-                    }
-                }));
+                let (mut block, more) = self.patch_block(&patches, shown, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -3365,8 +3966,7 @@ impl Mobile {
                         ),
                         (
                             "Next",
-                            page.more
-                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                            more.then_some(shown.saturating_add(file_change::PAGE_LINES)),
                         ),
                     ]
                     .into_iter()
@@ -3401,6 +4001,185 @@ impl Mobile {
         }
         card.into_any_element()
     }
+
+    /// One bounded page of exact patch text, shared by the inline preview and
+    /// the turn review. Only display rows are capped; the text is unchanged.
+    fn patch_block(&self, patches: &[&FileChange], offset: usize, cx: &App) -> (gpui::Div, bool) {
+        let page = file_change::page(
+            patches.iter().map(|patch| patch.diff.as_ref()),
+            offset,
+            file_change::PAGE_LINES,
+        );
+        let more = page.more;
+        let block = column()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .children(page.lines.into_iter().map(|line| {
+                let color = match line.kind {
+                    file_change::Kind::Added => Some(cx.theme().success),
+                    file_change::Kind::Removed => Some(cx.theme().danger),
+                    file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                    file_change::Kind::Other => None,
+                };
+                let row = div().w_full().child(line.text);
+                if let Some(color) = color {
+                    row.text_color(color)
+                } else {
+                    row
+                }
+            }));
+        (block, more)
+    }
+
+    /// A read-only view of the changed files already projected for the turn the
+    /// person opened. It never reads a path, runs a command, copies or persists.
+    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("turn-review");
+        let Some(state) = self.turn_review.as_ref() else {
+            return view.child("Open a turn review from a file edit in the conversation.");
+        };
+        if !state
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This review belongs to a conversation that is no longer selected. Go back and open Review this turn again."),
+            );
+        }
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return view.child("The transcript is not available yet. Go back and try again.");
+        };
+        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        else {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files reported for this turn yet. This page updates when the host sends the patch."),
+            );
+        };
+        if files.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files in this turn."),
+            );
+        }
+
+        let count = match files.len() {
+            1 => "1 changed file".to_owned(),
+            count => format!("{count} changed files"),
+        };
+        let mut view = view.child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(count),
+        );
+
+        for (index, (path, patches)) in files.into_iter().enumerate() {
+            let label = if path.is_empty() {
+                "Unnamed file"
+            } else {
+                path
+            };
+            let shown = state.shown(path);
+            if !patches
+                .iter()
+                .any(|patch| file_change::has_text(patch.diff.as_ref()))
+            {
+                view = view.child(
+                    column()
+                        .py_1()
+                        .child(div().text_sm().child(label.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No patch text in this transcript."),
+                        ),
+                );
+                continue;
+            }
+
+            let open = shown.is_some();
+            let toggle_path = path.to_owned();
+            view = view.child(
+                button(
+                    SharedString::from(format!("review-file-{index}")),
+                    format!("{} {label}", if open { "▾" } else { "▸" }),
+                )
+                .w_full()
+                .accessibility_label(format!(
+                    "{} patch for {label}",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(state) = app.turn_review.as_mut() {
+                        state.toggle(&toggle_path);
+                    }
+                    cx.notify();
+                })),
+            );
+
+            let Some(offset) = shown else {
+                continue;
+            };
+            let patches: Vec<&FileChange> = patches
+                .into_iter()
+                .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                .collect();
+            let (mut block, more) = self.patch_block(&patches, offset, cx);
+            let controls = div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
+                )
+                .children(
+                    [
+                        (
+                            "Earlier lines",
+                            (offset > 0).then_some(offset.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "More lines",
+                            more.then_some(offset.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, next)| next.map(|next| (label, next)))
+                    .map(|(label, next)| {
+                        let key = path.to_owned();
+                        button(
+                            SharedString::from(format!("review-page-{index}-{next}")),
+                            label,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.set_offset(&key, next);
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                );
+            block = block.child(controls);
+            view = view.child(block);
+        }
+        view
+    }
 }
 
 fn patch_pending(status: &str) -> bool {
@@ -3417,4 +4196,5 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+mod access_picker;
 mod session_actions;

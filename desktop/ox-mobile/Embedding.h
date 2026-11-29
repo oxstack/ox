@@ -17,10 +17,22 @@ void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
 
 // The native iPhone composer exchanges UTF-8 text with the shared draft store.
+typedef struct {
+    const uint8_t *command;
+    size_t command_len;
+    const uint8_t *label;
+    size_t label_len;
+} OXComposerSuggestion;
+
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len);
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
+                          const OXComposerSuggestion *suggestions, size_t suggestion_count);
 void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
                               const uint8_t *text, size_t text_len);
+
+// The phone's light or dark appearance changed while OX Mobile is on screen.
+// Rust re-reads it on its own turn, and only acts on the System choice.
+void ox_mobile_appearance_changed(void);
 
 // Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
 enum {

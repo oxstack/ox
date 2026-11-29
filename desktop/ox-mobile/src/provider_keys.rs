@@ -1,8 +1,8 @@
-//! Provider API keys for a paired OX Mobile host.
+//! Provider and Brave Search API keys for a paired OX Mobile host.
 //!
 //! This uses the same allowlisted `ReadRows` snapshot and signed `EditKey`
-//! request as OX Desktop. The host reports only whether a provider has a key;
-//! a saved value never comes back to the phone.
+//! request as OX Desktop. The host reports key status and destinations. A
+//! saved value never comes back to the phone.
 use crate::provider_key_prompt;
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -41,7 +41,7 @@ struct Row {
 }
 
 #[derive(Clone)]
-struct SaveTarget {
+struct KeyTarget {
     revision: String,
     name: String,
     scope: String,
@@ -125,7 +125,7 @@ impl ProviderKeys {
                 match result {
                     Ok(snapshot) => {
                         this.revision.clone_from(&snapshot.revisions.keys);
-                        this.rows = direct(&snapshot);
+                        this.rows = credentials(&snapshot);
                         let issues = snapshot.issues.join(" ");
                         if !issues.is_empty() {
                             this.message = Some(Message::error(issues));
@@ -139,20 +139,20 @@ impl ProviderKeys {
         cx.notify();
     }
 
-    fn destination(&self, target: &SaveTarget) -> Option<&Row> {
+    fn destination(&self, target: &KeyTarget) -> Option<&Row> {
         if target.revision != self.revision {
             return None;
         }
         self.rows
             .iter()
-            .find(|row| row.configured && row.name == target.name && row.scope == target.scope)
+            .find(|row| row.name == target.name && row.scope == target.scope)
     }
 
-    fn prompt(&mut self, target: SaveTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             return;
         };
         let title = format!("{} for {}", row.action(), row.label);
@@ -186,12 +186,12 @@ impl ProviderKeys {
 
     fn save(
         &mut self,
-        target: SaveTarget,
+        target: KeyTarget,
         value: Secret,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             self.message = Some(Message::error(
                 "Provider settings changed. Refresh before saving.",
             ));
@@ -212,6 +212,52 @@ impl ProviderKeys {
             scope: target.scope,
             value: Some(value),
         };
+        self.edit(
+            request,
+            format!("{label} key saved on the host."),
+            window,
+            cx,
+        );
+    }
+
+    fn remove(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(row) = self.destination(&target).filter(|row| row.saved) else {
+            self.message = Some(Message::error(
+                "Provider settings changed. Review the refreshed list before removing a key.",
+            ));
+            self.load(window, cx);
+            return;
+        };
+        let success = if row.environment {
+            format!(
+                "{} saved key removed. The environment key {} remains on the host.",
+                row.label, row.name
+            )
+        } else {
+            format!("{} saved key removed from the host.", row.label)
+        };
+        let request = protocol::Request::EditKey {
+            revision: target.revision,
+            name: target.name,
+            scope: target.scope,
+            value: None,
+        };
+        self.edit(request, success, window, cx);
+    }
+
+    /// One signed `EditKey` result path for both saving a value and removing
+    /// one with `value: None`. A `Some` value still comes only from the secure
+    /// native prompt.
+    fn edit(
+        &mut self,
+        request: protocol::Request,
+        success: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         self.busy = true;
         self.message = None;
@@ -229,13 +275,12 @@ impl ProviderKeys {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Applied) => {
-                        this.message =
-                            Some(Message::success(format!("{label} key saved on the host.")));
+                        this.message = Some(Message::success(success));
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
                         this.message = Some(Message::error(
-                            "Settings changed on the host. Review the refreshed list before saving again.",
+                            "Settings changed on the host. Review the refreshed list before trying again.",
                         ));
                         this.load(window, cx);
                     }
@@ -250,23 +295,36 @@ impl ProviderKeys {
     }
 }
 
-/// The API providers in the host's registry, in file order. Search settings and
-/// subscription accounts are not direct providers.
-fn direct(snapshot: &Snapshot) -> Vec<Row> {
+const BRAVE_SCOPE: &str = "https://api.search.brave.com/";
+const DEFAULT_BRAVE_KEY: &str = "BRAVE_SEARCH_API_KEY";
+
+fn credentials(snapshot: &Snapshot) -> Vec<Row> {
     let names = direct_names(snapshot);
+    let brave_key = snapshot.registry.as_ref().and_then(|registry| {
+        (registry.search.get(&Key::Enabled) == Some(&Cell::Bool(true))).then(|| {
+            text(&registry.search, Key::CredentialEnv)
+                .map(str::trim)
+                .unwrap_or(DEFAULT_BRAVE_KEY)
+        })
+    });
     snapshot
         .credentials
         .iter()
         .filter_map(|credential| {
-            let mut matches = names.iter().filter(|(_, name)| *name == credential.name);
-            let (provider, _) = matches.next()?;
-            // One environment name may serve more than one endpoint. Show each
-            // canonical host destination once and use its name when ambiguous.
-            let label = if matches.next().is_some() || !credential.configured {
-                credential.name.clone()
-            } else {
-                provider.clone()
-            };
+            let label =
+                if credential.scope == BRAVE_SCOPE && brave_key == Some(credential.name.as_str()) {
+                    "Brave Search".to_owned()
+                } else {
+                    let mut matches = names.iter().filter(|(_, name)| *name == credential.name);
+                    let (provider, _) = matches.next()?;
+                    // One environment name may serve several endpoints. Show each
+                    // canonical host destination once and use its name when ambiguous.
+                    if matches.next().is_some() || !credential.configured {
+                        credential.name.clone()
+                    } else {
+                        provider.clone()
+                    }
+                };
             Some(Row {
                 label,
                 detail: format!("{} · {}", credential.name, display_scope(&credential.scope)),
@@ -362,7 +420,11 @@ impl Render for ProviderKeys {
             )
             .when(
                 !self.busy && self.rows.is_empty() && self.message.is_none(),
-                |view| view.child("Configure a direct provider on the host to add its API key."),
+                |view| {
+                    view.child(
+                        "Configure a provider or Brave Search on the host to add its API key.",
+                    )
+                },
             )
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 let mut card = column()
@@ -381,18 +443,29 @@ impl Render for ProviderKeys {
                             .child(row.detail.clone()),
                     )
                     .child(div().text_sm().child(row.status()));
+                let target = KeyTarget {
+                    revision: self.revision.clone(),
+                    name: row.name.clone(),
+                    scope: row.scope.clone(),
+                };
                 if row.configured {
-                    let target = SaveTarget {
-                        revision: self.revision.clone(),
-                        name: row.name.clone(),
-                        scope: row.scope.clone(),
-                    };
+                    let save_target = target.clone();
                     card = card.child(
                         button(("save-provider-key", index), row.action())
                             .primary()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.prompt(target.clone(), window, cx)
+                                this.prompt(save_target.clone(), window, cx)
+                            })),
+                    );
+                }
+                if row.saved {
+                    card = card.child(
+                        button(("remove-provider-key", index), "Remove saved key")
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove(target.clone(), window, cx)
                             })),
                     );
                 }

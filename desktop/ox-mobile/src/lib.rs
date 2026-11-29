@@ -15,6 +15,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -47,6 +49,8 @@ mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod terminal;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
 #[cfg(any(target_os = "ios", test))]
@@ -54,6 +58,11 @@ pub(crate) mod tap;
 
 #[cfg(target_os = "android")]
 mod android_ime;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod destination_review;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod move_destinations;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
@@ -72,6 +81,9 @@ use gpui::{
 };
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod turn_review;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {

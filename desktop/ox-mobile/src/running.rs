@@ -21,6 +21,17 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::host_protocol::ProcessView;
 
+/// What a bulk end produced, so the guard on the reply can decide from it.
+enum BulkOutcome {
+    /// The fresh snapshot showed none of the frozen sessions still idle, so
+    /// nothing was sent. It carries that authoritative list.
+    NoIdle(Vec<ProcessView>),
+    /// The sessions sent, and the host's answer for each plus its list.
+    Attempt(Vec<Target>, session_end::BulkAttempt),
+    /// The fresh snapshot itself failed, so nothing was dispatched.
+    Snapshot(std::io::Error),
+}
+
 #[derive(Default)]
 pub(crate) struct Running {
     /// The host's last reply. `None` until one request has succeeded.
@@ -29,6 +40,9 @@ pub(crate) struct Running {
     /// What the host's own list says about the last end attempt.
     note: Option<String>,
     ending: bool,
+    /// Only a bulk end sets this, so its control says "Ending" for itself and
+    /// not for a single card's end.
+    bulk_ending: bool,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -53,6 +67,7 @@ impl Running {
         self.host_generation = self.host_generation.wrapping_add(1);
         self.end_request = None;
         self.ending = false;
+        self.bulk_ending = false;
         self.processes = None;
         self.note = None;
     }
@@ -151,6 +166,108 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
     cx.notify();
 }
 
+/// End every idle session the displayed list offered.
+///
+/// One tap is the whole intent: the control says how many sessions it covers
+/// and the history note says what is kept, so there is no second confirmation.
+/// The targets are frozen from the list the person saw, then checked against a
+/// fresh host snapshot before anything is sent: a session that started work,
+/// became the warm draft, grew into a group or vanished is left alone, and one
+/// that appeared after the label is not added. Each end is still the signed
+/// `Action::EndSession`, so the host checks the exact thread again, and nothing
+/// is forced.
+fn end_idle(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| !app.running.busy && !app.running.ending)
+    else {
+        return;
+    };
+    let frozen = app
+        .running
+        .processes
+        .as_deref()
+        .map(session_end::idle_targets)
+        .unwrap_or_default();
+    if frozen.is_empty() {
+        return;
+    }
+    let shown = frozen.len();
+    app.running.ending = true;
+    app.running.bulk_ending = true;
+    app.running.note = None;
+    app.clear_error();
+    let origin = app.origin.clone();
+    let host_generation = app.running.host_generation;
+    let generation = app.running.generation;
+    let task = cx.background_spawn(async move {
+        let fresh = remote::processes(client.clone());
+        match fresh {
+            Ok(processes) => {
+                let sent = session_end::still_idle_targets(&frozen, &processes);
+                if sent.is_empty() {
+                    BulkOutcome::NoIdle(processes)
+                } else {
+                    let attempt = remote::end_idle(client, sent.clone());
+                    BulkOutcome::Attempt(sent, attempt)
+                }
+            }
+            Err(error) => BulkOutcome::Snapshot(error),
+        }
+    });
+    app.running.end_request = Some(cx.spawn_in(window, async move |view, cx| {
+        let outcome = task.await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            // The reply belongs to the host and screen that asked. A host
+            // change drops it; a departure from and return to Running
+            // processes keeps the ends in flight and asks again on return.
+            if app.origin != origin || app.running.host_generation != host_generation {
+                return;
+            }
+            app.running.ending = false;
+            app.running.bulk_ending = false;
+            if app.running.generation != generation {
+                if std::mem::take(&mut app.running.refresh_after_end) {
+                    refresh(app, window, cx);
+                }
+                return;
+            }
+            match outcome {
+                BulkOutcome::NoIdle(processes) => {
+                    app.running.processes = Some(processes);
+                    app.running.note = Some(
+                        "None of the idle sessions shown are still idle on the host. The list is updated."
+                            .into(),
+                    );
+                }
+                BulkOutcome::Attempt(sent, attempt) => {
+                    let note = session_end::bulk_note(shown, &sent, &attempt);
+                    match attempt.processes {
+                        Some(processes) => app.running.processes = Some(processes),
+                        // No list came back: ask the host again rather than
+                        // removing a card on our own.
+                        None => refresh(app, window, cx),
+                    }
+                    if note.failed {
+                        app.failure(std::io::Error::other(note.text), cx);
+                    } else {
+                        app.running.note = Some(note.text);
+                    }
+                }
+                BulkOutcome::Snapshot(error) => {
+                    // Nothing was sent. Show the host's current list as well as
+                    // the reason the snapshot could not be read.
+                    refresh(app, window, cx);
+                    app.failure(error, cx);
+                }
+            }
+            cx.notify();
+        });
+    }));
+    cx.notify();
+}
+
 fn kind_label(kind: &str) -> &str {
     match kind {
         "antigravity" => "Antigravity",
@@ -164,7 +281,11 @@ fn kind_label(kind: &str) -> &str {
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let busy = app.running.busy;
     let ending = app.running.ending;
+    let bulk_ending = app.running.bulk_ending;
     let processes = app.running.processes.as_ref();
+    let idle_count = processes
+        .map(|rows| session_end::idle_targets(rows).len())
+        .unwrap_or(0);
     let note = app.running.note.clone();
     scroll("running-processes")
         .child(
@@ -175,6 +296,25 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .disabled(busy || ending)
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
+        .when(idle_count > 0 || bulk_ending, |view| {
+            let label = if bulk_ending {
+                format!(
+                    "Ending {idle_count} idle session{}…",
+                    if idle_count == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "End {idle_count} idle session{}",
+                    if idle_count == 1 { "" } else { "s" }
+                )
+            };
+            view.child(
+                button("end-idle-sessions", label)
+                    .danger()
+                    .disabled(busy || ending)
+                    .on_click(cx.listener(|app, _, window, cx| end_idle(app, window, cx))),
+            )
+        })
         .when_some(note, |view, note| {
             view.child(
                 div()
