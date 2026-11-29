@@ -8,6 +8,24 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+## Approval push bridge
+
+`src/push` and `PushBridge.m` are the private iOS adapter for approval
+alerts. The app installs the UserNotifications delegate at launch, but
+requests no authorization and no APNs token until a Rust caller calls
+`push::request_authorization`, `push::read_authorization_status` or
+`push::register_for_remote_notifications`. The caller drains typed
+authorization, registration, token-rotation and tap events with
+`push::drain_events`, or just approval taps with `push::drain_taps`.
+
+A tap carries only the relay's opaque `ox.approval_ref`, validated against
+`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+Both the queue and the duplicate-response memory are bounded. A newer
+request makes an earlier callback stale, so a late denial cannot turn a newer
+grant into an opt-out, and a status read cannot cancel the prompt that was
+started after it. The bridge adds no APNs entitlement, so the unsigned
+simulator launch check runs without one.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -166,3 +184,10 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Parity and retirement
+
+[docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
+capability to a native screen and its place in the headless-first order, or
+to a specific reason it stays on the host or desktop. It also lists the
+production gates that are still unverified.
