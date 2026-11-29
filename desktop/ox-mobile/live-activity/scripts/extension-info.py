@@ -69,11 +69,14 @@ def main():
     parser.add_argument("output", help="Info.plist to write in the appex")
     args = parser.parse_args()
 
-    info = extension_info(read_plist(args.app_info), read_plist(args.template))
+    app_path = Path(args.app_info)
+    app_info = read_plist(app_path)
+    info = extension_info(app_info, read_plist(args.template))
+    app_info["NSSupportsLiveActivities"] = True
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(plistlib.dumps(info))
-    print(info["CFBundleIdentifier"])
+    app_path.write_bytes(plistlib.dumps(app_info))
 
 
 if __name__ == "__main__":

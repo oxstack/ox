@@ -50,8 +50,7 @@ without a host. It is available on the pairing screen and in host settings.
 prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
-embeds the extension in the real app bundle; the install needs Xcode's Swift
-toolchain. The current Linux SDK cannot compile Swift or WidgetKit. See its
+builds an app bundle with the extension in a separate output directory. The current Linux SDK cannot compile Swift or WidgetKit. See its
 [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
