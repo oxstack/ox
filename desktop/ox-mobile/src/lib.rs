@@ -17,6 +17,8 @@ mod project_memory;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod running;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
 #[cfg(target_os = "android")]
