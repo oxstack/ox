@@ -337,7 +337,7 @@ impl Mobile {
         if let Some(error) = &form.error {
             view = view.child(arcade::banner(
                 p,
-                Tone::Danger,
+                Tone::Error,
                 "WORKER ERROR",
                 error.clone(),
                 cx,

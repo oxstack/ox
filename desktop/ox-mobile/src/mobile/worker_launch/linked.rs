@@ -268,7 +268,7 @@ impl Mobile {
         if let Some(Err(error)) = &linked.review.result {
             return view.child(arcade::banner(
                 p,
-                Tone::Danger,
+                Tone::Error,
                 "LINKED HOSTS",
                 error.clone(),
                 cx,

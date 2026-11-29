@@ -229,11 +229,7 @@ impl Render for AdvancedConfiguration {
         let status = self.notice.as_ref().map(|(success, text)| {
             arcade::banner(
                 p,
-                if *success {
-                    Tone::Success
-                } else {
-                    Tone::Danger
-                },
+                if *success { Tone::Success } else { Tone::Error },
                 if *success { "SAVED" } else { "CONFIG ERROR" },
                 text.clone(),
                 cx,
@@ -257,7 +253,7 @@ impl Render for AdvancedConfiguration {
                 keyboard_on_tap(input, focus).into_any_element()
             };
             let badge = match reload {
-                Some(Reload::Conflict) => Some((Tone::Danger, "CONFLICT")),
+                Some(Reload::Conflict) => Some((Tone::Error, "CONFLICT")),
                 Some(Reload::Saved) => Some((Tone::Success, "SAVED")),
                 None if edited => Some((Tone::Warning, "EDITED")),
                 None => None,
