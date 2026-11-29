@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the code on `main` at `ff2da8b`. The gates
+The status column includes changes merged through `1a0b921`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -71,7 +71,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Input is masked when the host terminal disables echo. On iPhone, Host settings can require Face ID or passcode before opening a terminal (#119). A dedicated session-terminal entry remains open. |
+| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Input is masked when the host terminal disables echo. On iPhone, Host settings can require Face ID or passcode before opening a terminal (#119). An idle Codex or Claude conversation offers a reviewed terminal for its exact session (#200). |
 | P22 | Grant or revoke terminal access for one paired device. `ox host terminal <device> on / off`; browser shows the grant in Remote access. | native · 4 | `absent`; `host-only` fallback exists in the CLI (`desktop/ox-host/src/main.rs` usage). |
 
 ### 4. Host care
@@ -132,7 +132,7 @@ need a real run before this document can call anything complete.
 
 | Gate | Why it is unverified |
 | --- | --- |
-| G1 TestFlight processing and tester access | Apple accepted the [first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) and [signed builds at `b230dd2`](https://github.com/oxstack/ox/actions/runs/46251627729/job/141316856954) and [`1fcc21a`](https://github.com/oxstack/ox/actions/runs/46253854684/job/141324507475). Processing, tester availability, and device installation remain open. |
+| G1 TestFlight processing and tester access | Apple accepted the [first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) and [signed builds at `b230dd2`](https://github.com/oxstack/ox/actions/runs/46251627729/job/141316856954) and [`1fcc21a`](https://github.com/oxstack/ox/actions/runs/46253854684/job/141324507475). The [rolling desktop prerelease](https://github.com/oxstack/ox/releases/tag/dev) also published at `1fcc21a`. TestFlight processing, tester availability, and device installation remain open. |
 | G2 A signed app that can receive push | The signing job can require `aps-environment=production` in the profile and signed app. The entitlement check and native registration on a physical iPhone remain open. |
 | G3 Camera QR scanning | iPhone QR (#101) linked with xtool on Linux and passed the iOS 27 simulator launch check. The Android camera implementation (#124) scanned a synthetic invitation in the Android 15 emulator and returned to the pairing form. Physical camera permission, rotation, and live pairing remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. The iOS check now verifies Keychain access. [Simulator check for #113](https://github.com/oxstack/ox/actions/runs/46212337403/job/141188662187) |
