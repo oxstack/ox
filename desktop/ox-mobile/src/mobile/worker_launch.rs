@@ -116,8 +116,10 @@ impl Mobile {
         {
             // Reopening the form keeps the task and linked placement, but
             // requires another look at the destinations before submitting.
-            if form.linked.is_some() || linked.is_some() {
-                form.linked = Some(linked::LinkedForm::default());
+            if let Some(linked) = &mut form.linked {
+                linked.invalidate_inventory();
+            } else {
+                form.linked = linked;
             }
             if form.local_route.as_ref().is_none_or(|selected| {
                 !worker_launch::routes(&self.directory.routes).any(|offered| offered == selected)
@@ -158,7 +160,7 @@ impl Mobile {
             worker_launch::Reply::Unknown => Some(Submission::Unknown),
             worker_launch::Reply::Refused(error) => {
                 if let Some(linked) = &mut form.linked {
-                    *linked = linked::LinkedForm::default();
+                    linked.invalidate_inventory();
                     form.error = Some("The source host refused the linked worker. Check linked hosts before trying again.".into());
                 } else {
                     form.error = Some(error);
@@ -169,13 +171,17 @@ impl Mobile {
     }
 
     pub(super) fn worker_connection_replaced(&mut self) {
+        let hardware_supported = self.supports_worker_hardware();
         if let Some(form) = self.worker_form.as_mut() {
             if matches!(form.submission, Some(Submission::Waiting { .. })) {
                 form.submission = Some(Submission::Unknown);
             } else if form.submission.is_none()
                 && let Some(linked) = &mut form.linked
             {
-                *linked = linked::LinkedForm::default();
+                linked.invalidate_inventory();
+                if !hardware_supported {
+                    linked.clear_hardware();
+                }
             }
         }
     }
@@ -213,9 +219,12 @@ impl Mobile {
             (Some(linked), Some(choice))
                 if self.supports_linked_placement() && linked.choice().as_ref() == Some(choice) =>
             {
-                linked
-                    .review
-                    .start(choice, form.binding.thread(), task.as_ref())
+                linked.review.start(
+                    choice,
+                    form.binding.thread(),
+                    task.as_ref(),
+                    self.supports_worker_hardware(),
+                )
             }
             _ => return,
         };
