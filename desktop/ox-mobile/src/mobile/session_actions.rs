@@ -431,7 +431,7 @@ impl Mobile {
                 if let Some(problem) = self.session_actions.problem() {
                     card = card.child(arcade::banner(
                         p,
-                        Tone::Danger,
+                        Tone::Error,
                         "RENAME ERROR",
                         problem.to_owned(),
                         cx,

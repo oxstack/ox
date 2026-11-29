@@ -560,7 +560,7 @@ impl Mobile {
         if let Some(problem) = self.access_picker.problem() {
             card = card.child(arcade::banner(
                 p,
-                Tone::Danger,
+                Tone::Error,
                 "PERMISSION ERROR",
                 problem.to_owned(),
                 cx,
