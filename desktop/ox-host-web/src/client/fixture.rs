@@ -65,8 +65,10 @@ fn native_desktop() {
     }});
     let profile = settings(edit.clone());
     assert_eq!(profile["labels"], json!(["big", "linux"]));
-    assert!(
-        rt.block_on(client.settings(edit)).is_err(),
+    let conflict = rt.block_on(client.settings(edit)).unwrap_err();
+    assert_eq!(
+        conflict.kind(),
+        std::io::ErrorKind::AlreadyExists,
         "stale host edit"
     );
     let (_, mut catalog) = handshake();
