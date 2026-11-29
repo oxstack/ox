@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { InvalidInputError } from '../src/errors.js';
 import { readApprovalRequest } from '../src/input.js';
-import { APPROVAL_REF, DEVICE_TOKEN, NOW, approvalRequest } from './helpers.js';
+import { APPROVAL_REF, DEVICE_TOKEN, NOW, PAIRING_HINT, approvalRequest } from './helpers.js';
 
 function rejects(input, field) {
   assert.throws(
@@ -62,6 +62,13 @@ test('rejects an approval reference that is not opaque base64url', () => {
   rejects(approvalRequest({ approvalRef: 'too-short' }), 'approvalRef');
   rejects(approvalRequest({ approvalRef: `${'a'.repeat(129)}` }), 'approvalRef');
   rejects(approvalRequest({ approvalRef: `${'a'.repeat(20)} with space` }), 'approvalRef');
+});
+
+test('accepts only an exact 32-byte base64url pairing hint', () => {
+  assert.equal(readApprovalRequest(approvalRequest({ pairingHint: PAIRING_HINT })).pairingHint, PAIRING_HINT);
+  for (const pairingHint of [null, '', `${PAIRING_HINT}=`, `${PAIRING_HINT.slice(0, -1)}R`]) {
+    rejects(approvalRequest({ pairingHint }), 'pairingHint');
+  }
 });
 
 test('rejects an expiry that is not exact milliseconds', () => {

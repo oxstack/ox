@@ -73,6 +73,8 @@ use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 #[cfg(target_os = "ios")]
+mod ios_attachments;
+#[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use ox_host_web::{
@@ -110,6 +112,7 @@ enum Screen {
     Handoff,
     WorkerLaunch,
     MoveDestinations,
+    WorkerLinks,
     LinkedWorkers,
     Settings,
     Connection,
@@ -288,6 +291,8 @@ pub(crate) struct Mobile {
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
+    #[cfg(target_os = "android")]
+    _text_scale_events: Task<()>,
     enter_key: EnterKey,
     enter_key_back: Screen,
     before_test: Screen,
@@ -304,6 +309,7 @@ pub(crate) struct Mobile {
     pub(crate) move_destinations: move_destinations::Review,
     move_control: Option<move_controls::MoveControlState>,
     pub(crate) move_review_task: Option<Task<()>>,
+    worker_links: Option<Entity<crate::worker_links::WorkerLinks>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     /// The debounced file search for the token under the caret. Dropping it
@@ -335,6 +341,10 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    image_picker: ios_attachments::Picker,
+    #[cfg(target_os = "ios")]
+    _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
@@ -408,6 +418,10 @@ pub(crate) struct Mobile {
     /// Set only when stored pairing data cannot be decoded. A temporary
     /// access failure leaves this false, so the reset action is not offered.
     unreadable_storage: bool,
+    /// The active pairing whose saved credential decoded but is damaged.
+    /// Holds the opaque local identity for the locked revalidation; never
+    /// displayed.
+    damaged_pairing: Option<remote::DamagedPairing>,
     notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
@@ -451,8 +465,25 @@ impl Mobile {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let enter_key = preferences::load_enter_key();
-        let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
+        #[cfg(target_os = "android")]
+        let text_scale_events = {
+            let changes = crate::android_text_scale::watch();
+            cx.spawn_in(window, async move |app, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if app
+                        .update_in(cx, |app, _, cx| app.sync_android_text_size(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let address_placeholder = "Host address or link";
+        #[cfg(not(target_os = "android"))]
+        let address_placeholder = "Host address or invitation link";
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(address_placeholder));
         let code = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Pairing code")
@@ -467,6 +498,20 @@ impl Mobile {
                 while let Ok(event) = events.recv_async().await {
                     if this
                         .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "ios")]
+        let image_picker_events = {
+            let events = ios_attachments::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| app.finish_image_pick(event, cx))
                         .is_err()
                     {
                         break;
@@ -615,6 +660,8 @@ impl Mobile {
             appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
+            #[cfg(target_os = "android")]
+            _text_scale_events: text_scale_events,
             enter_key,
             enter_key_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -630,6 +677,7 @@ impl Mobile {
             move_destinations: move_destinations::Review::default(),
             move_control: None,
             move_review_task: None,
+            worker_links: None,
             #[cfg(target_os = "android")]
             composer,
             mention_task: None,
@@ -653,6 +701,10 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
+            #[cfg(target_os = "ios")]
+            image_picker: ios_attachments::Picker::default(),
+            #[cfg(target_os = "ios")]
+            _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
@@ -708,6 +760,7 @@ impl Mobile {
             busy: false,
             error: None,
             unreadable_storage: false,
+            damaged_pairing: None,
             notice: None,
             request: None,
             events: None,
@@ -771,6 +824,8 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
+                #[cfg(target_os = "android")]
+                app.sync_android_text_size(cx);
                 app.sync_platform_appearance(cx);
             }
         });
@@ -1092,22 +1147,28 @@ impl Mobile {
     fn sync_native_composer(&mut self) {
         let owner = self.current_composer_owner();
         if owner != self.composer_owner {
+            self.image_picker.invalidate();
             self.composer_epoch += 1;
             self.composer_revision = 0;
             self.composer_caret = None;
             self.composer_owner = owner;
         }
-        let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
+        let (visible, conversation, can_submit, running, attachments, text) = match &self
+            .composer_owner
+        {
             ComposerOwner::Conversation(_, owner, _) => {
                 let id = owner.as_deref();
                 let running = id
                     .and_then(|id| self.store()?.transcript(id))
                     .is_some_and(|transcript| transcript.active_turn().is_some());
                 let text = self.store().map_or("", |store| store.draft(id));
-                (true, true, self.can_submit(), running, text)
+                let attachments = self
+                    .store()
+                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                (true, true, self.can_submit(), running, attachments, text)
             }
-            ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
-            ComposerOwner::Hidden => (false, false, false, false, ""),
+            ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Hidden => (false, false, false, false, false, ""),
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
@@ -1125,6 +1186,7 @@ impl Mobile {
                 can_submit,
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
+                attachments,
             },
             text,
             &suggestions,
@@ -1199,11 +1261,14 @@ impl Mobile {
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
-                let has_text = !text.trim().is_empty();
+                let has_input = !text.trim().is_empty()
+                    || self
+                        .store()
+                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
                 self.edit_conversation(text);
                 self.clear_mention_search();
                 self.composer_caret = None;
-                if has_text && self.can_submit() {
+                if has_input && self.can_submit() {
                     self.submit(window, cx);
                 } else {
                     self.schedule_draft_save(window, cx);
@@ -1266,11 +1331,26 @@ impl Mobile {
     }
 
     /// The cached load failed before a screen was shown. Only unreadable bytes
-    /// offer the reset; a temporary access failure keeps the data and shows
-    /// the error alone.
+    /// offer the structural reset, and only a typed local defect offers the
+    /// damaged-pairing removal; a temporary access failure keeps the data and
+    /// shows the error alone.
     fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
-        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.note_load_failure(&error);
         self.failure(error, cx);
+    }
+
+    /// Remember which explicit recovery, if any, this load error allows.
+    fn note_load_failure(&mut self, error: &io::Error) {
+        if let Some(damaged) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<remote::DamagedPairing>())
+        {
+            self.damaged_pairing = Some(damaged.clone());
+            self.unreadable_storage = false;
+        } else {
+            self.damaged_pairing = None;
+            self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        }
     }
 
     /// Explicitly discard stored pairing data this build cannot read, then let
@@ -1314,6 +1394,50 @@ impl Mobile {
                         app.unreadable_storage = false;
                         app.notice =
                             Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Explicitly remove one pairing whose saved device key or session is
+    /// damaged, then let the user pair again. Never runs on its own. The
+    /// identity is revalidated against the stored record under the storage
+    /// lock, so a changed or usable record is preserved.
+    fn reset_damaged_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(damaged) = self.damaged_pairing.clone() else {
+            return;
+        };
+        if self.busy || self.screen != Screen::Pair {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "Pairing removed from this phone. Revoke the old device on the host, then pair again."
+                                .into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "The saved pairing changed or is usable; nothing was removed.".into(),
+                        );
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -1434,6 +1558,9 @@ impl Mobile {
         if self.screen == Screen::Devices && screen != Screen::Devices {
             self.devices.leave();
         }
+        if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
+            self.worker_links = None;
+        }
         self.screen = screen;
         self.error = None;
         self.notice = None;
@@ -1519,7 +1646,7 @@ impl Mobile {
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
-                            app.unreadable_storage = true;
+                            app.note_load_failure(&error);
                         }
                         let error = if matches!(
                             error.kind(),
@@ -1692,6 +1819,7 @@ impl Mobile {
         // them for the next one.
         self.host_connection.reset();
         self.account = Account::default();
+        self.damaged_pairing = None;
         self.terminal = None;
         self.login = None;
         self.status = None;
@@ -2092,6 +2220,8 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
+                #[cfg(target_os = "ios")]
+                app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2793,6 +2923,8 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
         let draft = store.draft(owner.as_deref());
@@ -3546,6 +3678,7 @@ impl Render for Mobile {
             Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::WorkerLinks => ("Worker links", Some(Screen::Settings)),
             Screen::LinkedWorkers => ("Workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
@@ -3633,6 +3766,10 @@ impl Render for Mobile {
             Screen::WorkerLaunch => self.worker_launch_screen(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::WorkerLinks => self
+                .worker_links
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
@@ -3745,6 +3882,15 @@ impl Mobile {
         self.navigate(Screen::InputTest, window, cx);
     }
 
+    fn open_worker_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.navigate(Screen::WorkerLinks, window, cx);
+        self.worker_links =
+            Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
+    }
+
     fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -3838,6 +3984,20 @@ impl Mobile {
                 )
                 .disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
+        .when(self.damaged_pairing.is_some(), |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again."),
+            )
+            .child(
+                button(
+                    "discard-damaged-pairing",
+                    if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
             )
         })
         .child(
@@ -3999,9 +4159,7 @@ impl Mobile {
         // Root copies the theme's base font size into the window's rem size
         // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
         // the app follows this choice.
-        Theme::update(cx, |theme| {
-            theme.font_size = px(self.text_size.base_font_px())
-        });
+        self.apply_text_size(cx);
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -4058,11 +4216,34 @@ impl Mobile {
         cx.notify();
     }
 
+    fn apply_text_size(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let font_size = self.text_size.base_font_px();
+        #[cfg(target_os = "android")]
+        let font_size = self.text_size.android_font_px(
+            (self.text_size == TextSize::Default)
+                .then(crate::android_text_scale::font_px)
+                .flatten(),
+        );
+        let font_size = px(font_size);
+        if cx.theme().font_size != font_size {
+            Theme::update(cx, |theme| theme.font_size = font_size);
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_text_size(&self, cx: &mut Context<Self>) {
+        if self.text_size == TextSize::Default {
+            self.apply_text_size(cx);
+        }
+    }
+
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         let detail = "The message box follows your iPhone's system text size.";
         #[cfg(target_os = "android")]
-        let detail = "This changes text size throughout OX Mobile.";
+        let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
             .child(div().text_sm().child(detail))
             .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
@@ -4080,7 +4261,7 @@ impl Mobile {
             return;
         }
         self.text_size = size;
-        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        self.apply_text_size(cx);
         self.error = preferences::save_text_size(size)
             .err()
             .map(|_| "Could not save text size for the next launch.".into());
@@ -4459,6 +4640,11 @@ impl Mobile {
                         devices::refresh(app, window, cx);
                     },
                 )),
+            )
+            .child(
+                button("worker-links", "Worker links")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
             )
             .children(notification_controls)
             .child(
@@ -5605,7 +5791,11 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: Vec<AnyElement> = Vec::new();
+                let controls: Vec<AnyElement> = self
+                    .attachment_controls(cx)
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .collect();
                 #[cfg(target_os = "android")]
                 let mut controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]

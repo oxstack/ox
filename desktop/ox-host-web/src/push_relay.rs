@@ -26,6 +26,8 @@ use reqwest::{
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
+use sha2::{Digest, Sha256};
 use std::{
     fmt,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -242,6 +244,15 @@ impl InstallationId {
         (matches!(bytes.len(), 1..=128) && bytes.iter().all(|b| (b'!'..=b'~').contains(b)))
             .then(|| Self(value.to_owned()))
             .ok_or(Invalid::InstallationId)
+    }
+
+    /// Base64url without padding of SHA-256 over the domain and the wire ID's ASCII bytes.
+    #[cfg(feature = "server")]
+    pub(crate) fn routing_hint_v1(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"ox.push_pairing_hint.v1\0");
+        digest.update(self.0.as_bytes());
+        URL_SAFE_NO_PAD.encode(digest.finalize())
     }
 }
 

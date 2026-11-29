@@ -136,7 +136,12 @@ impl Store {
             Action::PaletteMore => self.palette_more()?,
             Action::LoadOlder(id) => self.load_older(&id)?,
             Action::SearchThreads(query) => self.search(query)?,
-            Action::MoreThreads => self.list_more()?,
+            Action::MoreThreads => {
+                // A replica may request another page before it sees the last reply.
+                if self.has_more() {
+                    self.list_more()?;
+                }
+            }
             Action::ExecuteCommand(id) => return self.run_command(id.as_deref(), None),
             Action::NativeCommand(id, text) => {
                 // This action can never fall through to a terminal on the host. Check the
