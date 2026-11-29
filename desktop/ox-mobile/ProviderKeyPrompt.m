@@ -7,6 +7,7 @@
 @interface OXProviderKeyPrompt : NSObject <UITextFieldDelegate>
 @property (nonatomic, readonly) uint64_t ticket;
 @property (nonatomic, weak, nullable) UIViewController *presenter;
+@property (nonatomic, weak, nullable) UIWindowScene *scene;
 @property (nonatomic, strong, nullable) UIAlertController *alert;
 @property (nonatomic, strong, nullable) UITextField *field;
 @property (nonatomic, strong, nullable) UIAlertAction *saveAction;
@@ -21,7 +22,6 @@
 + (instancetype)shared;
 - (void)presentTicket:(uint64_t)ticket title:(NSString *)title detail:(NSString *)detail;
 - (void)dismissTicket:(uint64_t)ticket;
-- (void)cancelActiveForDeactivation;
 - (void)promptDidFinish:(OXProviderKeyPrompt *)prompt;
 @end
 
@@ -170,6 +170,7 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
         return NO;
     }
     self.presenter = presenter;
+    self.scene = presenter.view.window.windowScene;
     [presenter presentViewController:self.alert animated:YES completion:nil];
     return YES;
 }
@@ -225,25 +226,17 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
         center = [[OXProviderKeyPromptCenter alloc] init];
         // UIAlertController has no dismissal callback. Every close path this
         // app can cause is handled explicitly: Save and Cancel actions,
-        // dismiss(ticket), and app or scene deactivation below. Deactivation
-        // cancels the ticket and clears the field before the app is
-        // backgrounded.
-        void (^cancel)(NSNotification *) = ^(__unused NSNotification *note) {
-            [center cancelActiveForDeactivation];
-        };
-        NSNotificationCenter *notifications = NSNotificationCenter.defaultCenter;
-        [notifications addObserverForName:UIApplicationWillResignActiveNotification
-                                   object:nil
-                                    queue:NSOperationQueue.mainQueue
-                               usingBlock:cancel];
-        [notifications addObserverForName:UIApplicationDidEnterBackgroundNotification
-                                   object:nil
-                                    queue:NSOperationQueue.mainQueue
-                               usingBlock:cancel];
-        [notifications addObserverForName:UISceneWillDeactivateNotification
-                                   object:nil
-                                    queue:NSOperationQueue.mainQueue
-                               usingBlock:cancel];
+        // dismiss(ticket), and the end of the presenting scene. A trip to a
+        // password manager or Control Center keeps the masked field in memory.
+        [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidDisconnectNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *note) {
+            OXProviderKeyPrompt *prompt = center.active;
+            if (prompt.scene == note.object) {
+                [center dismissTicket:prompt.ticket];
+            }
+        }];
     });
     return center;
 }
@@ -293,19 +286,6 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
     [prompt finishWithValue:nil];
     if (alert != nil && presenter.presentedViewController == alert) {
         [presenter dismissViewControllerAnimated:YES completion:nil];
-    }
-}
-
-- (void)cancelActiveForDeactivation {
-    OXProviderKeyPrompt *prompt = self.active;
-    if (prompt == nil) {
-        return;
-    }
-    UIViewController *presenter = prompt.presenter;
-    UIAlertController *alert = prompt.alert;
-    [prompt finishWithValue:nil];
-    if (alert != nil && presenter.presentedViewController == alert) {
-        [presenter dismissViewControllerAnimated:NO completion:nil];
     }
 }
 

@@ -34,6 +34,7 @@ AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. The
 phone does not keep saved keys or ask the host to return them.
+On iPhone, the masked prompt stays open while you switch to a password manager.
 
 ## Run on Android
 
