@@ -4,6 +4,10 @@
 The extension is not the standalone fixture: its bundle identifier must be
 prefixed by the real app's identifier, and its version must match the app, so
 both values are read from the app bundle that receives it.
+
+The platform is stated instead of assumed. The same script writes the
+simulator bundle and the unsigned arm64 device bundle, and each plist must
+declare the platform its binaries were compiled for.
 """
 
 import argparse
@@ -14,6 +18,11 @@ from pathlib import Path
 EXTENSION_SUFFIX = ".LiveActivityWidget"
 EXTENSION_NAME = "OXLiveActivityWidget"
 WIDGET_EXTENSION_POINT = "com.apple.widgetkit-extension"
+# build.sh passes the platform of the target it compiled for.
+PLATFORMS = {
+    "device": "iPhoneOS",
+    "simulator": "iPhoneSimulator",
+}
 
 
 def fail(message):
@@ -27,7 +36,10 @@ def read_plist(path):
         fail(f"cannot read {path}: {error}")
 
 
-def extension_info(app_info, template):
+def extension_info(app_info, template, platform):
+    supported_platform = PLATFORMS.get(platform)
+    if supported_platform is None:
+        fail(f"unknown platform {platform!r}")
     bundle_id = app_info.get("CFBundleIdentifier")
     short_version = app_info.get("CFBundleShortVersionString")
     build = app_info.get("CFBundleVersion")
@@ -56,7 +68,7 @@ def extension_info(app_info, template):
         CFBundlePackageType="XPC!",
         CFBundleShortVersionString=short_version,
         CFBundleVersion=build,
-        CFBundleSupportedPlatforms=["iPhoneSimulator"],
+        CFBundleSupportedPlatforms=[supported_platform],
         MinimumOSVersion=str(app_info.get("MinimumOSVersion", "17.0")),
     )
     return info
@@ -64,6 +76,12 @@ def extension_info(app_info, template):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--platform",
+        required=True,
+        choices=tuple(PLATFORMS),
+        help="platform of the target the app and extension were built for",
+    )
     parser.add_argument("app_info", help="Info.plist of the app bundle")
     parser.add_argument("template", help="WidgetKit extension Info.plist")
     parser.add_argument("output", help="Info.plist to write in the appex")
@@ -71,8 +89,9 @@ def main():
 
     app_path = Path(args.app_info)
     app_info = read_plist(app_path)
-    info = extension_info(app_info, read_plist(args.template))
+    info = extension_info(app_info, read_plist(args.template), args.platform)
     app_info["NSSupportsLiveActivities"] = True
+    app_info["CFBundleSupportedPlatforms"] = [PLATFORMS[args.platform]]
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(plistlib.dumps(info))
