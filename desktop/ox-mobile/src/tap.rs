@@ -11,6 +11,46 @@
 //! caller confirms the asking thread's live approval reference against the
 //! captured one; anything else settles as calm feedback and changes nothing.
 
+use ox_desk_core::{
+    host_protocol::{Scope, Server},
+    links::LinkEvent,
+};
+use ox_host_web::approval_ref;
+
+/// Inspect the first signed frame without applying it. A valid snapshot can
+/// name a different or resolved ask, which is distinct from a wrong scope.
+pub(crate) fn snapshot_reference(
+    event: &LinkEvent,
+    scope: &Scope,
+    thread: Option<&str>,
+) -> Result<Option<String>, Notice> {
+    let LinkEvent::Host(frame) = event else {
+        return Err(Notice::Unreachable);
+    };
+    let Server::Snapshot { scopes, .. } = frame.as_ref() else {
+        return Err(Notice::Unreachable);
+    };
+    let [snapshot] = scopes.as_slice() else {
+        return Err(Notice::Unreachable);
+    };
+    if &snapshot.scope != scope {
+        return Err(Notice::Unreachable);
+    }
+    let Some(first) = snapshot
+        .asks
+        .iter()
+        .find(|ask| ask.thread.as_deref() == thread)
+    else {
+        return Ok(None);
+    };
+    // The replica stores the last token for each request ID.
+    Ok(snapshot
+        .asks
+        .iter()
+        .rfind(|ask| ask.id == first.id)
+        .and_then(|ask| approval_ref::ask_ref(&ask.token)))
+}
+
 /// How far the current tap has got.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
@@ -251,6 +291,70 @@ impl<T: Clone> Taps<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_scope_frame_names_only_the_visible_ask_for_the_exact_thread() {
+        use ox_desk_core::{
+            host_protocol::{AskView, Cursor, ScopeState},
+            runtime::{RequestId, Route},
+        };
+
+        let scope = Scope {
+            project: "/fixture".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let other_scope = Scope {
+            project: "/other".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let ask = |id: &str, thread: Option<&str>, token: &str| AskView {
+            command: None,
+            id: RequestId::Text(id.into()),
+            token: token.into(),
+            thread: thread.map(str::to_owned),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: String::new(),
+            detail: String::new(),
+            choices: vec![],
+            questions: vec![],
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        let first = LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "fixture".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![
+                    ask("other", Some("other-thread"), "invalid"),
+                    ask("first", Some("thread"), token),
+                    ask("later", Some("thread"), "invalid"),
+                ],
+                transcripts: Default::default(),
+                detail: serde_json::Value::Null,
+            }],
+        }));
+
+        assert_eq!(
+            snapshot_reference(&first, &scope, Some("thread")),
+            Ok(approval_ref::ask_ref(token))
+        );
+        assert_eq!(
+            snapshot_reference(&first, &scope, Some("missing")),
+            Ok(None)
+        );
+        assert_eq!(snapshot_reference(&first, &scope, None), Ok(None));
+        assert_eq!(
+            snapshot_reference(&first, &other_scope, Some("thread")),
+            Err(Notice::Unreachable)
+        );
+    }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct Address {

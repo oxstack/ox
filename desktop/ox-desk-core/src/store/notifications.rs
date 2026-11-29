@@ -32,7 +32,11 @@ impl Store {
         t.ceiling
     }
     pub fn use_host_policy(&mut self, policy: crate::host_policy::HostPolicy) {
-        self.host_start = policy.starting_level();
+        let start = policy.starting_level();
+        if self.host_start != start {
+            self.host_start = start;
+            self.changed.mark(Changed::CONNECTION);
+        }
         self.review_yolo_resumes = policy == crate::host_policy::HostPolicy::YoloAsksEveryTime;
         if !self.review_yolo_resumes && !self.held_yolo_resumes.is_empty() {
             for id in self.held_yolo_resumes.keys().cloned().collect::<Vec<_>>() {
@@ -73,13 +77,20 @@ impl Store {
         Ok(())
     }
     pub fn claude_resume_access(&self, id: &str) -> Option<crate::runtime::Access> {
-        self.resume_access.get(id).copied()
+        self.remote()
+            .and_then(|remote| remote.resume_access.get(id).copied())
+            .or_else(|| self.resume_access.get(id).copied())
     }
     pub fn choose_resume_access(&mut self, id: &str, mode: crate::runtime::Access) {
         self.resume_access.insert(id.into(), mode);
     }
     pub fn set_host_start(&mut self, level: Option<crate::modes::Level>) {
         self.host_start = level;
+    }
+    /// The host's fixed starting bound, if it advertised one. A new
+    /// conversation cannot start above it.
+    pub fn starting_ceiling(&self) -> Option<crate::modes::Level> {
+        self.host_start
     }
     pub fn restore_worker_ceiling(&mut self, id: &str, level: crate::modes::Level) {
         self.worker_ceilings.insert(id.into(), level);
@@ -117,6 +128,14 @@ impl Store {
         (self.start_mode)(self.profile.route.runtime)
     }
     pub fn next_access(&self) -> Option<crate::codex::access::Access> {
+        // The host's published next mode is authoritative, even when its
+        // starting bound is not live (an older host): the local clamp must not
+        // overwrite it.
+        if let Some(remote) = self.remote()
+            && let Some(published) = remote.next_access
+        {
+            return published;
+        }
         self.starting_access(
             self.host_start
                 .map(|level| level.preset(self.profile.route.runtime)),
@@ -160,6 +179,15 @@ impl Store {
                 .pending
                 .values()
                 .any(|(_, p)| matches!(p,super::Pending::Access(t) if t==id))
+    }
+    /// Whether the host advertised choosing the mode of the next conversation.
+    /// The scope advertises `access` beside `start`; a local store can always
+    /// choose one for its own draft.
+    pub fn can_change_next_access(&self) -> bool {
+        match self.remote() {
+            Some(remote) => remote.scope_caps.iter().any(|cap| cap == "access"),
+            None => self.can_send(None),
+        }
     }
     pub fn set_access(&mut self, id: &str, preset: crate::codex::access::Access) -> io::Result<()> {
         if self.remote().is_some() {

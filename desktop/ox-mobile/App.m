@@ -1,4 +1,6 @@
 #import <UIKit/UIKit.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #import "Embedding.h"
@@ -53,6 +55,17 @@
     _gpuiController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [container addSubview:_gpuiController.view];
     [_gpuiController didMoveToParentViewController:self];
+
+    // UIKit reports a light or dark change of the phone here while OX Mobile
+    // is on screen, and the pinned GPUI platform passes no appearance callback
+    // on to Rust. The client re-reads the phone setting itself, and acts only
+    // while the System appearance choice is active.
+    [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class]
+                      withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+        (void)environment;
+        (void)previous;
+        ox_mobile_appearance_changed();
+    }];
 }
 
 - (void)dismissComposerKeyboard {
@@ -152,6 +165,37 @@
 }
 @end
 
+static NSString *const OXTerminalAuthRequired = @"OXTerminalAuthRequired";
+
+bool ox_terminal_auth_required(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:OXTerminalAuthRequired];
+}
+
+void ox_terminal_auth_set_required(bool required) {
+    [NSUserDefaults.standardUserDefaults setBool:required forKey:OXTerminalAuthRequired];
+}
+
+void ox_device_authenticate(int32_t reason, void *context,
+                            void (*reply)(void *, int32_t)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LAContext *auth = [[LAContext alloc] init];
+        LAPolicy policy = LAPolicyDeviceOwnerAuthentication;
+        if (![auth canEvaluatePolicy:policy error:NULL]) {
+            reply(context, 2);
+            return;
+        }
+        NSString *message = reason == 0
+            ? @"Unlock the OX host terminal."
+            : @"Change terminal protection in OX Mobile.";
+        [auth evaluatePolicy:policy localizedReason:message reply:^(BOOL success, NSError *error) {
+            BOOL cancelled = error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel
+                || error.code == LAErrorAppCancel;
+            reply(context, success ? 0 : cancelled ? 1 : 3);
+            [auth invalidate];
+        }];
+    });
+}
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(ProbeAppDelegate.class));
@@ -175,4 +219,32 @@ size_t ox_ios_preference_read(const char *key, char *value, size_t capacity) {
 void ox_ios_preference_write(const char *key, const char *value) {
     [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithUTF8String:value]
                                               forKey:[NSString stringWithUTF8String:key]];
+}
+
+// Phone-local appearance for the Rust client. UIKit draws the safe-area strips
+// and the native composer, whose colours are dynamic system colours, so the
+// chosen light or dark style has to reach UIKit as well as the GPUI theme.
+// `style` is a UIUserInterfaceStyle: 0 follows the phone, 1 light, 2 dark.
+void ox_ios_set_appearance(int32_t style) {
+    UIUserInterfaceStyle value = UIUserInterfaceStyleUnspecified;
+    if (style == 1) {
+        value = UIUserInterfaceStyleLight;
+    } else if (style == 2) {
+        value = UIUserInterfaceStyleDark;
+    }
+    // GPUI renders on this thread, so the override lands before the next frame.
+    ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+    if (!app.mobileController) {
+        // The app delegate creates the controller before its scene connects,
+        // so this only holds if the call arrives from outside OX Mobile's
+        // launch and scene lifecycle.
+        return;
+    }
+    app.mobileController.overrideUserInterfaceStyle = value;
+}
+
+// The phone's own appearance, unaffected by the override above: `UIScreen`
+// keeps reporting the system setting that the System choice has to follow.
+bool ox_ios_system_is_dark(void) {
+    return UIScreen.mainScreen.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
 }

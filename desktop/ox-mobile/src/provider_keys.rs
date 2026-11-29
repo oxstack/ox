@@ -41,7 +41,7 @@ struct Row {
 }
 
 #[derive(Clone)]
-struct SaveTarget {
+struct KeyTarget {
     revision: String,
     name: String,
     scope: String,
@@ -139,20 +139,20 @@ impl ProviderKeys {
         cx.notify();
     }
 
-    fn destination(&self, target: &SaveTarget) -> Option<&Row> {
+    fn destination(&self, target: &KeyTarget) -> Option<&Row> {
         if target.revision != self.revision {
             return None;
         }
         self.rows
             .iter()
-            .find(|row| row.configured && row.name == target.name && row.scope == target.scope)
+            .find(|row| row.name == target.name && row.scope == target.scope)
     }
 
-    fn prompt(&mut self, target: SaveTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             return;
         };
         let title = format!("{} for {}", row.action(), row.label);
@@ -186,12 +186,12 @@ impl ProviderKeys {
 
     fn save(
         &mut self,
-        target: SaveTarget,
+        target: KeyTarget,
         value: Secret,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             self.message = Some(Message::error(
                 "Provider settings changed. Refresh before saving.",
             ));
@@ -212,6 +212,52 @@ impl ProviderKeys {
             scope: target.scope,
             value: Some(value),
         };
+        self.edit(
+            request,
+            format!("{label} key saved on the host."),
+            window,
+            cx,
+        );
+    }
+
+    fn remove(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(row) = self.destination(&target).filter(|row| row.saved) else {
+            self.message = Some(Message::error(
+                "Provider settings changed. Review the refreshed list before removing a key.",
+            ));
+            self.load(window, cx);
+            return;
+        };
+        let success = if row.environment {
+            format!(
+                "{} saved key removed. The environment key {} remains on the host.",
+                row.label, row.name
+            )
+        } else {
+            format!("{} saved key removed from the host.", row.label)
+        };
+        let request = protocol::Request::EditKey {
+            revision: target.revision,
+            name: target.name,
+            scope: target.scope,
+            value: None,
+        };
+        self.edit(request, success, window, cx);
+    }
+
+    /// One signed `EditKey` result path for both saving a value and removing
+    /// one with `value: None`. A `Some` value still comes only from the secure
+    /// native prompt.
+    fn edit(
+        &mut self,
+        request: protocol::Request,
+        success: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         self.busy = true;
         self.message = None;
@@ -229,13 +275,12 @@ impl ProviderKeys {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Applied) => {
-                        this.message =
-                            Some(Message::success(format!("{label} key saved on the host.")));
+                        this.message = Some(Message::success(success));
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
                         this.message = Some(Message::error(
-                            "Settings changed on the host. Review the refreshed list before saving again.",
+                            "Settings changed on the host. Review the refreshed list before trying again.",
                         ));
                         this.load(window, cx);
                     }
@@ -398,18 +443,29 @@ impl Render for ProviderKeys {
                             .child(row.detail.clone()),
                     )
                     .child(div().text_sm().child(row.status()));
+                let target = KeyTarget {
+                    revision: self.revision.clone(),
+                    name: row.name.clone(),
+                    scope: row.scope.clone(),
+                };
                 if row.configured {
-                    let target = SaveTarget {
-                        revision: self.revision.clone(),
-                        name: row.name.clone(),
-                        scope: row.scope.clone(),
-                    };
+                    let save_target = target.clone();
                     card = card.child(
                         button(("save-provider-key", index), row.action())
                             .primary()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.prompt(target.clone(), window, cx)
+                                this.prompt(save_target.clone(), window, cx)
+                            })),
+                    );
+                }
+                if row.saved {
+                    card = card.child(
+                        button(("remove-provider-key", index), "Remove saved key")
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove(target.clone(), window, cx)
                             })),
                     );
                 }

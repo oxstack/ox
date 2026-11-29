@@ -3,12 +3,15 @@ package dev.ox.mobile;
 import com.google.firebase.messaging.FirebaseMessagingService;
 
 /**
- * Receives the Firebase installation ID registration callback.
+ * Receives the Firebase Messaging service callbacks.
  *
- * <p>The SDK invokes {@link #onRegistered(String)} only after Rust explicitly
- * called {@code FirebaseMessaging.register()}; automatic initialization stays
- * disabled in the pilot manifest. The callback value is opaque, is not a
- * legacy FCM token, and is never logged.</p>
+ * <p>{@link #onRegistered(String)} is the SDK's untagged callback. The SDK
+ * does not say which explicit request produced it, so it is forwarded only as
+ * a diagnostic hint and never as an enrollment completion. The authoritative
+ * installation id comes from {@code OXCloudMessaging.register(operation)},
+ * which reads it through {@code FirebaseInstallations.getId()} under the
+ * operation Rust allocated. The callback value is opaque, is not a legacy FCM
+ * token, and is never logged.</p>
  */
 public final class OXCloudMessagingService extends FirebaseMessagingService {
     static {
@@ -24,31 +27,41 @@ public final class OXCloudMessagingService extends FirebaseMessagingService {
     public void onRegistered(String installationId) {
         if (installationId == null || installationId.isEmpty()) return;
         try {
-            nativeOnRegistered(installationId);
+            nativeOnRegistrationHint();
         } catch (UnsatisfiedLinkError ignored) {
             // See the static initializer.
         }
     }
 
-    static void reportUnregistered() {
+    static void reportRegistered(long operation, String installationId) {
         try {
-            nativeOnUnregistered();
+            nativeOnRegistered(operation, installationId);
         } catch (UnsatisfiedLinkError ignored) {
             // See the static initializer.
         }
     }
 
-    static void reportFailure(int code) {
+    static void reportUnregistered(long operation) {
         try {
-            nativeOnRegistrationFailed(code);
+            nativeOnUnregistered(operation);
         } catch (UnsatisfiedLinkError ignored) {
             // See the static initializer.
         }
     }
 
-    private static native void nativeOnRegistered(String installationId);
+    static void reportFailure(long operation, int code) {
+        try {
+            nativeOnRegistrationFailed(operation, code);
+        } catch (UnsatisfiedLinkError ignored) {
+            // See the static initializer.
+        }
+    }
 
-    private static native void nativeOnUnregistered();
+    private static native void nativeOnRegistered(long operation, String installationId);
 
-    private static native void nativeOnRegistrationFailed(int code);
+    private static native void nativeOnRegistrationHint();
+
+    private static native void nativeOnUnregistered(long operation);
+
+    private static native void nativeOnRegistrationFailed(long operation, int code);
 }

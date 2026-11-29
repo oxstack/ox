@@ -106,7 +106,31 @@ pub fn claude_auth_code(text: &str) -> Option<&str> {
         .then_some(code)
 }
 
-#[derive(Serialize)]
+/// The Google sign-in page `agy acp --login` prints as one complete line.
+///
+/// The CLI prints a long OAuth URL, and the host captures the line as the
+/// program wrote it before the terminal wraps it. Only that complete captured
+/// line may be opened: a URL pieced together from the screen is not evidence
+/// that the program printed it in one piece, so this takes a whole line and
+/// never searches for a candidate inside one. The bytes are returned
+/// unchanged after the origin, path and query are checked, so the browser
+/// receives exactly the URL Google printed.
+pub fn antigravity_login_url(line: &str) -> Option<&str> {
+    (line.bytes().all(|byte| byte.is_ascii_graphic())
+        && url::Url::parse(line).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("accounts.google.com")
+                && url.port().is_none()
+                && matches!(url.path(), "/o/oauth2/auth" | "/o/oauth2/v2/auth")
+                && url.query().is_some_and(|query| !query.is_empty())
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        }))
+    .then_some(line)
+}
+
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -448,5 +472,71 @@ Paste code here if prompted > ";
                 .unwrap(),
             json!({"preset":"claude-login"})
         );
+    }
+
+    #[test]
+    fn antigravity_login_url_keeps_the_complete_line_google_prints() {
+        // The shape `agy acp --login` prints, byte for byte as the host captures
+        // it and as the browser fixture expects to open it.
+        let stock = concat!(
+            "https://accounts.google.com/o/oauth2/auth?access_type=offline",
+            "&client_id=fixture.apps.googleusercontent.com&code_challenge=fixture",
+            "&code_challenge_method=S256",
+            "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback",
+            "&response_type=code",
+            "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email",
+            "&state=fixture%2Bstate%2Fvalue",
+        );
+        assert_eq!(antigravity_login_url(stock), Some(stock));
+        // The v2 endpoint is the other path the CLI is known to print, and the
+        // bytes survive untouched: no re-serialisation, plus signs stay plus.
+        let v2 = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=a+b&scope=s%3A1";
+        assert_eq!(antigravity_login_url(v2), Some(v2));
+        // A cut in the scheme, authority or path is refused, not repaired.
+        for cut in [
+            "https://acc",
+            "https://accounts.google.com",
+            "https://accounts.google.com/o/oauth2/aut",
+        ] {
+            assert_eq!(antigravity_login_url(cut), None, "{cut:?}");
+        }
+        // A cut inside the query is still a well-formed URL, so the parser
+        // cannot tell a wrapped tail from a complete page. That is why the
+        // caller must pass the host's captured line and never a screen: the
+        // capture keeps the line whole before the terminal wraps it.
+        assert!(antigravity_login_url(&stock[..stock.len() / 2]).is_some());
+    }
+
+    #[test]
+    fn antigravity_login_url_refuses_anything_but_the_exact_google_page() {
+        let stock = "https://accounts.google.com/o/oauth2/auth?client_id=x";
+        // The same URL inside a screen is not one complete captured line, so a
+        // terminal that wrapped or prefixed it cannot authorize a browser open.
+        for screen in [
+            format!("Open this link in a browser to log in with Google:\n\n{stock}"),
+            format!("{stock}\n\nEnter the authorization code: "),
+            format!("  {stock}"),
+            format!("{stock} extra"),
+            format!("{stock}\u{0}"),
+        ] {
+            assert_eq!(antigravity_login_url(&screen), None, "{screen:?}");
+        }
+        for line in [
+            "",
+            "Open this link in a browser to log in with Google:",
+            "http://accounts.google.com/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com.evil.test/o/oauth2/auth?client_id=x",
+            "https://evil.test/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com@evil.test/o/oauth2/auth?client_id=x",
+            "https://user:pass@accounts.google.com/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com:8443/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com/o/oauth2/auth",
+            "https://accounts.google.com/o/oauth2/auth?",
+            "https://accounts.google.com/o/oauth2/auth/?client_id=x",
+            "https://accounts.google.com/o/oauth2/consent?client_id=x",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x#fragment",
+        ] {
+            assert_eq!(antigravity_login_url(line), None, "{line:?}");
+        }
     }
 }
