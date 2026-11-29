@@ -1,0 +1,335 @@
+//! Setup for approval alerts from the currently paired host.
+
+use super::{Mobile, button, column};
+use crate::push::{
+    self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent, RegistrationOutcome,
+    settings::{EnrollmentCommand, HostStatus, Intent},
+};
+use gpui::{
+    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder,
+};
+use gpui_component::Disableable as _;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Notifications {
+    intent: Option<Intent>,
+    host: Option<HostStatus>,
+    authorization: Option<AuthorizationStatus>,
+    token: Option<DeviceToken>,
+    registering: bool,
+    checked_permission: bool,
+    disable_requested: bool,
+    busy: bool,
+    error: Option<&'static str>,
+    task: Option<Task<()>>,
+    poll: Option<Task<()>>,
+    checks_remaining: u8,
+}
+
+impl Notifications {
+    fn configured(&self) -> bool {
+        matches!(
+            self.host,
+            Some(HostStatus::Disabled | HostStatus::Pending | HostStatus::Enabled)
+        )
+    }
+
+    fn on(&self) -> bool {
+        self.intent == Some(Intent::On)
+    }
+
+    fn can_disable(&self) -> bool {
+        self.on() || matches!(self.host, Some(HostStatus::Pending | HostStatus::Enabled))
+    }
+
+    fn status(&self) -> &'static str {
+        if let Some(error) = self.error {
+            return error;
+        }
+        if self.on() && self.authorization == Some(AuthorizationStatus::Denied) {
+            return "Allow notifications for OX Mobile in iOS Settings.";
+        }
+        if self.busy || self.registering {
+            return "Checking approval alerts…";
+        }
+        match self.host {
+            Some(HostStatus::NotConfigured) => "This host has not configured push alerts.",
+            Some(HostStatus::Enabled) if self.intent == Some(Intent::Off) => {
+                "Off on this phone. Check again to update the host."
+            }
+            Some(HostStatus::Enabled)
+                if self.on()
+                    && self
+                        .authorization
+                        .is_some_and(AuthorizationStatus::is_authorized) =>
+            {
+                "On"
+            }
+            Some(HostStatus::Enabled) => "Enabled on the host. Check this phone's settings.",
+            Some(HostStatus::Pending) => "Waiting for confirmation from the host relay.",
+            _ => "Off",
+        }
+    }
+}
+
+impl Mobile {
+    pub(super) fn notification_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let alerts = &self.notifications;
+        let toggle = if alerts.can_disable() {
+            button("turn-off-approval-alerts", "Turn off")
+                .on_click(cx.listener(|app, _, window, cx| app.set_alerts(Intent::Off, window, cx)))
+        } else {
+            button("turn-on-approval-alerts", "Turn on")
+                .disabled(!alerts.configured() || alerts.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.set_alerts(Intent::On, window, cx)))
+        };
+        column()
+            .gap_1()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Approval alerts"),
+            )
+            .child("Get a notification when this host needs your approval.")
+            .child(div().text_sm().child(alerts.status()))
+            .child(toggle)
+            .when(
+                alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied),
+                |view| {
+                    view.child(
+                        button("open-ios-notification-settings", "Open iOS Settings")
+                            .on_click(cx.listener(|_, _, _, _| push::open_settings())),
+                    )
+                },
+            )
+            .when(
+                alerts.on() && alerts.authorization == Some(AuthorizationStatus::NotDetermined),
+                |view| {
+                    view.child(
+                        button("request-alert-permission", "Allow notifications").on_click(
+                            cx.listener(|app, _, window, cx| {
+                                app.set_alerts(Intent::On, window, cx)
+                            }),
+                        ),
+                    )
+                },
+            )
+            .child(
+                button("check-approval-alert-status", "Check again")
+                    .disabled(alerts.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.check_alerts(window, cx))),
+            )
+    }
+
+    pub(super) fn bind_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications = Notifications::default();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match Intent::load(&client) {
+            Ok(intent) => self.notifications.intent = intent,
+            Err(_) => {
+                self.notifications.error =
+                    Some("Could not read approval alert settings on this phone.");
+                return;
+            }
+        }
+        self.check_alerts(window, cx);
+    }
+
+    fn set_alerts(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        if intent == Intent::On && !self.notifications.configured() {
+            return;
+        }
+        if intent.save(client).is_err() {
+            self.notifications.error =
+                Some("Could not save approval alert settings on this phone.");
+            cx.notify();
+            return;
+        }
+        self.notifications.intent = Some(intent);
+        self.notifications.error = None;
+        self.notifications.token = None;
+        self.notifications.registering = false;
+        self.notifications.checked_permission = false;
+        self.notifications.poll = None;
+        self.notifications.checks_remaining = 0;
+        if intent == Intent::On {
+            push::request_authorization(
+                AuthorizationOptions::ALERT.union(AuthorizationOptions::SOUND),
+            );
+        } else {
+            self.notifications.disable_requested = true;
+            self.sync_alerts(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn check_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notifications.busy || self.client.is_none() {
+            return;
+        }
+        self.notifications.error = None;
+        self.notifications.registering = false;
+        self.notifications.checked_permission = false;
+        if self.notifications.on() {
+            self.notifications.authorization = None;
+            push::read_authorization_status();
+        }
+        self.enrollment(EnrollmentCommand::Status, window, cx);
+    }
+
+    pub(super) fn alert_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for event in push::drain_controls() {
+            if self.client.is_none() {
+                continue;
+            }
+            match event {
+                PushEvent::Activated => self.check_alerts(window, cx),
+                PushEvent::Authorization(outcome) if self.notifications.on() => {
+                    if outcome.error.is_some() {
+                        self.notifications.error =
+                            Some("Could not check iOS notification permission.");
+                    } else {
+                        self.notifications.authorization = Some(outcome.status);
+                        self.sync_alerts(window, cx);
+                    }
+                }
+                PushEvent::Registration(RegistrationOutcome::Registered(token)) => {
+                    self.got_token(token, window, cx);
+                }
+                PushEvent::TokenRotation(rotation) => self.got_token(rotation.current, window, cx),
+                PushEvent::Registration(RegistrationOutcome::Failed(_))
+                    if self.notifications.on() =>
+                {
+                    self.notifications.registering = false;
+                    self.notifications.error =
+                        Some("This iPhone could not register for approval alerts.");
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn got_token(&mut self, token: DeviceToken, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications.registering = false;
+        if self.notifications.on()
+            && self
+                .notifications
+                .authorization
+                .is_some_and(AuthorizationStatus::is_authorized)
+        {
+            self.notifications.token = Some(token);
+            self.sync_alerts(window, cx);
+        }
+    }
+
+    fn sync_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let alerts = &mut self.notifications;
+        if alerts.busy {
+            return;
+        }
+        if std::mem::take(&mut alerts.disable_requested) {
+            self.enrollment(EnrollmentCommand::Disable, window, cx);
+            return;
+        }
+        if !alerts.configured() {
+            return;
+        }
+        if alerts.intent == Some(Intent::Off)
+            || alerts.authorization == Some(AuthorizationStatus::Denied)
+        {
+            if alerts.host != Some(HostStatus::Disabled) {
+                self.enrollment(EnrollmentCommand::Disable, window, cx);
+            }
+            return;
+        }
+        if !alerts.on()
+            || !alerts
+                .authorization
+                .is_some_and(AuthorizationStatus::is_authorized)
+        {
+            return;
+        }
+        if let Some(token) = alerts.token.take() {
+            alerts.checks_remaining = 4;
+            self.enrollment(EnrollmentCommand::Enable(token), window, cx);
+        } else if !alerts.checked_permission {
+            alerts.checked_permission = true;
+            alerts.registering = true;
+            push::register_for_remote_notifications();
+        }
+    }
+
+    fn poll_pending_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.notifications.on() || self.notifications.checks_remaining == 0 {
+            return;
+        }
+        let pause = cx.background_executor().timer(Duration::from_secs(2));
+        self.notifications.poll = Some(cx.spawn_in(window, async move |this, cx| {
+            pause.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let alerts = &mut app.notifications;
+                if alerts.on() && !alerts.busy && alerts.host == Some(HostStatus::Pending) {
+                    alerts.checks_remaining = alerts.checks_remaining.saturating_sub(1);
+                    app.enrollment(EnrollmentCommand::Status, window, cx);
+                }
+            });
+        }));
+    }
+
+    fn enrollment(
+        &mut self,
+        command: EnrollmentCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let disabling = matches!(command, EnrollmentCommand::Disable);
+        self.notifications.busy = true;
+        let task = cx.background_spawn(async move { command.run(&client) });
+        self.notifications.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let status = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.notifications.busy = false;
+                match status {
+                    Ok(status) => {
+                        app.notifications.host = Some(status);
+                        app.notifications.error = None;
+                        if !disabling || app.notifications.disable_requested {
+                            app.sync_alerts(window, cx);
+                        }
+                        if status == HostStatus::Pending && !app.notifications.busy {
+                            app.poll_pending_alerts(window, cx);
+                        }
+                    }
+                    Err(_) => {
+                        app.notifications.error =
+                            Some("Could not reach this host's approval alert settings.");
+                        if app.notifications.disable_requested {
+                            app.sync_alerts(window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}

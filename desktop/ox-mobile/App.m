@@ -118,6 +118,7 @@
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     gpui_ios_did_become_active(NULL);
     [(ProbeViewController *)self.window.rootViewController startFrames];
+    ox_ios_push_bridge_activated();
     fputs("OX Mobile scene active\n", stderr);
 }
 

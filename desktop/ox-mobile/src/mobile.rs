@@ -26,6 +26,9 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+#[cfg(target_os = "ios")]
+mod notifications;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
@@ -69,6 +72,10 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
 }
 
 impl Mobile {
@@ -102,6 +109,20 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -131,6 +152,10 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
         };
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
@@ -217,6 +242,8 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        #[cfg(target_os = "ios")]
+        self.bind_alerts(window, cx);
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
     }
@@ -510,6 +537,10 @@ impl Mobile {
                 match result {
                     Ok(warning) => {
                         app.client = None;
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                        }
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -807,18 +838,19 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("host-settings")
-            .child(self.origin.clone())
-            .child(
-                button("forget-pairing", "Remove paired host")
-                    .danger()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
-            )
-            .child(
-                button("settings-input-test", "Input test")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            )
+        let view = scroll("host-settings").child(self.origin.clone());
+        #[cfg(target_os = "ios")]
+        let view = view.child(self.notification_controls(cx));
+        view.child(
+            button("forget-pairing", "Remove paired host")
+                .danger()
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+        )
+        .child(
+            button("settings-input-test", "Input test")
+                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+        )
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
