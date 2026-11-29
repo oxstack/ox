@@ -1,31 +1,34 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
-use crate::preferences::{self, TextSize};
+use crate::key_transfer;
+use crate::preferences::{self, Appearance, TextSize};
 use crate::{
-    catalog, destination_review, handoff, host_connection, keyboard_on_tap, move_destinations,
-    move_status,
+    catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
+    move_destinations, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
     running,
     terminal::Terminal,
-    updates,
+    turn_review, updates,
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    list, prelude::FluentBuilder, px, relative,
 };
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -33,7 +36,9 @@ use gpui_component::{
 use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
+    changed::Changed,
     host_protocol::Scope,
+    origin::{LinkedWorkerSummary, linked_worker_roster},
     runtime::{RequestId, Route},
     slash::{self, Suggestion},
     store::{Connection, Store, replica::ReplicaDrafts},
@@ -42,10 +47,12 @@ use ox_desk_core::{
         item::{FileChange, Item},
     },
 };
-use ox_host_web::client::PairedClient;
+use ox_host_web::client::{self, PairedClient};
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+#[cfg(target_os = "ios")]
+use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, file_change};
+use crate::{devices, drafts::DraftStorage, file_change};
 
 #[cfg(target_os = "ios")]
 use crate::{
@@ -62,22 +69,32 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod memory_view;
+
+use memory_view::ProjectMemoryState;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    Usage,
     Pair,
+    Appearance,
     TextSize,
     Projects,
     Folders,
     Routes,
+    ProjectMemory,
     Catalog,
     Sessions,
     Conversation,
+    TurnReview,
     Terminal,
     Handoff,
     MoveDestinations,
+    LinkedWorkers,
     Settings,
     Connection,
     ChatGpt,
+    KeyTransfer,
     Devices,
     Updates,
     HostDetails,
@@ -103,13 +120,48 @@ enum SessionOpen {
 enum ComposerOwner {
     Hidden,
     Probe,
-    Conversation(Option<Scope>, Option<String>),
+    Conversation(Option<Scope>, Option<String>, Option<String>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct ReviewedAsk {
     id: RequestId,
     token: String,
+}
+
+/// One row above the composer: a slash command, or an `@` file the host
+/// searched for the exact token the person is editing. Choosing either only
+/// changes the draft.
+#[derive(Clone)]
+enum SuggestionRow {
+    Command(Suggestion),
+    File(composer_mentions::Match),
+}
+
+impl SuggestionRow {
+    #[cfg(target_os = "android")]
+    fn title(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.command,
+            Self::File(file) => &file.path,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn label(&self) -> &str {
+        match self {
+            Self::Command(command) => &command.label,
+            Self::File(_) => "File",
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn accessibility_label(&self) -> String {
+        match self {
+            Self::Command(command) => format!("{}, {}", command.command, command.label),
+            Self::File(file) => format!("Insert file {}", file.path),
+        }
+    }
 }
 
 /// The address one tapped approval named on the paired host.
@@ -132,6 +184,40 @@ struct HandoffForm {
     done: bool,
 }
 
+/// Read-only key transfer review state.
+///
+/// One request is outstanding at a time. `generation` is bumped whenever the
+/// screen, the selected destination or the paired host changes, so a reply
+/// that describes anything else is dropped instead of shown.
+#[derive(Default)]
+struct KeyTransferState {
+    destinations: Option<Vec<key_transfer::Destination>>,
+    destinations_error: Option<String>,
+    selected: Option<key_transfer::Destination>,
+    review: Option<key_transfer::Review>,
+    review_error: Option<String>,
+    busy: bool,
+    generation: u64,
+    request: Option<Task<()>>,
+}
+
+impl KeyTransferState {
+    fn cancel(&mut self) {
+        self.request = None;
+        self.busy = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.cancel();
+        self.destinations = None;
+        self.destinations_error = None;
+        self.selected = None;
+        self.review = None;
+        self.review_error = None;
+    }
+}
+
 /// The host and scope the lock-screen preview was opted in for. This identity
 /// stays in memory and never crosses the C bridge.
 #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -143,6 +229,9 @@ struct PreviewKey {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    /// This phone's choice, applied to the GPUI theme and the native surfaces.
+    appearance: Appearance,
+    appearance_back: Screen,
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
@@ -159,44 +248,79 @@ pub(crate) struct Mobile {
     pub(crate) move_review_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
+    /// The debounced file search for the token under the caret. Dropping it
+    /// cancels a reply that belongs to an older draft.
+    mention_task: Option<Task<()>>,
+    #[cfg(target_os = "android")]
+    android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
+    key_transfer: KeyTransferState,
+    /// Bumped for every paired connection, so a reply for an earlier client
+    /// cannot be mistaken for one from the client now on screen.
+    pairing_epoch: u64,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
     #[cfg(target_os = "ios")]
     composer_epoch: u64,
     #[cfg(target_os = "ios")]
     composer_revision: u64,
+    /// The exact draft UIKit last reported a selection in, with the collapsed
+    /// caret as a UTF-8 byte offset. The caret is used only while it still
+    /// belongs to the draft the editor shows.
+    #[cfg(target_os = "ios")]
+    composer_caret: Option<(String, usize)>,
     #[cfg(target_os = "ios")]
     probe_text: String,
+    /// Wakes when UIKit reports a new phone appearance.
+    #[cfg(target_os = "ios")]
+    _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
+    access_picker: access_picker::AccessPicker,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
     login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
+    draft_storage: Option<DraftStorage>,
+    draft_save: Option<Task<()>>,
+    draft_epoch: u64,
     pub(crate) devices: devices::Devices,
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
+    project_memory: ProjectMemoryState,
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
     session: Option<Session>,
+    /// The conversation whose linked-worker list is open. The list itself is
+    /// always read from the live store; this only remembers which thread the
+    /// user opened it for so an authority change can close it.
+    linked_workers_owner: Option<(Scope, String)>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    /// The turn-level review the person opened, bound to the exact host,
+    /// scope, thread and turn it was opened for.
+    turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
+    #[cfg(target_os = "ios")]
+    terminal_protection_request: Option<Task<()>>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -229,6 +353,10 @@ pub(crate) struct Mobile {
     tap: Taps<TappedApproval>,
     #[cfg(target_os = "ios")]
     tap_task: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alerts: android_alerts::Alerts,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    _alert_events: Task<()>,
 }
 
 #[path = "signin.rs"]
@@ -237,6 +365,7 @@ use signin::{Account, SubscriptionLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
@@ -279,7 +408,7 @@ impl Mobile {
                 }
             }),
             #[cfg(target_os = "android")]
-            cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
+            cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
@@ -287,8 +416,13 @@ impl Mobile {
                     if let Some(store) = this.store_mut() {
                         store.edit(owner.as_deref(), value);
                     }
+                    this.schedule_draft_save(window, cx);
                     cx.notify();
                 }
+            }),
+            #[cfg(target_os = "android")]
+            cx.observe_in(&composer, window, |this, input, _, cx| {
+                this.observe_android_mention(&input, cx);
             }),
         ];
         subscriptions.extend(details.subscriptions(window, cx));
@@ -322,8 +456,46 @@ impl Mobile {
                 }
             })
         };
+        // UIKit reports a phone appearance change that happens while OX Mobile
+        // is on screen through the trait handler, which has no GPUI integration
+        // of its own. The pinned platform never calls its appearance callback.
+        #[cfg(target_os = "ios")]
+        let appearance_events = {
+            let changes = ios_appearance::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, _, cx| app.sync_platform_appearance(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_events = {
+            let events = crate::android_fcm::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(events) = events.recv_controls().await {
+                    if events.is_empty() {
+                        continue;
+                    }
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.android_alert_events(events, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
+            appearance,
+            appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -338,7 +510,12 @@ impl Mobile {
             move_review_task: None,
             #[cfg(target_os = "android")]
             composer,
+            mention_task: None,
+            #[cfg(target_os = "android")]
+            android_mention_query: None,
             provider_keys: None,
+            key_transfer: KeyTransferState::default(),
+            pairing_epoch: 0,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
             #[cfg(target_os = "ios")]
@@ -346,23 +523,32 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             composer_revision: 0,
             #[cfg(target_os = "ios")]
+            composer_caret: None,
+            #[cfg(target_os = "ios")]
             probe_text: String::new(),
+            #[cfg(target_os = "ios")]
+            _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
+            access_picker: access_picker::AccessPicker::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
             login: None,
             status: None,
             client: None,
+            draft_storage: None,
+            draft_save: None,
+            draft_epoch: 0,
             devices: devices::Devices::default(),
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
+            project_memory: ProjectMemoryState::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -370,14 +556,19 @@ impl Mobile {
             },
             folders: None,
             details,
+            usage_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
             session: None,
+            linked_workers_owner: None,
             drafts: HashMap::new(),
             file_patch: None,
+            turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
+            #[cfg(target_os = "ios")]
+            terminal_protection_request: None,
             creating: false,
             list,
             list_owner: None,
@@ -405,6 +596,10 @@ impl Mobile {
             tap: Taps::new(),
             #[cfg(target_os = "ios")]
             tap_task: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            _alert_events: alert_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -427,11 +622,23 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
-        // Root copies the theme's base font size into the window's rem size
-        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
-        // the app follows this choice. Setting it before the first render also
-        // means a large-text user never sees a frame at the default size.
-        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
+        // Paint the stored appearance before the first frame, so a dark-mode
+        // phone never shows a light frame at launch.
+        app.apply_appearance(cx);
+        // Android reports a night-mode change as a window appearance change.
+        // The pinned iOS platform registers that callback but never calls it,
+        // so iOS arrives two other ways: the trait handler in App.m while the
+        // app is on screen, and this activation hook for a change made while
+        // OX Mobile was in the background.
+        let appearance_changed =
+            cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
+        let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.sync_platform_appearance(cx);
+            }
+        });
+        app._subscriptions.push(appearance_changed);
+        app._subscriptions.push(scene_activated);
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -450,7 +657,9 @@ impl Mobile {
                     app.discard_taps();
                 }
                 match result {
-                    Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
+                    Ok(Some((origin, client, identity))) => {
+                        app.connected(origin, client, identity, window, cx)
+                    }
                     Ok(None) => cx.notify(),
                     Err(error) => app.load_failed(error, cx),
                 }
@@ -465,6 +674,83 @@ impl Mobile {
 
     fn store_mut(&mut self) -> Option<&mut Store> {
         self.session.as_mut().map(|session| &mut session.store)
+    }
+
+    fn persist_drafts(&self) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
+            return;
+        };
+        let drafts = session.store.unsent_drafts();
+        let restored = session.store.applied_restores();
+        let _ = storage.replace_scope(scope, drafts, restored);
+    }
+
+    fn flush_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.persist_drafts();
+    }
+
+    /// Drop the pending draft save and remove the draft file only when it
+    /// records the pairing this handle was opened for. A file another pairing
+    /// wrote is left for that pairing, and no scheduled save can rewrite a
+    /// cleared file afterwards.
+    fn clear_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
+        if let Some(storage) = self.draft_storage.take() {
+            let _ = storage.clear();
+        }
+    }
+
+    fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_storage.is_none() {
+            return;
+        }
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        let epoch = self.draft_epoch;
+        self.draft_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update_in(cx, |app, _, _| {
+                if app.draft_epoch == epoch {
+                    app.persist_drafts();
+                }
+            });
+        }));
+    }
+
+    fn restore_persisted_drafts(&self, scope: &Scope, store: &mut Store) {
+        let Some(storage) = &self.draft_storage else {
+            return;
+        };
+        let (drafts, restored) = storage.restore(scope);
+        for draft in drafts {
+            if store.draft(draft.thread()).is_empty() {
+                store.edit(draft.thread(), draft.text().to_owned());
+            }
+        }
+        // Before the first host snapshot is drained, remember which host
+        // restores this pairing already reviewed. Editing or clearing the text
+        // keeps its marker, so the snapshot cannot put the same text back.
+        store.seed_applied_restores(
+            restored
+                .into_iter()
+                .map(|restore| (restore.thread().to_owned(), restore.message().to_owned())),
+        );
+    }
+
+    /// Clear this composer from private storage before a send is queued. A
+    /// crash after the host may have taken the prompt then cannot rehydrate it.
+    /// Draft writes are best effort: if the phone storage refuses this write,
+    /// the send still happens and a relaunch can restore that prompt.
+    fn clear_persisted_draft(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+            return;
+        };
+        let _ = storage.remove(scope, owner);
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -656,13 +942,18 @@ impl Mobile {
                 if self
                     .session_actions
                     .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner()) =>
             {
                 ComposerOwner::Hidden
             }
-            Screen::Conversation => {
-                ComposerOwner::Conversation(self.scope.clone(), self.owner().map(str::to_owned))
-            }
+            Screen::Conversation => ComposerOwner::Conversation(
+                self.scope.clone(),
+                self.owner().map(str::to_owned),
+                self.client
+                    .as_ref()
+                    .map(|client| client.local_pairing_id().to_owned()),
+            ),
             Screen::InputTest => ComposerOwner::Probe,
             _ => ComposerOwner::Hidden,
         }
@@ -674,10 +965,11 @@ impl Mobile {
         if owner != self.composer_owner {
             self.composer_epoch += 1;
             self.composer_revision = 0;
+            self.composer_caret = None;
             self.composer_owner = owner;
         }
         let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
-            ComposerOwner::Conversation(_, owner) => {
+            ComposerOwner::Conversation(_, owner, _) => {
                 let id = owner.as_deref();
                 let running = id
                     .and_then(|id| self.store()?.transcript(id))
@@ -689,9 +981,9 @@ impl Mobile {
             ComposerOwner::Hidden => (false, false, false, false, ""),
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
-        // command list above it. The input test has no conversation commands.
+        // command and file list above it. The input test has neither.
         let suggestions = if conversation {
-            self.slash_suggestions()
+            self.ios_suggestions(text, self.caret_in(text))
         } else {
             Vec::new()
         };
@@ -729,14 +1021,62 @@ impl Mobile {
                 if self.screen == Screen::InputTest {
                     self.probe_text = text;
                 } else {
-                    self.edit_conversation(text);
+                    self.edit_conversation(text.clone());
+                    self.schedule_draft_save(window, cx);
+                    // UIKit reports the selection that goes with this text in
+                    // the same callback; until it arrives no file row is bound
+                    // to this draft. A report already for this exact text is
+                    // used directly.
+                    if let Some(caret) = self.caret_in(&text) {
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                }
+            }
+            NativeAction::Select { text, caret } => {
+                if self.screen != Screen::Conversation {
+                    return;
+                }
+                let owner = self.owner().map(str::to_owned);
+                let current = self
+                    .store()
+                    .map(|store| store.draft(owner.as_deref()).to_owned());
+                // A report from before a submit, a thread change or a restored
+                // draft names text the editor no longer shows.
+                if current.as_deref() != Some(text.as_str()) {
+                    return;
+                }
+                match caret {
+                    Some(caret) => {
+                        // UIKit can repeat a selection callback; an unchanged
+                        // caret must not restart the debounced search.
+                        if self
+                            .composer_caret
+                            .as_ref()
+                            .is_some_and(|(reported, at)| reported == &text && *at == caret)
+                        {
+                            return;
+                        }
+                        self.composer_caret = Some((text.clone(), caret));
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                    None => {
+                        if self.composer_caret.is_none() {
+                            return;
+                        }
+                        self.composer_caret = None;
+                        self.clear_mention_search();
+                    }
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
                 let has_text = !text.trim().is_empty();
                 self.edit_conversation(text);
+                self.clear_mention_search();
+                self.composer_caret = None;
                 if has_text && self.can_submit() {
                     self.submit(window, cx);
+                } else {
+                    self.schedule_draft_save(window, cx);
                 }
             }
             NativeAction::Stop if self.screen == Screen::Conversation => {
@@ -749,6 +1089,16 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The iPhone caret last reported for exactly `text`, as a UTF-8 byte
+    /// offset. A caret from another draft is never used for this one.
+    #[cfg(target_os = "ios")]
+    fn caret_in(&self, text: &str) -> Option<usize> {
+        self.composer_caret
+            .as_ref()
+            .filter(|(reported, _)| reported == text)
+            .map(|(_, caret)| *caret)
+    }
+
     #[cfg(target_os = "ios")]
     fn edit_conversation(&mut self, text: String) {
         let owner = self.owner().map(str::to_owned);
@@ -758,8 +1108,8 @@ impl Mobile {
     }
 
     #[cfg(target_os = "ios")]
-    fn continue_new_conversation(&mut self) {
-        let (Screen::Conversation, ComposerOwner::Conversation(_, None)) =
+    fn continue_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Screen::Conversation, ComposerOwner::Conversation(_, None, _)) =
             (self.screen, &self.composer_owner)
         else {
             return;
@@ -774,6 +1124,7 @@ impl Mobile {
                 store.edit(Some(&id), next_draft);
             }
         }
+        self.schedule_draft_save(window, cx);
         // This is the same visible conversation. Keep accepting edits already
         // sent by UIKit while the host was assigning its new thread ID.
         self.composer_owner = self.current_composer_owner();
@@ -809,6 +1160,11 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        // Reset discards the stored pairing. Remove the draft
+                        // file only for the pairing this handle knows; with no
+                        // handle there is no identity to prove the file is
+                        // ours, so another pairing's text is left alone.
+                        app.clear_drafts();
                         app.unreadable_storage = false;
                         app.notice = Some(
                             "Unreadable pairing data was reset. Pair with the host again.".into(),
@@ -832,7 +1188,11 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.flush_drafts();
+        }
         self.session_actions.navigate();
+        self.access_picker.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -840,14 +1200,30 @@ impl Mobile {
             }
             self.catalog.stop();
         }
+        let returning_from_linked_workers =
+            self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
+        // The linked-worker list belongs to the conversation in front. Leaving
+        // either surface closes it; opening it again re-reads the active thread.
+        if screen != Screen::LinkedWorkers {
+            self.linked_workers_owner = None;
+        }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
         }
-        let returning_to_conversation =
-            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        // A key transfer reply belongs to the selected destination and the
+        // screen that selected it. Leaving drops the wait and the selection.
+        if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
+            self.key_transfer.cancel();
+        }
+        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
+            && screen == Screen::Conversation;
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
+        }
+        #[cfg(target_os = "ios")]
+        if screen != Screen::Settings {
+            self.terminal_protection_request = None;
         }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
@@ -879,6 +1255,11 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        let leaving_project_memory =
+            self.screen == Screen::ProjectMemory && screen != Screen::ProjectMemory;
+        if leaving_project_memory {
+            self.project_memory.reset();
+        }
         // The destination list is a read for the conversation that was left.
         // Its reply must not land on a later review.
         if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
@@ -888,26 +1269,49 @@ impl Mobile {
         self.screen = screen;
         self.error = None;
         self.notice = None;
-        if returning_to_conversation {
+        if returning_to_conversation || returning_from_linked_workers {
             self.refresh_conversation(window, cx);
+        }
+        if screen != Screen::Usage {
+            let left_usage = self.usage_open.take().is_some();
+            if left_usage && screen == Screen::Conversation {
+                self.refresh_conversation(window, cx);
+            }
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
+        }
+        if leaving_project_memory && screen == Screen::Conversation {
+            self.refresh_conversation(window, cx);
         }
         cx.notify();
         // The preview belongs to one open conversation. Leaving it ends the
         // activity and clears the in-memory opt-in.
         if screen != Screen::Conversation {
             self.stop_live_activity();
+            if self.mention_task.is_some() {
+                self.clear_mention_search();
+            }
         }
     }
 
     fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.address.read(cx).value().to_string();
+        let code = self.code.read(cx).value().to_string();
+        self.pair_values(address, code, false, window, cx);
+    }
+
+    fn pair_values(
+        &mut self,
+        address: String,
+        code: String,
+        _native_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        let address = self.address.read(cx).value().to_string();
-        let code = self.code.read(cx).value().to_string();
         if address.trim().is_empty() {
             return;
         }
@@ -925,7 +1329,7 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok((origin, client)) => {
+                    Ok((origin, client, identity)) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -935,23 +1339,26 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(origin, client, window, cx);
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        app.error = Some(
-                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
-                                .into(),
-                        );
-                        cx.notify();
+                        app.connected(origin, client, identity, window, cx);
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
                             app.unreadable_storage = true;
+                        }
+                        let error = if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) {
+                            io::Error::new(
+                                error.kind(),
+                                "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again.",
+                            )
+                        } else {
+                            error
+                        };
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        if _native_form {
+                            crate::native_pairing::show_error(&error.to_string());
                         }
                         app.failure(error, cx);
                     }
@@ -1014,18 +1421,32 @@ impl Mobile {
         &mut self,
         origin: String,
         client: PairedClient,
+        identity: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A scheduled save from the previous pairing must not land on the new
+        // one. Invalidate it before the handle can change.
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
+        if let Some(previous) = self.draft_storage.take()
+            && previous.identity() != identity.as_str()
+        {
+            let _ = previous.clear();
+        }
+        self.draft_storage = DraftStorage::open(identity).ok();
         #[cfg(target_os = "ios")]
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
+        self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.key_transfer.reset();
         self.host_connection.reset();
         self.updates.reset();
         // A new host is a new scope even when a project path repeats.
         self.stop_live_activity();
         self.running.reset();
+        self.project_memory.reset();
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
@@ -1034,6 +1455,7 @@ impl Mobile {
         self.devices = devices::Devices::default();
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
+        self.turn_review = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
@@ -1042,6 +1464,8 @@ impl Mobile {
             self.bind_alerts(window, cx);
             self.tapped(window, cx);
         }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.bind_android_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1129,9 +1553,8 @@ impl Mobile {
     /// Open one ordinary subscription.
     ///
     /// When `tap` is set, the new subscription stays provisional: the host's
-    /// exact scope snapshot is applied to its own store and the tapped ask is
-    /// checked there before the app's session, scope or screen moves. A stale,
-    /// cancelled or expired tap drops that connection and leaves the current
+    /// exact scope snapshot is checked before the app's session, scope or
+    /// screen moves. A stale, cancelled or expired tap leaves the current
     /// screen and draft untouched.
     fn connect(
         &mut self,
@@ -1218,12 +1641,11 @@ impl Mobile {
                         cx,
                     );
                 }
-                // The first frame `remote::subscribe` read is queued, not
-                // applied. For a tap, apply this exact scope's snapshot to the
-                // provisional store and compare the live ask before anything
-                // in the app changes.
+                // A tap verifies the exact live ask before taking any drafts
+                // from the active session. Keep its first snapshot until the
+                // replacement store has those drafts and restore markers.
                 #[cfg(target_os = "ios")]
-                if let Some((generation, thread)) = tap {
+                let tap_snapshot = if let Some((generation, thread)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
                         cx.notify();
@@ -1235,15 +1657,21 @@ impl Mobile {
                         cx.notify();
                         return;
                     };
-                    let exact = remote::is_scope_snapshot(&first, &resolved);
-                    session.store.drain(vec![first], Instant::now());
-                    if !exact || !app.tap.advance(*generation, TapPhase::Verifying) {
+                    let live = match tap::snapshot_reference(&first, &resolved, thread.as_deref()) {
+                        Ok(live) => live,
+                        Err(notice) => {
+                            app.tap.settle(*generation, notice);
+                            app.pump_tap(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if !app.tap.advance(*generation, TapPhase::Verifying) {
                         app.tap.settle(*generation, tap::Notice::Unreachable);
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
                     }
-                    let live = store_in_view_ref(&session.store, thread.as_deref());
                     if app.tap.confirm(*generation, live.as_deref()) != Some(true) {
                         // Superseded, cancelled or the ask is gone: drop the
                         // provisional connection and keep the original screen.
@@ -1251,7 +1679,10 @@ impl Mobile {
                         cx.notify();
                         return;
                     }
-                }
+                    Some(first)
+                } else {
+                    None
+                };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -1261,6 +1692,7 @@ impl Mobile {
                         session.store.recover_from(previous);
                     }
                 } else {
+                    app.flush_drafts();
                     if let Some(previous_scope) = app.scope.clone()
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
@@ -1268,13 +1700,27 @@ impl Mobile {
                     }
                     if let Some(drafts) = app.drafts.remove(&resolved) {
                         session.store.restore_replica_drafts(drafts);
+                    } else {
+                        app.restore_persisted_drafts(&resolved, &mut session.store);
                     }
                     app.question_fields = None;
                     app.question_subscriptions.clear();
+                    app.turn_review = None;
+                    // The memory screen read the previous scope's project.
+                    app.project_memory.reset();
                 }
+                #[cfg(target_os = "ios")]
+                let tap_draft_changed = tap_snapshot.is_some_and(|first| {
+                    session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
+                        != 0
+                });
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                #[cfg(target_os = "ios")]
+                if tap_draft_changed {
+                    app.schedule_draft_save(window, cx);
+                }
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
@@ -1312,11 +1758,23 @@ impl Mobile {
                                     .and_then(|id| {
                                         events.iter().find_map(|event| handoff::reply(id, event))
                                     });
-                                if let Some(store) = app.store_mut() {
-                                    store.drain(events, Instant::now());
-                                }
+                                // Only the source host's answer to this move's
+                                // own request settles a scheduled move.
+                                let move_reply =
+                                    app.move_destinations.request_id().and_then(|id| {
+                                        events
+                                            .iter()
+                                            .find_map(|event| move_destinations::reply(id, event))
+                                    });
+                                let draft_changed = app.store_mut().is_some_and(|store| {
+                                    store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
+                                        != 0
+                                });
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = move_reply {
+                                    app.move_destinations.finish(reply);
                                 }
                                 // An archived thread leaves every client's list. If it was
                                 // the open conversation, go back to the list the way the
@@ -1328,7 +1786,9 @@ impl Mobile {
                                                 && store.archived_threads().contains(id)
                                         })
                                 });
-                                if archived_open && app.screen == Screen::Conversation {
+                                if archived_open
+                                    && matches!(app.screen, Screen::Conversation | Screen::Usage)
+                                {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
                                     app.session_actions.archived(requested);
@@ -1343,7 +1803,19 @@ impl Mobile {
                                 {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
-                                    app.continue_new_conversation();
+                                    app.continue_new_conversation(window, cx);
+                                }
+                                if draft_changed {
+                                    app.flush_drafts();
+                                }
+                                let owner = app.owner().map(str::to_owned);
+                                let scope = app.scope.clone();
+                                if let Some(session) = app.session.as_ref() {
+                                    app.access_picker.reconcile(
+                                        &session.store,
+                                        scope.as_ref(),
+                                        owner.as_deref(),
+                                    );
                                 }
                                 app.refresh_conversation(window, cx);
                                 if from_catalog {
@@ -1454,6 +1926,13 @@ impl Mobile {
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner().map(str::to_owned);
+        // The authoritative thread changed under the open list (a different
+        // conversation was selected or the connection was replaced). Close it
+        // rather than keep showing another thread's workers.
+        if self.screen == Screen::LinkedWorkers && !self.linked_workers_current() {
+            self.navigate(Screen::Conversation, window, cx);
+            return;
+        }
         let (len, prepended) = owner
             .as_deref()
             .and_then(|id| self.store()?.transcript(id))
@@ -1594,9 +2073,49 @@ impl Mobile {
             );
             return;
         };
-        let back = self.screen;
-        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
-        self.host_terminal_back = back;
+        self.show_terminal(client, scope, None, window, cx);
+    }
+
+    fn session_terminal_target(&self) -> Option<(&str, &Scope, &str)> {
+        use ox_desk_core::runtime::Runtime;
+        let scope = self.scope.as_ref()?;
+        let thread = self.owner()?;
+        let store = self.store()?;
+        let row = store.threads().iter().find(|row| row.id == thread)?;
+        if self.screen != Screen::Conversation
+            || self.busy
+            || self.creating
+            || store.state() != &Connection::Ready
+            || store.selected() != Some(thread)
+            || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
+            || !store.has_capability(thread, "send")
+            || store.sending(Some(thread))
+            || store.has_capability(thread, "stop")
+            || store.in_terminal(thread)
+            || row.worker
+            || row.parent_thread_id.is_some()
+            || store.origin(thread).is_some()
+            || store.session_mark(thread, "move").is_some_and(|status| {
+                status["phase"]
+                    .as_str()
+                    .is_some_and(|phase| phase != "cancelled")
+            })
+        {
+            return None;
+        }
+        Some((self.client.as_ref()?.local_pairing_id(), scope, thread))
+    }
+
+    fn show_terminal(
+        &mut self,
+        client: PairedClient,
+        scope: Scope,
+        thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, thread, window, cx)));
+        self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
 
@@ -1604,6 +2123,7 @@ impl Mobile {
         self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
+            self.turn_review = None;
             self.navigate(Screen::Conversation, window, cx);
             self.refresh_conversation(window, cx);
         }
@@ -1634,6 +2154,160 @@ impl Mobile {
         })
     }
 
+    /// The host advertised the scoped file search for this pairing and route,
+    /// so this phone may ask it for `@` rows.
+    fn can_mention(&self) -> bool {
+        self.scope.is_some()
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready && store.can_mention())
+    }
+
+    /// Rows above the composer. A slash draft owns the list; otherwise the
+    /// token under the caret asks the Store for the exact answer it last
+    /// received. Nothing here reads a file or sends a message.
+    fn suggestion_rows(&self, text: &str, cursor: Option<usize>) -> Vec<SuggestionRow> {
+        let commands = self.slash_suggestions();
+        if !commands.is_empty() {
+            return commands.into_iter().map(SuggestionRow::Command).collect();
+        }
+        if text.trim_start().starts_with('/') || !self.can_mention() {
+            return Vec::new();
+        }
+        let Some(active) = cursor.and_then(|cursor| composer_mentions::active(text, cursor)) else {
+            return Vec::new();
+        };
+        if active.query.len() > composer_mentions::QUERY_LIMIT {
+            return Vec::new();
+        }
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let (paths, _) = store.mention_matches(self.owner(), &active.query);
+        composer_mentions::matches(&active, paths, composer_mentions::ROW_LIMIT)
+            .into_iter()
+            .map(SuggestionRow::File)
+            .collect()
+    }
+
+    #[cfg(target_os = "android")]
+    fn observe_android_mention(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
+        let input = input.read(cx);
+        let range = input.selected_range();
+        let text = input.value();
+        let query = (self.screen == Screen::Conversation
+            && self.can_mention()
+            && range.is_empty()
+            && !text.trim_start().starts_with('/'))
+        .then(|| composer_mentions::active(&text, range.start))
+        .flatten()
+        .filter(|active| active.query.len() <= composer_mentions::QUERY_LIMIT)
+        .map(|active| (self.owner().map(str::to_owned), active.query));
+        if self.android_mention_query == query {
+            return;
+        }
+        if query.is_some() {
+            self.android_mention_query = query;
+            self.schedule_mention_search(text.to_string(), range.start, cx);
+        } else {
+            self.clear_mention_search();
+        }
+        cx.notify();
+    }
+
+    /// Ask the host for the file rows of the token under `cursor`, once the
+    /// person stops typing. Dropping the previous task cancels its answer.
+    fn schedule_mention_search(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
+        self.mention_task = None;
+        let query = composer_mentions::active(&text, cursor)
+            .map(|active| active.query)
+            .filter(|query| query.len() <= composer_mentions::QUERY_LIMIT);
+        let Some(query) = query else {
+            self.clear_mention_search();
+            return;
+        };
+        if self.screen != Screen::Conversation || !self.can_mention() || self.store().is_none() {
+            self.clear_mention_search();
+            return;
+        }
+        let owner = self.owner().map(str::to_owned);
+        let scope = self.scope.clone();
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let pairing_id = client.local_pairing_id().to_owned();
+        self.mention_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.screen != Screen::Conversation
+                    || app.owner() != owner.as_deref()
+                    || app.scope != scope
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing_id)
+                    || !app.can_mention()
+                {
+                    return;
+                }
+                if let Some(store) = app.store_mut()
+                    && let Err(error) = store.find_mention(owner.as_deref(), Some(&query))
+                {
+                    app.error = Some(error.to_string());
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Drop the file answer with the draft that asked for it.
+    fn clear_mention_search(&mut self) {
+        self.mention_task = None;
+        #[cfg(target_os = "android")]
+        {
+            self.android_mention_query = None;
+        }
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            let _ = store.find_mention(owner.as_deref(), None);
+        }
+    }
+
+    /// UIKit rows. A file row carries the exact draft to set and the UTF-16
+    /// carets it is bound to, computed from the same text UIKit displays; its
+    /// `insert` is empty only for a slash row. Slash commands read the whole
+    /// draft, so they stay available before UIKit has reported a caret, but a
+    /// file row needs the caret the tap must still match.
+    #[cfg(target_os = "ios")]
+    fn ios_suggestions(&self, text: &str, caret: Option<usize>) -> Vec<ios_composer::Suggestion> {
+        self.suggestion_rows(text, caret)
+            .into_iter()
+            .filter_map(|row| match row {
+                SuggestionRow::Command(command) => Some(ios_composer::Suggestion {
+                    command: command.command,
+                    label: command.label,
+                    insert: String::new(),
+                    mention: None,
+                }),
+                SuggestionRow::File(file) => {
+                    let row =
+                        composer_mentions::mention_row(text, caret?, &file.query, &file.path)?;
+                    Some(ios_composer::Suggestion {
+                        command: file.path,
+                        label: "File".into(),
+                        insert: row.text,
+                        mention: Some(ios_composer::Mention {
+                            caret: row.caret,
+                            caret_after: row.caret_after,
+                        }),
+                    })
+                }
+            })
+            .collect()
+    }
+
     /// A suggestion only fills the composer; the person still presses Send.
     #[cfg(target_os = "android")]
     fn insert_suggestion(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1652,6 +2326,76 @@ impl Mobile {
             input.set_value(command, window, cx);
             input.set_cursor_position(end, window, cx);
         });
+        self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_suggestion(
+        &mut self,
+        row: SuggestionRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match row {
+            SuggestionRow::Command(command) => {
+                self.insert_suggestion(command.command, window, cx);
+            }
+            SuggestionRow::File(file) => self.insert_file_mention(file, window, cx),
+        }
+    }
+
+    /// Replace only the `@` token the row answered. The answer must still be
+    /// the Store's answer for this thread and query, and the text must still
+    /// contain that token, so a moved caret or a newer row inserts nothing.
+    #[cfg(target_os = "android")]
+    fn insert_file_mention(
+        &mut self,
+        file: composer_mentions::Match,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.owner().map(str::to_owned);
+        let Some(store) = self.store() else {
+            return;
+        };
+        // Starting a new draft can leave the previous thread selected.
+        if owner
+            .as_deref()
+            .is_some_and(|thread| store.selected() != Some(thread))
+        {
+            return;
+        }
+        let (paths, _) = store.mention_matches(owner.as_deref(), &file.query);
+        if !paths
+            .iter()
+            .any(|path| path.to_str() == Some(file.path.as_str()))
+        {
+            return;
+        }
+        let (value, cursor) = {
+            let input = self.composer.read(cx);
+            let range = input.selected_range();
+            if !range.is_empty() {
+                return;
+            }
+            (input.value().to_string(), range.start)
+        };
+        let Some(inserted) = composer_mentions::insert(&value, cursor, &file.query, &file.path)
+        else {
+            return;
+        };
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), inserted.text.clone());
+        }
+        self.composer.update(cx, |input, cx| {
+            input.set_value(inserted.text, window, cx);
+            input.set_selected_range(inserted.caret..inserted.caret, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
         cx.notify();
     }
 
@@ -1667,6 +2411,7 @@ impl Mobile {
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
+                self.flush_drafts();
                 self.refresh_conversation(window, cx);
                 cx.notify();
                 return;
@@ -1686,10 +2431,19 @@ impl Mobile {
                 self.open_terminal(window, cx);
                 return;
             }
-            Some(_) => Action::ExecuteCommand(owner),
-            None => Action::Submit(owner),
+            Some(_) => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::ExecuteCommand(owner)
+            }
+            None => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::Submit(owner)
+            }
         };
-        if self.action(action, window, cx) {
+        let sent = self.action(action, window, cx);
+        // A refused send put the draft back in memory; save it again.
+        self.flush_drafts();
+        if sent {
             self.list.scroll_to_end();
         }
     }
@@ -1697,7 +2451,7 @@ impl Mobile {
     /// The opened conversation may be reviewed for a move only when the host's
     /// signed capabilities say so. This is the same test the browser's move
     /// controls use before they show the move menu.
-    fn can_review_move_destinations(&self) -> bool {
+    pub(crate) fn can_review_move_destinations(&self) -> bool {
         let Some(store) = self.store() else {
             return false;
         };
@@ -1882,6 +2636,10 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        // Drop the alert opt-in and every in-flight enrollment before the
+        // pairing changes, so no completion can bind the removed device.
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.clear_android_alerts();
         self.busy = true;
         let task = cx.background_spawn(async move { remote::remove(client) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1890,6 +2648,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.clear_drafts();
                         app.stop_live_activity();
                         app.catalog.stop();
                         app.client = None;
@@ -1900,6 +2659,7 @@ impl Mobile {
                         app.devices = devices::Devices::default();
                         app.updates.reset();
                         app.running.reset();
+                        app.project_memory.reset();
                         app.session = None;
                         app.events = None;
                         app.host_terminal = None;
@@ -1907,6 +2667,7 @@ impl Mobile {
                         app.move_destinations.close();
                         app.move_review_task = None;
                         app.handoff = None;
+                        app.turn_review = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
@@ -1923,10 +2684,18 @@ impl Mobile {
                         app.details.reset(window, cx);
                         app.browsing_unavailable = false;
                         app.provider_keys = None;
+                        app.key_transfer.reset();
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        // The pairing is still usable. Reload the (now off)
+                        // alert preference instead of leaving the card stuck
+                        // in its unbound "checking" state.
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        app.bind_android_alerts(window, cx);
+                        app.failure(error, cx);
+                    }
                 }
                 #[cfg(target_os = "ios")]
                 app.pump_tap(window, cx);
@@ -2169,26 +2938,188 @@ pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
+/// Whether the phone itself is in dark appearance right now.
+#[cfg(target_os = "android")]
+fn platform_is_dark() -> bool {
+    // The pinned Android platform starts its window at Light and only learns
+    // the night-mode configuration after a config change, so ask the system.
+    gpui_mobile::android::jni::query_night_mode_via_jni()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_is_dark() -> bool {
+    ios_appearance::system_is_dark()
+}
+
+/// The UIKit surfaces behind the GPUI view: the window's interface style and
+/// the native composer's keyboard. Both use system colours, so they need the
+/// same choice the GPUI theme uses to stay legible.
+#[cfg(target_os = "ios")]
+mod ios_appearance {
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        /// UIKit's `UIUserInterfaceStyle`: 0 follows the system, 1 light, 2 dark.
+        fn ox_ios_set_appearance(style: i32);
+        /// The same value for the native composer's editor and keyboard.
+        fn ox_ios_composer_set_appearance(style: i32);
+        fn ox_ios_system_is_dark() -> bool;
+    }
+
+    /// The latest subscriber, woken by the UIKit trait handler. Only one view
+    /// exists, so a new subscriber replaces the previous one.
+    static CHANGES: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
+
+    /// Starts listening before the first frame, so a change that lands during
+    /// launch is still read once the app is up.
+    pub(super) fn watch() -> flume::Receiver<()> {
+        let (sender, receiver) = flume::unbounded();
+        *CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// UIKit reports the phone's new light or dark appearance on the main
+    /// thread. Sending wakes the GPUI task, which re-reads the phone setting
+    /// on its own turn instead of running inside UIKit's trait change.
+    #[unsafe(no_mangle)]
+    extern "C" fn ox_mobile_appearance_changed() {
+        let changes = CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(changes) = changes.as_ref() {
+            let _ = changes.send(());
+        }
+    }
+
+    pub(super) fn apply(style: i32) {
+        // GPUI renders on the UIKit main thread, and the launch path needs the
+        // value before the first frame, so this is not deferred.
+        unsafe {
+            ox_ios_set_appearance(style);
+            ox_ios_composer_set_appearance(style);
+        }
+    }
+
+    pub(super) fn system_is_dark() -> bool {
+        // Read `UIScreen` rather than the window: the window inherits the
+        // override above, while the screen keeps reporting the phone's own
+        // setting. The GPUI view is also not in the window hierarchy yet when
+        // the stored choice is applied during launch.
+        unsafe { ox_ios_system_is_dark() }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
+    use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+
+    let rgb = Theme::global(cx).background.to_rgb();
+    let color = ((rgb.r * 255.).round() as u32) << 16
+        | ((rgb.g * 255.).round() as u32) << 8
+        | ((rgb.b * 255.).round() as u32);
+    gpui_mobile::set_system_chrome(&SystemChromeStyle {
+        status_bar_color: Some(color),
+        status_bar_style: if dark {
+            StatusBarContentStyle::Light
+        } else {
+            StatusBarContentStyle::Dark
+        },
+        navigation_bar_color: Some(color),
+    });
+}
+
+fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
+    div()
+        .mt_2()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title.to_owned())
+}
+
+fn key_transfer_row(row: &key_transfer::Row, cx: &mut Context<Mobile>) -> gpui::Div {
+    let mut card = column()
+        .p_2()
+        .rounded_md()
+        .bg(cx.theme().secondary)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(row.label()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.key.scope.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.status.clone()),
+        );
+    if !row.available {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child("Unavailable on this destination"),
+        );
+    }
+    card
+}
+
+async fn fetch_destinations(client: PairedClient) -> io::Result<Vec<key_transfer::Destination>> {
+    let request =
+        serde_json::to_value(key_transfer::Request::KeyDestinations).map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    let reply: key_transfer::Destinations =
+        serde_json::from_value(reply).map_err(io::Error::other)?;
+    Ok(reply.hosts)
+}
+
+async fn fetch_review(client: PairedClient, host: String) -> io::Result<key_transfer::Review> {
+    let request = serde_json::to_value(key_transfer::Request::ReviewKeyTransfer { host })
+        .map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
 
         let (title, back) = match self.screen {
+            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
+            Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
-            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
+            Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
+            Screen::Terminal => (
+                self.host_terminal
+                    .as_ref()
+                    .map_or("Host terminal", |terminal| terminal.read(cx).title()),
+                Some(self.host_terminal_back),
+            ),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
+            Screen::KeyTransfer => ("Review key transfer", Some(Screen::Settings)),
             Screen::Devices => ("Paired devices", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
@@ -2227,23 +3158,29 @@ impl Render for Mobile {
                 )))
             });
         let body: AnyElement = match self.screen {
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
+            Screen::KeyTransfer => self.key_transfer_screen(cx).into_any_element(),
             Screen::Devices => devices::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
@@ -2354,6 +3291,26 @@ impl Mobile {
         self.navigate(Screen::ProviderKeys, window, cx);
     }
 
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if let Some((address, code)) = result {
+                    app.pair_values(address, code, true, window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
@@ -2373,6 +3330,7 @@ impl Mobile {
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -2390,7 +3348,7 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        form.child(keyboard_on_tap(
+        let form = form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
         ))
@@ -2422,7 +3380,14 @@ impl Mobile {
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-        )
+        );
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let form = form.child(
+            button("native-pairing", "Try Android pairing form")
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+        );
+        form
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2500,6 +3465,90 @@ impl Mobile {
             app.text_size_back = app.screen;
             app.navigate(Screen::TextSize, window, cx);
         }))
+    }
+
+    fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-appearance", "Appearance").on_click(cx.listener(|app, _, window, cx| {
+            app.appearance_back = app.screen;
+            app.navigate(Screen::Appearance, window, cx);
+        }))
+    }
+
+    fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("appearance")
+            .child(
+                div()
+                    .text_sm()
+                    .child("System follows this phone's light or dark setting."),
+            )
+            .children(
+                Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let selected = self.appearance == appearance;
+                        button(("phone-appearance", index), appearance.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(appearance.accessibility_label())
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| {
+                                    app.set_appearance(appearance, cx)
+                                }),
+                            )
+                    }),
+            )
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.apply_appearance(cx);
+        self.error = preferences::save_appearance(appearance)
+            .err()
+            .map(|_| "Could not save appearance for the next launch.".into());
+        cx.notify();
+    }
+
+    /// Repaints the app, the native surfaces and the system bars for the
+    /// current choice. The theme's base font size is part of the theme load,
+    /// so it is restored here as well.
+    fn apply_appearance(&self, cx: &mut Context<Self>) {
+        let dark = self.appearance.resolves_dark(platform_is_dark());
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply(self.appearance.ios_style_code());
+        Theme::change(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice.
+        Theme::update(cx, |theme| {
+            theme.font_size = px(self.text_size.base_font_px())
+        });
+        #[cfg(target_os = "android")]
+        set_android_system_chrome(cx, dark);
+    }
+
+    /// Applies a new phone appearance only while the System choice is active,
+    /// so an explicit Light or Dark choice stays fixed.
+    fn sync_platform_appearance(&mut self, cx: &mut Context<Self>) {
+        if self.appearance != Appearance::System {
+            return;
+        }
+        if cx.theme().is_dark() == platform_is_dark() {
+            return;
+        }
+        self.apply_appearance(cx);
+        cx.notify();
     }
 
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2719,11 +3768,15 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
-        scroll("host-settings")
+        let settings = scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-details", "Host details").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -2731,6 +3784,7 @@ impl Mobile {
                     host_details::refresh(app, window, cx);
                 },
             )))
+            .children(android_alert_controls)
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -2820,15 +3874,64 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
                 button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
             .child(
+                button("key-transfer", "Review key transfer")
+                    .disabled(self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
+            )
+            .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            )
+            );
+        #[cfg(target_os = "ios")]
+        let settings = settings.child(
+            Switch::new("terminal-protection")
+                .label("Require Face ID or passcode for terminal")
+                .checked(device_auth::required_for_terminal())
+                .disabled(self.terminal_protection_request.is_some())
+                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                    app.change_terminal_protection(*required, window, cx);
+                })),
+        );
+        settings
+    }
+
+    #[cfg(target_os = "ios")]
+    fn change_terminal_protection(
+        &mut self,
+        required: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_protection_request.is_some()
+            || required == device_auth::required_for_terminal()
+        {
+            return;
+        }
+        self.error = None;
+        let authentication =
+            device_auth::authenticate(device_auth::Reason::ChangeTerminalProtection);
+        self.terminal_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+            use device_auth::Outcome;
+
+            let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.terminal_protection_request = None;
+                if matches!(result, Outcome::Allowed) {
+                    device_auth::set_required_for_terminal(required);
+                } else {
+                    app.error = result.error().map(str::to_owned);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2961,6 +4064,254 @@ impl Mobile {
         })
     }
 
+    fn open_key_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::KeyTransfer, window, cx);
+        self.key_transfer.reset();
+        self.refresh_key_destinations(window, cx);
+    }
+
+    /// Ask this exact paired client for its destination list. The list is
+    /// metadata only; the host filters out this host itself.
+    fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.busy) else {
+            return;
+        };
+        // A fresh list invalidates the destination chosen from the old one.
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        self.key_transfer.destinations = None;
+        self.key_transfer.selected = None;
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.busy = true;
+        self.key_transfer.destinations_error = None;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_destinations(client)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // The host, the pairing or the screen changed while the
+                // request was out: this answer describes something else.
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(hosts) => {
+                        app.key_transfer.destinations = Some(hosts);
+                        app.key_transfer.destinations_error = None;
+                    }
+                    Err(error) => app.key_transfer.destinations_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Read the metadata-only review for one destination chosen from the
+    /// current list. Nothing is selected for sending and nothing is sent.
+    fn select_key_destination(
+        &mut self,
+        destination: key_transfer::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        let selected_id = destination.id.clone();
+        self.key_transfer.selected = Some(destination);
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.busy = true;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let host = selected_id.clone();
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_review(client, host)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                    || app.key_transfer.selected.as_ref().map(|d| d.id.as_str())
+                        != Some(selected_id.as_str())
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(review) => {
+                        app.key_transfer.review = Some(review);
+                        app.key_transfer.review_error = None;
+                    }
+                    Err(error) => {
+                        app.key_transfer.review = None;
+                        app.key_transfer.review_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_key_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        self.select_key_destination(destination, window, cx);
+    }
+
+    fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.key_transfer.busy;
+        let mut view = scroll("key-transfer").child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Choose a destination to review which keys are available for transfer."),
+        );
+        let refresh = button(
+            "refresh-key-destinations",
+            if busy {
+                "Refreshing…"
+            } else {
+                "Refresh destinations"
+            },
+        )
+        .disabled(busy)
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.refresh_key_destinations(window, cx);
+        }));
+        view = view.child(refresh);
+
+        match (
+            &self.key_transfer.destinations,
+            &self.key_transfer.destinations_error,
+        ) {
+            (Some(hosts), _) if hosts.is_empty() => {
+                view = view.child(
+                    div().text_sm().child(
+                        "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
+                    ),
+                );
+            }
+            (Some(hosts), error) => {
+                view = view.child(key_transfer_section("Destinations", cx));
+                for (index, destination) in hosts.iter().enumerate() {
+                    let selected = self
+                        .key_transfer
+                        .selected
+                        .as_ref()
+                        .is_some_and(|current| current.id == destination.id);
+                    let destination = destination.clone();
+                    view = view.child(
+                        button(("key-destination", index), destination.label())
+                            .selected(selected)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select_key_destination(destination.clone(), window, cx);
+                            })),
+                    );
+                }
+                if let Some(error) = error {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.clone()),
+                    );
+                }
+            }
+            (None, Some(error)) => {
+                view = view
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.clone()),
+                    )
+                    .child(
+                        button("retry-key-destinations", "Try again")
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.refresh_key_destinations(window, cx);
+                            })),
+                    );
+            }
+            (None, None) if busy => {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Reading destinations…"),
+                );
+            }
+            (None, None) => {}
+        }
+
+        if let Some(selected) = &self.key_transfer.selected {
+            view = view.child(key_transfer_section(&selected.label(), cx));
+            if let Some(error) = &self.key_transfer.review_error {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+            if let Some(review) = &self.key_transfer.review {
+                if review.rows.is_empty() {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .child("This host has no configured API keys to copy."),
+                    );
+                } else {
+                    view = view.children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
+                }
+            } else if busy && self.key_transfer.review_error.is_none() {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Reading the destination review…"),
+                );
+            }
+            view = view.child(
+                button(
+                    "refresh-key-review",
+                    if busy {
+                        "Refreshing…"
+                    } else {
+                        "Refresh review"
+                    },
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.refresh_key_review(window, cx);
+                })),
+            );
+        }
+        view
+    }
+
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let message = match self.store().map(Store::state) {
             Some(Connection::Connecting) => {
@@ -2995,10 +4346,87 @@ impl Mobile {
             .into_any_element()
     }
 
+    fn linked_workers_current(&self) -> bool {
+        self.linked_workers_owner
+            .as_ref()
+            .is_some_and(|(scope, thread)| {
+                self.scope.as_ref() == Some(scope) && self.owner() == Some(thread.as_str())
+            })
+    }
+
+    /// The active conversation's linked-worker roster. It comes only from the
+    /// signed `linked_workers` host mark of the thread selected in the store,
+    /// and entries this build cannot decode are skipped.
+    fn linked_workers(&self) -> Vec<LinkedWorkerSummary> {
+        let Some(owner) = self.owner() else {
+            return Vec::new();
+        };
+        self.store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| store.session_mark(owner, "linked_workers"))
+            .map(linked_worker_roster)
+            .unwrap_or_default()
+    }
+
+    /// Read-only list of the work this conversation dispatched to linked hosts.
+    /// It shows a compact title, the existing status label and the route; it
+    /// never exposes phone targets, target scopes, IDs or paths.
+    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("linked-workers");
+        if !self.linked_workers_current() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation changed. Open Linked workers again."),
+            );
+        }
+        if !self
+            .store()
+            .is_some_and(|store| store.state() == &Connection::Ready)
+        {
+            return view.child("Reconnect to the host to see linked workers.");
+        }
+        let workers = self.linked_workers();
+        if workers.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation has no linked workers."),
+            );
+        }
+        view.children(workers.iter().map(|worker| {
+            let title = worker
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Worker");
+            let title = match worker.name.trim() {
+                "" => title.to_owned(),
+                host => format!("{title} on {host}"),
+            };
+            let meta = format!("{} · {}", worker.status_label(), worker.route.label());
+            column()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(meta),
+                )
+        }))
+    }
+
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
+        let linked_count = self.linked_workers().len();
         let title = owner
             .and_then(|id| store?.threads().iter().find(|thread| thread.id == id))
             .map_or(
@@ -3015,7 +4443,11 @@ impl Mobile {
         let can_send =
             self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
         #[cfg(target_os = "android")]
-        let suggestions = self.slash_suggestions();
+        let suggestions = {
+            let input = self.composer.read(cx);
+            let range = input.selected_range();
+            self.suggestion_rows(&input.value(), range.is_empty().then_some(range.start))
+        };
         let older = owner
             .filter(|_| {
                 transcript
@@ -3054,6 +4486,9 @@ impl Mobile {
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
                     })
+                    .when_some(self.access_picker_button(cx), |row, permissions| {
+                        row.child(permissions)
+                    })
                     .when(owner.is_some() && !self.creating, |row| {
                         row.child(
                             div()
@@ -3076,6 +4511,21 @@ impl Mobile {
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))
+            .when(linked_count > 0, |view| {
+                view.child(
+                    button("linked-workers", format!("Linked workers ({linked_count})")).on_click(
+                        cx.listener(|app, _, window, cx| {
+                            if let Some((scope, owner)) =
+                                app.scope.clone().zip(app.owner().map(str::to_owned))
+                                && !app.linked_workers().is_empty()
+                            {
+                                app.linked_workers_owner = Some((scope, owner));
+                                app.navigate(Screen::LinkedWorkers, window, cx);
+                            }
+                        }),
+                    ),
+                )
+            })
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()
@@ -3100,7 +4550,13 @@ impl Mobile {
                         })),
                 )
             })
+            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
+            .when(self.scope.is_some() && owner.is_some(), |view| {
+                view.child(button("project-memory", "OX Memory").on_click(
+                    cx.listener(|app, _, window, cx| app.open_project_memory(window, cx)),
+                ))
+            })
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
                     column()
@@ -3121,6 +4577,9 @@ impl Mobile {
                 )
             })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
             .when_some(store.and_then(Store::notice), |view, notice| {
@@ -3206,25 +4665,31 @@ impl Mobile {
     /// read at thumb width than wrapped chips, and the height stays fixed while
     /// the list scrolls.
     #[cfg(target_os = "android")]
-    fn suggestion_list(&self, rows: Vec<Suggestion>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn suggestion_list(
+        &self,
+        rows: Vec<SuggestionRow>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         const ROW: f32 = 44.;
         const GAP: f32 = 6.;
         const VISIBLE: f32 = 4.;
         let mut list = column()
-            .id("slash-suggestions")
+            .id("composer-suggestions")
             .gap_1()
             .max_h(px(ROW * VISIBLE + GAP * (VISIBLE - 1.)))
             .overflow_y_scroll();
         for (index, row) in rows.into_iter().enumerate() {
-            let command = row.command.clone();
-            let accessible = format!("{}, {}", row.command, row.label);
+            let title = row.title().to_owned();
+            let label = row.label().to_owned();
+            let accessible = row.accessibility_label();
+            let chosen = row.clone();
             list = list.child(
-                Button::new(("slash-suggestion", index))
+                Button::new(("composer-suggestion", index))
                     .w_full()
                     .h(px(ROW))
                     .accessibility_label(accessible)
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.insert_suggestion(command.clone(), window, cx);
+                        app.choose_suggestion(chosen.clone(), window, cx);
                     }))
                     .child(
                         div()
@@ -3233,13 +4698,13 @@ impl Mobile {
                             .items_start()
                             .w_full()
                             .min_w_0()
-                            .child(div().text_sm().child(row.command))
+                            .child(div().text_sm().child(title))
                             .child(
                                 div()
                                     .text_xs()
                                     .truncate()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(row.label),
+                                    .child(label),
                             ),
                     ),
             );
@@ -3542,6 +5007,34 @@ impl Mobile {
             );
         }
 
+        if let Some(binding) =
+            self.scope
+                .clone()
+                .zip(self.owner().map(str::to_owned))
+                .map(|(scope, thread)| turn_review::Binding {
+                    scope,
+                    thread,
+                    origin: self.origin.clone(),
+                    turn: key.turn.clone(),
+                })
+        {
+            card = card.child(
+                button(
+                    SharedString::from(format!("review-turn-{}", key.item)),
+                    "Review this turn",
+                )
+                .w_full()
+                .accessibility_label("Review changed files in this turn")
+                .on_click(window.listener_for(
+                    entity,
+                    move |app, _, window, cx| {
+                        app.turn_review = Some(turn_review::State::new(binding.clone()));
+                        app.navigate(Screen::TurnReview, window, cx);
+                    },
+                )),
+            );
+        }
+
         for (file_index, change) in changes.iter().enumerate() {
             let use_turn_patch = !file_change::has_text(change.diff.as_ref());
             let patches: Vec<&FileChange> = if use_turn_patch {
@@ -3623,32 +5116,9 @@ impl Mobile {
                             .child("From this turn's transcript patch."),
                     );
                 }
-                let mut block = column()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_sm();
-                let page = file_change::page(
-                    patches.iter().map(|patch| patch.diff.as_ref()),
-                    shown,
-                    file_change::PAGE_LINES,
-                );
-                block = block.children(page.lines.into_iter().map(|line| {
-                    let color = match line.kind {
-                        file_change::Kind::Added => Some(cx.theme().success),
-                        file_change::Kind::Removed => Some(cx.theme().danger),
-                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                        file_change::Kind::Other => None,
-                    };
-                    let row = div().w_full().child(line.text);
-                    if let Some(color) = color {
-                        row.text_color(color)
-                    } else {
-                        row
-                    }
-                }));
+                let page = patch_page(&patches, shown);
+                let more = page.more;
+                let mut block = Self::patch_block(page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -3657,8 +5127,7 @@ impl Mobile {
                         ),
                         (
                             "Next",
-                            page.more
-                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                            more.then_some(shown.saturating_add(file_change::PAGE_LINES)),
                         ),
                     ]
                     .into_iter()
@@ -3693,6 +5162,246 @@ impl Mobile {
         }
         card.into_any_element()
     }
+
+    /// One bounded page of exact patch text, shared by the inline preview and
+    /// the turn review. Only display rows are capped; the text is unchanged.
+    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
+        column()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .children(page.lines.into_iter().map(|line| {
+                let color = match line.kind {
+                    file_change::Kind::Added => Some(cx.theme().success),
+                    file_change::Kind::Removed => Some(cx.theme().danger),
+                    file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                    file_change::Kind::Other => None,
+                };
+                let row = div().w_full().child(line.text);
+                if let Some(color) = color {
+                    row.text_color(color)
+                } else {
+                    row
+                }
+            }))
+    }
+
+    /// A review of the changed files already projected for the turn the
+    /// person opened. Copy is local and requires an explicit tap.
+    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("turn-review");
+        let Some(state) = self.turn_review.as_ref() else {
+            return view.child("Open a turn review from a file edit in the conversation.");
+        };
+        if !state
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This review belongs to a conversation that is no longer selected. Go back and open Review this turn again."),
+            );
+        }
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return view.child("The transcript is not available yet. Go back and try again.");
+        };
+        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        else {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files reported for this turn yet. This page updates when the host sends the patch."),
+            );
+        };
+        if files.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files in this turn."),
+            );
+        }
+
+        let count = match files.len() {
+            1 => "1 changed file".to_owned(),
+            count => format!("{count} changed files"),
+        };
+        let mut view = view.child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(count),
+        );
+
+        for (index, (path, patches)) in files.into_iter().enumerate() {
+            let label = if path.is_empty() {
+                "Unnamed file"
+            } else {
+                path
+            };
+            let shown = state.shown(path);
+            if !patches
+                .iter()
+                .any(|patch| file_change::has_text(patch.diff.as_ref()))
+            {
+                view = view.child(
+                    column()
+                        .py_1()
+                        .child(div().text_sm().child(label.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No patch text in this transcript."),
+                        ),
+                );
+                continue;
+            }
+
+            let open = shown.is_some();
+            let toggle_path = path.to_owned();
+            view = view.child(
+                button(
+                    SharedString::from(format!("review-file-{index}")),
+                    format!("{} {label}", if open { "▾" } else { "▸" }),
+                )
+                .w_full()
+                .accessibility_label(format!(
+                    "{} patch for {label}",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(state) = app.turn_review.as_mut() {
+                        state.toggle(&toggle_path);
+                    }
+                    cx.notify();
+                })),
+            );
+
+            let Some(offset) = shown else {
+                continue;
+            };
+            let patches: Vec<&FileChange> = patches
+                .into_iter()
+                .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                .collect();
+            let page = patch_page(&patches, offset);
+            let more = page.more;
+            let copy = page
+                .plain()
+                .zip(self.client.as_ref())
+                .map(|(text, client)| {
+                    let binding = state.binding.clone();
+                    let pairing = client.local_pairing_id().to_owned();
+                    let path = path.to_owned();
+                    button(
+                        SharedString::from(format!("review-copy-{index}-{offset}")),
+                        if state.page_copied() {
+                            "Copied"
+                        } else {
+                            "Copy page"
+                        },
+                    )
+                    .accessibility_label(if state.page_copied() {
+                        format!("Page copied for {label}. Copy again")
+                    } else {
+                        format!("Copy visible patch page for {label}")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app
+                            .current_review_page(&binding, &pairing, &path, offset)
+                            .as_deref()
+                            == Some(text.as_str())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.mark_page_copied();
+                            }
+                            cx.notify();
+                        }
+                    }))
+                });
+            let controls = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
+                )
+                .children(copy)
+                .children(
+                    [
+                        (
+                            "Earlier lines",
+                            (offset > 0).then_some(offset.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "More lines",
+                            more.then_some(offset.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, next)| next.map(|next| (label, next)))
+                    .map(|(label, next)| {
+                        let key = path.to_owned();
+                        button(
+                            SharedString::from(format!("review-page-{index}-{next}")),
+                            label,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.set_offset(&key, next);
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                );
+            let block = column().child(controls).child(Self::patch_block(page, cx));
+            view = view.child(block);
+        }
+        view
+    }
+
+    fn current_review_page(
+        &self,
+        binding: &turn_review::Binding,
+        pairing: &str,
+        path: &str,
+        offset: usize,
+    ) -> Option<String> {
+        let state = self.turn_review.as_ref()?;
+        let client = self.client.as_ref()?;
+        if self.screen != Screen::TurnReview
+            || client.local_pairing_id() != pairing
+            || !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
+            || !state.matches_page(binding, path, offset)
+        {
+            return None;
+        }
+        let transcript = self.store()?.transcript(self.owner()?)?;
+        let files = turn_review::changed_files(&transcript.reviews, &binding.turn)?;
+        let (_, mut patches) = files.into_iter().find(|(file, _)| *file == path)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        patch_page(&patches, offset).plain()
+    }
+}
+
+fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
+    file_change::page(
+        patches.iter().map(|patch| patch.diff.as_ref()),
+        offset,
+        file_change::PAGE_LINES,
+    )
 }
 
 fn patch_pending(status: &str) -> bool {
@@ -3709,4 +5418,6 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+mod access_picker;
 mod session_actions;
+mod usage;

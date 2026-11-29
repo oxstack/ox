@@ -83,19 +83,17 @@ impl Engine {
             live.store.use_host_policy(policy);
         }
         if policy != HostPolicy::YoloAsksEveryTime {
-            let scopes: std::collections::HashSet<_> = self
-                .mode_requests
-                .values()
-                .map(|r| r.scope.clone())
-                .collect();
             self.withdraw_activations(
                 |_| true,
                 "The host mode policy changed. Review the session's mode again.",
             )?;
-            for scope in scopes {
-                if self.running.contains_key(&scope) {
-                    self.process(&scope, vec![], true)?;
-                }
+        }
+        // Publish the new bound even when the policy leaves `next_access`
+        // unchanged, and re-check every open scope that was waiting on it.
+        let scopes: Vec<_> = self.running.keys().cloned().collect();
+        for scope in scopes {
+            if self.running.contains_key(&scope) {
+                self.process(&scope, vec![], true)?;
             }
         }
         Ok(())

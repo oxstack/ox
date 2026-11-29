@@ -65,7 +65,7 @@ enum Preset {
     NativeSession,
 }
 use crate::terminal_protocol::{
-    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, claude_login_url, size_allowed,
+    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, antigravity_login_url, claude_login_url, size_allowed,
 };
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     matches!(
@@ -79,20 +79,6 @@ async fn send(ws: &mut WebSocket, v: Value) -> bool {
 }
 fn allowed(app: &App, id: &str, generation: u64) -> bool {
     app.state.lock().unwrap().terminal_generation(id) == Some(generation)
-}
-
-fn google_login_url(line: &str) -> bool {
-    line.bytes().all(|byte| byte.is_ascii_graphic())
-        && url::Url::parse(line).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.host_str() == Some("accounts.google.com")
-                && url.port().is_none()
-                && matches!(url.path(), "/o/oauth2/auth" | "/o/oauth2/v2/auth")
-                && url.query().is_some_and(|query| !query.is_empty())
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-        })
 }
 
 /// The stock Claude Code login prints the page on its own line, or after a
@@ -159,7 +145,9 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
     };
     let mut lease = None;
     let login_matcher = match request.preset {
-        Preset::AntigravityLogin => Some(Box::new(google_login_url) as ox_pty::LineMatcher),
+        Preset::AntigravityLogin => {
+            Some(Box::new(|line: &str| antigravity_login_url(line).is_some()) as ox_pty::LineMatcher)
+        }
         Preset::ClaudeLogin => Some(Box::new(claude_login_line) as ox_pty::LineMatcher),
         _ => None,
     };

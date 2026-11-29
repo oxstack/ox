@@ -46,6 +46,27 @@ fi
 if grep -Fq 'POST_NOTIFICATIONS' "$manifest"; then
     die "the normal no-config manifest must keep its existing permission set"
 fi
+if grep -Fq 'dev.ox.mobile.action.APPROVAL' "$manifest"; then
+    die "the normal no-config manifest must not carry the pilot approval action"
+fi
+
+# The pilot's debug overlay, and nothing else, adds the relay's exact
+# click_action to the existing exported GPUI activity as an implicit-intent
+# filter. The base manifest keeps the launcher filter, and no new exported
+# component is introduced.
+pilot_manifest="$pilot/app/src/debug/AndroidManifest.xml"
+grep -Fq '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest" ||
+    die "the pilot overlay must extend the existing GPUI activity without changing its export"
+grep -Fq '<action android:name="dev.ox.mobile.action.APPROVAL" />' "$pilot_manifest" ||
+    die "the pilot overlay has no exact approval launch action"
+grep -Fq '<category android:name="android.intent.category.DEFAULT" />' "$pilot_manifest" ||
+    die "the approval launch action cannot resolve as an implicit intent without DEFAULT"
+[[ "$(grep -c '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest")" == 1 ]] ||
+    die "the pilot overlay must extend the existing GPUI activity exactly once"
+if grep -Fq 'android.intent.action.MAIN' "$pilot_manifest" ||
+    grep -Fq 'android.intent.category.LAUNCHER' "$pilot_manifest"; then
+    die "the pilot overlay must leave the launcher filter to the base manifest"
+fi
 
 # The normal no-config build and the emulator check stay in place.
 grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
@@ -95,6 +116,43 @@ grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo featu
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"
 
+# The Settings opt-in is a separate, feature-gated slice. It keeps the local
+# preference bound to one pairing and generation, asks the signed host API for
+# an fcm enrollment only after the user opts in, and leaves taps alone.
+grep -Fq 'mod android_alerts;' "$mobile/src/lib.rs" || die "the local alert opt-in is not feature gated"
+grep -Fq 'android_alerts::initialize' "$mobile/src/lib.rs" || die "the local alert opt-in has no app-private storage"
+alerts="$mobile/src/mobile/android_alerts.rs"
+[[ -f "$alerts" ]] || die "the Android alert settings screen is missing"
+grep -Fq 'native_push_status' "$alerts" || die "the alert screen does not read the signed host status"
+grep -Fq 'native_push_enable' "$alerts" || die "the alert screen cannot enroll this phone"
+grep -Fq 'native_push_disable' "$alerts" || die "the alert screen cannot revoke this phone"
+grep -Fq '"provider": "fcm"' "$alerts" || die "the alert screen does not enroll the FCM provider"
+grep -Fq 'local_pairing_id' "$alerts" || die "the alert opt-in is not bound to the exact pairing"
+grep -Fq 'generation' "$alerts" || die "the alert opt-in has no lifecycle generation"
+grep -Fq 'notification_permission()' "$alerts" || die "the alert screen cannot read the Android permission"
+grep -Fq 'request_notification_permission(operation)' "$alerts" || die "the alert screen cannot request the Android permission"
+grep -Fq 'android_fcm::register(operation)' "$alerts" || die "the alert screen never starts explicit registration"
+grep -Fq 'android_fcm::unregister(operation)' "$alerts" || die "the alert screen never starts explicit unregistration"
+grep -Fq 'next_operation' "$alerts" || die "the alert screen does not allocate operation ids"
+grep -Fq 'accept_unregistration_attempt' "$alerts" || die "the alert screen does not correlate unregistration completions"
+grep -Fq 'RegistrationHint' "$alerts" || die "the alert screen does not receive the untagged SDK hint"
+grep -Fq 'ApprovalRef(_) => {}' "$alerts" || die "the settings pump must not process approval taps"
+grep -Fq 'mod android_alerts;' "$mobile/src/mobile.rs" || die "the alert settings are not compiled into the pilot only"
+grep -Fq 'android_alerts_controls' "$mobile/src/mobile.rs" || die "the alert controls are not in host settings"
+if grep -Eq 'register\(\)' "$mobile/src/mobile.rs"; then
+    die "app start-up must not register for Firebase notifications"
+fi
+local_alerts="$mobile/src/android_alerts.rs"
+grep -Fq 'approval-alerts.record' "$local_alerts" || die "the local opt-in record is missing"
+grep -Fq 'MAX_RECORD_BYTES' "$local_alerts" || die "the local opt-in record is not bounded"
+grep -Fq 'next_generation' "$local_alerts" || die "the local opt-in generation is missing"
+grep -Fq 'belongs_to' "$local_alerts" || die "cleanup completions are not correlated by operation"
+grep -Fq 'REVOCATION_RETRIES' "$local_alerts" || die "the host revocation retry budget is missing"
+grep -Fq 'valid_pairing' "$local_alerts" || die "the local opt-in does not validate its pairing id"
+if grep -Eq 'routing_token|approval_ref|prompt|thread' "$local_alerts"; then
+    die "the local opt-in record must carry no token, prompt, thread or approval data"
+fi
+
 # The typed Rust adapter owns bounded events, an exact 43-character ref and
 # redacted registration IDs. No legacy token API appears.
 grep -Fq 'APPROVAL_REF_LEN: usize = 43' "$mobile/src/android_fcm.rs" || die "the approval ref length is not 43"
@@ -103,6 +161,9 @@ grep -Fq 'MAX_PENDING_EVENTS: usize = 64' "$mobile/src/android_fcm.rs" || die "t
 grep -Fq 'RegistrationId(<redacted>)' "$mobile/src/android_fcm.rs" || die "registration IDs are not redacted"
 grep -Fq 'ApprovalRef(<redacted>)' "$mobile/src/android_fcm.rs" || die "approval refs are not redacted"
 grep -Fq 'Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult' "$mobile/src/android_fcm.rs" || die "the permission result JNI callback is missing"
+grep -Fq 'pub fn next_operation()' "$mobile/src/android_fcm.rs" || die "the monotonic operation allocator is missing"
+grep -Fq 'RegistrationHint' "$mobile/src/android_fcm.rs" || die "the untagged SDK hint event is missing"
+grep -Fq 'operation: operation as u64' "$mobile/src/android_fcm.rs" || die "JNI completions do not carry their operation id"
 if grep -Eq 'getToken|onNewToken|deleteToken' "$mobile/src/android_fcm.rs"; then
     die "the Android adapter must use the installation ID API, not a legacy token"
 fi
@@ -128,7 +189,11 @@ if grep -Eq 'android\.util\.Log|System\.out|printStackTrace' "$fcm_java"/*.java;
 fi
 grep -Fq 'FirebaseMessaging.getInstance().register()' "$fcm_java/OXCloudMessaging.java" || die "register() is not called explicitly"
 grep -Fq 'FirebaseMessaging.getInstance().unregister()' "$fcm_java/OXCloudMessaging.java" || die "unregister() is not called explicitly"
+grep -Fq 'FirebaseInstallations.getInstance().getId()' "$fcm_java/OXCloudMessaging.java" || die "the explicit registration does not read FirebaseInstallations.getId()"
 grep -Fq 'void onRegistered(String installationId)' "$fcm_java/OXCloudMessagingService.java" || die "onRegistered(String) is not overridden"
+grep -Fq 'nativeOnRegistered(long operation, String installationId)' "$fcm_java/OXCloudMessagingService.java" || die "the registered callback does not carry the operation id"
+grep -Fq 'nativeOnRegistrationHint()' "$fcm_java/OXCloudMessagingService.java" || die "the untagged SDK callback is not a hint"
+grep -Fq 'nativeOnResult(long operation, int result)' "$fcm_java/OXNotificationPermission.java" || die "the permission result does not carry the operation id"
 if grep -Fq 'onMessageReceived' "$fcm_java"/*.java; then
     die "notification display and approval handling are a follow-up, not this slice"
 fi
@@ -142,6 +207,12 @@ if grep -Fq 'CountDownLatch' "$fcm_java/OXNotificationPermission.java"; then
     die "the permission request must not block a worker thread on the OS prompt"
 fi
 grep -Fq 'ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL"' "$fcm_java/OXApprovalIntents.java" || die "the typed approval action is missing"
+grep -Fq 'EXTRA_APPROVAL_REF = "approval_ref"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not approval_ref"
+if grep -Fq 'dev.ox.mobile.extra.APPROVAL_REF' "$fcm_java/OXApprovalIntents.java"; then
+    die "the pilot intent reader still expects the old custom extra"
+fi
+[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 1 ]] ||
+    die "the pilot intent reader must read only the approval_ref extra"
 grep -Fq 'REF_LENGTH = 43' "$fcm_java/OXApprovalIntents.java" || die "the intent ref length is not 43"
 grep -Fq 'MAX_STORED = 16' "$fcm_java/OXApprovalIntents.java" || die "the intent ref store is not bounded"
 grep -Fq 'ClassCastException' "$fcm_java/OXApprovalIntents.java" || die "a non-String approval extra must be rejected"

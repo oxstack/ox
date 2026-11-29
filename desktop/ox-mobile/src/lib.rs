@@ -6,17 +6,27 @@ mod provider_key_prompt;
 mod provider_keys;
 
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "ios", test))]
+mod composer_caret;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
+#[cfg(target_os = "ios")]
+mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -27,9 +37,13 @@ mod host_status;
 mod ios_composer;
 #[cfg(target_os = "ios")]
 mod ios_qr;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod key_transfer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_status;
+#[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+mod native_pairing;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -46,6 +60,10 @@ mod remote;
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_usage;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -63,11 +81,17 @@ mod destination_review;
 mod move_destinations;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod catalog_rows;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
 pub(crate) mod live_activity;
 
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_details;
@@ -79,6 +103,9 @@ use gpui::{
 };
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod turn_review;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
@@ -119,6 +146,8 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    #[cfg(feature = "android-fcm")]
+    android_alerts::initialize(app.internal_data_path());
     preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     #[cfg(feature = "android-fcm")]

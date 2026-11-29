@@ -6534,6 +6534,74 @@ mod tests {
         }
 
         #[test]
+        fn a_live_policy_refresh_publishes_the_bound_even_when_next_access_is_equal() {
+            let root = tempfile::tempdir().unwrap();
+            let policy_file = root.path().join("host-mode-policy.json");
+            ox_desk_core::state_file::write_json(&policy_file, &HostPolicy::AlwaysRead).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _, _) = routes(root.path());
+            let (mut status, _) = live(
+                &scope,
+                vec![view(&scope, "a", "idle", "read_only")],
+                &[],
+                vec![],
+            );
+            status.store.use_host_policy(HostPolicy::AlwaysRead);
+            // A chosen draft below the bound keeps `next_access` equal across
+            // the policy change; only the bound itself moves.
+            status.store.set_next_access(Access::ReadOnly);
+            status.state = status.store.host_snapshot(&scope);
+            assert_eq!(status.state.detail["starting_ceiling"], json!("read"));
+            assert_eq!(status.state.detail["next_access"], json!("read_only"));
+            engine.running.insert(scope.clone(), status);
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: Some(Some(scope.clone())),
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+
+            ox_desk_core::state_file::write_json(&policy_file, &HostPolicy::AlwaysWrite).unwrap();
+            engine.refresh_mode_policy().unwrap();
+
+            let state = engine.running[&scope].state.detail.clone();
+            assert_eq!(state["starting_ceiling"], json!("write"));
+            assert_eq!(
+                state["next_access"],
+                json!("read_only"),
+                "the host's effective next mode is unchanged"
+            );
+            let changes = frames
+                .try_iter()
+                .flat_map(
+                    |packet| match serde_json::from_slice::<Server>(&packet).unwrap() {
+                        Server::Delta { changes, .. } => changes,
+                        other => panic!("unexpected frame {other:?}"),
+                    },
+                )
+                .collect::<Vec<_>>();
+            assert!(
+                changes.iter().any(|change| matches!(
+                    change,
+                    Change::State { detail, .. }
+                        if detail["starting_ceiling"] == json!("write")
+                            && detail["next_access"] == json!("read_only")
+                )),
+                "the changed bound must be published: {changes:?}"
+            );
+        }
+
+        #[test]
         fn a_yolo_child_waits_for_the_operator_who_accepts_one_and_declines_another() {
             let root = tempfile::tempdir().unwrap();
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
