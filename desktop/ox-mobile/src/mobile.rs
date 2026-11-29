@@ -1,7 +1,7 @@
 use crate::{
     devices, keyboard_on_tap,
     probe::Probe,
-    remote::{self, Directory, Session},
+    remote::{self, Directory, Folders, Session},
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -30,6 +30,7 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 enum Screen {
     Pair,
     Projects,
+    Folders,
     Routes,
     Sessions,
     Conversation,
@@ -58,6 +59,8 @@ pub(crate) struct Mobile {
     pub(crate) devices: devices::Devices,
     origin: String,
     directory: Directory,
+    folders: Option<Folders>,
+    browsing_unavailable: bool,
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
@@ -121,6 +124,8 @@ impl Mobile {
                 projects: vec![],
                 routes: vec![],
             },
+            folders: None,
+            browsing_unavailable: false,
             project: None,
             scope: None,
             session: None,
@@ -221,6 +226,8 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.devices = devices::Devices::default();
+        self.folders = None;
+        self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
     }
@@ -239,6 +246,61 @@ impl Mobile {
                 match result {
                     Ok(directory) => app.directory = directory,
                     Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open the host folder picker at the last folder browsed, or at the
+    /// host's home directory the first time.
+    fn open_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.folders.as_ref().map(|folders| folders.path.clone());
+        self.navigate(Screen::Folders, window, cx);
+        self.browse(path, None, window, cx);
+    }
+
+    /// One page of host folders. `after` continues the current listing; any
+    /// other request replaces it, so a slow page cannot merge into a folder
+    /// the user has already left.
+    fn browse(
+        &mut self,
+        path: Option<PathBuf>,
+        after: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let append = after.is_some();
+        let task = cx.background_spawn(async move { remote::folders(client, path, after) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                if app.screen != Screen::Folders {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(folders) => {
+                        app.browsing_unavailable = false;
+                        match (&mut app.folders, append) {
+                            (Some(listing), true) if listing.path == folders.path => {
+                                listing.folders.extend(folders.folders);
+                                listing.more = folders.more;
+                            }
+                            _ => app.folders = Some(folders),
+                        }
+                    }
+                    Err(error) => {
+                        app.browsing_unavailable = error.kind() == io::ErrorKind::Unsupported;
+                        app.failure(error, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -266,6 +328,9 @@ impl Mobile {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if !app.directory.projects.contains(&resolved.project) {
+                    app.directory.projects.push(resolved.project.clone());
+                }
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
@@ -524,6 +589,8 @@ impl Mobile {
                         app.origin.clear();
                         app.directory.projects.clear();
                         app.directory.routes.clear();
+                        app.folders = None;
+                        app.browsing_unavailable = false;
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
@@ -561,6 +628,7 @@ impl Render for Mobile {
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
             Screen::Projects => ("Projects", None),
+            Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
@@ -593,6 +661,7 @@ impl Render for Mobile {
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
@@ -673,9 +742,22 @@ impl Mobile {
                 .disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.refresh_projects(window, cx))),
             )
+            .child(
+                button("browse-folders", "Browse host folders")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
+            )
+            .when(self.browsing_unavailable, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This host does not offer folder browsing. Update OX on the host, then try again."),
+                )
+            })
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    "No projects are available on this host. Open one in OX Desktop and refresh.",
+                    "No projects are registered on this host yet. Browse host folders to choose one.",
                 )
             })
             .children(
@@ -708,6 +790,74 @@ impl Mobile {
                             )
                     }),
             )
+    }
+
+    fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("host-folders");
+        if self.browsing_unavailable {
+            return view.child(
+                "This host does not offer folder browsing. Update OX on the host, then try again.",
+            );
+        }
+        let Some(folders) = self.folders.as_ref() else {
+            return view
+                .when(self.busy, |view| view.child("Loading folders…"))
+                .when(!self.busy, |view| {
+                    view.child("Could not load the host's folders.").child(
+                        button("retry-folders", "Try again").on_click(
+                            cx.listener(|app, _, window, cx| app.browse(None, None, window, cx)),
+                        ),
+                    )
+                });
+        };
+        let here = folders.path.clone();
+        view.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(folders.path.display().to_string()),
+        )
+        .when_some(folders.parent.clone(), |view, parent| {
+            view.child(
+                button("parent-folder", "Parent folder")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.browse(Some(parent.clone()), None, window, cx);
+                    })),
+            )
+        })
+        .child(
+            button("choose-folder", "Choose this folder")
+                .primary()
+                .disabled(self.busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.project = Some(here.clone());
+                    app.navigate(Screen::Routes, window, cx);
+                })),
+        )
+        .when(self.busy, |view| view.child("Loading folders…"))
+        .when(!self.busy && folders.folders.is_empty(), |view| {
+            view.child("This folder has no subfolders. Choose this folder to open a project here.")
+        })
+        .children(folders.folders.iter().enumerate().map(|(index, name)| {
+            let path = folders.path.join(name);
+            button(("folder", index), name.clone())
+                .disabled(self.busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.browse(Some(path.clone()), None, window, cx);
+                }))
+        }))
+        .when(folders.more, |view| {
+            let path = folders.path.clone();
+            let after = folders.folders.last().cloned().unwrap_or_default();
+            view.child(
+                button("more-folders", "More folders")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.browse(Some(path.clone()), Some(after.clone()), window, cx);
+                    })),
+            )
+        })
     }
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
