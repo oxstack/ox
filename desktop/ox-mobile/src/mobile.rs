@@ -11,7 +11,7 @@ use crate::key_transfer;
 use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
-    move_destinations, move_status,
+    move_destinations, move_open, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
@@ -133,11 +133,37 @@ enum Screen {
 enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
+    Moved(MovedOpen),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
         thread: Option<String>,
     },
+}
+
+#[derive(Clone)]
+struct MoveSource {
+    pairing: String,
+    identity: String,
+    scope: Scope,
+    thread: String,
+    receipt: move_open::Receipt,
+}
+
+impl PartialEq for MoveSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.pairing == other.pairing
+            && self.identity == other.identity
+            && move_open::same_scope(&self.scope, &other.scope)
+            && self.thread == other.thread
+            && self.receipt == other.receipt
+    }
+}
+
+struct MovedOpen {
+    generation: u64,
+    source: MoveSource,
+    saved: remote::MovePairing,
 }
 
 #[cfg(target_os = "ios")]
@@ -323,6 +349,11 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
+    move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
+    move_offer_generation: u64,
+    move_offer_task: Option<Task<()>>,
+    /// A moved conversation opens without selecting a new startup host.
+    temporary_host: bool,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
     #[cfg(target_os = "ios")]
@@ -709,6 +740,10 @@ impl Mobile {
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
+            move_offer: None,
+            move_offer_generation: 0,
+            move_offer_task: None,
+            temporary_host: false,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
             #[cfg(target_os = "ios")]
@@ -1152,6 +1187,82 @@ impl Mobile {
         )
     }
 
+    fn move_source(&self) -> Option<MoveSource> {
+        let store = self.store()?;
+        if self.screen != Screen::Conversation || store.state() != &Connection::Ready {
+            return None;
+        }
+        let thread = self.owner()?;
+        let receipt = move_open::receipt(store.session_mark(thread, "move")?)?;
+        if receipt.origin == self.origin {
+            return None;
+        }
+        Some(MoveSource {
+            pairing: self.pairing.clone()?,
+            identity: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope: self.scope.clone()?,
+            thread: thread.to_owned(),
+            receipt,
+        })
+    }
+
+    fn clear_move_offer(&mut self) {
+        self.move_offer = None;
+        self.move_offer_task = None;
+        self.move_offer_generation = self.move_offer_generation.wrapping_add(1);
+    }
+
+    /// Read saved pairings locally as the mark changes. The destination is
+    /// contacted only when the user taps the action.
+    fn refresh_move_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.move_source();
+        if self.move_offer.as_ref().map(|(source, _)| source) == source.as_ref() {
+            return;
+        }
+        self.clear_move_offer();
+        let Some(source) = source else {
+            return;
+        };
+        let generation = self.move_offer_generation;
+        self.move_offer = Some((source.clone(), None));
+        let origin = source.receipt.origin.clone();
+        let lookup = cx.background_spawn(async move { remote::move_pairing(&origin) });
+        self.move_offer_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = lookup.await.ok().flatten();
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.move_offer_generation == generation
+                    && app.move_source().as_ref() == Some(&source)
+                {
+                    app.move_offer = Some((source, saved));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn open_moved(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, Some(saved))) = self.move_offer.clone() else {
+            return;
+        };
+        if self.busy
+            || generation != self.move_offer_generation
+            || self.move_source().as_ref() != Some(&source)
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.connect(
+            source.receipt.scope.clone(),
+            SessionOpen::Moved(MovedOpen {
+                generation,
+                source,
+                saved,
+            }),
+            window,
+            cx,
+        );
+    }
+
     #[cfg(target_os = "ios")]
     fn current_composer_owner(&self) -> ComposerOwner {
         match self.screen {
@@ -1488,6 +1599,7 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.clear_move_offer();
             self.flush_drafts();
         }
         self.session_actions.navigate();
@@ -1597,6 +1709,9 @@ impl Mobile {
             self.worker_links = None;
         }
         self.screen = screen;
+        if screen == Screen::Conversation {
+            self.refresh_move_offer(window, cx);
+        }
         self.error = None;
         self.notice = None;
         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
@@ -1774,21 +1889,9 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Flush and drop the host being left first: its pending draft save is
-        // written to its own file and neither can run under the new host.
-        self.abandon_host(window, cx);
-        // One app-private file per local pairing, still gated by the
-        // per-credential identity envelope inside it.
-        self.drafts
-            .retain(|key, _| key.pairing != pairing || key.credential == identity);
-        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
-        self.pairing = Some(pairing);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let alert_pairing = client.local_pairing_id().to_owned();
-        self.origin = origin;
-        self.client = Some(client);
-        self.pair_back = None;
-        self.unreadable_storage = false;
+        self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1805,6 +1908,28 @@ impl Mobile {
                 self.follow_tap(reference.as_str(), window, cx);
             }
         }
+    }
+
+    fn adopt_host(
+        &mut self,
+        pairing: String,
+        origin: String,
+        client: PairedClient,
+        identity: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Flush and drop the previous host first, while its drafts still have
+        // their original pairing and credential identity.
+        self.abandon_host(window, cx);
+        self.drafts
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.pairing = Some(pairing);
+        self.origin = origin;
+        self.client = Some(client);
+        self.pair_back = None;
+        self.unreadable_storage = false;
     }
 
     fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
@@ -1826,6 +1951,8 @@ impl Mobile {
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.temporary_host = false;
+        self.clear_move_offer();
         self.key_transfer.reset();
         self.flush_drafts();
         self.draft_save = None;
@@ -1944,7 +2071,10 @@ impl Mobile {
         if self.busy {
             return;
         }
-        if self.pairing.as_deref() == Some(pairing.as_str()) && self.client.is_some() {
+        if self.pairing.as_deref() == Some(pairing.as_str())
+            && self.client.is_some()
+            && !self.temporary_host
+        {
             self.navigate(Screen::Projects, window, cx);
             return;
         }
@@ -2106,12 +2236,30 @@ impl Mobile {
         self.error = None;
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let subscribing = scope.clone();
-        let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
+        let target = match &intent {
+            SessionOpen::Moved(opening) => {
+                Some((opening.source.receipt.clone(), opening.saved.clone()))
+            }
+            _ => None,
+        };
+        let task = cx.background_spawn(async move {
+            if let Some((receipt, saved)) = target {
+                remote::subscribe_move(&receipt, &saved)
+                    .map(|moved| (moved.session, Some((moved.client, moved.directory))))
+                    .map_err(|_| remote::moved_unavailable())
+            } else {
+                remote::subscribe(client, subscribing).map(|subscription| (subscription, None))
+            }
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 let opened = match &intent {
                     SessionOpen::Catalog(opened) => Some(opened),
+                    _ => None,
+                };
+                let moved = match &intent {
+                    SessionOpen::Moved(moved) => Some(moved),
                     _ => None,
                 };
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2134,6 +2282,13 @@ impl Mobile {
                     return;
                 }
                 app.busy = false;
+                if moved.is_some_and(|moved| {
+                    moved.generation != app.move_offer_generation
+                        || app.move_source().as_ref() != Some(&moved.source)
+                }) {
+                    cx.notify();
+                    return;
+                }
                 // The pairing can be removed while the subscription opens. A
                 // session from the old host must not replace the pairing
                 // screen, and no completion from it may navigate.
@@ -2145,7 +2300,7 @@ impl Mobile {
                     cx.notify();
                     return;
                 }
-                let (mut session, incoming) = match result {
+                let ((mut session, incoming), target) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
                         if from_catalog {
@@ -2227,6 +2382,32 @@ impl Mobile {
                 } else {
                     None
                 };
+                let moved_snapshot =
+                    if let (Some(moved), Some((client, directory))) = (moved, target) {
+                        let receipt = &moved.source.receipt;
+                        if !move_open::same_scope(&receipt.scope, &resolved)
+                            || !moved.saved.still_saved(&receipt.origin)
+                        {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        }
+                        let Ok(first) = incoming.try_recv() else {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        };
+                        app.adopt_host(
+                            moved.saved.pairing.clone(),
+                            receipt.origin.clone(),
+                            client,
+                            moved.saved.identity.clone(),
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = true;
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                        Some(first)
+                    } else {
+                        None
+                    };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -2256,8 +2437,10 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
+                let first = moved_snapshot;
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                let tap_draft_changed = tap_snapshot.is_some_and(|first| {
+                let first = first.or(tap_snapshot);
+                let draft_changed = first.is_some_and(|first| {
                     session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
                         != 0
                 });
@@ -2266,8 +2449,7 @@ impl Mobile {
                 app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
-                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if tap_draft_changed {
+                if draft_changed {
                     app.schedule_draft_save(window, cx);
                 }
                 // The subscription this form sent through is gone. Its reply
@@ -2278,6 +2460,7 @@ impl Mobile {
                 app.move_destinations.close();
                 app.move_review_task = None;
                 app.move_control_connection_replaced();
+                app.clear_move_offer();
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting && !from_tap {
@@ -2397,6 +2580,9 @@ impl Mobile {
                         }
                     }
                 }));
+                if let Some(moved) = moved {
+                    app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
                 app.refresh_conversation(window, cx);
                 #[cfg(any(
                     target_os = "ios",
@@ -2490,6 +2676,7 @@ impl Mobile {
     }
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_move_offer(window, cx);
         let owner = self.owner().map(str::to_owned);
         // The authoritative thread changed under the open list (a different
         // conversation was selected or the connection was replaced). Close it
@@ -3306,6 +3493,14 @@ impl Mobile {
     }
 
     fn follow_tap(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Push carries an opaque reference without a host address. The moved
+        // conversation has not selected a new host for approval alerts.
+        if self.temporary_host {
+            self.notice =
+                Some("Choose the alert’s host in Paired hosts to review pending approvals.".into());
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone().filter(|_| self.screen != Screen::Pair) else {
             return;
         };
@@ -5793,7 +5988,24 @@ impl Mobile {
                         )
                         .when_some(self.move_control_buttons(cx), |card, buttons| {
                             card.child(buttons)
-                        }),
+                        })
+                        .when_some(
+                            self.move_offer.as_ref().and_then(|(source, saved)| {
+                                saved.as_ref()?;
+                                (self.move_source().as_ref() == Some(source))
+                                    .then_some(source.receipt.name.as_str())
+                            }),
+                            |progress, name| {
+                                let generation = self.move_offer_generation;
+                                progress.child(
+                                    button("open-moved-conversation", format!("Open on {name}"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.open_moved(generation, window, cx)
+                                        })),
+                                )
+                            },
+                        ),
                 )
             })
             .when(self.can_start_worker(), |view| {
