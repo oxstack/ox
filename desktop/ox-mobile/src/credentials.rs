@@ -54,7 +54,12 @@ pub(crate) fn load() -> io::Result<Option<Credential>> {
     credentials_store::load(&mut storage(), &pairing_id()?)?
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid saved device credential.",
+            )
+        })
 }
 
 pub(crate) fn save(credential: &Credential) -> io::Result<()> {
@@ -158,11 +163,15 @@ pub(crate) mod android {
         }
     }
 
-    fn path(name: &str) -> io::Result<PathBuf> {
+    fn directory() -> io::Result<&'static Path> {
         DIRECTORY
             .get()
-            .map(|directory| directory.join(name))
+            .map(PathBuf::as_path)
             .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
+    }
+
+    fn path(name: &str) -> io::Result<PathBuf> {
+        directory().map(|directory| directory.join(name))
     }
 
     fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -242,6 +251,10 @@ pub(crate) mod android {
         }
 
         fn delete_legacy(&mut self) -> io::Result<()> {
+            // A prior launch may have seen the rename before its directory
+            // reached durable storage. Sync it again before removing the
+            // only copy that survived the previous write.
+            fs::File::open(directory()?)?.sync_all()?;
             remove(&path(LEGACY)?)
         }
     }
