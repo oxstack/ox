@@ -11,7 +11,9 @@ use crate::{
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
-    running, updates,
+    running,
+    terminal::Terminal,
+    updates,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -70,6 +72,7 @@ enum Screen {
     Sessions,
     Conversation,
     LinkedWorkers,
+    Terminal,
     Handoff,
     Settings,
     Connection,
@@ -191,6 +194,8 @@ pub(crate) struct Mobile {
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    host_terminal: Option<Entity<Terminal>>,
+    host_terminal_back: Screen,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -364,6 +369,8 @@ impl Mobile {
             linked_workers_owner: None,
             drafts: HashMap::new(),
             file_patch: None,
+            host_terminal: None,
+            host_terminal_back: Screen::Sessions,
             creating: false,
             list,
             list_owner: None,
@@ -784,6 +791,10 @@ impl Mobile {
         let returning_to_conversation =
             matches!(self.screen, Screen::LinkedWorkers | Screen::Handoff)
                 && screen == Screen::Conversation;
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.host_terminal = None;
+        }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
         // Leaving it drops the wait and the form.
@@ -1509,6 +1520,20 @@ impl Mobile {
         true
     }
 
+    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+            self.failure(
+                io::Error::other("Choose a project and route before opening the host terminal."),
+                cx,
+            );
+            return;
+        };
+        let back = self.screen;
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
+        self.host_terminal_back = back;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
@@ -1549,10 +1574,11 @@ impl Mobile {
                 return;
             }
             Some(Command::Terminal) => {
-                self.failure(
-                    io::Error::other("Run this command on the host terminal."),
-                    cx,
-                );
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.refresh_conversation(window, cx);
+                self.open_terminal(window, cx);
                 return;
             }
             Some(_) => Action::ExecuteCommand(owner),
@@ -1719,6 +1745,7 @@ impl Mobile {
                         app.running.reset();
                         app.session = None;
                         app.events = None;
+                        app.host_terminal = None;
                         app.scope = None;
                         app.handoff = None;
                         app.drafts.clear();
@@ -1997,6 +2024,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
+            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
@@ -2047,6 +2075,10 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
+            Screen::Terminal => self
+                .host_terminal
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
@@ -2444,6 +2476,12 @@ impl Mobile {
                         app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
                     })),
+            )
+            .child(
+                button("host-terminal", "Host terminal")
+                    .disabled(self.busy)
+                    .accessibility_label("Open the reviewed host terminal for this project")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_terminal(window, cx))),
             )
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
