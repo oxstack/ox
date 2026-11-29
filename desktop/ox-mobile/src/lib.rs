@@ -42,6 +42,8 @@ mod key_transfer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_status;
+#[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+mod native_pairing;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]

@@ -14,6 +14,7 @@ android-fcm = []
 # opt-in OX_LIVE_ACTIVITY=1 Darwin simulator build turns it on; the default
 # build compiles no reference to those symbols.
 live-activity = []
+native-pairing-prototype = []
 
 [dev-dependencies]
 flume = { version = "0.12", default-features = false, features = ["async"] }

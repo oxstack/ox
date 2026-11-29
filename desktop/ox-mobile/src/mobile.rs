@@ -1296,11 +1296,22 @@ impl Mobile {
     }
 
     fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.address.read(cx).value().to_string();
+        let code = self.code.read(cx).value().to_string();
+        self.pair_values(address, code, false, window, cx);
+    }
+
+    fn pair_values(
+        &mut self,
+        address: String,
+        code: String,
+        _native_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        let address = self.address.read(cx).value().to_string();
-        let code = self.code.read(cx).value().to_string();
         if address.trim().is_empty() {
             return;
         }
@@ -1330,21 +1341,24 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, identity, window, cx);
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        app.error = Some(
-                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
-                                .into(),
-                        );
-                        cx.notify();
-                    }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
                             app.unreadable_storage = true;
+                        }
+                        let error = if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) {
+                            io::Error::new(
+                                error.kind(),
+                                "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again.",
+                            )
+                        } else {
+                            error
+                        };
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        if _native_form {
+                            crate::native_pairing::show_error(&error.to_string());
                         }
                         app.failure(error, cx);
                     }
@@ -3277,6 +3291,26 @@ impl Mobile {
         self.navigate(Screen::ProviderKeys, window, cx);
     }
 
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if let Some((address, code)) = result {
+                    app.pair_values(address, code, true, window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
@@ -3314,7 +3348,7 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        form.child(keyboard_on_tap(
+        let form = form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
         ))
@@ -3346,7 +3380,14 @@ impl Mobile {
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-        )
+        );
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let form = form.child(
+            button("native-pairing", "Try Android pairing form")
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+        );
+        form
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
