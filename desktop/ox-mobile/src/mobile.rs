@@ -465,7 +465,7 @@ impl Mobile {
         // A project memory reply belongs to the conversation that opened it.
         // Leaving drops the wait; coming back reads the host again.
         if self.screen == Screen::ProjectMemory && screen != Screen::ProjectMemory {
-            self.project_memory.cancel();
+            self.project_memory.reset();
         }
         self.screen = screen;
         self.error = None;
@@ -1564,8 +1564,7 @@ impl Mobile {
         self.refresh_project_memory(window, cx);
     }
 
-    /// Ask this exact paired client about the active conversation's project.
-    /// Nothing else is sent: no path, selection or change.
+    /// Read the project associated with the current conversation.
     fn refresh_project_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone().filter(|_| !self.project_memory.busy) else {
             return;
@@ -1630,7 +1629,7 @@ impl Mobile {
         let busy = self.project_memory.busy;
         let mut view = scroll("project-memory")
             .child(div().text_sm().child(format!(
-                "Saved preferences for {} on this host.",
+                "Saved memory available to {}.",
                 project.as_deref().unwrap_or("this project")
             )))
             .child(
