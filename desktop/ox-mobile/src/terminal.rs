@@ -4,11 +4,14 @@
 //! opens for the web phone. The host authorizes the terminal, shows its explicit
 //! command review and owns the PTY; the screen here is the host's last frame,
 //! and input is one command line sent to that reviewed process.
-use crate::remote;
+use crate::{
+    arcade::{self, Palette, Tone},
+    remote,
+};
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TextInputAction, Window, div, prelude::FluentBuilder, px,
+    Styled as _, Subscription, Task, TextInputAction, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -394,36 +397,28 @@ impl Terminal {
     }
 
     fn review_card(&self, review: Review, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
+        let palette = Palette::get(cx);
+        arcade::card(palette)
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Warning,
+                "REVIEW COMMAND",
+                cx,
+            ))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Working directory"),
+                arcade::mono_well(palette, cx)
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Muted,
+                        "WORKING DIRECTORY",
+                        cx,
+                    ))
+                    .child(review.cwd.display().to_string())
+                    .child(arcade::eyebrow(palette, Tone::Accent, "COMMAND", cx))
+                    .child(review.command),
             )
             .child(
-                div()
-                    .text_sm()
-                    .font_family(mono.clone())
-                    .child(review.cwd.display().to_string()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Command"),
-            )
-            .child(div().text_sm().font_family(mono).child(review.command))
-            .child(
-                button("terminal-run", "Run")
-                    .primary()
+                arcade::primary_keycap(button("terminal-run", "Run"), palette)
                     .accessibility_label("Run the reviewed command")
                     .on_click(cx.listener(|terminal, _, _, cx| terminal.run(cx))),
             )
@@ -431,7 +426,7 @@ impl Terminal {
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(44.))
+    Button::new(id).label(label).h(px(arcade::TOUCH_TARGET))
 }
 
 impl Render for Terminal {
@@ -440,7 +435,15 @@ impl Render for Terminal {
             self.follow = false;
             self.scroll.scroll_to_bottom();
         }
+        let palette = Palette::get(cx);
         let (status, danger) = self.status();
+        let (badge_tone, badge_label) = match self.phase {
+            Phase::Running => (Tone::Success, "CONNECTED"),
+            Phase::Review => (Tone::Warning, "REVIEW"),
+            Phase::Connecting | Phase::Starting => (Tone::Accent, "STARTING"),
+            Phase::Exited(_) => (Tone::Muted, "EXITED"),
+            Phase::Failed | Phase::Closed => (Tone::Error, "CLOSED"),
+        };
         let running = self.phase == Phase::Running;
         let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
         let active = !reconnect;
@@ -452,25 +455,37 @@ impl Render for Terminal {
             .min_h_0()
             .gap_2()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.context.clone()),
-            )
-            .child(
-                div()
-                    .id("terminal-status")
-                    .text_sm()
-                    .role(gpui::Role::Status)
-                    .text_color(if danger {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(status),
+                arcade::card(palette)
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(self.context.clone()),
+                            )
+                            .child(arcade::status_pill(palette, badge_tone, badge_label, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("terminal-status")
+                            .text_sm()
+                            .role(gpui::Role::Status)
+                            .text_color(rgb(if danger { palette.error } else { palette.muted }))
+                            .child(status),
+                    ),
             )
             .when_some(self.error.clone(), |view, error| {
-                view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
             })
             .when_some(review, |view, review| {
                 view.child(self.review_card(review, cx))
@@ -482,11 +497,14 @@ impl Render for Terminal {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                    .p(px(12.))
+                    .rounded(px(arcade::CARD_RADIUS))
+                    .bg(rgb(palette.nav))
+                    .border_1()
+                    .border_color(rgb(palette.line_strong))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(cx.theme().mono_font_size)
+                    .text_color(rgb(palette.fg))
                     .role(gpui::Role::Terminal)
                     .aria_label("Terminal screen")
                     .child(self.screen.clone()),

@@ -10,13 +10,14 @@
 //! fresh list when that read failed. It never removes a card because the phone
 //! asked.
 use crate::{
-    mobile::{Mobile, button, column, scroll},
+    arcade::{self, Palette, Tone},
+    mobile::{Mobile, button, scroll},
     remote,
     session_end::{self, Target},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::host_protocol::ProcessView;
@@ -355,12 +356,13 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
 /// and model it serves. Only a card that is one idle session offers an end,
 /// and it sends nothing until the in-page confirmation is approved.
 fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobile>) -> gpui::Div {
-    let (status, status_color) = if process.running {
-        ("Running", cx.theme().success)
+    let palette = Palette::get(cx);
+    let (status, tone) = if process.running {
+        ("RUNNING", Tone::Success)
     } else if process.draft {
-        ("Ready", cx.theme().foreground)
+        ("READY", Tone::Accent)
     } else {
-        ("Idle", cx.theme().muted_foreground)
+        ("IDLE", Tone::Muted)
     };
     let project = process
         .project
@@ -379,11 +381,7 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
     if process.threads.len() > 1 {
         facts.push(format!("{} sessions", process.threads.len()));
     }
-    let card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .gap_1()
+    let card = arcade::card(palette)
         .child(
             div()
                 .flex()
@@ -392,16 +390,20 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .truncate()
                         .child(project.clone()),
                 )
-                .child(div().text_sm().text_color(status_color).child(status)),
+                .child(arcade::status_pill(palette, tone, status, cx)),
         )
         .child(
             div()
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .truncate()
+                .text_color(rgb(palette.muted))
                 .child(facts.join(" · ")),
         );
     let Some(target) = Target::idle(process) else {

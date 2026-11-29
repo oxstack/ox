@@ -6,14 +6,15 @@
 //! it is managed, when it is idle enough to update, and how to switch the
 //! installed package. Every reply is the host's own `Status`, so what the
 //! screen shows is what the host now holds, not what the phone asked for.
-use crate::mobile::{Mobile, button, column, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    mobile::{Mobile, button, scroll},
+};
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
-};
+use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _};
 use ox_host_web::{
     client::{self, PairedClient},
     host_updates::{self, Channel, Command, Mode, Status},
@@ -130,20 +131,23 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(load_error, |view, error| {
-            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            let palette = Palette::get(cx);
+            view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
                 .child(
-                    button("retry-host-updates", "Try again")
-                        .primary()
+                    arcade::primary_keycap(button("retry-host-updates", "Try again"), palette)
                         .disabled(busy)
                         .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
                 )
         })
         .when(status.is_none() && !busy && !failed, |view| {
+            let palette = Palette::get(cx);
             view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No update status yet. Refresh to ask the host."),
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("No update status yet. Refresh to ask the host."),
+                ),
             )
         })
         .when_some(status, |view, status| view.child(card(&status, busy, cx)))
@@ -151,15 +155,32 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
 
 /// One card built from the host's reply, mirroring the web settings page.
 fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
-    let card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
+    let palette = Palette::get(cx);
+    let (pill_tone, pill_label) = if !status.managed {
+        (Tone::Muted, "UNMANAGED")
+    } else if status.scheduled {
+        (Tone::Warning, "SCHEDULED")
+    } else {
+        (Tone::Success, "MANAGED")
+    };
+    let card = arcade::card(palette)
         .child(
             div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("Installed on this host: {}", status.installed)),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(status.installed.clone()),
+                )
+                .child(arcade::status_pill(palette, pill_tone, pill_label, cx)),
         )
         .child(div().text_sm().child(status.message.clone()));
     if !status.managed {
@@ -168,14 +189,14 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
         return card.child(
             div()
                 .text_sm()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(rgb(palette.muted))
                 .child("Update controls are unavailable on an unmanaged installation. Install or update OX with install.sh --host or install.sh --desktop, then refresh."),
         );
     }
     // The host treats every mode change as a fresh decision: `SetMode` clears
     // a scheduled update. A tap on the option already stored must not send it.
     let current_mode = status.mode;
-    let mut card = card.child(section("Update mode", cx));
+    let mut card = card.child(arcade::section_rule(palette, "UPDATE MODE", cx));
     for (index, mode) in [Mode::Automatic, Mode::Download, Mode::Manual]
         .into_iter()
         .enumerate()
@@ -192,36 +213,36 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
         );
     }
     let current_channel = status.channel;
-    let channels =
-        div()
-            .flex()
-            .gap_2()
-            .children([Channel::Stable, Channel::Dev].into_iter().enumerate().map(
-                |(index, channel)| {
-                    button(("update-channel", index), channel_label(channel))
-                        .selected(status.channel == channel)
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if current_channel != channel {
-                                perform(app, window, cx, Command::SetChannel { channel });
-                            }
-                        }))
-                },
-            ));
+    let channels = div().flex().flex_wrap().gap_2().children(
+        [Channel::Stable, Channel::Dev]
+            .into_iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                button(("update-channel", index), channel_label(channel))
+                    .selected(status.channel == channel)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if current_channel != channel {
+                            perform(app, window, cx, Command::SetChannel { channel });
+                        }
+                    }))
+            }),
+    );
     let schedule = if status.scheduled {
         Command::Cancel
     } else {
         Command::UpdateWhenIdle
     };
-    card.child(section("Release channel", cx))
+    card.child(arcade::section_rule(palette, "RELEASE CHANNEL", cx))
         .child(channels)
         .when(status.scheduled, |card| {
-            card.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("An update is scheduled for this host's next idle point."),
-            )
+            card.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "SCHEDULED",
+                "An update is scheduled for this host's next idle point.",
+                cx,
+            ))
         })
         .child(
             button(
@@ -237,13 +258,4 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
                 perform(app, window, cx, schedule);
             })),
         )
-}
-
-fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
-    div()
-        .mt_2()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(title)
 }
