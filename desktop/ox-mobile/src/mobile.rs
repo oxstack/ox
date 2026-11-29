@@ -3,7 +3,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    keyboard_on_tap,
+    catalog, keyboard_on_tap,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
@@ -34,12 +34,15 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
     Projects,
     Folders,
     Routes,
+    Catalog,
     Sessions,
     Conversation,
     Settings,
@@ -66,6 +69,7 @@ pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
+    pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
     #[cfg(target_os = "android")]
@@ -177,10 +181,12 @@ impl Mobile {
                 }
             })
         };
+        let catalog = catalog::Catalog::new(window, cx);
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
+            catalog,
             address,
             code,
             #[cfg(target_os = "android")]
@@ -412,6 +418,13 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Catalog && screen != Screen::Catalog {
+            if self.catalog.pending().is_some() {
+                self.request = None;
+                self.busy = false;
+            }
+            self.catalog.stop();
+        }
         window.blur(cx);
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
@@ -450,6 +463,18 @@ impl Mobile {
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        app.error = Some(
+                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
+                                .into(),
+                        );
+                        cx.notify();
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -602,25 +627,62 @@ impl Mobile {
     }
 
     fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(scope, None, window, cx);
+    }
+
+    fn connect(
+        &mut self,
+        scope: Scope,
+        opened: Option<catalog::PendingOpen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
         self.busy = true;
         self.error = None;
+        let from_catalog = opened.is_some();
         let subscribing = scope.clone();
         let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(opened) = &opened
+                    && (app.screen != Screen::Catalog
+                        || opened.origin != app.origin
+                        || app.catalog.pending() != Some(opened))
+                {
+                    return;
+                }
                 app.busy = false;
                 let (mut session, incoming) = match result {
                     Ok(connection) => connection,
-                    Err(error) => return app.failure(error, cx),
+                    Err(error) => {
+                        if from_catalog {
+                            app.catalog.clear_pending();
+                        }
+                        return app.failure(error, cx);
+                    }
                 };
                 let resolved = Scope {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if from_catalog
+                    && !opened.as_ref().is_some_and(|opened| {
+                        opened.scope.project == resolved.project
+                            && opened.scope.route == resolved.route
+                    })
+                {
+                    app.catalog.clear_pending();
+                    return app.failure(
+                        io::Error::other(
+                            "That session's project or route changed. Refresh the list.",
+                        ),
+                        cx,
+                    );
+                }
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -644,7 +706,9 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
-                if !reconnecting {
+                if from_catalog {
+                    app.creating = false;
+                } else if !reconnecting {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
                 }
@@ -671,6 +735,9 @@ impl Mobile {
                                     app.continue_new_conversation();
                                 }
                                 app.refresh_conversation(window, cx);
+                                if from_catalog {
+                                    app.advance_catalog_open(window, cx);
+                                }
                                 cx.notify();
                             })
                             .is_err()
@@ -684,6 +751,83 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.navigate(Screen::Catalog, window, cx);
+        self.catalog.start(client, window, cx);
+    }
+
+    /// Retry reads the catalog again on a fresh link; nothing is polled.
+    pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.busy && self.catalog.pending().is_none())
+        else {
+            return;
+        };
+        self.catalog.start(client, window, cx);
+    }
+
+    pub(crate) fn open_catalog_row(
+        &mut self,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        // Confirm the row is still live in this catalog before subscribing.
+        if !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
+        self.catalog
+            .begin_open(scope.clone(), id, self.origin.clone());
+        self.connect(scope, self.catalog.pending().cloned(), window, cx);
+    }
+
+    /// Select the opened thread once the shared subscription reports it, and
+    /// only while this catalog screen is still the one in front.
+    fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.catalog.pending().cloned() else {
+            return;
+        };
+        if self.screen != Screen::Catalog || self.scope.as_ref() != Some(&pending.scope) {
+            return;
+        }
+        let Some(store) = self.store() else {
+            return;
+        };
+        let retry = "Could not open this session. Refresh the live list and try again.";
+        let opened = match store.state() {
+            Connection::Connecting => return,
+            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
+            Connection::Closed(_) => Err(retry),
+            Connection::Ready => {
+                // Both subscriptions must still describe the same live thread.
+                let exists = store
+                    .threads()
+                    .iter()
+                    .any(|thread| thread.id == pending.thread)
+                    && self.catalog.row_exists(&pending.scope, &pending.thread);
+                exists.then_some(()).ok_or(retry)
+            }
+        };
+        self.catalog.clear_pending();
+        match opened {
+            Ok(()) => self.open_thread(pending.thread, window, cx),
+            Err(message) => self.failure(io::Error::other(message), cx),
+        }
     }
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -883,6 +1027,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.catalog.stop();
                         app.client = None;
                         app.provider_keys = None;
                         app.updates.reset();
@@ -909,7 +1054,7 @@ impl Mobile {
     }
 }
 
-fn keyboard(event: &InputEvent) {
+pub(crate) fn keyboard(event: &InputEvent) {
     match event {
         InputEvent::Focus => gpui_mobile::show_keyboard(),
         InputEvent::Blur => gpui_mobile::hide_keyboard(),
@@ -939,6 +1084,7 @@ impl Render for Mobile {
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
@@ -973,6 +1119,7 @@ impl Render for Mobile {
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
@@ -1121,6 +1268,11 @@ impl Mobile {
                 button("browse-folders", "Browse host folders")
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
+            )
+            .child(
+                button("live-sessions", "Live sessions")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
             )
             .when(self.browsing_unavailable, |view| {
                 view.child(
@@ -1369,9 +1521,7 @@ impl Mobile {
             Some(Connection::Connecting) => {
                 return div().text_sm().child("Connecting…").into_any_element();
             }
-            Some(Connection::SignInRequired) => div()
-                .text_sm()
-                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
                 .text_color(cx.theme().danger)
