@@ -68,11 +68,10 @@ out="$CARGO_TARGET_DIR/$target"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
-# App-specific Java lives outside the pinned gpui-mobile checkout so a gpui
-# update cannot overwrite it.
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
+    android/java/dev/ox/mobile/ProviderKeyPrompt.java \
     "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \
-    android/java/dev/ox/mobile/OxKeyboardInset.java android/java/dev/ox/mobile/ProviderKeyPrompt.java
+    android/java/dev/ox/mobile/OxKeyboardInset.java
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \
