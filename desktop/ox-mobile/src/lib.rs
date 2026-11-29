@@ -53,6 +53,11 @@ pub(crate) mod tap;
 #[cfg(target_os = "android")]
 mod android_ime;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod destination_review;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod move_destinations;
+
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
