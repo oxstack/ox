@@ -101,6 +101,7 @@ enum Screen {
     HostDetails,
     Running,
     Claude,
+    Antigravity,
     Providers,
     InputTest,
     ProviderKeys,
@@ -1275,10 +1276,17 @@ impl Mobile {
         if self.screen == Screen::Providers && screen != Screen::Providers {
             self.providers = None;
         }
-        if !matches!(screen, Screen::ChatGpt | Screen::Claude) {
+        let sign_in = |screen| {
+            matches!(
+                screen,
+                Screen::ChatGpt | Screen::Claude | Screen::Antigravity
+            )
+        };
+        if sign_in(self.screen) && self.screen != screen {
             // Leaving the sign-in screen closes its operator socket, so the
             // host reaps the process and no terminal output or pasted code
-            // outlives the view.
+            // outlives the view. Switching provider also cancels the old
+            // login before the new screen can start another.
             self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
@@ -3225,6 +3233,7 @@ impl Render for Mobile {
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
+            Screen::Antigravity => ("Sign in to Antigravity", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
@@ -3288,6 +3297,7 @@ impl Render for Mobile {
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::Claude => self.claude_screen(cx).into_any_element(),
+            Screen::Antigravity => self.antigravity_screen(cx).into_any_element(),
             Screen::Providers => self
                 .providers
                 .clone()
@@ -3940,6 +3950,26 @@ impl Mobile {
                     .child(button("refresh-claude", "Refresh account").on_click(
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
+            )
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Antigravity"),
+                    )
+                    .child(div().text_sm().child(self.antigravity_status()))
+                    .child(
+                        button("antigravity-sign-in", "Sign in with Google")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Antigravity, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    ),
             )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {

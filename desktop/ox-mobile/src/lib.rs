@@ -78,6 +78,9 @@ mod updates;
 ))]
 pub(crate) mod tap;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod signin_policy;
+
 #[cfg(target_os = "android")]
 mod android_ime;
 

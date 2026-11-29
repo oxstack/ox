@@ -122,8 +122,8 @@ the process exits, and then reads the host's saved account again.
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
 `ox host terminal <device> on`. Device-code sign-in also has to be enabled in
-the ChatGPT account's security settings or workspace permissions. Antigravity
-and a general terminal are later changes.
+the ChatGPT account's security settings or workspace permissions. A general
+terminal is a later change.
 
 **Settings → Sign in with Claude** does the same for the host's stock
 `ox login claude`: review the command, tap Run, then open only the official
@@ -135,6 +135,12 @@ code, paste it into the masked field; it is cleared when sent, when you go
 back and when the sign-in restarts. The terminal output, sign-in page and
 pasted code stay in memory only while the process runs and are discarded when
 it exits.
+
+**Settings → Sign in with Google** runs the host's `agy acp --login`.
+After the host captures the complete Google sign-in link, tap to open it in
+your browser. Paste the authorization code into the masked field. The app
+clears the code when you send it, leave the screen, or restart sign-in.
+Antigravity uses the Google account signed in on the host.
 
 ## Providers on the host
 
