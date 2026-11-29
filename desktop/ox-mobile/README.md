@@ -57,10 +57,14 @@ again** after reconnecting if an update could not reach the host.
    installation `install.sh` did not create shows its status and guidance with
    no controls.
 6. Open **Settings → Running processes** to see the host's live sessions.
-   **End** ends an idle session and its idle workers. Transcript history is
-   kept. The host refuses a session that started work, and the screen then
-   shows the host's own list. A running turn, the warm draft process, an
-   OpenCode route and a Codex process serving several sessions offer no end.
+   **End** ends one idle session and its idle workers; **End N idle sessions**
+   ends every idle session the list offered in one tap, with the count on the
+   control. Transcript history is kept. A tap freezes the sessions shown, asks
+   the host for a fresh list, and ends only those still idle, so a session that
+   started work is left alone and the host still decides every end. The screen
+   then shows the host's own list, and says so when only some ended or the link
+   broke. A running turn, the warm draft process, an OpenCode route and a Codex
+   process serving several sessions offer no end.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
