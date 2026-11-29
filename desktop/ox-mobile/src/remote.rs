@@ -1,13 +1,19 @@
 use flume::Receiver;
 use ox_desk_core::{
-    host_protocol::{Client, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame},
+    host_protocol::{
+        Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
+    },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
     runtime::Route,
     store::{Store, replica::ReplicaTransport},
 };
-use ox_host_web::client::{self, Credential, Invitation, PairedClient};
+use ox_host_web::{
+    client::{self, Credential, Invitation, Operator, PairedClient},
+    terminal_protocol::OpenTerminal,
+};
 use serde::Deserialize;
+use serde_json::json;
 use std::{
     io::{self, BufReader},
     net::Shutdown,
@@ -49,6 +55,8 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
 pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     crate::credentials::clear()?;
+    #[cfg(target_os = "ios")]
+    let _ = crate::push::settings::clear_intent();
     Ok(revoked.err().map(|_| {
         "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
     }))
@@ -57,6 +65,55 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
+}
+
+/// What the host says about its ChatGPT sign-in and this device's terminal grant.
+pub(crate) struct SignInStatus {
+    /// The host's saved Codex account, from the settings `ReadRows` snapshot.
+    pub account: Option<String>,
+    /// Why the snapshot could not be read, once the device facts were known.
+    pub account_error: Option<String>,
+    pub terminal: bool,
+    /// This device's ID, as the host names it in `ox host devices`.
+    pub device: Option<String>,
+}
+
+pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
+    let runtime = client::runtime()?;
+    runtime.block_on(async {
+        let devices = client.settings(json!({"action":"devices"})).await?;
+        let device = devices["self"].as_str().map(str::to_owned);
+        let terminal = device.as_deref().is_some_and(|id| {
+            devices["devices"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["id"].as_str() == Some(id) && row["terminal"].as_bool() == Some(true)
+                })
+            })
+        });
+        // The grant decides whether the sign-in can start, so an unreadable
+        // account snapshot is reported without discarding it.
+        let (account, account_error) = match client.settings(json!({"action":"read_rows"})).await {
+            Ok(rows) => (rows["chatgpt_account"].as_str().map(str::to_owned), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        Ok(SignInStatus {
+            account,
+            account_error,
+            terminal,
+            device,
+        })
+    })
+}
+
+pub(crate) fn chatgpt_account(client: PairedClient) -> io::Result<Option<String>> {
+    let runtime = client::runtime()?;
+    let rows = runtime.block_on(client.settings(json!({"action":"read_rows"})))?;
+    Ok(rows["chatgpt_account"].as_str().map(str::to_owned))
+}
+
+pub(crate) fn codex_login(client: PairedClient) -> io::Result<Operator> {
+    let runtime = client::runtime()?;
+    runtime.block_on(client.operator(OpenTerminal::CodexLogin))
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
@@ -130,6 +187,41 @@ struct Link {
     directory: Directory,
 }
 
+/// The request id for the one process listing this phone asks for. The host
+/// echoes it, so a frame answering another request is not taken as this answer.
+const PROCESSES_REQUEST: &str = "mobile-processes";
+
+/// The host's live processes, read only. The answer is the same `ProcessView`
+/// list the desktop sidebar and the web running page draw. A host that predates
+/// the `processes` capability never answers `ListProcesses`, so say so instead
+/// of waiting out the read timeout.
+pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host does not offer a process list. Update OX on the host, then try again.",
+        ));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::ListProcesses {
+            id: PROCESSES_REQUEST.into(),
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Processes { id, processes } if id == PROCESSES_REQUEST => return Ok(processes),
+            Server::Error { id, message }
+                if id.as_deref().is_none_or(|id| id == PROCESSES_REQUEST) =>
+            {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Link {
     fn open(client: &PairedClient) -> io::Result<Self> {
         let runtime = client::runtime()?;
@@ -163,6 +255,24 @@ impl Link {
 pub(crate) struct Session {
     pub store: Store,
     socket: UnixStream,
+}
+
+/// Whether `event` is the snapshot for exactly this scope.
+///
+/// A fresh scoped subscription is answered with one snapshot holding the
+/// state whose scope is exactly the requested one. A tap checks this before
+/// it trusts the provisional store.
+#[cfg(target_os = "ios")]
+pub(crate) fn is_scope_snapshot(event: &LinkEvent, scope: &Scope) -> bool {
+    matches!(
+        event,
+        LinkEvent::Host(frame)
+            if matches!(
+                frame.as_ref(),
+                Server::Snapshot { scopes, .. }
+                    if scopes.len() == 1 && &scopes[0].scope == scope
+            )
+    )
 }
 
 impl Drop for Session {
