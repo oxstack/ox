@@ -8,26 +8,106 @@
 //!
 //! A tap carries no decision, prompt text, token or command. It only says
 //! which address to open. Once the ordinary subscription has the scope, the
-//! caller confirms the asking thread's live approval reference against the
-//! captured one; anything else settles as calm feedback and changes nothing.
+//! caller matches the captured reference to one live request and opens that
+//! request for review.
 
 use ox_desk_core::{
+    asks::Ask,
     host_protocol::{Scope, ScopeState, Server},
     links::LinkEvent,
-    store::replica,
+    runtime::RequestId,
+    store::{Store, replica},
 };
 use ox_host_web::approval_ref;
+
+/// An exact request in the open conversation, pinned while reviewing a tap.
+pub(crate) struct OpenAsk {
+    id: RequestId,
+    thread: Option<String>,
+    token: String,
+}
+
+impl OpenAsk {
+    pub(crate) fn reference(&self) -> Option<String> {
+        approval_ref::ask_ref(&self.token)
+    }
+
+    pub(crate) fn visible<'a>(&self, store: &'a Store, owner: Option<&str>) -> Option<&'a Ask> {
+        if owner != self.thread.as_deref()
+            || store.command_review_token(&self.id) != Some(self.token.as_str())
+        {
+            return None;
+        }
+        let mut matches = store.asks().iter().filter(|ask| ask.id == self.id);
+        let ask = matches.next()?;
+        (ask.thread.as_deref() == owner && matches.next().is_none()).then_some(ask)
+    }
+}
+
+/// The tapped request can disappear while the conversation is open. Keep the
+/// gone state until navigation so another request cannot take over its card.
+pub(crate) enum OpenedAsk {
+    Live(OpenAsk),
+    Gone,
+}
+
+impl OpenedAsk {
+    pub(crate) fn visible<'a>(&self, store: &'a Store, owner: Option<&str>) -> Option<&'a Ask> {
+        match self {
+            Self::Live(ask) => ask.visible(store, owner),
+            Self::Gone => None,
+        }
+    }
+
+    /// Return true only for the transition to gone.
+    pub(crate) fn reconcile(&mut self, store: &Store, owner: Option<&str>) -> bool {
+        if matches!(self, Self::Live(_)) && self.visible(store, owner).is_none() {
+            *self = Self::Gone;
+            return true;
+        }
+        false
+    }
+}
+
+fn exact_ask<'a>(
+    asks: impl Iterator<Item = (&'a RequestId, Option<&'a str>, &'a str)>,
+    thread: Option<&str>,
+    reference: &str,
+) -> Option<OpenAsk> {
+    let mut matches = asks.filter(|(_, owner, token)| {
+        *owner == thread && approval_ref::ask_ref(token).as_deref() == Some(reference)
+    });
+    let (id, _, token) = matches.next()?;
+    matches.next().is_none().then(|| OpenAsk {
+        id: id.clone(),
+        thread: thread.map(str::to_owned),
+        token: token.to_owned(),
+    })
+}
+
+pub(crate) fn replica_ask(store: &Store, thread: Option<&str>, reference: &str) -> Option<OpenAsk> {
+    let ask = exact_ask(
+        store.asks().iter().filter_map(|ask| {
+            let token = store.command_review_token(&ask.id)?;
+            Some((&ask.id, ask.thread.as_deref(), token))
+        }),
+        thread,
+        reference,
+    )?;
+    ask.visible(store, thread).map(|_| ask)
+}
 
 /// Inspect the first signed frame without applying it. A valid snapshot can
 /// name a different or resolved ask, which is distinct from a wrong scope.
 /// A cross-host open also needs a ready exact scope and an openable row for a
 /// thread-bound ask.
-pub(crate) fn snapshot_reference(
+pub(crate) fn snapshot_ask(
     event: &LinkEvent,
     scope: &Scope,
     thread: Option<&str>,
+    reference: &str,
     cross_host: bool,
-) -> Result<Option<String>, Notice> {
+) -> Result<Option<OpenAsk>, Notice> {
     let LinkEvent::Host(frame) = event else {
         return Err(Notice::Unreachable);
     };
@@ -47,19 +127,24 @@ pub(crate) fn snapshot_reference(
     } else if &snapshot.scope != scope {
         return Err(Notice::Unreachable);
     }
-    let Some(first) = snapshot
-        .asks
-        .iter()
-        .find(|ask| ask.thread.as_deref() == thread)
-    else {
-        return Ok(None);
-    };
-    // The replica stores the last token for each request ID.
-    Ok(snapshot
-        .asks
-        .iter()
-        .rfind(|ask| ask.id == first.id)
-        .and_then(|ask| approval_ref::ask_ref(&ask.token)))
+    let found = exact_ask(
+        snapshot
+            .asks
+            .iter()
+            .map(|ask| (&ask.id, ask.thread.as_deref(), ask.token.as_str())),
+        thread,
+        reference,
+    );
+    // The replica stores only one token for an ID. An ambiguous projection
+    // cannot safely identify a request to display or answer.
+    Ok(found.filter(|found| {
+        snapshot
+            .asks
+            .iter()
+            .filter(|ask| ask.id == found.id)
+            .count()
+            == 1
+    }))
 }
 
 fn openable_session(snapshot: &ScopeState, id: &str) -> bool {
@@ -94,11 +179,13 @@ pub(crate) enum Phase {
     Verifying,
 }
 
-/// One calm line for a tap that opened nothing.
+/// One calm line about the tapped request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Notice {
     /// Unknown, already resolved or no longer waiting on the host.
     Gone,
+    /// A request already opened from the alert has left the live view.
+    NoLongerWaiting,
     /// The host did not answer the lookup.
     Offline,
     /// The named scope could not be subscribed to.
@@ -111,6 +198,7 @@ impl Notice {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Gone => "That approval is no longer waiting on the host.",
+            Self::NoLongerWaiting => "This request is no longer waiting on the host.",
             Self::Offline => "That approval could not be checked. The host may be offline.",
             Self::Unreachable => "That approval could not be opened. Check the host connection.",
             Self::ChoosePairedHost => {
@@ -219,6 +307,11 @@ impl<T: Clone> Taps<T> {
             .map(|target| (pending.generation, target))
     }
 
+    pub(crate) fn reference(&self, generation: u64) -> Option<&str> {
+        let pending = self.pending.as_ref()?;
+        (pending.generation == generation).then_some(pending.reference.as_str())
+    }
+
     /// Apply a lookup result, but only for the tap that started it.
     pub(crate) fn resolve(
         &mut self,
@@ -265,21 +358,18 @@ impl<T: Clone> Taps<T> {
         true
     }
 
-    /// Compare the live ask the screen would show with the tap.
+    /// Compare the exact live request found for the tap.
     ///
     /// `Some(true)` means the exact tapped ask is live in view. `Some(false)`
     /// means it is gone or its token has rotated, so the tap settles calmly.
     /// `None` means this tap was already superseded.
     pub(crate) fn confirm(&mut self, generation: u64, live: Option<&str>) -> Option<bool> {
-        let pending = self.pending.as_ref()?;
-        if pending.generation != generation || pending.phase != Phase::Verifying {
+        if self.phase() != Some(Phase::Verifying) {
             return None;
         }
-        let matched = live == Some(pending.reference.as_str());
+        let matched = live == Some(self.reference(generation)?);
         self.pending = None;
-        if !matched {
-            self.notice = Some(Notice::Gone);
-        }
+        self.notice = (!matched).then_some(Notice::Gone);
         Some(matched)
     }
 
@@ -341,6 +431,17 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+    fn checked_reference(
+        event: &LinkEvent,
+        scope: &Scope,
+        thread: Option<&str>,
+        cross_host: bool,
+    ) -> Result<Option<String>, Notice> {
+        let reference = approval_ref::ask_ref(TOKEN).unwrap();
+        snapshot_ask(event, scope, thread, &reference, cross_host)
+            .map(|found| found.and_then(|ask| ask.reference()))
+    }
+
     fn snapshot(state: ScopeState) -> LinkEvent {
         LinkEvent::Host(Box::new(Server::Snapshot {
             cursor: Cursor {
@@ -395,6 +496,104 @@ mod tests {
     }
 
     #[test]
+    fn notification_opens_the_exact_later_question() {
+        let mut state = approved_thread_snapshot();
+        state.asks[1].choices = vec!["Allow".into(), "Decline".into()];
+        state.asks[2].token = "a1".repeat(16);
+        state.asks[2].questions = vec![ox_desk_core::asks::Question {
+            id: "file".into(),
+            question: "Which file?".into(),
+            header: "File".into(),
+            is_other: true,
+            is_secret: false,
+            multi_select: false,
+            options: None,
+        }];
+        let expected = approval_ref::ask_ref(&state.asks[2].token).unwrap();
+        let scope = state.scope.clone();
+        let owner = Some("thread");
+        let first = snapshot(state.clone());
+        let verified = snapshot_ask(&first, &scope, owner, &expected, true)
+            .unwrap()
+            .unwrap();
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let out = forwarded.clone();
+        let mut store = Store::remote_client(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            move |action, token| {
+                out.lock().unwrap().push((action, token));
+                Ok("request-fixture".into())
+            },
+        );
+        store.drain(vec![first], Instant::now());
+        assert_eq!(
+            store
+                .asks()
+                .iter()
+                .find(|ask| ask.thread.as_deref() == owner)
+                .unwrap()
+                .id,
+            state.asks[1].id,
+            "ordinary entry still sees the first request"
+        );
+        let from_current = replica_ask(&store, owner, &expected).unwrap();
+        for exact in [&verified, &from_current] {
+            assert_eq!(exact.reference().as_deref(), Some(expected.as_str()));
+            let question = exact.visible(&store, owner).unwrap();
+            assert_eq!(question.id, state.asks[2].id);
+            assert_eq!(question.questions[0].question, "Which file?");
+            assert!(exact.visible(&store, Some("other-thread")).is_none());
+        }
+        assert!(forwarded.lock().unwrap().is_empty());
+        store
+            .dispatch(Action::AnswerQuestions(
+                state.asks[2].id.clone(),
+                vec!["README".into()],
+            ))
+            .unwrap();
+        assert!(matches!(
+            forwarded.lock().unwrap().as_slice(),
+            [(Action::AnswerQuestions(id, answers), Some(token))]
+                if id == &state.asks[2].id && answers == &["README"] && token == &state.asks[2].token
+        ));
+
+        let mut ambiguous = state.clone();
+        let mut duplicate = ambiguous.asks[2].clone();
+        duplicate.thread = Some("other-thread".into());
+        ambiguous.asks.push(duplicate);
+        assert!(
+            snapshot_ask(&snapshot(ambiguous), &scope, owner, &expected, true)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut rotated = state.clone();
+        rotated.asks[2].token = "a2".repeat(16);
+        let mut removed = state.clone();
+        removed.asks.pop();
+        for stale in [rotated, removed] {
+            let mut opened = OpenedAsk::Live(replica_ask(&store, owner, &expected).unwrap());
+            let stale = snapshot(stale);
+            assert!(
+                snapshot_ask(&stale, &scope, owner, &expected, true)
+                    .unwrap()
+                    .is_none()
+            );
+            store.drain(vec![stale], Instant::now());
+            assert!(replica_ask(&store, owner, &expected).is_none());
+            assert!(opened.reconcile(&store, owner));
+            assert!(opened.visible(&store, owner).is_none());
+            assert!(!opened.reconcile(&store, owner));
+            store.drain(vec![snapshot(state.clone())], Instant::now());
+            assert!(opened.visible(&store, owner).is_none());
+        }
+    }
+
+    #[test]
     fn same_host_snapshot_keeps_legacy_scope_and_visible_ask_rules() {
         let mut state = approved_thread_snapshot();
         let scope = state.scope.clone();
@@ -407,14 +606,14 @@ mod tests {
         state.sessions.clear();
         let first = snapshot(state);
         assert_eq!(
-            snapshot_reference(&first, &scope, Some("thread"), false),
+            checked_reference(&first, &scope, Some("thread"), false),
             Ok(approval_ref::ask_ref(TOKEN))
         );
         assert_eq!(
-            snapshot_reference(&first, &scope, Some("missing"), false),
+            checked_reference(&first, &scope, Some("missing"), false),
             Ok(None)
         );
-        assert_eq!(snapshot_reference(&first, &scope, None, false), Ok(None));
+        assert_eq!(checked_reference(&first, &scope, None, false), Ok(None));
     }
 
     #[test]
@@ -425,7 +624,7 @@ mod tests {
             let mut invalid = state.clone();
             change(&mut invalid);
             assert_eq!(
-                snapshot_reference(&snapshot(invalid), &scope, Some("thread"), true),
+                checked_reference(&snapshot(invalid), &scope, Some("thread"), true),
                 Err(Notice::Unreachable)
             );
         };
@@ -449,9 +648,9 @@ mod tests {
         let state = approved_thread_snapshot();
         let scope = state.scope.clone();
         let first = snapshot(state);
-        let live = snapshot_reference(&first, &scope, Some("thread"), true).unwrap();
+        let live = checked_reference(&first, &scope, Some("thread"), true).unwrap();
         assert_eq!(live, approval_ref::ask_ref(TOKEN));
-        assert_eq!(snapshot_reference(&first, &scope, None, true), Ok(None));
+        assert_eq!(checked_reference(&first, &scope, None, true), Ok(None));
 
         let mut taps = Taps::new();
         for (reference, expected) in [
@@ -508,11 +707,11 @@ mod tests {
         state.asks = vec![ask];
         state.sessions.clear();
         let reference = approval_ref::ask_ref(TOKEN).unwrap();
-        let live = snapshot_reference(&snapshot(state.clone()), &scope, None, true).unwrap();
+        let live = checked_reference(&snapshot(state.clone()), &scope, None, true).unwrap();
         assert_eq!(live.as_deref(), Some(reference.as_str()));
         state.connection = "connecting".into();
         assert_eq!(
-            snapshot_reference(&snapshot(state), &scope, None, true),
+            checked_reference(&snapshot(state), &scope, None, true),
             Err(Notice::Unreachable)
         );
 
@@ -641,6 +840,7 @@ mod tests {
             "a tap that has not reached the live view is not compared"
         );
         assert!(taps.advance(generation, Phase::Verifying));
+        taps.warn(Notice::NoLongerWaiting);
         assert_eq!(
             taps.confirm(generation, Some("ref-one")),
             Some(true),
@@ -753,6 +953,7 @@ mod tests {
     fn notices_are_calm_lines_without_a_reference() {
         for notice in [
             Notice::Gone,
+            Notice::NoLongerWaiting,
             Notice::Offline,
             Notice::Unreachable,
             Notice::ChoosePairedHost,
