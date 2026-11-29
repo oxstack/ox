@@ -512,6 +512,11 @@ impl Engine {
                 let running = self.running_turns();
                 if running == 0 || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
+                    if running == 0 {
+                        crate::transport::flush_outputs(
+                            self.clients.values().map(|client| &client.peer),
+                        );
+                    }
                     break;
                 }
             }
