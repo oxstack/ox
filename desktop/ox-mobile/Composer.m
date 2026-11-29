@@ -9,6 +9,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
 };
 
 @interface OXComposer () <UITextViewDelegate>
+- (void)setAppearanceStyle:(int32_t)style;
 - (void)showWithEpoch:(uint64_t)epoch
              revision:(uint64_t)revision
               visible:(BOOL)visible
@@ -350,6 +351,26 @@ static __weak OXComposer *composer;
     [self emit:OXComposerStop text:nil];
 }
 
+// The editor's colours are dynamic system colours, so the view's interface
+// style decides its contrast. Following it explicitly keeps the message box
+// legible when the app's Light or Dark choice differs from the phone's.
+- (void)setAppearanceStyle:(int32_t)style {
+    switch (style) {
+        case 1:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+            _editor.keyboardAppearance = UIKeyboardAppearanceLight;
+            break;
+        case 2:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            _editor.keyboardAppearance = UIKeyboardAppearanceDark;
+            break;
+        default:
+            self.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+            _editor.keyboardAppearance = UIKeyboardAppearanceDefault;
+            break;
+    }
+}
+
 - (void)emit:(OXComposerAction)action text:(NSString *)text {
     if (action != OXComposerStop) {
         // A new edit invalidates suggestions for the previous draft until Rust
@@ -387,5 +408,11 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
                       canSubmit:can_submit running:running text:value ?: @"" suggestions:rows];
+    });
+}
+
+void ox_ios_composer_set_appearance(int32_t style) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer setAppearanceStyle:style];
     });
 }

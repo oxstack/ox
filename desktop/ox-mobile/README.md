@@ -82,6 +82,14 @@ in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+**Appearance** on the pairing screen and in Host settings offers System, Light
+and Dark. The choice applies at once to the GPUI screens, the system bars and
+the iPhone composer, and is stored on this phone. System follows the phone's
+own setting: a change made while OX Mobile is on screen is picked up at once,
+and one made while it was in the background when OX Mobile becomes active
+again. The iPhone composer keeps the system text size rather than OX Mobile's
+text size.
+
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
 
