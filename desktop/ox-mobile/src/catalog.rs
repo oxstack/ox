@@ -121,6 +121,11 @@ impl Catalog {
             .sum()
     }
 
+    /// Whether a catalog watch or startup handshake is currently active.
+    pub(crate) fn is_active(&self) -> bool {
+        self.watch.is_some() || self.startup.is_some()
+    }
+
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
@@ -184,6 +189,7 @@ impl Catalog {
         if token != self.token {
             return;
         }
+        self.startup = None;
         let watch = match result {
             Ok(watch) => watch,
             Err(error) => {

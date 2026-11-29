@@ -505,7 +505,7 @@ pub(crate) struct Mobile {
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
     conversation_tools_open: bool,
-    copied_ask_id: Option<String>,
+    copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
     gallery_scene: Option<arcade::gallery::GalleryScene>,
 }
 
@@ -1697,8 +1697,21 @@ impl Mobile {
             if self.catalog.pending().is_some() {
                 self.request = None;
                 self.busy = false;
+                self.catalog.clear_pending();
             }
+        }
+        // Keep the host-wide catalog watch running across the top-level tabs so
+        // the bottom LIVE badge reflects pending approvals from every project.
+        let top_level_tab = matches!(
+            screen,
+            Screen::Projects | Screen::Catalog | Screen::Settings
+        );
+        if !top_level_tab {
             self.catalog.stop();
+        } else if !self.catalog.is_active()
+            && let Some(client) = self.client.clone()
+        {
+            self.catalog.start(client, window, cx);
         }
         let returning_from_linked_workers =
             self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
@@ -2746,7 +2759,9 @@ impl Mobile {
             return;
         };
         self.navigate(Screen::Catalog, window, cx);
-        self.catalog.start(client, window, cx);
+        if !self.catalog.is_active() {
+            self.catalog.start(client, window, cx);
+        }
     }
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
@@ -4518,7 +4533,7 @@ impl Mobile {
         palette: Palette,
         insets: gpui::Edges<gpui::Pixels>,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui::Div> {
         let gallery_projects = self.screen == Screen::ArcadeGallery
             && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects);
         if !gallery_projects
@@ -7090,13 +7105,13 @@ impl Mobile {
         if let Some(command) = &ask.command {
             let cmd_text = command.command.clone();
             let ask_id = ask.id.clone();
-            let copied = self.copied_ask_id.as_deref() == Some(ask.id.as_str());
+            let copied = self.copied_ask_id.as_ref() == Some(&ask.id);
             content = content
                 .child(arcade::mono_well(palette, cx).child(command.command.clone()))
                 .child(
                     div().flex().justify_end().child(
                         button(
-                            SharedString::from(format!("copy-ask-command-{}", ask.id)),
+                            "copy-ask-command",
                             if copied { "Copied" } else { "Copy command" },
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
