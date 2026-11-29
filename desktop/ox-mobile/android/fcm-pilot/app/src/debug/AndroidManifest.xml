@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The pilot packages the Firebase Messaging SDK but does not request a token
+  yet. Disable automatic registration so merely launching the pilot does not
+  contact Firebase. A later, explicit register()/onRegistered flow turns this
+  on deliberately.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+    </application>
+</manifest>
