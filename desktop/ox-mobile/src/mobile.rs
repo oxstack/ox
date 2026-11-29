@@ -423,6 +423,7 @@ impl Mobile {
                     .as_ref()
                     .is_none_or(|client| client.local_pairing_id() != binding)
                 {
+                    cx.notify();
                     return;
                 }
                 let (mut session, incoming) = match result {
@@ -455,11 +456,13 @@ impl Mobile {
                 if let Some((generation, thread)) = &tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
+                        cx.notify();
                         return;
                     }
                     let Ok(first) = incoming.try_recv() else {
                         app.tap.settle(*generation, tap::Notice::Offline);
                         app.pump_tap(window, cx);
+                        cx.notify();
                         return;
                     };
                     let exact = remote::is_scope_snapshot(&first, &resolved);
@@ -467,6 +470,7 @@ impl Mobile {
                     if !exact || !app.tap.advance(*generation, TapPhase::Verifying) {
                         app.tap.settle(*generation, tap::Notice::Unreachable);
                         app.pump_tap(window, cx);
+                        cx.notify();
                         return;
                     }
                     let live = store_in_view_ref(&session.store, thread.as_deref());
@@ -474,6 +478,7 @@ impl Mobile {
                         // Superseded, cancelled or the ask is gone: drop the
                         // provisional connection and keep the original screen.
                         app.pump_tap(window, cx);
+                        cx.notify();
                         return;
                     }
                 }
