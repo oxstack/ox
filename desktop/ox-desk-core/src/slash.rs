@@ -438,6 +438,82 @@ pub fn completions(text: &str, caps: &Capabilities) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One row of a composer's command list: the exact text a tap inserts and a
+/// label a person reads. The label never carries a protocol method name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub command: String,
+    pub label: String,
+}
+
+/// Command rows for a surface that inserts the exact text into its own composer
+/// and runs it itself. `actionable` decides whether this client can carry a row
+/// out, so the phone's store keeps its own gates (a Claude command that must
+/// first be discovered is actionable even before its capabilities are known).
+///
+/// The list stays empty unless the draft is a single line that begins with a
+/// slash. A single row that already equals the draft is dropped too: tapping it
+/// would change nothing, and submitting the draft runs it.
+pub fn suggestions(
+    text: &str,
+    caps: &Capabilities,
+    actionable: impl Fn(&str) -> bool,
+) -> Vec<Suggestion> {
+    let draft = text.trim();
+    if !draft.starts_with('/') || draft.contains('\n') {
+        return Vec::new();
+    }
+    let mut rows: Vec<Suggestion> = Vec::new();
+    for (command, hint) in completions(text, caps) {
+        if !actionable(&command) || rows.iter().any(|row| row.command == command) {
+            continue;
+        }
+        rows.push(Suggestion {
+            label: suggestion_label(&command, &hint, caps),
+            command,
+        });
+    }
+    if rows.len() == 1 && rows[0].command == draft {
+        rows.clear();
+    }
+    rows
+}
+
+/// A completion hint is sometimes the JSON-RPC method that will run, which is an
+/// identifier rather than something to read. Static rows name their action; a
+/// session command keeps the description the runtime supplied.
+fn suggestion_label(command: &str, hint: &str, caps: &Capabilities) -> String {
+    let (name, argument) = command.split_once(' ').unwrap_or((command, ""));
+    let label = match (name, argument) {
+        ("/new", _) => "Start a new conversation",
+        ("/clear", _) => "Start a new conversation with empty context",
+        ("/resume", _) => "Choose a saved conversation",
+        ("/status", _) => "Show this session’s billing route and model",
+        ("/model", _) => "Choose the session model",
+        ("/compact", _) => "Compact this session’s context",
+        ("/rename", _) => "Rename this session",
+        ("/goal", "") => "View or change this session’s goal",
+        ("/goal", "pause") => "Pause this session’s goal",
+        ("/goal", "resume") => "Resume this session’s goal",
+        ("/goal", "clear") => "Clear this session’s goal",
+        ("/goal", _) => "Set this session’s goal",
+        ("/speed", "") => "Choose the model’s service tier",
+        ("/speed", "default") => "Use the default service tier",
+        ("/speed", tier) => caps
+            .tiers()
+            .iter()
+            .find(|choice| choice.id == tier || choice.name == tier)
+            .map_or("Choose the model’s service tier", |choice| &choice.name),
+        _ if looks_like_method(hint) => "Run this command in this session",
+        _ => hint,
+    };
+    label.to_owned()
+}
+
+fn looks_like_method(hint: &str) -> bool {
+    !hint.is_empty() && !hint.chars().any(char::is_whitespace) && hint.contains('/')
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -532,5 +608,120 @@ mod tests {
         assert_eq!(caps.speed_choice("default"), Ok(None));
         caps.model = "model-b".into();
         assert!(matches!(parse("/speed fast", &caps), Some(Action::Hint(_))));
+    }
+
+    /// The phone runs commands itself: `/terminal` belongs to the desktop and a
+    /// bare `/model` is not a complete action, so neither is offered.
+    fn phone_runnable(caps: &Capabilities) -> impl Fn(&str) -> bool + '_ {
+        move |command: &str| match parse(command, caps) {
+            Some(Action::Terminal) => command
+                .split_whitespace()
+                .next()
+                .and_then(|name| name.strip_prefix('/'))
+                .is_some_and(possible_claude_command),
+            Some(Action::Hint(_)) | None => false,
+            Some(_) => true,
+        }
+    }
+
+    #[test]
+    fn suggestions_keep_gates_and_never_show_protocol_methods() {
+        let mut caps = Capabilities::default();
+        let methods = [
+            "thread/goal/set",
+            "thread/goal/get",
+            "thread/goal/clear",
+            "thread/settings/update",
+            "thread/compact/start",
+            "thread/name/set",
+        ];
+        caps.read_schema(
+            &json!({"oneOf": methods.map(|m|json!({"properties":{"method":{"enum":[m]}}})),
+            "definitions":{"ThreadSettingsUpdateParams":{"properties":{"serviceTier":{}}}}}),
+        );
+        caps.goals = true;
+        caps.speed = true;
+        Arc::make_mut(&mut caps.catalog).insert(
+            "model-a".into(),
+            vec![Tier {
+                id: "priority".into(),
+                name: "Fast".into(),
+                description: "2x speed".into(),
+            }],
+        );
+        caps.model = "model-a".into();
+        let rows = suggestions("/", &caps, phone_runnable(&caps));
+        let commands: Vec<&str> = rows.iter().map(|row| row.command.as_str()).collect();
+        assert!(commands.contains(&"/new"));
+        assert!(commands.contains(&"/goal"));
+        assert!(commands.contains(&"/compact"));
+        assert!(commands.contains(&"/speed"));
+        assert!(!commands.contains(&"/terminal"));
+        assert!(!commands.contains(&"/model"));
+        let tiers = suggestions("/speed", &caps, phone_runnable(&caps));
+        for row in rows.iter().chain(&tiers) {
+            assert!(
+                !looks_like_method(&row.label),
+                "{} exposes a protocol method: {}",
+                row.command,
+                row.label
+            );
+            assert!(!row.label.trim().is_empty(), "{} has no label", row.command);
+        }
+        assert_eq!(
+            tiers
+                .iter()
+                .find(|row| row.command == "/speed priority")
+                .map(|row| row.label.as_str()),
+            Some("Fast")
+        );
+    }
+
+    #[test]
+    fn suggestions_need_a_single_line_slash_draft() {
+        let caps = Capabilities::default();
+        let runnable = phone_runnable(&caps);
+        assert!(suggestions("hello", &caps, runnable).is_empty());
+        assert!(suggestions("  ", &caps, phone_runnable(&caps)).is_empty());
+        assert!(
+            suggestions(
+                "/new\nand then a normal prompt",
+                &caps,
+                phone_runnable(&caps)
+            )
+            .is_empty()
+        );
+        let rows = suggestions("  /ne", &caps, phone_runnable(&caps));
+        assert_eq!(
+            rows,
+            vec![Suggestion {
+                command: "/new".into(),
+                label: "Start a new conversation".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_single_completed_row_is_not_offered() {
+        let caps = Capabilities::default();
+        // `/new` is complete: the draft already says what a tap would insert.
+        assert!(suggestions("/new", &caps, phone_runnable(&caps)).is_empty());
+        assert!(suggestions("/ne", &caps, phone_runnable(&caps)).len() == 1);
+    }
+
+    #[test]
+    fn cold_claude_commands_are_runnable_before_discovery() {
+        let caps = Capabilities {
+            provider: crate::store::claude::API_PROVIDER.into(),
+            ..Default::default()
+        };
+        let rows = suggestions("/eff", &caps, phone_runnable(&caps));
+        assert_eq!(
+            rows,
+            vec![Suggestion {
+                command: "/effort".into(),
+                label: "View or change Claude’s effort".into(),
+            }]
+        );
     }
 }
