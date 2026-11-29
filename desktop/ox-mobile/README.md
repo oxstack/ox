@@ -153,15 +153,19 @@ bounded and redacted from `Debug`, and neither side logs it.
 
 Rust receives typed events (`Registered`, `Unregistered`,
 `RegistrationFailed`, `NotificationPermission`, `ApprovalRef`) through a
-bounded queue, matching the GPUI activity/JNI style used by the QR bridge.
+bounded inbox, matching the GPUI activity/JNI style used by the QR bridge.
 `android_fcm::events()` is the single subscription; a future settings screen
-consumes it. `android_fcm::notification_permission()` reads the Android 13+
-state and `android_fcm::request_notification_permission()` asks Java to show
-the system prompt. Java keeps one ticket-bound request in flight, reports its
-result through a native callback and reports `Unknown` on a bounded timeout or
-Activity destruction, so no worker waits on a prompt that may never answer.
-The prompt runs in a small pilot-only transparent Activity because the shared
-GPUI host does not forward `onRequestPermissionsResult`.
+consumes it with `recv_async` or `try_recv`, which read the inbox directly.
+Publishing only signals a one-slot wake channel, so a slow receiver cannot
+strand the newest event, and subscribing again replaces the previous
+subscription: the old one reports disconnected and events still buffered go
+to the replacement. `android_fcm::notification_permission()` reads the
+Android 13+ state and `android_fcm::request_notification_permission()` asks
+Java to show the system prompt. Java keeps one ticket-bound request in flight,
+reports its result through a native callback and reports `Unknown` on a
+bounded timeout or Activity destruction, so no worker waits on a prompt that
+may never answer. The prompt runs in a small pilot-only transparent Activity
+because the shared GPUI host does not forward `onRequestPermissionsResult`.
 
 An explicit launch intent with action `dev.ox.mobile.action.APPROVAL` and a
 String extra `dev.ox.mobile.extra.APPROVAL_REF` is captured at app start.

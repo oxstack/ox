@@ -11,6 +11,11 @@
 //! and `capture_launch_intent` are the explicit entry points a settings screen
 //! or launch path will call.
 //!
+//! The hub keeps one bounded inbox as its only event store. Publishing
+//! appends to it and signals a one-slot wake channel; a subscription reads
+//! from the inbox itself when it receives, so a full wake slot cannot strand
+//! an event. Subscribing again replaces the previous subscription.
+//!
 //! Firebase Messaging 26.0.2 calls `onRegistered(String)` with a Firebase
 //! installation ID. That identifier is not the legacy FCM registration
 //! token, and no legacy token API is used here. The identifier is opaque,
@@ -18,7 +23,11 @@
 
 #![allow(dead_code)] // The settings UI that consumes this API is a follow-up.
 
-use std::{collections::VecDeque, fmt};
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 /// The canonical opaque approval reference length carried by a typed intent.
 pub const APPROVAL_REF_LEN: usize = 43;
@@ -213,10 +222,6 @@ impl Inbox {
         true
     }
 
-    pub(crate) fn peek(&self) -> Option<&Event> {
-        self.events.front()
-    }
-
     pub(crate) fn pop_front(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
@@ -231,74 +236,158 @@ impl Inbox {
     }
 }
 
-/// Bounded hand-off from Java callbacks to one GPUI subscriber.
+/// Bounded hand-off from Java callbacks to the one active GPUI subscription.
+///
+/// The inbox is the source of truth. Publishing only appends to it and then
+/// signals the one-slot wake channel, so a full wake slot never holds back an
+/// event. Subscribing again replaces the previous subscription: the old
+/// wrapper cannot take anything afterwards, and events still buffered belong
+/// to the replacement.
 #[derive(Debug)]
 pub(crate) struct Hub {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
     inbox: Inbox,
-    sender: Option<flume::Sender<Event>>,
+    generation: u64,
+    wake: Option<flume::Sender<()>>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl Hub {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            inbox: Inbox::new(),
-            sender: None,
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    inbox: Inbox::new(),
+                    generation: 0,
+                    wake: None,
+                }),
+            }),
         }
     }
 
-    /// Buffer one event and hand over what the channel accepts.
+    /// Buffer one event and wake the active subscription.
     pub(crate) fn publish(&mut self, event: Event) {
-        if self.inbox.push(event) {
-            self.flush();
+        let wake = {
+            let mut state = self.shared.lock();
+            if !state.inbox.push(event) {
+                return;
+            }
+            state.wake.clone()
+        };
+        if let Some(wake) = wake {
+            // A full slot means a wake is already pending; a disconnected
+            // receiver has nobody to wake. Either way the inbox keeps the
+            // event for the next subscription.
+            let _ = wake.try_send(());
         }
     }
 
-    /// Create the one active subscription and deliver anything buffered
-    /// before it existed. Calling this again replaces the subscription.
-    pub(crate) fn subscribe(&mut self) -> flume::Receiver<Event> {
-        let (sender, receiver) = flume::bounded(MAX_PENDING_EVENTS);
-        self.sender = Some(sender);
-        self.flush();
-        receiver
+    /// Create the one active subscription and hand it everything buffered.
+    ///
+    /// Calling this again disconnects the previous subscription, which can
+    /// never take an event again. Anything left in the inbox is delivered to
+    /// this new subscription.
+    pub(crate) fn subscribe(&mut self) -> Subscription {
+        let (wake, receiver) = flume::bounded(1);
+        let (generation, previous) = {
+            let mut state = self.shared.lock();
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
+            let previous = state.wake.replace(wake);
+            (generation, previous)
+        };
+        // Dropping the old sender wakes a receiver waiting on it. Do it
+        // outside the lock so no waker can re-enter the hub while it is held.
+        drop(previous);
+        Subscription {
+            shared: Arc::clone(&self.shared),
+            wake: receiver,
+            generation,
+        }
+    }
+}
+
+/// The one active event subscription returned by [`Hub::subscribe`].
+///
+/// It reads directly from the hub's bounded inbox, so the wake slot can never
+/// hold an event back. A wrapper whose subscription has been replaced reports
+/// `Disconnected` and never consumes an event again.
+#[derive(Debug)]
+pub struct Subscription {
+    shared: Arc<Shared>,
+    wake: flume::Receiver<()>,
+    generation: u64,
+}
+
+impl Subscription {
+    /// Take the oldest retained event, or report that none is waiting.
+    pub fn try_recv(&self) -> Result<Event, flume::TryRecvError> {
+        self.take()?.ok_or(flume::TryRecvError::Empty)
     }
 
-    fn flush(&mut self) {
-        while let Some(event) = self.inbox.peek().cloned() {
-            let Some(sender) = &self.sender else {
-                return;
-            };
-            match sender.try_send(event) {
-                Ok(()) => {
-                    self.inbox.pop_front();
-                }
-                Err(flume::TrySendError::Full(_)) => return,
-                Err(flume::TrySendError::Disconnected(_)) => {
-                    self.sender = None;
-                    return;
-                }
+    /// Wait for the oldest retained event.
+    ///
+    /// The inbox lock is released before awaiting the wake slot. A replaced
+    /// subscription returns `Disconnected` instead of handing events to the
+    /// old caller.
+    pub async fn recv_async(&self) -> Result<Event, flume::RecvError> {
+        loop {
+            match self.take() {
+                Ok(Some(event)) => return Ok(event),
+                Ok(None) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            if self.wake.recv_async().await.is_err() {
+                return Err(flume::RecvError::Disconnected);
             }
         }
+    }
+
+    fn take(&self) -> Result<Option<Event>, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        Ok(state.inbox.pop_front())
     }
 }
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId};
+    use super::{
+        ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId, Subscription,
+    };
     use jni::{
         EnvUnowned,
         errors::ThrowRuntimeExAndDefault,
         objects::{JClass, JObject, JObjectArray, JString, JValue},
     };
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{LazyLock, Mutex, MutexGuard};
 
-    static HUB: Mutex<Hub> = Mutex::new(Hub::new());
+    static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(|| Mutex::new(Hub::new()));
 
     fn hub() -> MutexGuard<'static, Hub> {
         HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Subscribe to typed registration, permission and approval-ref events.
-    pub fn events() -> flume::Receiver<Event> {
+    pub fn events() -> Subscription {
         hub().subscribe()
     }
 
@@ -510,6 +599,11 @@ pub use android::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        sync::{Arc, Condvar, Mutex},
+        task::{Context, Poll, Wake, Waker},
+        time::{Duration, Instant},
+    };
 
     const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -677,6 +771,160 @@ mod tests {
         let receiver = hub.subscribe();
         assert_eq!(receiver.try_recv(), Ok(Event::Registered(id)));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_wake_slot_cannot_strand_the_latest_event() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        for code in 0..=MAX_PENDING_EVENTS as i32 {
+            hub.publish(Event::RegistrationFailed(FcmError { code }));
+        }
+
+        let mut received = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(received.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            received.first(),
+            Some(&Event::RegistrationFailed(FcmError { code: 1 })),
+            "the oldest retained event is delivered first"
+        );
+        assert_eq!(
+            received.last(),
+            Some(&Event::RegistrationFailed(FcmError {
+                code: MAX_PENDING_EVENTS as i32
+            })),
+            "the newest event is delivered without a later publish"
+        );
+    }
+
+    #[test]
+    fn overflow_keeps_an_approval_ref_for_the_subscriber() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        for code in 0..MAX_PENDING_EVENTS as i32 {
+            hub.publish(Event::RegistrationFailed(FcmError { code }));
+        }
+        let tap = reference(b'g');
+        hub.publish(Event::ApprovalRef(tap.clone()));
+
+        let received: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(received.len(), MAX_PENDING_EVENTS);
+        assert_eq!(received.last(), Some(&Event::ApprovalRef(tap)));
+    }
+
+    #[test]
+    fn replacing_a_subscription_hands_its_buffered_events_to_the_replacement() {
+        let mut hub = Hub::new();
+        hub.publish(Event::Unregistered);
+        let superseded = hub.subscribe();
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::Registered(id.clone()));
+
+        let replacement = hub.subscribe();
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected),
+            "a replaced subscription must not consume buffered events"
+        );
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        );
+        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
+        assert_eq!(replacement.try_recv(), Ok(Event::Registered(id)));
+
+        hub.publish(Event::RegistrationFailed(FcmError { code: 9 }));
+        assert_eq!(
+            superseded.try_recv(),
+            Err(flume::TryRecvError::Disconnected),
+            "a replaced subscription must never consume new events"
+        );
+        assert_eq!(
+            replacement.try_recv(),
+            Ok(Event::RegistrationFailed(FcmError { code: 9 }))
+        );
+        assert_eq!(replacement.try_recv(), Err(flume::TryRecvError::Empty));
+    }
+
+    #[derive(Default)]
+    struct Woken {
+        flag: Mutex<bool>,
+        ready: Condvar,
+    }
+
+    impl Woken {
+        fn wait(&self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut flag = self.flag.lock().unwrap();
+            while !*flag {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, timeout) = self.ready.wait_timeout(flag, deadline - now).unwrap();
+                flag = guard;
+                if timeout.timed_out() && !*flag {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.flag.lock().unwrap() = true;
+            self.ready.notify_all();
+        }
+    }
+
+    #[test]
+    fn recv_async_awaits_a_wake_and_reads_the_inbox() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        let mut pending = Box::pin(receiver.recv_async());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+
+        hub.publish(Event::Unregistered);
+        assert!(woken.wait(), "publishing did not wake the pending receive");
+        assert_eq!(
+            pending.as_mut().poll(&mut context),
+            Poll::Ready(Ok(Event::Unregistered))
+        );
+    }
+
+    #[test]
+    fn replacing_a_subscription_disconnects_a_pending_receive() {
+        let mut hub = Hub::new();
+        let superseded = hub.subscribe();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut context = Context::from_waker(&waker);
+        let mut pending = Box::pin(superseded.recv_async());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+
+        hub.publish(Event::Unregistered);
+        let replacement = hub.subscribe();
+        assert!(
+            woken.wait(),
+            "replacing the subscription did not wake the old receive"
+        );
+        assert_eq!(
+            pending.as_mut().poll(&mut context),
+            Poll::Ready(Err(flume::RecvError::Disconnected))
+        );
+        drop(pending);
+        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
     }
 
     #[test]
