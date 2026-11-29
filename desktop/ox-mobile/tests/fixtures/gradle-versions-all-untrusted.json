@@ -1,0 +1,32 @@
+[
+  {
+    "version": "9.4.0",
+    "buildTime": "20250115080000+0000",
+    "downloadUrl": "https://example.com/distributions/gradle-9.4.0-bin.zip",
+    "checksum": "0000000000000000000000000000000000000000000000000000000000000940"
+  },
+  {
+    "version": "9.3.1",
+    "buildTime": "20250115080000+0000",
+    "downloadUrl": "https://services.gradle.org/distributions/gradle-9.3.1-bin.zip\n",
+    "checksum": "0000000000000000000000000000000000000000000000000000000000000931"
+  },
+  {
+    "version": "9.2.2",
+    "buildTime": "20250115080000+0000",
+    "downloadUrl": "https://services.gradle.org/distributions/gradle-9.2.9-bin.zip",
+    "checksum": "0000000000000000000000000000000000000000000000000000000000000922"
+  },
+  {
+    "version": "9.1.1",
+    "buildTime": "20250115080000+0000",
+    "downloadUrl": "https://services.gradle.org/distributions/gradle-9.1.1-bin.zip?mirror=1",
+    "checksum": "0000000000000000000000000000000000000000000000000000000000000911"
+  },
+  {
+    "version": "9.0.9",
+    "buildTime": "20250115080000+0000",
+    "downloadUrl": "http://services.gradle.org/distributions/gradle-9.0.9-bin.zip",
+    "checksum": "0000000000000000000000000000000000000000000000000000000000000909"
+  }
+]
