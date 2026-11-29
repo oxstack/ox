@@ -98,6 +98,13 @@ these checks. A successful live pairing, TalkBack, enlarged system text, and
 VoiceOver on iPhone still need verification. The prototype is for comparing
 the two approaches and does not change the default build.
 
+The API 36 x86_64 emulator with 16 KiB pages and a 320 × 640 screen
+also ran the opt-in release build signed with a local fixture key. The
+native accessibility tree included both field labels, one password field,
+and both actions. Submitting an empty form kept the dialog open and focused
+the host field. Cancel returned to OX Mobile, and reopening showed two empty
+fields. On this emulator both debug variants crashed during graphics setup.
+
 vphone-linux follow-up
 ----------------------
 I tested vphone-linux at 5c4e0ec33c0189ee10d484d965848b3b9d37e39f.
