@@ -609,10 +609,16 @@ impl Mobile {
                     .client
                     .as_ref()
                     .is_none_or(|client| client.local_pairing_id() != binding)
-                    || app.alerts.generation != generation
                 {
-                    // The result belongs to an intent the user has already
-                    // replaced. Continue whatever the current intent is.
+                    cx.notify();
+                    return;
+                }
+                if app.alerts.generation != generation {
+                    app.alerts.host = HostStatus::after_superseded_request(
+                        app.alerts.host,
+                        enabling,
+                        app.alerts.on,
+                    );
                     app.sync_android_alerts(window, cx);
                     cx.notify();
                     return;

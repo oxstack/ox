@@ -55,6 +55,19 @@ pub(crate) enum HostStatus {
     Enabled,
 }
 
+impl HostStatus {
+    /// An enable can have reached the host even when the reply belongs to an
+    /// older intent or the connection dropped. The previous Disabled status
+    /// cannot settle the current opt-out.
+    pub(crate) fn after_superseded_request(
+        cached: Option<Self>,
+        enabling: bool,
+        alerts_on: bool,
+    ) -> Option<Self> {
+        if enabling && !alerts_on { None } else { cached }
+    }
+}
+
 /// The pairing, lifecycle generation and monotonic operation one asynchronous
 /// callback belongs to.
 ///
@@ -285,6 +298,23 @@ fn valid_pairing(pairing: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_superseded_enable_invalidates_the_preceding_disabled_status() {
+        let before_enable = Some(HostStatus::Disabled);
+        assert_eq!(
+            HostStatus::after_superseded_request(before_enable, true, false),
+            None
+        );
+        assert_eq!(
+            HostStatus::after_superseded_request(before_enable, true, true),
+            before_enable
+        );
+        assert_eq!(
+            HostStatus::after_superseded_request(before_enable, false, false),
+            before_enable
+        );
+    }
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
