@@ -276,6 +276,93 @@ test('serves a real SQLite request through the fake provider adapter', async (t)
   assert.deepEqual(await service.stop(), { drained: true });
 });
 
+test('refuses a registration for a provider this service did not configure', async (t) => {
+  for (const [configured, refused] of [
+    [Provider.APNS, Provider.FCM],
+    [Provider.FCM, Provider.APNS],
+  ]) {
+    const ws = workspace(t);
+    const store = ws.openStore();
+    const { service, address } = await ws.start({
+      store,
+      adapters: {
+        [configured]: {
+          send: async () => ({ provider: configured, status: 'delivered' }),
+        },
+      },
+    });
+
+    const tokenFor = (provider) => `${provider}-${'a'.repeat(40)}`;
+    const acceptedInstallation = `install-${configured}`;
+    const refusedInstallation = `install-${refused}`;
+    const refusedBody = registerBody({
+      installationId: refusedInstallation,
+      provider: refused,
+      routingToken: tokenFor(refused),
+    });
+
+    const accepted = await call(address.port, {
+      method: 'PUT',
+      headers: authHeaders(ws.credential),
+      body: registerBody({
+        installationId: acceptedInstallation,
+        provider: configured,
+        routingToken: tokenFor(configured),
+      }),
+    });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(accepted.json, { status: 'registered' });
+
+    // Authentication is answered first: the disabled provider does not turn a
+    // missing credential into anything but the usual 401.
+    const unauthenticated = await call(address.port, {
+      method: 'PUT',
+      headers: { 'content-type': CONTENT_TYPE },
+      body: refusedBody,
+    });
+    assert.equal(unauthenticated.status, 401);
+    assert.deepEqual(unauthenticated.json, { error: 'unauthorized' });
+
+    const rejected = await call(address.port, {
+      method: 'PUT',
+      headers: authHeaders(ws.credential),
+      body: refusedBody,
+    });
+    assert.equal(rejected.status, 422);
+    assert.deepEqual(rejected.json, { error: 'provider_unavailable' });
+
+    // The refusal happened before the store: the installation was never
+    // registered, so a delivery for it is not accepted either.
+    assert.deepEqual(
+      await store.enqueueDelivery({
+        hostId: HOST,
+        installationId: refusedInstallation,
+        eventRef: EVENT_REF,
+        expiresAt: ws.now() + 30_000,
+      }),
+      { status: 'not_registered' },
+    );
+
+    // Revocation does not consult the provider set, so an installation
+    // registered while that provider was configured can still be removed.
+    await store.registerInstallation({
+      hostId: HOST,
+      installationId: refusedInstallation,
+      provider: refused,
+      routingToken: tokenFor(refused),
+    });
+    const revoked = await call(address.port, {
+      method: 'DELETE',
+      headers: authHeaders(ws.credential),
+      body: JSON.stringify({ installationId: refusedInstallation }),
+    });
+    assert.equal(revoked.status, 200);
+    assert.deepEqual(revoked.json, { status: 'revoked' });
+
+    assert.deepEqual(await service.stop(), { drained: true });
+  }
+});
+
 test('contains a failing dispatch store and never writes its error', async (t) => {
   const ws = workspace(t);
   const base = ws.openStore();

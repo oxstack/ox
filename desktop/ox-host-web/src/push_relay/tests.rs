@@ -172,6 +172,28 @@ fn request_values_are_bounded_and_printable() {
         .unwrap_err(),
         Invalid::ExpiresAt
     );
+    let notification = Notification::new(InstallationId::new("a").unwrap(), event(), 1).unwrap();
+    assert_eq!(
+        notification
+            .clone()
+            .with_registration_version(0)
+            .unwrap_err(),
+        Invalid::RegistrationVersion
+    );
+    assert_eq!(
+        notification
+            .clone()
+            .with_registration_version(MAX_SAFE_INTEGER as u64 + 1)
+            .unwrap_err(),
+        Invalid::RegistrationVersion
+    );
+    assert_eq!(
+        notification
+            .with_registration_version(7)
+            .unwrap()
+            .registration_version(),
+        Some(7)
+    );
 }
 
 #[tokio::test]
@@ -245,6 +267,10 @@ fn failure_statuses_are_typed() {
         Error::NotFound
     );
     assert_eq!(failure(405, None, b""), Error::MethodNotAllowed);
+    assert_eq!(
+        failure(409, None, br#"{"error":"stale"}"#),
+        Error::StaleOperation
+    );
     assert_eq!(failure(410, None, b""), Error::Revoked);
     assert_eq!(failure(413, None, b""), Error::PayloadTooLarge);
     assert_eq!(failure(415, None, b""), Error::UnsupportedMediaType);
@@ -357,6 +383,11 @@ async fn wire_requests_follow_the_relay_contract() {
         {"status": 200, "oversized": true},
         {"status": 400, "body": {"error": "expired"}},
         {"status": 401, "body": {"error": "unauthorized"}},
+        {"status": 200, "body": {"status": "registered", "version": 1}},
+        {"status": 200, "body": {"status": "revoked", "version": 2}},
+        {"status": 409, "body": {"error": "stale"}},
+        {"status": 200, "body": {"status": "registered", "version": 2}},
+        {"status": 200, "body": {"status": "registered"}},
     ]);
     let (mut server, port) = spawn_server(dir.path(), &scenario);
     let ca =
@@ -406,6 +437,31 @@ async fn wire_requests_follow_the_relay_contract() {
     );
     assert_eq!(client.queue(&notification).await, Err(Error::Expired));
     assert_eq!(client.revoke(&id).await, Err(Error::Unauthorized));
+    let mutation_started = unix_ms();
+    assert_eq!(
+        client.register_versioned(&installation(), 0).await,
+        Err(Error::BadRequest)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 1).await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert_eq!(
+        client.revoke_versioned(&id, 2).await,
+        Ok(RevocationStatus::Revoked)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 1).await,
+        Err(Error::StaleOperation)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 3).await,
+        Err(Error::UnexpectedResponse)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 3).await,
+        Err(Error::UnexpectedResponse)
+    );
 
     assert!(server.wait().unwrap().success());
 
@@ -414,7 +470,7 @@ async fn wire_requests_follow_the_relay_contract() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records.len(), 10);
+    assert_eq!(records.len(), 15);
     let bearer = format!("Bearer {}", credential());
     for record in &records {
         assert_eq!(record["authorization"], bearer);
@@ -455,4 +511,74 @@ async fn wire_requests_follow_the_relay_contract() {
     assert_eq!(records[6]["method"], "PUT");
     assert_eq!(records[8]["method"], "POST");
     assert_eq!(records[9]["method"], "DELETE");
+    for (index, (method, version)) in [
+        ("PUT", 1),
+        ("DELETE", 2),
+        ("PUT", 1),
+        ("PUT", 3),
+        ("PUT", 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = &records[10 + index];
+        assert_eq!(record["method"], method);
+        assert_eq!(record["path"], "/v1/registrations");
+        let body = record_body(record);
+        assert_eq!(body["installationId"], id_value);
+        assert_eq!(body["version"], version);
+        let expiry = body["operationExpiresAt"].as_i64().unwrap();
+        assert!(expiry >= mutation_started + MUTATION_LIFETIME_MS);
+        assert!(expiry <= unix_ms() + MUTATION_LIFETIME_MS);
+    }
+}
+
+#[tokio::test]
+async fn queue_carries_the_confirmed_registration_version_when_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([{"status": 202, "body": {"status": "queued"}}]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let ca =
+        reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let client = client_with("https://relay.fixture.test", http);
+    let id = InstallationId::new("installation-fixture").unwrap();
+    let notification = Notification::new(id, event(), unix_ms() + 60_000)
+        .unwrap()
+        .with_registration_version(7)
+        .unwrap();
+    assert_eq!(client.queue(&notification).await, Ok(QueueStatus::Queued));
+    assert!(server.wait().unwrap().success());
+
+    let record: Value = serde_json::from_str(
+        std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let body = record_body(&record);
+    assert_eq!(body["installationId"], "installation-fixture");
+    assert_eq!(body["registrationVersion"], 7);
+    // The generic fields are the only others sent.
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "eventRef",
+            "expiresAt",
+            "installationId",
+            "registrationVersion"
+        ]
+    );
 }
