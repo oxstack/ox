@@ -16,7 +16,6 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 40
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-live-activity
       RUSTUP_TOOLCHAIN: 1.100.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,6 +28,7 @@ jobs:
           OX_LIVE_ACTIVITY: "1"
         run: |
           set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ox-ios-live-activity"
           xcrun --sdk iphoneos --show-sdk-version
           desktop/ox-mobile/live-activity/scripts/check.sh
           desktop/ox-mobile/build.sh aarch64-apple-ios
@@ -37,7 +37,7 @@ jobs:
           for executable in "$app/OXGPUIProbe" "$widget/OXLiveActivityWidget"; do
             xcrun lipo -verify_arch arm64 "$executable"
             xcrun vtool -show-build "$executable" | tee "$RUNNER_TEMP/macho-platform.txt"
-            awk '$1 == "platform" && $2 == "IOS" { found = 1 } END { exit !found }' "$RUNNER_TEMP/macho-platform.txt"
+            awk '$1 == "platform" && toupper($2) == "IOS" { found = 1 } END { exit !found }' "$RUNNER_TEMP/macho-platform.txt"
             xcrun otool -l "$executable" > "$RUNNER_TEMP/macho-load-commands.txt"
             if grep -q 'LC_CODE_SIGNATURE' "$RUNNER_TEMP/macho-load-commands.txt"; then
               echo "Unexpected signature on $executable." >&2
