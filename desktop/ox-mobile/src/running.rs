@@ -153,7 +153,7 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, confirme
             }
             if let Some(note) = note {
                 if note.refused() {
-                    app.error = Some(note.text());
+                    app.failure(std::io::Error::other(note.text()), cx);
                 } else {
                     app.running.note = Some(note.text());
                 }
@@ -241,7 +241,7 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
     if process.threads.len() > 1 {
         facts.push(format!("{} sessions", process.threads.len()));
     }
-    let mut card = column()
+    let card = column()
         .p_2()
         .rounded_md()
         .bg(cx.theme().secondary)
