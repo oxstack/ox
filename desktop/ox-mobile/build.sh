@@ -45,6 +45,21 @@ push_object="$out/PushBridge.o"
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
+simulator_link_flags=()
+if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
+  # Simulator Keychain reads the app's entitlement section. Use an isolated
+  # identifier for this ad hoc simulator build, as there is no team profile.
+  entitlements="$out/simulator-entitlements.plist"
+  python3 - Info.plist "$entitlements" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+bundle = plistlib.loads(Path(sys.argv[1]).read_bytes())["CFBundleIdentifier"]
+Path(sys.argv[2]).write_bytes(plistlib.dumps({"application-identifier": f"OXMOBILECI.{bundle}"}))
+PY
+  simulator_link_flags=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements")
+fi
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c App.m -o "$object"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
@@ -52,7 +67,7 @@ triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
     "$object" "$push_object" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
-    -o "$binary"
+    ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
