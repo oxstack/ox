@@ -104,6 +104,7 @@ pub struct Workbench {
     browser_preview: Option<browser_preview::BrowserPreview>,
     pub(super) review_width: u32,
     pub(super) pane_width: Pixels,
+    pub(super) top_chrome: bool,
     pub(super) host_caption: Option<String>,
     pub(super) worker_update: Option<String>,
     resizing_review: bool,
@@ -308,6 +309,7 @@ impl Workbench {
             browser_preview: None,
             review_width: 360,
             pane_width: window.viewport_size().width,
+            top_chrome: false,
             host_caption: None,
             worker_update: None,
             resizing_review: false,
@@ -1047,7 +1049,28 @@ impl Workbench {
             });
         }
         if let Some(issue) = self.first_run_issue() {
-            return self.onboarding(issue, cx);
+            let body = self.onboarding(issue, cx);
+            if !self.top_chrome {
+                return body.into_any_element();
+            }
+            let radii = gpui_component::window_corner_radii(window, cx);
+            let trailing = crate::chrome::trailing_controls(p, window, cx);
+            return col()
+                .size_full()
+                .bg(rgb(p.bg))
+                .text_color(rgb(p.fg))
+                .child(
+                    crate::chrome::drag_strip("onboarding-titlebar", window, cx)
+                        .flex_shrink_0()
+                        .h(px(crate::chrome::TITLEBAR_HEIGHT))
+                        .w_full()
+                        .px(px(crate::kit::SPACE_M))
+                        .rounded_tr(radii.top_right)
+                        .child(div().flex_1())
+                        .children(trailing),
+                )
+                .child(div().flex_1().min_h_0().child(body))
+                .into_any_element();
         }
         if let Some(kind) = self.launch_request.take() {
             self.open_launch(kind, window, cx);
@@ -1231,169 +1254,186 @@ impl Workbench {
         } else {
             (None, asks)
         };
-        row()
-            .size_full()
+        let radii = gpui_component::window_corner_radii(window, cx);
+        let window_active = window.is_window_active();
+        let trailing_window_controls = self
+            .top_chrome
+            .then(|| crate::chrome::trailing_controls(p, window, cx))
+            .flatten();
+        let narrow_header = self.pane_width < px(500.);
+        let header_row = if self.top_chrome {
+            crate::chrome::drag_strip("workbench-titlebar", window, cx)
+        } else {
+            div()
+                .id("workbench-titlebar")
+                .flex()
+                .flex_row()
+                .items_center()
+        };
+        let breadcrumb = col()
+            .flex_1()
+            .min_w_0()
+            .child({
+                let project = self
+                    .project
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let leaf = title.clone().unwrap_or_else(|| "New session".into());
+                row()
+                    .h(px(crate::kit::ICON_SIZE))
+                    .min_w_0()
+                    .gap(px(SPACE_S))
+                    .text_size(p.text(Step::Ui))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(if window_active { p.muted } else { p.quiet() }))
+                            .child(project),
+                    )
+                    .child(div().flex_shrink_0().text_color(rgb(p.quiet())).child("/"))
+                    .child(
+                        div()
+                            .id("current-thread-title")
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if window_active { p.fg } else { p.muted }))
+                            .child(leaf.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(leaf.clone())
+                                    .build(window, cx)
+                            }),
+                    )
+            })
+            .when_some(self.host_caption.as_ref(), |view, host| {
+                let route = match &self.route.billing {
+                    ox_desk_core::runtime::Billing::Api(alias) => {
+                        format!("API · {alias}")
+                    }
+                    ox_desk_core::runtime::Billing::Subscription => "subscription".into(),
+                };
+                let label = SharedString::from(format!(
+                    "Runs on {host} · {} · {route}",
+                    self.route.runtime.name()
+                ));
+                view.child(crate::platform::layout_probe::mark_element(
+                    crate::small(p, label.clone()).truncate(),
+                    &"session-host-route".into(),
+                    &label,
+                    false,
+                ))
+            })
+            .when(status != "Connected", |view| {
+                view.child(crate::small(p, status.clone()))
+            })
+            .when_some(
+                self.store.as_ref().and_then(|store| {
+                    serde_json::from_value::<ox_desk_core::memory::Attachment>(
+                        store
+                            .session_mark(store.selected()?, "memory_attachment")?
+                            .clone(),
+                    )
+                    .ok()
+                }),
+                |view, attachment| view.child(crate::small(p, attachment.label())),
+            )
+            .when_some(self.worker_crumb(p, cx), |view, crumb| view.child(crumb));
+        let session_tools = row()
+            .flex_wrap()
+            .min_w_0()
+            .gap(px(SPACE_XS))
+            .when_some(
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.selected())
+                    .filter(|_| {
+                        self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode
+                    })
+                    .map(str::to_owned),
+                |tools, thread| {
+                    let title = title.clone().unwrap_or_else(|| "this session".to_owned());
+                    tools.child(crate::kit::button(
+                        p,
+                        "session-open-on-phone",
+                        "Open on phone",
+                        false,
+                        true,
+                        cx.listener(move |s, _, _, cx| {
+                            cx.emit(OpenOnPhone {
+                                scope: ox_desk_core::host_protocol::Scope {
+                                    project: s.project.clone(),
+                                    route: s.route.clone(),
+                                },
+                                thread: thread.clone(),
+                                title: title.clone(),
+                            })
+                        }),
+                    ))
+                },
+            )
+            .children(review_toggle)
+            .children(preview_toggle)
+            .children(terminal)
+            .children(start_worker)
+            .children(move_button)
+            .children(controls);
+        let (inline_tools, wrapped_tools) = if narrow_header {
+            (None, Some(session_tools))
+        } else {
+            (Some(session_tools), None)
+        };
+        let header_bar = col()
+            .flex_shrink_0()
+            .w_full()
             .bg(rgb(p.bg))
-            .text_color(rgb(p.fg))
+            .border_b_1()
+            .border_color(rgb(crate::appearance::mix(p.bg, p.line, 45)))
+            .when(self.top_chrome, |d| d.rounded_tr(radii.top_right))
+            .child(
+                header_row
+                    .min_h(px(44.))
+                    .w_full()
+                    .px(px(crate::kit::SPACE_M))
+                    .py(px(6.))
+                    .gap(px(SPACE_S))
+                    .justify_between()
+                    .child(breadcrumb)
+                    .children(inline_tools.map(|tools| tools.justify_end()))
+                    .when_some(trailing_window_controls, |bar, controls| {
+                        bar.child(
+                            row()
+                                .flex_shrink_0()
+                                .gap(px(SPACE_XS))
+                                .when(!narrow_header, |r| {
+                                    r.child(crate::chrome::control_separator(p))
+                                })
+                                .child(controls),
+                        )
+                    }),
+            )
+            .when_some(wrapped_tools, |bar, tools| {
+                bar.child(
+                    row()
+                        .w_full()
+                        .px(px(crate::kit::SPACE_M))
+                        .pb(px(6.))
+                        .child(tools),
+                )
+            });
+        let split = row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .when(!narrow_review && !full_preview, |layout| {
                 layout.child(
                     col()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .when(detail_width < px(480.), |view| view.p_2())
-                        .when(detail_width >= px(480.), |view| view.p_4())
-                        .child(
-                            row()
-                                .gap_2()
-                                .justify_between()
-                                .items_start()
-                                .flex_shrink_0()
-                                // Text and icons share the transcript's content edges.
-                                .px(px(crate::kit::SPACE_M))
-                                .pb(px(SPACE_S))
-                                .when(detail_width < px(500.), |header| {
-                                    header.flex_col().items_start()
-                                })
-                                .child(
-                                    col()
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .when(detail_width >= px(500.), |col| col.flex_1())
-                                        .child({
-                                            let project = self
-                                                .project
-                                                .file_name()
-                                                .unwrap_or_default()
-                                                .to_string_lossy()
-                                                .into_owned();
-                                            let leaf = title
-                                                .clone()
-                                                .unwrap_or_else(|| "New session".into());
-                                            row()
-                                                .h(px(crate::kit::ICON_SIZE))
-                                                .min_w_0()
-                                                .gap(px(SPACE_S))
-                                                .text_size(p.text(Step::Ui))
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_color(rgb(p.muted))
-                                                        .child(project),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_color(rgb(p.quiet()))
-                                                        .child("/"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("current-thread-title")
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(p.fg))
-                                                        .child(leaf.clone())
-                                                        .tooltip(move |window, cx| {
-                                                            gpui_component::tooltip::Tooltip::new(
-                                                                leaf.clone(),
-                                                            )
-                                                            .build(window, cx)
-                                                        }),
-                                                )
-                                        })
-                                        .when_some(self.host_caption.as_ref(), |view, host| {
-                                            let route = match &self.route.billing {
-                                                ox_desk_core::runtime::Billing::Api(alias) => {
-                                                    format!("API · {alias}")
-                                                }
-                                                ox_desk_core::runtime::Billing::Subscription => {
-                                                    "subscription".into()
-                                                }
-                                            };
-                                            let label = SharedString::from(format!(
-                                                "Runs on {host} · {} · {route}",
-                                                self.route.runtime.name()
-                                            ));
-                                            view.child(crate::platform::layout_probe::mark_element(
-                                                crate::small(p, label.clone()).truncate(),
-                                                &"session-host-route".into(),
-                                                &label,
-                                                false,
-                                            ))
-                                        })
-                                        .when(status != "Connected", |view| {
-                                            view.child(crate::small(p, status.clone()))
-                                        })
-                                        .when_some(
-                                            self.store.as_ref().and_then(|store| {
-                                                serde_json::from_value::<
-                                                    ox_desk_core::memory::Attachment,
-                                                >(
-                                                    store
-                                                        .session_mark(
-                                                            store.selected()?,
-                                                            "memory_attachment",
-                                                        )?
-                                                        .clone(),
-                                                )
-                                                .ok()
-                                            }),
-                                            |view, attachment| {
-                                                view.child(crate::small(p, attachment.label()))
-                                            },
-                                        )
-                                        .when_some(self.worker_crumb(p, cx), |view, crumb| {
-                                            view.child(crumb)
-                                        }),
-                                )
-                                .child(
-                                    row()
-                                        .flex_wrap()
-                                        .min_w_0()
-                                        .gap(px(SPACE_XS))
-                                        .when_some(
-                                            self.store
-                                                .as_ref()
-                                                .and_then(|store| store.selected())
-                                                .filter(|_| {
-                                                    self.link.remote().is_none()
-                                                        && self.route.runtime != Runtime::OpenCode
-                                                })
-                                                .map(str::to_owned),
-                                            |tools, thread| {
-                                                let title = title
-                                                    .clone()
-                                                    .unwrap_or_else(|| "this session".to_owned());
-                                                tools.child(crate::kit::button(
-                                                    p,
-                                                    "session-open-on-phone",
-                                                    "Open on phone",
-                                                    false,
-                                                    true,
-                                                    cx.listener(move |s, _, _, cx| {
-                                                        cx.emit(OpenOnPhone {
-                                                            scope:
-                                                                ox_desk_core::host_protocol::Scope {
-                                                                    project: s.project.clone(),
-                                                                    route: s.route.clone(),
-                                                                },
-                                                            thread: thread.clone(),
-                                                            title: title.clone(),
-                                                        })
-                                                    }),
-                                                ))
-                                            },
-                                        )
-                                        .children(review_toggle)
-                                        .children(preview_toggle)
-                                        .children(terminal)
-                                        .children(start_worker)
-                                        .children(move_button)
-                                        .children(controls),
-                                ),
-                        )
+                        .when(detail_width < px(480.), |view| view.px_2().pb_2().pt_1())
+                        .when(detail_width >= px(480.), |view| view.px_4().pb_4().pt_2())
                         .when_some(
                             self.store.as_ref().and_then(|store| {
                                 store
@@ -1555,15 +1595,34 @@ impl Workbench {
                 cx.listener(|s, _, _, _| s.resizing_review = false),
             )
             .when_some(review, |d, pane| {
+                let resizing = self.resizing_review;
+                let line_color = if resizing {
+                    p.accent
+                } else {
+                    crate::appearance::mix(p.bg, p.line, 72)
+                };
+                let accent = p.accent;
                 d.when(!narrow_review, |layout| {
                     layout.child(
                         div()
                             .id("review-divider")
+                            .group("review-divider")
                             .w(px(5.))
                             .h_full()
+                            .flex()
+                            .flex_row()
                             .cursor_col_resize()
-                            .bg(rgb(p.line))
-                            .hover(move |style| style.bg(rgb(p.accent)))
+                            .bg(rgb(p.bg))
+                            .child(div().w(px(2.)).h_full().bg(rgb(p.bg)))
+                            .child(
+                                div()
+                                    .w(px(if resizing { 2. } else { 1. }))
+                                    .h_full()
+                                    .bg(rgb(line_color))
+                                    .group_hover("review-divider", move |d| {
+                                        d.w(px(2.)).bg(rgb(accent))
+                                    }),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|s, _, _, cx| {
@@ -1583,15 +1642,15 @@ impl Workbench {
                 )
             })
             .children(preview)
-            .children(side_sheet)
-            .map(|layout| match detail_move_panel {
-                Some(panel) => col()
-                    .size_full()
-                    .min_h_0()
-                    .child(panel.flex_shrink_0())
-                    .child(layout.flex_1().min_h_0()),
-                None => layout,
-            })
+            .children(side_sheet);
+        col()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .child(header_bar)
+            .children(detail_move_panel.map(|panel| panel.flex_shrink_0()))
+            .child(split)
+            .into_any_element()
     }
 }
 

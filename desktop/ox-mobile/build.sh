@@ -41,6 +41,7 @@ if (("${#native_libraries[@]}" == 0)); then
 fi
 
 object="$out/ProbeApp.o"
+push_object="$out/PushBridge.o"
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
@@ -61,15 +62,17 @@ PY
 fi
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c App.m -o "$object"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c PushBridge.m -o "$push_object"
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
-    "$object" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore \
+    "$object" "$push_object" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
     ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
-    -syslibroot "$SDKROOT" "$object" -force_load "$archive" -dead_strip "${native_libraries[@]}" \
-    -framework UIKit -framework Foundation -framework QuartzCore -no_adhoc_codesign -o "$binary"
+    -syslibroot "$SDKROOT" "$object" "$push_object" -force_load "$archive" -dead_strip "${native_libraries[@]}" \
+    -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications -no_adhoc_codesign -o "$binary"
 fi
 cp Info.plist "$app/Info.plist"
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then

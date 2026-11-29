@@ -8,6 +8,24 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+## Approval push bridge
+
+`src/push` and `PushBridge.m` are the private iOS adapter for approval
+alerts. The app installs the UserNotifications delegate at launch, but
+requests no authorization and no APNs token until a Rust caller calls
+`push::request_authorization`, `push::read_authorization_status` or
+`push::register_for_remote_notifications`. The caller drains typed
+authorization, registration, token-rotation and tap events with
+`push::drain_events`, or just approval taps with `push::drain_taps`.
+
+A tap carries only the relay's opaque `ox.approval_ref`, validated against
+`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+Both the queue and the duplicate-response memory are bounded. A newer
+request makes an earlier callback stale, so a late denial cannot turn a newer
+grant into an opt-out, and a status read cannot cancel the prompt that was
+started after it. The bridge adds no APNs entitlement, so the unsigned
+simulator launch check runs without one.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -150,6 +168,14 @@ The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
 `APPLE_API_ISSUER_ID` need upload access to OX Mobile. After Apple processes
 the build, select it in an internal TestFlight group and add your
 App Store Connect user as a tester.
+
+For the approval push pilot, enable Push Notifications for `dev.ox.mobile`
+in Apple Developer and regenerate its App Store Connect provisioning profile.
+Replace `APPLE_IOS_APP_STORE_PROFILE_BASE64` and set the `apple-release`
+environment variable `OX_IOS_REQUIRE_PRODUCTION_APNS` to `1`. The release job
+requires `aps-environment=production` in both the profile and the signed app
+before uploading. With the variable unset or set to `0`, the beta signs without
+the APNs entitlement. [Apple's APS environment documentation](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
 
 - [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id/)
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
