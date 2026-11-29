@@ -5,6 +5,9 @@ mod mobile;
 mod probe;
 mod remote;
 
+#[cfg(target_os = "android")]
+mod android_ime;
+
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, WindowOptions, div,
