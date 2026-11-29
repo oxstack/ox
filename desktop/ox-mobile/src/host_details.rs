@@ -24,6 +24,12 @@ use ox_host_web::{
 };
 use std::io;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Read,
+    Save,
+}
+
 pub(crate) struct Details {
     /// The host profile this form was filled from. A save sends it as
     /// `Edit::before`, so an edit made on another device is refused by the
@@ -35,10 +41,10 @@ pub(crate) struct Details {
     loaded: bool,
     name: Entity<InputState>,
     labels: Entity<InputState>,
-    pub(crate) busy: bool,
-    pub(crate) load_error: Option<String>,
-    pub(crate) save_error: Option<String>,
-    pub(crate) notice: Option<String>,
+    pending: Option<Request>,
+    load_error: Option<String>,
+    save_error: Option<String>,
+    notice: Option<String>,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -55,7 +61,7 @@ impl Details {
             loaded: false,
             name,
             labels,
-            busy: false,
+            pending: None,
             load_error: None,
             save_error: None,
             notice: None,
@@ -83,7 +89,7 @@ impl Details {
     /// Stop waiting for a reply. The next read starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
-        self.busy = false;
+        self.pending = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -133,10 +139,11 @@ fn labels(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
-    let Some(client) = app.client.clone().filter(|_| !app.details.busy) else {
+    let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
     };
-    app.details.busy = true;
+    app.details.pending = Some(Request::Read);
+    app.details.before = None;
     app.details.load_error = None;
     app.details.save_error = None;
     app.details.notice = None;
@@ -152,7 +159,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
             if app.origin != origin || app.details.generation != generation {
                 return;
             }
-            app.details.busy = false;
+            app.details.pending = None;
             match result {
                 Ok(profile) => {
                     app.details.before = Some(profile.clone());
@@ -168,7 +175,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
 }
 
 fn save(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
-    let Some(client) = app.client.clone().filter(|_| !app.details.busy) else {
+    let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
     };
     // Save only against the snapshot this form was read from. A conflict or a
@@ -189,7 +196,7 @@ fn save(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
             return;
         }
     };
-    app.details.busy = true;
+    app.details.pending = Some(Request::Save);
     app.details.save_error = None;
     app.details.notice = None;
     app.clear_error();
@@ -204,7 +211,7 @@ fn save(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
             if app.origin != origin || app.details.generation != generation {
                 return;
             }
-            app.details.busy = false;
+            app.details.pending = None;
             match result {
                 Ok(profile) => {
                     app.details.before = Some(profile.clone());
@@ -232,21 +239,23 @@ fn save(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
-    let busy = app.details.busy;
+    let pending = app.details.pending;
+    let busy = pending.is_some();
     let loaded = app.details.loaded;
     let can_save = loaded && app.details.before.is_some() && !busy;
     let load_error = app.details.load_error.clone();
     let save_error = app.details.save_error.clone();
     let notice = app.details.notice.clone();
-    let failed = load_error.is_some();
     let name_focus = app.details.name.read(cx).focus_handle(cx);
     let labels_focus = app.details.labels.read(cx).focus_handle(cx);
     scroll("host-details")
         .child(
             button(
                 "refresh-host-details",
-                if busy {
+                if pending == Some(Request::Read) {
                     "Refreshing…"
+                } else if !loaded && load_error.is_some() {
+                    "Try again"
                 } else {
                     "Refresh details"
                 },
@@ -256,19 +265,6 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         )
         .when_some(load_error, |view, error| {
             view.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                .child(
-                    button("retry-host-details", "Try again")
-                        .disabled(busy)
-                        .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
-                )
-        })
-        .when(!loaded && !busy && !failed, |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Host details are read from this host."),
-            )
         })
         .when(loaded, |view| {
             view.child(section("Host name", cx))
@@ -291,7 +287,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Single words separated by commas. The host sorts and deduplicates them."),
+                        .child("Use commas between single-word labels."),
                 )
                 .when_some(save_error, |view, error| {
                     view.child(div().text_sm().text_color(cx.theme().danger).child(error))
@@ -299,7 +295,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 .child(
                     button(
                         "save-host-details",
-                        if busy {
+                        if pending == Some(Request::Save) {
                             "Saving…"
                         } else {
                             "Save host details"

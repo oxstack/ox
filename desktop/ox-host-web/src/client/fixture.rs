@@ -71,10 +71,6 @@ fn native_desktop() {
         std::io::ErrorKind::AlreadyExists,
         "stale host edit"
     );
-    assert!(
-        conflict.to_string().contains("changed"),
-        "stale host edit should name the next action: {conflict}"
-    );
     let (_, mut catalog) = handshake();
     writeln!(
         catalog.get_mut(),

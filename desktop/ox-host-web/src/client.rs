@@ -125,9 +125,7 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
     Ok(response)
 }
 
-/// Map a non-success settings status to the error the caller acts on. A
-/// conflict means the screen's snapshot is stale, so the caller must read the
-/// host's current state before trying again.
+/// Preserve the kind of HTTP conflicts for callers that can recover from them.
 fn status_result(status: reqwest::StatusCode, denied: &str) -> io::Result<()> {
     match status {
         s if s.is_success() => Ok(()),
@@ -149,9 +147,9 @@ fn status_result(status: reqwest::StatusCode, denied: &str) -> io::Result<()> {
             io::ErrorKind::PermissionDenied,
             denied.to_owned(),
         )),
-        reqwest::StatusCode::CONFLICT => Err(io::Error::new(
+        s @ reqwest::StatusCode::CONFLICT => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "The host changed since this screen loaded. Reopen it and try again.",
+            format!("OX host returned {s}"),
         )),
         s => Err(io::Error::other(format!("OX host returned {s}"))),
     }
