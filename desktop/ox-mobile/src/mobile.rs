@@ -4017,14 +4017,6 @@ impl Mobile {
                 )),
             )
             .child(
-                button("host-connection", "Host connection").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.navigate(Screen::Connection, window, cx);
-                        host_connection::refresh(app, window, cx);
-                    },
-                )),
-            )
-            .child(
                 column()
                     .p_2()
                     .rounded_md()
