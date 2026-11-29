@@ -479,9 +479,11 @@ mod tests {
         fs::create_dir(&escape_dir).unwrap();
         let escape = escape_dir.join("escape.json");
         fs::write(&escape, b"keep me too").unwrap();
+        // Use a third pairing name so this is a separate file on
+        // case-insensitive filesystems.
         let uppercase = dir
             .path()
-            .join("composer-drafts-0123456789ABCDEF0123456789abcdef.json");
+            .join("composer-drafts-555555555555ABCD555555555555abcd.json");
         fs::write(&uppercase, b"keep me as well").unwrap();
 
         DraftStorage::reset_all_in(dir.path()).unwrap();
