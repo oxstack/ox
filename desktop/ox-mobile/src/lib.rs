@@ -11,6 +11,9 @@ mod probe;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 
+#[cfg(target_os = "android")]
+mod android_ime;
+
 pub mod push;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]

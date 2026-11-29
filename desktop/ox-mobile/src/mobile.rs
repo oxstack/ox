@@ -95,6 +95,13 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    /// Software-keyboard height in physical pixels; zero while it is hidden.
+    /// Only the Android host needs this: an edge-to-edge window no longer
+    /// resizes for the keyboard. See `crate::android_ime`.
+    #[cfg(target_os = "android")]
+    keyboard_px: i32,
+    #[cfg(target_os = "android")]
+    _keyboard_events: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -186,7 +193,32 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(target_os = "android")]
+            keyboard_px: 0,
+            #[cfg(target_os = "android")]
+            _keyboard_events: None,
         };
+        #[cfg(target_os = "android")]
+        {
+            // The keyboard inset arrives from the window-insets callback, which
+            // has no GPUI integration of its own.
+            let (bottom, changes) = crate::android_ime::watch();
+            app.keyboard_px = bottom;
+            app._keyboard_events = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bottom) = changes.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| {
+                            app.keyboard_px = bottom;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+            crate::android_ime::install();
+        }
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -850,7 +882,18 @@ impl Render for Mobile {
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
         #[cfg(target_os = "android")]
-        let insets = window.insets().effective();
+        let insets = {
+            // The host reports the system bars only; keep the content above the
+            // software keyboard as well, which an edge-to-edge window no longer
+            // does by itself.
+            let insets = window.insets().effective();
+            gpui::Edges {
+                bottom: insets
+                    .bottom
+                    .max(px(self.keyboard_px as f32 / window.scale_factor())),
+                ..insets
+            }
+        };
         #[cfg(target_os = "ios")]
         let insets = {
             // UIKit already confines the GPUI view to the safe area and keyboard guide.
