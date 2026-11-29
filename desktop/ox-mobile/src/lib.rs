@@ -2,12 +2,16 @@
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(target_os = "ios")]
+mod ios_composer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod updates;
 
 pub mod push;
 

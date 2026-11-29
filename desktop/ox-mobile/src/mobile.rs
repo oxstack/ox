@@ -1,7 +1,10 @@
+#[cfg(target_os = "ios")]
+use crate::ios_composer;
 use crate::{
     keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
+    updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -9,10 +12,12 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
     prelude::FluentBuilder, px, relative,
 };
+#[cfg(target_os = "android")]
+use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState},
     text::TextView,
 };
 use ox_desk_core::{
@@ -48,7 +53,16 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    Updates,
     InputTest,
+}
+
+#[cfg(target_os = "ios")]
+#[derive(PartialEq, Eq)]
+enum ComposerOwner {
+    Hidden,
+    Probe,
+    Conversation(Option<Scope>, Option<String>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,12 +85,24 @@ pub(crate) struct Mobile {
     probe: Option<Entity<Probe>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
+    #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
+    #[cfg(target_os = "ios")]
+    composer_owner: ComposerOwner,
+    #[cfg(target_os = "ios")]
+    composer_epoch: u64,
+    #[cfg(target_os = "ios")]
+    composer_revision: u64,
+    #[cfg(target_os = "ios")]
+    probe_text: String,
+    #[cfg(target_os = "ios")]
+    _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
-    client: Option<PairedClient>,
-    origin: String,
+    pub(crate) client: Option<PairedClient>,
+    pub(crate) origin: String,
+    pub(crate) updates: updates::Updates,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -112,6 +138,21 @@ impl Mobile {
                 .placeholder("Pairing code")
                 .masked(true)
         });
+        #[cfg(target_os = "ios")]
+        let composer_task = {
+            let events = ios_composer::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
@@ -120,6 +161,7 @@ impl Mobile {
         let subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            #[cfg(target_os = "android")]
             cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
@@ -154,12 +196,24 @@ impl Mobile {
             probe: None,
             address,
             code,
+            #[cfg(target_os = "android")]
             composer,
+            #[cfg(target_os = "ios")]
+            composer_owner: ComposerOwner::Hidden,
+            #[cfg(target_os = "ios")]
+            composer_epoch: 0,
+            #[cfg(target_os = "ios")]
+            composer_revision: 0,
+            #[cfg(target_os = "ios")]
+            probe_text: String::new(),
+            #[cfg(target_os = "ios")]
+            _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
+            updates: updates::Updates::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -188,6 +242,11 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             tap_task: None,
         };
+        #[cfg(target_os = "ios")]
+        if std::env::args_os().any(|arg| arg == "--input-test") {
+            app.open_probe(window, cx);
+            return app;
+        }
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
         app.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -226,13 +285,136 @@ impl Mobile {
         }
     }
 
-    fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
+    #[cfg(target_os = "ios")]
+    fn current_composer_owner(&self) -> ComposerOwner {
+        match self.screen {
+            Screen::Conversation => {
+                ComposerOwner::Conversation(self.scope.clone(), self.owner().map(str::to_owned))
+            }
+            Screen::InputTest => ComposerOwner::Probe,
+            _ => ComposerOwner::Hidden,
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn sync_native_composer(&mut self) {
+        let owner = self.current_composer_owner();
+        if owner != self.composer_owner {
+            self.composer_epoch += 1;
+            self.composer_revision = 0;
+            self.composer_owner = owner;
+        }
+        let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
+            ComposerOwner::Conversation(_, owner) => {
+                let id = owner.as_deref();
+                let running = id
+                    .and_then(|id| self.store()?.transcript(id))
+                    .is_some_and(|transcript| transcript.active_turn().is_some());
+                let text = self.store().map_or("", |store| store.draft(id));
+                (true, true, self.can_submit(), running, text)
+            }
+            ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Hidden => (false, false, false, false, ""),
+        };
+        ios_composer::show(
+            self.composer_epoch,
+            self.composer_revision,
+            ios_composer::Controls {
+                visible,
+                conversation,
+                can_submit,
+                running,
+            },
+            text,
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    fn composer_event(
+        &mut self,
+        event: ios_composer::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ios_composer::Action as NativeAction;
+        if event.epoch != self.composer_epoch
+            || self.composer_owner != self.current_composer_owner()
+        {
+            return;
+        }
+
+        self.composer_revision = event.revision;
+        match event.action {
+            NativeAction::Edit(text) => {
+                if self.screen == Screen::InputTest {
+                    self.probe_text = text;
+                } else {
+                    self.edit_conversation(text);
+                }
+            }
+            NativeAction::Submit(text) if self.screen == Screen::Conversation => {
+                let has_text = !text.trim().is_empty();
+                self.edit_conversation(text);
+                if has_text && self.can_submit() {
+                    self.submit(window, cx);
+                }
+            }
+            NativeAction::Stop if self.screen == Screen::Conversation => {
+                if let Some(owner) = self.owner().map(str::to_owned) {
+                    self.action(Action::Stop(owner), window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn edit_conversation(&mut self, text: String) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), text);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn continue_new_conversation(&mut self) {
+        let (Screen::Conversation, ComposerOwner::Conversation(_, None)) =
+            (self.screen, &self.composer_owner)
+        else {
+            return;
+        };
+        let Some(id) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if let Some(store) = self.store_mut() {
+            let next_draft = store.draft(None).to_owned();
+            if !next_draft.is_empty() {
+                store.edit(None, String::new());
+                store.edit(Some(&id), next_draft);
+            }
+        }
+        // This is the same visible conversation. Keep accepting edits already
+        // sent by UIKit while the host was assigning its new thread ID.
+        self.composer_owner = self.current_composer_owner();
+    }
+
+    pub(crate) fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
         self.error = Some(error.to_string());
         cx.notify();
     }
 
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        // An update reply belongs to the screen that asked. Leaving it drops
+        // the wait, and coming back asks the host again.
+        if self.screen == Screen::Updates && screen != Screen::Updates {
+            self.updates.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -290,6 +472,7 @@ impl Mobile {
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
+        self.updates.reset();
         self.folders = None;
         self.browsing_unavailable = false;
         #[cfg(target_os = "ios")]
@@ -538,6 +721,8 @@ impl Mobile {
                                         != old_selection.as_deref()
                                 {
                                     app.creating = false;
+                                    #[cfg(target_os = "ios")]
+                                    app.continue_new_conversation();
                                 }
                                 app.refresh_conversation(window, cx);
                                 #[cfg(target_os = "ios")]
@@ -595,14 +780,17 @@ impl Mobile {
         self.list_len = len;
         self.list_prepended = prepended;
         if self.screen == Screen::Conversation {
-            let value = self
-                .store()
-                .map(|store| store.draft(owner.as_deref()))
-                .unwrap_or_default();
-            if self.composer.read(cx).value().as_ref() != value {
-                let value = value.to_owned();
-                self.composer
-                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            #[cfg(target_os = "android")]
+            {
+                let value = self
+                    .store()
+                    .map(|store| store.draft(owner.as_deref()))
+                    .unwrap_or_default();
+                if self.composer.read(cx).value().as_ref() != value {
+                    let value = value.to_owned();
+                    self.composer
+                        .update(cx, |input, cx| input.set_value(value, window, cx));
+                }
             }
             self.refresh_questions(window, cx);
         }
@@ -698,6 +886,13 @@ impl Mobile {
         }
     }
 
+    fn can_submit(&self) -> bool {
+        let owner = self.owner();
+        self.store().is_some_and(|store| {
+            store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
+        })
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
@@ -749,6 +944,7 @@ impl Mobile {
                 match result {
                     Ok(warning) => {
                         app.client = None;
+                        app.updates.reset();
                         #[cfg(target_os = "ios")]
                         {
                             app.notifications = notifications::Notifications::default();
@@ -984,20 +1180,23 @@ fn keyboard(event: &InputEvent) {
     }
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).label(label).h(px(44.))
 }
 
-fn column() -> gpui::Div {
+pub(crate) fn column() -> gpui::Div {
     div().flex().flex_col().min_h_0().gap_2()
 }
 
-fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        self.sync_native_composer();
+
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
             Screen::Projects => ("Projects", None),
@@ -1006,6 +1205,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1044,6 +1244,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -1095,6 +1296,8 @@ impl Mobile {
     fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         self.before_test = self.screen;
+        #[cfg(target_os = "ios")]
+        self.probe_text.clear();
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
     }
@@ -1360,7 +1563,13 @@ impl Mobile {
         let view = scroll("host-settings").child(self.origin.clone());
         #[cfg(target_os = "ios")]
         let view = view.child(self.notification_controls(cx));
-        view.child(
+        view.child(button("host-updates", "Host updates").on_click(cx.listener(
+            |app, _, window, cx| {
+                app.navigate(Screen::Updates, window, cx);
+                updates::refresh(app, window, cx);
+            },
+        )))
+        .child(
             button("forget-pairing", "Remove paired host")
                 .danger()
                 .disabled(self.busy)
@@ -1422,13 +1631,11 @@ impl Mobile {
                 },
                 |thread| thread.title(),
             );
+        #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
-        let can_send = store.is_some_and(|store| {
-            store.can_send(owner)
-                && !store.sending(owner)
-                && !store.draft(owner).trim().is_empty()
-                && store.state() == &Connection::Ready
-        });
+        #[cfg(target_os = "android")]
+        let can_send =
+            self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
         let older = owner
             .filter(|_| {
                 transcript
@@ -1483,29 +1690,37 @@ impl Mobile {
                 .flex_1(),
             )
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
-            .child(keyboard_on_tap(
-                Textarea::new(&self.composer),
-                self.composer.read(cx).focus_handle(cx),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .when_some(owner.filter(|_| running).map(str::to_owned), |row, id| {
-                        row.child(button("stop", "Stop").danger().on_click(cx.listener(
-                            move |app, _, window, cx| {
-                                app.action(Action::Stop(id.clone()), window, cx);
-                            },
-                        )))
-                    })
-                    .child(
-                        button("send", if running { "Steer" } else { "Send" })
-                            .primary()
-                            .disabled(!can_send)
-                            .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
-                    ),
-            )
+            .children({
+                #[cfg(target_os = "ios")]
+                let controls: [AnyElement; 0] = [];
+                #[cfg(target_os = "android")]
+                let controls = [
+                    keyboard_on_tap(
+                        Textarea::new(&self.composer),
+                        self.composer.read(cx).focus_handle(cx),
+                    )
+                    .into_any_element(),
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .when_some(owner.filter(|_| running).map(str::to_owned), |row, id| {
+                            row.child(button("stop", "Stop").danger().on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    app.action(Action::Stop(id.clone()), window, cx);
+                                },
+                            )))
+                        })
+                        .child(
+                            button("send", if running { "Steer" } else { "Send" })
+                                .primary()
+                                .disabled(!can_send)
+                                .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
+                        )
+                        .into_any_element(),
+                ];
+                controls
+            })
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
