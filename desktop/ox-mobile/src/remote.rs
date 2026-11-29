@@ -26,15 +26,20 @@ use std::{
 
 use crate::session_end::{self, Attempt, BulkAttempt, Target};
 
-pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient, String)>> {
+/// The saved host list type, re-exported so the screen does not reach into the
+/// private credentials model.
+pub(crate) use crate::credentials_store::PairedHost;
+
+pub(crate) fn cached_client() -> io::Result<Option<(String, String, PairedClient, String)>> {
     let credential = crate::credentials::load()?;
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     eprintln!("OX Mobile Keychain lookup succeeded");
     credential
         .as_ref()
-        .map(|credential| {
+        .map(|(pairing, credential)| {
             let identity = credential.identity();
-            paired_client(credential).map(|(origin, client)| (origin, client, identity))
+            paired_client(credential)
+                .map(|(origin, client)| (pairing.clone(), origin, client, identity))
         })
         .transpose()
 }
@@ -44,13 +49,35 @@ fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> 
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
 }
 
+/// Every saved pairing with its canonical origin. This reads the phone's
+/// storage only: listing hosts makes no request to a host.
+pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
+    crate::credentials::hosts()
+}
+
+/// Open one saved pairing by its local reference.
+///
+/// The client is built before the choice is recorded, so a saved credential
+/// that cannot be opened leaves the previous active host in place. Only after
+/// the client exists does the phone persist this pairing as its choice.
+pub(crate) fn select(pairing: &str) -> io::Result<(String, PairedClient, String)> {
+    let credential = crate::credentials::credential(pairing)?;
+    let identity = credential.identity();
+    let (origin, client) = paired_client(&credential)?;
+    crate::credentials::activate(pairing)?;
+    Ok((origin, client, identity))
+}
+
 /// Explicitly discard pairing data this build cannot read. Only the Pair
 /// screen calls this, after a decode failure.
 pub(crate) fn reset() -> io::Result<bool> {
     crate::credentials::reset()
 }
 
-pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient, String)> {
+pub(crate) fn pair(
+    address: String,
+    code: String,
+) -> io::Result<(String, String, PairedClient, String)> {
     let runtime = client::runtime()?;
     let credential = if code.trim().is_empty() && !address.contains("#pair=") {
         runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?
@@ -60,22 +87,40 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
     };
     let identity = credential.identity();
     let (origin, client) = paired_client(&credential)?;
-    if let Err(error) = crate::credentials::save(&credential) {
-        let _ = runtime.block_on(client.revoke_self());
-        let _ = credential.discard_key();
-        return Err(error);
-    }
-    Ok((origin, client, identity))
+    let pairing = match crate::credentials::save(&credential) {
+        Ok(pairing) => pairing,
+        Err(error) => {
+            let _ = runtime.block_on(client.revoke_self());
+            let _ = credential.discard_key();
+            return Err(error);
+        }
+    };
+    Ok((pairing, origin, client, identity))
 }
 
-pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
+/// Remove this phone's saved pairing for one host. Other saved hosts stay in
+/// the envelope. Returns the pairing that is active afterwards, or `None` when
+/// no host remains, and a warning when the host could not be told to revoke
+/// this device.
+pub(crate) fn remove(
+    client: PairedClient,
+    pairing: String,
+) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
-    crate::credentials::clear()?;
+    let next = crate::credentials::remove(&pairing)?;
+    // The alert preference is one record on the phone, tagged with the
+    // credential it belongs to. Removing this host clears it only once the
+    // removal is durable, and only when the record is this host's, so another
+    // saved host keeps its own choice.
     #[cfg(target_os = "ios")]
-    let _ = crate::push::settings::clear_intent();
-    Ok(revoked.err().map(|_| {
-        "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
-    }))
+    let _ = crate::push::settings::clear_intent(client.local_pairing_id());
+    Ok((
+        next,
+        revoked.err().map(|_| {
+            "Pairing removed from this phone. Remove the device on the host to revoke it there."
+                .into()
+        }),
+    ))
 }
 
 /// Open the reviewed host shell for `project` on this paired host.

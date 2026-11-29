@@ -11,7 +11,7 @@ use crate::{
     move_destinations, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
-    remote::{self, Directory, Folders, Session},
+    remote::{self, Directory, Folders, PairedHost, Session},
     running,
     terminal::Terminal,
     turn_review, updates,
@@ -71,6 +71,7 @@ enum Screen {
     Appearance,
     TextSize,
     Projects,
+    Hosts,
     Folders,
     Routes,
     Catalog,
@@ -241,6 +242,19 @@ pub(crate) struct Mobile {
     draft_save: Option<Task<()>>,
     draft_epoch: u64,
     pub(crate) devices: devices::Devices,
+    /// This phone's local reference for the host `client` belongs to. It keys
+    /// drafts and is what the host list switches by, so two hosts on the same
+    /// origin still keep separate local state.
+    pairing: Option<String>,
+    /// Saved hosts read from this phone's storage, never from a host.
+    hosts: Vec<PairedHost>,
+    /// Where the pair screen came from, so adding a host can be abandoned
+    /// without losing the host list.
+    pair_back: Option<Screen>,
+    /// True while a host switch or pairing request has already been sent and
+    /// its reply is pending. The header Back is held for that wait so the
+    /// screen the reply belongs to cannot be left underneath it.
+    navigation_locked: bool,
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
@@ -260,7 +274,7 @@ pub(crate) struct Mobile {
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
     linked_workers_owner: Option<(Scope, String)>,
-    drafts: HashMap<Scope, ReplicaDrafts>,
+    drafts: HashMap<(Option<String>, Scope), ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
@@ -467,6 +481,10 @@ impl Mobile {
             draft_save: None,
             draft_epoch: 0,
             devices: devices::Devices::default(),
+            pairing: None,
+            hosts: Vec::new(),
+            pair_back: None,
+            navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
@@ -573,8 +591,8 @@ impl Mobile {
                     app.discard_taps();
                 }
                 match result {
-                    Ok(Some((origin, client, identity))) => {
-                        app.connected(origin, client, identity, window, cx)
+                    Ok(Some((pairing, origin, client, identity))) => {
+                        app.connected(pairing, origin, client, identity, window, cx)
                     }
                     Ok(None) => cx.notify(),
                     Err(error) => app.load_failed(error, cx),
@@ -606,18 +624,6 @@ impl Mobile {
     fn flush_drafts(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.persist_drafts();
-    }
-
-    /// Drop the pending draft save and remove the draft file only when it
-    /// records the pairing this handle was opened for. A file another pairing
-    /// wrote is left for that pairing, and no scheduled save can rewrite a
-    /// cleared file afterwards.
-    fn clear_drafts(&mut self) {
-        self.draft_epoch = self.draft_epoch.wrapping_add(1);
-        self.draft_save = None;
-        if let Some(storage) = self.draft_storage.take() {
-            let _ = storage.clear();
-        }
     }
 
     fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1066,21 +1072,31 @@ impl Mobile {
             return;
         }
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::reset() });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
                     Ok(true) => {
-                        // Reset discards the stored pairing. Remove the draft
-                        // file only for the pairing this handle knows; with no
-                        // handle there is no identity to prove the file is
-                        // ours, so another pairing's text is left alone.
-                        app.clear_drafts();
+                        // Flush and park the open host first, then discard every
+                        // draft file this phone can identify. Only names that are
+                        // the legacy file or one validated pairing reference are
+                        // touched, so the reset cannot reach another path.
+                        app.abandon_host(window, cx);
+                        let _ = DraftStorage::reset_all();
+                        app.drafts.clear();
+                        app.hosts.clear();
+                        app.pairing = None;
+                        app.pair_back = None;
+                        app.client = None;
+                        app.origin.clear();
+                        app.updates.reset();
                         app.unreadable_storage = false;
                         app.notice = Some(
                             "Unreadable pairing data was reset. Pair with the host again.".into(),
@@ -1149,6 +1165,11 @@ impl Mobile {
         if self.screen == Screen::Connection && screen != Screen::Connection {
             self.host_connection.reset();
         }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
+        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -1208,6 +1229,7 @@ impl Mobile {
         #[cfg(target_os = "ios")]
         self.discard_taps();
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
@@ -1216,8 +1238,9 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
-                    Ok((origin, client, identity)) => {
+                    Ok((pairing, origin, client, identity)) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -1227,7 +1250,7 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(origin, client, identity, window, cx);
+                        app.connected(pairing, origin, client, identity, window, cx);
                     }
                     Err(error)
                         if matches!(
@@ -1302,50 +1325,208 @@ impl Mobile {
         }
     }
 
+    /// Adopt a freshly opened client and start from its projects. Any state
+    /// attached to the previous host is saved or dropped here, so nothing from
+    /// one host can land in another host's store, catalog or composer.
     fn connected(
         &mut self,
+        pairing: String,
         origin: String,
         client: PairedClient,
         identity: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A scheduled save from the previous pairing must not land on the new
-        // one. Invalidate it before the handle can change.
-        self.draft_epoch = self.draft_epoch.wrapping_add(1);
-        self.draft_save = None;
-        if let Some(previous) = self.draft_storage.take()
-            && previous.identity() != identity.as_str()
-        {
-            let _ = previous.clear();
-        }
-        self.draft_storage = DraftStorage::open(identity).ok();
+        // Flush and drop the host being left first: its pending draft save is
+        // written to its own file and neither can run under the new host.
+        self.abandon_host(window, cx);
+        // One app-private file per local pairing, still gated by the
+        // per-credential identity envelope inside it.
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.pairing = Some(pairing);
         #[cfg(target_os = "ios")]
-        let pairing = client.local_pairing_id().to_owned();
+        let alert_pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
-        self.host_connection.reset();
-        self.updates.reset();
-        // A new host is a new scope even when a project path repeats.
-        self.stop_live_activity();
-        self.running.reset();
-        self.folders = None;
-        self.details.reset(window, cx);
-        self.browsing_unavailable = false;
-        self.move_destinations.close();
-        self.move_review_task = None;
-        self.devices = devices::Devices::default();
-        // A new pairing has a different host; an open handoff form is stale.
-        self.handoff = None;
-        self.turn_review = None;
+        self.pair_back = None;
+        self.unreadable_storage = false;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
         {
-            self.tap.host_changed(&pairing);
+            self.tap.host_changed(&alert_pairing);
             self.bind_alerts(window, cx);
             self.tapped(window, cx);
         }
+    }
+
+    /// Put the current host's local drafts aside under its pairing reference
+    /// and reset everything scoped to it. The drafts stay in memory so
+    /// switching back to the same pairing and scope restores them.
+    ///
+    /// The open composer is written to this host's own file first, then the
+    /// pending save and the file handle are dropped, so a delayed save on the
+    /// host being left can neither run under the new host nor write its text
+    /// into the new host's file.
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_drafts();
+        self.draft_save = None;
+        self.draft_storage = None;
+        self.catalog.stop();
+        self.stop_live_activity();
+        self.clear_mention_search();
+        if let Some(previous_scope) = self.scope.clone()
+            && let Some(drafts) = self.store_mut().and_then(Store::take_replica_drafts)
+        {
+            let key = (self.pairing.clone(), previous_scope);
+            self.drafts.insert(key, drafts);
+        }
+        self.events = None;
+        self.session = None;
+        self.scope = None;
+        self.host_terminal = None;
+        self.turn_review = None;
+        self.usage_open = None;
+        self.linked_workers_owner = None;
+        self.access_picker = access_picker::AccessPicker::default();
+        self.move_destinations.close();
+        self.move_review_task = None;
+        self.creating = false;
+        self.question_fields = None;
+        self.question_subscriptions.clear();
+        // Host settings, the handoff form and the process list belong to the
+        // host being left, and a status read still in flight must not fill
+        // them for the next one.
+        self.host_connection.reset();
+        self.account = Account::default();
+        self.terminal = None;
+        self.login = None;
+        self.status = None;
+        #[cfg(target_os = "ios")]
+        {
+            self.notifications = notifications::Notifications::default();
+            if self.client.is_some() {
+                self.discard_taps();
+            }
+        }
+        self.running.reset();
+        self.updates.reset();
+        self.devices = devices::Devices::default();
+        self.details.reset(window, cx);
+        self.provider_keys = None;
+        self.providers = None;
+        self.handoff = None;
+        self.file_patch = None;
+        self.project = None;
+        self.folders = None;
+        self.browsing_unavailable = false;
+        self.directory = Directory {
+            projects: vec![],
+            routes: vec![],
+            host_name: None,
+        };
+        self.list.reset(0);
+        self.list_owner = None;
+        self.list_len = 0;
+        self.list_prepended = 0;
+        #[cfg(target_os = "android")]
+        self.composer
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Show the saved host list. Reads this phone's storage only.
+    fn open_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.navigate(Screen::Hosts, window, cx);
+        self.refresh_hosts(window, cx);
+    }
+
+    fn refresh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_spawn(async move { remote::hosts() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                if app.screen != Screen::Hosts {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(hosts) => app.hosts = hosts,
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open one saved pairing. Its local reference selects the credential, so
+    /// two hosts can never be confused for one another even if they share a
+    /// display name.
+    fn choose_host(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.pairing.as_deref() == Some(pairing.as_str()) && self.client.is_some() {
+            self.navigate(Screen::Projects, window, cx);
+            return;
+        }
+        self.busy = true;
+        self.navigation_locked = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let selected = pairing.clone();
+        let task = cx.background_spawn(async move { remote::select(&pairing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                app.navigation_locked = false;
+                match result {
+                    Ok((origin, client, identity)) => {
+                        app.connected(selected.clone(), origin, client, identity, window, cx)
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Leave the host list for the existing pair form, keeping a way back.
+    fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.pair_back = Some(Screen::Hosts);
+        self.navigate(Screen::Pair, window, cx);
+    }
+
+    /// Back from the pair form. A pairing request already sent holds Back, so
+    /// this only runs once it has finished. Cancelling "Add a host" discards
+    /// what was typed, so the next visit starts blank.
+    fn leave_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        let Some(back) = self.pair_back.take() else {
+            return;
+        };
+        self.address
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.navigate(back, window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1576,9 +1757,11 @@ impl Mobile {
                     if let Some(previous_scope) = app.scope.clone()
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
-                        app.drafts.insert(previous_scope, drafts);
+                        let key = (app.pairing.clone(), previous_scope);
+                        app.drafts.insert(key, drafts);
                     }
-                    if let Some(drafts) = app.drafts.remove(&resolved) {
+                    let key = (app.pairing.clone(), resolved.clone());
+                    if let Some(drafts) = app.drafts.remove(&key) {
                         session.store.restore_replica_drafts(drafts);
                     } else {
                         app.restore_persisted_drafts(&resolved, &mut session.store);
@@ -2474,50 +2657,44 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        let Some(pairing) = self.pairing.clone() else {
+            // A client without a local reference was not saved by this build.
+            // Refuse rather than fall back to clearing every saved host.
+            self.failure(
+                io::Error::other("This host is not stored on this phone."),
+                cx,
+            );
+            return;
+        };
         self.busy = true;
-        let task = cx.background_spawn(async move { remote::remove(client) });
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let removed = pairing.clone();
+        let task = cx.background_spawn(async move { remote::remove(client, pairing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(warning) => {
-                        app.clear_drafts();
-                        app.stop_live_activity();
-                        app.catalog.stop();
+                    Ok((next, warning)) => {
+                        app.abandon_host(window, cx);
+                        // Only this host's drafts go; the other hosts keep theirs.
+                        app.drafts
+                            .retain(|(host, _), _| host.as_deref() != Some(removed.as_str()));
+                        let _ = DraftStorage::clear_pairing(&removed);
+                        app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
-                        app.host_connection.reset();
-                        app.account = Account::default();
-                        app.terminal = None;
-                        app.status = None;
-                        app.devices = devices::Devices::default();
-                        app.updates.reset();
-                        app.running.reset();
-                        app.session = None;
-                        app.events = None;
-                        app.host_terminal = None;
-                        app.scope = None;
-                        app.move_destinations.close();
-                        app.move_review_task = None;
-                        app.handoff = None;
-                        app.turn_review = None;
-                        app.drafts.clear();
-                        app.question_fields = None;
-                        app.question_subscriptions.clear();
                         app.origin.clear();
-                        #[cfg(target_os = "ios")]
-                        {
-                            app.notifications = notifications::Notifications::default();
-                            app.discard_taps();
+                        app.pairing = next.clone();
+                        app.pair_back = None;
+                        match next {
+                            Some(_) => {
+                                app.navigate(Screen::Hosts, window, cx);
+                                app.refresh_hosts(window, cx);
+                            }
+                            None => app.navigate(Screen::Pair, window, cx),
                         }
-                        app.directory.projects.clear();
-                        app.directory.routes.clear();
-                        app.directory.host_name = None;
-                        app.folders = None;
-                        app.details.reset(window, cx);
-                        app.browsing_unavailable = false;
-                        app.provider_keys = None;
-                        app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
                     Err(error) => app.failure(error, cx),
@@ -2862,10 +3039,16 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
-            Screen::Pair => ("OX Mobile", None),
+            Screen::Pair => ("OX Mobile", self.pair_back),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
+            // Without an open host the list came from removing one, so there
+            // is no project screen to go back to; every row still opens.
+            Screen::Hosts => (
+                "Paired hosts",
+                self.client.is_some().then_some(Screen::Projects),
+            ),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
@@ -2888,18 +3071,27 @@ impl Render for Mobile {
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
+        let back_locked = self.navigation_locked;
         let header = div()
             .flex()
             .justify_between()
             .items_center()
             .gap_1()
             .when_some(back, |header, back| {
-                header.child(button("back", "Back").on_click(cx.listener(
-                    move |app, _, window, cx| {
-                        app.interrupt_tap();
-                        app.navigate(back, window, cx);
-                    },
-                )))
+                header.child(
+                    button("back", "Back")
+                        // A switch or pairing request is already in flight; its
+                        // reply owns this screen, so Back waits for it.
+                        .disabled(back_locked)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.interrupt_tap();
+                            if app.screen == Screen::Pair {
+                                app.leave_pair(window, cx);
+                            } else {
+                                app.navigate(back, window, cx);
+                            }
+                        })),
+                )
             })
             .child(
                 div()
@@ -2922,6 +3114,7 @@ impl Render for Mobile {
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Hosts => self.hosts_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
@@ -3123,6 +3316,11 @@ impl Mobile {
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("projects")
             .child(
+                button("paired-hosts", "Paired hosts")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+            )
+            .child(
                 button(
                     "refresh-projects",
                     if self.busy {
@@ -3308,6 +3506,67 @@ impl Mobile {
             .err()
             .map(|_| "Could not save text size for the next launch.".into());
         cx.notify();
+    }
+
+    /// The saved hosts on this phone. Each row shows only the canonical origin
+    /// and whether it is the host this app currently holds; the local pairing
+    /// reference stays internal and no host is contacted to draw the list.
+    fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("paired-hosts")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This phone keeps a separate device pairing for each host."),
+            )
+            .when(self.busy, |view| view.child("Loading hosts…"))
+            .when(self.hosts.is_empty() && !self.busy, |view| {
+                view.child("No hosts are saved on this phone yet.")
+            })
+            .children(self.hosts.iter().enumerate().map(|(index, host)| {
+                let pairing = host.pairing.clone();
+                let current = self.pairing.as_deref() == Some(host.pairing.as_str());
+                let open = current && self.client.is_some();
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(div().child(host.origin.clone()))
+                    .when(current, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if open {
+                                    "Current host"
+                                } else {
+                                    "Saved as the current host"
+                                }),
+                        )
+                    })
+                    .child(
+                        button(
+                            ("host", index),
+                            if open {
+                                "Open projects"
+                            } else {
+                                "Switch to this host"
+                            },
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.choose_host(pairing.clone(), window, cx);
+                            },
+                        )),
+                    )
+            }))
+            .child(
+                button("add-host", "Add a host")
+                    .primary()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
+            )
     }
 
     fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3510,6 +3769,14 @@ impl Mobile {
                     host_details::refresh(app, window, cx);
                 },
             )))
+            .child(
+                button("host-connection", "Host connection").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Connection, window, cx);
+                        host_connection::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {

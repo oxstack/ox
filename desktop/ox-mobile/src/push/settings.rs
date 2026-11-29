@@ -55,12 +55,26 @@ impl Intent {
     }
 }
 
-pub(crate) fn clear_intent() -> io::Result<()> {
-    match delete_generic_password(SERVICE, ACCOUNT) {
-        Ok(()) => Ok(()),
+/// Forget the saved alert preference of `pairing_id` only.
+///
+/// There is one record on the phone, tagged with the credential it was saved
+/// for. Another saved host's choice, and a record this build cannot read, are
+/// left for their own host.
+pub(crate) fn clear_intent(pairing_id: &str) -> io::Result<()> {
+    match get_generic_password(SERVICE, ACCOUNT) {
+        Ok(bytes) if matches!(Intent::decode(pairing_id, &bytes), Ok(Some(_))) => {
+            match delete_generic_password(SERVICE, ACCOUNT) {
+                Ok(()) => Ok(()),
+                Err(error) if error.code() == NOT_FOUND => Ok(()),
+                Err(_) => Err(io::Error::other(
+                    "Could not clear the phone's alert preference.",
+                )),
+            }
+        }
+        Ok(_) => Ok(()),
         Err(error) if error.code() == NOT_FOUND => Ok(()),
         Err(_) => Err(io::Error::other(
-            "Could not clear the phone's alert preference.",
+            "Could not read the phone's alert preference.",
         )),
     }
 }
