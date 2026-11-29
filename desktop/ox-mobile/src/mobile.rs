@@ -1,17 +1,20 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, keyboard_on_tap,
+    catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
+    running,
     terminal::Terminal,
     updates,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
     prelude::FluentBuilder, px, relative,
 };
@@ -27,15 +30,22 @@ use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
-    runtime::RequestId,
+    runtime::{RequestId, Route},
     store::{Connection, Store, replica::ReplicaDrafts},
-    transcript::{Row, item::Item},
+    transcript::{
+        Entry, ItemKey, Row, Transcript,
+        item::{FileChange, Item},
+    },
 };
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
+use crate::file_change;
+
+#[cfg(target_os = "ios")]
+mod notifications;
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,8 +58,11 @@ enum Screen {
     Sessions,
     Conversation,
     Terminal,
+    Handoff,
     Settings,
+    ChatGpt,
     Updates,
+    Running,
     InputTest,
 }
 
@@ -67,6 +80,18 @@ struct ReviewedAsk {
     token: String,
 }
 
+/// The open "Continue in…" form. Its source binding is fixed when it opens, so
+/// a selection or host change cannot make it act on another conversation.
+struct HandoffForm {
+    binding: handoff::Binding,
+    route: Option<Route>,
+    request_id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    /// This attempt finished or its delivery could not be confirmed.
+    done: bool,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
@@ -74,6 +99,8 @@ pub(crate) struct Mobile {
     pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
+    handoff_request: Entity<InputState>,
+    handoff: Option<HandoffForm>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     #[cfg(target_os = "ios")]
@@ -89,9 +116,14 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    account: Account,
+    terminal: Option<TerminalAccess>,
+    login: Option<ChatGptLogin>,
+    status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
+    pub(crate) running: running::Running,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -99,8 +131,11 @@ pub(crate) struct Mobile {
     scope: Option<Scope>,
     session: Option<Session>,
     drafts: HashMap<Scope, ReplicaDrafts>,
-    terminal: Option<Entity<Terminal>>,
-    terminal_back: Screen,
+    /// File patches the person opened, by transcript turn, item and file index.
+    /// The map holds only display counts; the patch text stays in the transcript.
+    file_patch: Option<((String, String, usize), usize)>,
+    host_terminal: Option<Entity<Terminal>>,
+    host_terminal_back: Screen,
     #[cfg(target_os = "ios")]
     terminal_protection_request: Option<Task<()>>,
     creating: bool,
@@ -112,9 +147,7 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
-    #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
@@ -123,7 +156,15 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
 }
+
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -134,6 +175,8 @@ impl Mobile {
                 .placeholder("Pairing code")
                 .masked(true)
         });
+        let handoff_request =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Request for the new session"));
         #[cfg(target_os = "ios")]
         let composer_task = {
             let events = ios_composer::events();
@@ -157,6 +200,13 @@ impl Mobile {
         let subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
+                keyboard(event);
+                // The Start button follows whether a request has been typed.
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             #[cfg(target_os = "android")]
             cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
                 keyboard(event);
@@ -172,7 +222,6 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -187,6 +236,20 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -194,6 +257,8 @@ impl Mobile {
             catalog,
             address,
             code,
+            handoff_request,
+            handoff: None,
             #[cfg(target_os = "android")]
             composer,
             #[cfg(target_os = "ios")]
@@ -209,9 +274,14 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
+            account: Account::default(),
+            terminal: None,
+            login: None,
+            status: None,
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
+            running: running::Running::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -222,8 +292,9 @@ impl Mobile {
             scope: None,
             session: None,
             drafts: HashMap::new(),
-            terminal: None,
-            terminal_back: Screen::Sessions,
+            file_patch: None,
+            host_terminal: None,
+            host_terminal_back: Screen::Sessions,
             #[cfg(target_os = "ios")]
             terminal_protection_request: None,
             creating: false,
@@ -235,14 +306,16 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
-            #[cfg(target_os = "ios")]
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -300,6 +373,18 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
     }
 
     #[cfg(target_os = "ios")]
@@ -433,22 +518,37 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        window.blur(cx);
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.host_terminal = None;
+        }
         #[cfg(target_os = "ios")]
         if screen != Screen::Settings {
             self.terminal_protection_request = None;
         }
-        if self.screen == Screen::Terminal && screen != Screen::Terminal {
-            // Back drops the operator socket; the host reaps the shell.
-            self.terminal = None;
+        window.blur(cx);
+        if screen != Screen::ChatGpt {
+            // Leaving the sign-in screen closes its operator socket, so the
+            // host reaps the process and no terminal output outlives the view.
+            self.login = None;
         }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        // The process list is a snapshot too. A reply for the screen that was
+        // left must not land on the one now showing.
+        if self.screen == Screen::Running && screen != Screen::Running {
+            self.running.cancel();
+        }
         self.screen = screen;
         self.error = None;
+        if returning_to_conversation {
+            self.refresh_conversation(window, cx);
+        }
         cx.notify();
     }
 
@@ -496,7 +596,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.qr_scanning {
             return;
@@ -508,7 +607,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
         if self.screen != Screen::Pair {
@@ -557,10 +655,15 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.updates.reset();
+        self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
+        // A new pairing has a different host; an open handoff form is stale.
+        self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(target_os = "ios")]
+        self.bind_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -719,6 +822,9 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                // The subscription this form sent through is gone. Its reply
+                // cannot arrive on the new one, so the form must not act.
+                app.handoff = None;
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting {
@@ -729,14 +835,24 @@ impl Mobile {
                     while let Ok(first) = incoming.recv_async().await {
                         let events = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
-                            .collect();
+                            .collect::<Vec<_>>();
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
+                                let handoff_reply = app
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|form| form.request_id.as_deref())
+                                    .and_then(|id| {
+                                        events.iter().find_map(|event| handoff::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
+                                }
+                                if let Some(reply) = handoff_reply {
+                                    app.finish_handoff(reply, window, cx);
                                 }
                                 if app.creating
                                     && was_opening
@@ -852,6 +968,7 @@ impl Mobile {
                 (transcript.len(), transcript.prepended())
             });
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+            self.file_patch = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -985,8 +1102,8 @@ impl Mobile {
             return;
         };
         let back = self.screen;
-        self.terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
-        self.terminal_back = back;
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
+        self.host_terminal_back = back;
         self.navigate(Screen::Terminal, window, cx);
     }
 
@@ -1043,6 +1160,137 @@ impl Mobile {
         }
     }
 
+    /// Open "Continue in…" for the selected conversation. The form records the
+    /// exact scope, thread and paired host it was opened against.
+    fn open_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let Some(thread) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if self.store().is_none() {
+            return;
+        }
+        // Keep a form that still belongs to this conversation, so going back
+        // and returning does not lose a pending request or its typed text.
+        let reusable = self.handoff.as_ref().is_some_and(|form| {
+            !form.done
+                && form
+                    .binding
+                    .is_current(Some(&scope), Some(&thread), &self.origin)
+        });
+        if reusable {
+            self.navigate(Screen::Handoff, window, cx);
+            return;
+        }
+        self.handoff_request
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.handoff = Some(HandoffForm {
+            route: handoff::default_route(&scope, &self.directory.routes),
+            binding: handoff::Binding {
+                scope,
+                thread,
+                origin: self.origin.clone(),
+            },
+            request_id: None,
+            status: None,
+            error: None,
+            done: false,
+        });
+        self.navigate(Screen::Handoff, window, cx);
+    }
+
+    /// Send the typed, host-side `StartHandoff`. The source is the thread the
+    /// form opened on and the destination is one exact configured route; the
+    /// mode stays inherited and YOLO is never confirmed here.
+    fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.handoff.as_ref() else {
+            return;
+        };
+        if form.request_id.is_some() || form.done {
+            return;
+        }
+        let binding = form.binding.clone();
+        let Some(route) = form.route.clone() else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("No model route is available on this host.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin) {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error =
+                    Some("This form belongs to a conversation that is no longer selected. Open Continue in… again.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let request = self.handoff_request.read(cx).value().to_string();
+        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+            Ok(start) => start,
+            Err(error) => {
+                if let Some(form) = self.handoff.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("Reconnect to the host before starting a handoff.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let result = store.start_replica_handoff(start);
+        if let Some(form) = self.handoff.as_mut() {
+            match result {
+                Ok(id) => {
+                    form.request_id = Some(id);
+                    form.status = None;
+                    form.error = None;
+                    window.blur(cx);
+                }
+                Err(error) => form.error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_handoff(
+        &mut self,
+        reply: handoff::Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.handoff.as_mut() else {
+            return;
+        };
+        form.request_id = None;
+        match reply {
+            handoff::Reply::Started(route) => {
+                form.status = Some(format!("Continued in {route}."));
+                form.done = true;
+                self.handoff_request
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            handoff::Reply::Refused(message) => form.error = Some(message),
+            handoff::Reply::Unknown => {
+                form.error = Some(
+                    "The host did not confirm this handoff. Check the session list before trying again."
+                        .into(),
+                );
+                form.done = true;
+            }
+        }
+    }
+
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
@@ -1057,15 +1305,24 @@ impl Mobile {
                     Ok(warning) => {
                         app.catalog.stop();
                         app.client = None;
+                        app.account = Account::default();
+                        app.terminal = None;
+                        app.status = None;
                         app.updates.reset();
+                        app.running.reset();
                         app.session = None;
                         app.events = None;
-                        app.terminal = None;
+                        app.host_terminal = None;
                         app.scope = None;
+                        app.handoff = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
                         app.origin.clear();
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                        }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
@@ -1115,9 +1372,12 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
-            Screen::Terminal => ("Host terminal", Some(self.terminal_back)),
+            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
+            Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
+            Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1138,9 +1398,12 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(
-                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
-                ))
+                header.child(button("settings", "Settings").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Settings, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    },
+                )))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -1151,11 +1414,14 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Terminal => self
-                .terminal
+                .host_terminal
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -1215,7 +1481,6 @@ impl Mobile {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        #[cfg(target_os = "ios")]
         let form = form
             .child(
                 button(
@@ -1247,8 +1512,6 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        #[cfg(target_os = "android")]
-        let pair = pair.primary();
         form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
@@ -1517,14 +1780,50 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
         let settings = scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("ChatGPT"),
+                    )
+                    .child(div().text_sm().child(self.chatgpt_status()))
+                    .child(
+                        button("chatgpt-sign-in", "Sign in with ChatGPT")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::ChatGpt, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
                     updates::refresh(app, window, cx);
                 },
             )))
+            .children(notification_controls)
+            .child(
+                button("host-running", "Running processes").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Running, window, cx);
+                        running::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
@@ -1578,6 +1877,136 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("handoff");
+        let Some(form) = self.handoff.as_ref() else {
+            return view.child("Open Continue in… from a conversation.");
+        };
+        let source = form.binding.scope.route.clone();
+        let current = form
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin);
+        let routes: Vec<Route> = handoff::supported_routes(&self.directory.routes)
+            .cloned()
+            .collect();
+        let title = self
+            .store()
+            .and_then(|store| {
+                store
+                    .threads()
+                    .iter()
+                    .find(|thread| thread.id == form.binding.thread)
+            })
+            .map(|thread| thread.title().to_owned())
+            .unwrap_or_else(|| "this conversation".to_owned());
+        let provider_notice = form
+            .route
+            .as_ref()
+            .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
+        let request = self.handoff_request.read(cx).value().trim().to_owned();
+        let can_start = current
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && form.request_id.is_none()
+            && !form.done
+            && form.route.is_some()
+            && !routes.is_empty()
+            && !request.is_empty();
+
+        let mut view = view
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Starts a new session from {title} on {}.",
+                        source.label()
+                    )),
+            )
+            .when(routes.is_empty(), |view| {
+                view.child("No runtime or model route is configured on this host. Configure one on the host, then refresh projects.")
+            })
+            .children(routes.iter().enumerate().map(|(index, route)| {
+                let chosen = form.route.as_ref() == Some(route);
+                let route = route.clone();
+                button(("handoff-route", index), route.label())
+                    .selected(chosen)
+                    .disabled(form.request_id.is_some() || form.done)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(form) = app.handoff.as_mut() {
+                            if form.request_id.is_some() || form.done {
+                                return;
+                            }
+                            if form.route.as_ref() != Some(&route) {
+                                form.route = Some(route.clone());
+                                form.status = None;
+                                form.error = None;
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .when_some(provider_notice, |view, notice| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Permission mode: inherited from this session."),
+            )
+            .child(keyboard_on_tap(
+                Input::new(&self.handoff_request).disabled(form.request_id.is_some() || form.done),
+                self.handoff_request.read(cx).focus_handle(cx),
+            ));
+        if !current && !form.done {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This form belongs to a conversation that is no longer selected. Open Continue in… again."),
+            );
+        }
+        if let Some(error) = form.error.clone() {
+            view = view.child(div().text_sm().text_color(cx.theme().danger).child(error));
+        }
+        if form.request_id.is_some() {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Waiting for the host to answer…"),
+            );
+        }
+        if let Some(status) = form.status.clone() {
+            view = view.child(div().text_sm().child(status));
+        }
+        view.child(
+            button(
+                "start-handoff",
+                if form.request_id.is_some() {
+                    "Starting…"
+                } else {
+                    "Start"
+                },
+            )
+            .primary()
+            .disabled(!can_start)
+            .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
+        )
+        .when(form.done, |view| {
+            view.child(button("handoff-back", "Back to conversation").on_click(
+                cx.listener(|app, _, window, cx| app.navigate(Screen::Conversation, window, cx)),
+            ))
+        })
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1639,16 +2068,81 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
 
         column()
             .flex_1()
             .min_h_0()
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_owned()),
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title.to_owned()),
+                    )
+                    .when(owner.is_some() && !self.creating, |row| {
+                        row.child(button("continue-in", "Continue in…").on_click(
+                            cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                        ))
+                    }),
             )
+            .when_some(memory_activity, |view, labels| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Recent memory activity"),
+                        )
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned())
+                        })),
+                )
+            })
             .child(self.connection(cx))
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    column()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(move_progress.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(move_progress.detail),
+                        ),
+                )
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
@@ -1676,10 +2170,13 @@ impl Mobile {
                 )))
             })
             .child(
-                list(self.list.clone(), move |index, _, cx| {
+                list(self.list.clone(), move |index, window, cx| {
                     weak.upgrade().map_or_else(
                         || div().into_any_element(),
-                        |app| app.read(cx).message_row(index),
+                        |app| {
+                            let view = app.read(cx);
+                            view.message_row(index, &app, window, cx)
+                        },
                     )
                 })
                 .min_h_0()
@@ -1831,95 +2328,347 @@ impl Mobile {
             .child(pane.flex_shrink_0())
     }
 
-    fn message_row(&self, index: usize) -> AnyElement {
+    fn message_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
             return div().into_any_element();
         };
         match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
-                .map(|entry| message(&key.item, &entry.item, &entry.output))
+                .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
                 .unwrap_or_else(|| div().into_any_element()),
             Some(Row::Tools(keys)) => column()
                 .children(keys.iter().filter_map(|key| {
-                    transcript
-                        .entry(key)
-                        .map(|entry| message(&key.item, &entry.item, &entry.output))
+                    transcript.entry(key).map(|entry| {
+                        self.message(index, key, entry, transcript, entity, window, cx)
+                    })
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
         }
     }
-}
 
-fn message(id: &str, item: &Item, output: &str) -> AnyElement {
-    let (label, text, markdown) = match item {
-        Item::UserMessage { content } => (
-            "You",
-            content
-                .iter()
-                .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            false,
-        ),
-        Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
-        Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
-        Item::Plan { text } => ("Plan", text.clone(), true),
-        Item::CommandExecution {
-            command,
-            status,
-            aggregated_output,
-            ..
-        } => (
-            "Command",
-            format!(
-                "{command}\n{status}\n{}",
-                excerpt(if output.is_empty() {
-                    aggregated_output.as_deref().unwrap_or_default()
+    #[allow(clippy::too_many_arguments)]
+    fn message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        entry: &Entry,
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Item::FileChange { status, changes } = &entry.item else {
+            let (label, text, markdown) = match &entry.item {
+                Item::UserMessage { content } => (
+                    "You",
+                    content
+                        .iter()
+                        .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    false,
+                ),
+                Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
+                Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
+                Item::Plan { text } => ("Plan", text.clone(), true),
+                Item::CommandExecution {
+                    command,
+                    status,
+                    aggregated_output,
+                    ..
+                } => (
+                    "Command",
+                    format!(
+                        "{command}\n{status}\n{}",
+                        excerpt(if entry.output.is_empty() {
+                            aggregated_output.as_deref().unwrap_or_default()
+                        } else {
+                            entry.output.as_str()
+                        })
+                    ),
+                    false,
+                ),
+                Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
+                    ("Tool", format!("{tool} · {status}"), false)
+                }
+                Item::McpToolCall {
+                    tool,
+                    server,
+                    status,
+                } => ("Tool", format!("{server}/{tool} · {status}"), false),
+                Item::WebSearch { query } => ("Search", query.clone(), false),
+                Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
+                Item::FileChange { .. } => unreachable!("handled above"),
+            };
+            return column()
+                .py_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(if markdown {
+                    TextView::markdown(SharedString::from(key.item.clone()), text)
+                        .into_any_element()
                 } else {
-                    output
+                    div().text_sm().child(text).into_any_element()
                 })
-            ),
-            false,
-        ),
-        Item::FileChange { status, changes } => (
-            "Files",
-            format!(
-                "{status}\n{}",
-                changes
-                    .iter()
-                    .map(|change| change.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-            false,
-        ),
-        Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
-            ("Tool", format!("{tool} · {status}"), false)
-        }
-        Item::McpToolCall {
-            tool,
-            server,
-            status,
-        } => ("Tool", format!("{server}/{tool} · {status}"), false),
-        Item::WebSearch { query } => ("Search", query.clone(), false),
-        Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
-    };
-    column()
-        .py_2()
-        .child(
+                .into_any_element();
+        };
+        self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
+    }
+
+    /// A file edit already projected into the signed transcript. Opening a row
+    /// lays out a bounded page of the exact patch text; it never reads the path,
+    /// runs a command, follows a link or copies anything.
+    #[allow(clippy::too_many_arguments)]
+    fn file_change_message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        status: &str,
+        changes: &[FileChange],
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let pending = patch_pending(status);
+        let mut card = column().py_2().child(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(label),
-        )
-        .child(if markdown {
-            TextView::markdown(SharedString::from(id.to_owned()), text).into_any_element()
+                .child("Files"),
+        );
+        let count = match changes.len() {
+            0 => "No files".to_owned(),
+            1 => "1 file".to_owned(),
+            count => format!("{count} files"),
+        };
+        let status = status.trim();
+        card = card.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(if status.is_empty() {
+                    count
+                } else {
+                    format!("{status} · {count}")
+                }),
+        );
+        if changes.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if pending {
+                        "No file changes reported yet."
+                    } else {
+                        "No file changes in this item."
+                    }),
+            );
+            return card.into_any_element();
+        }
+
+        // The turn review is already in this transcript. It is only consulted
+        // when the item itself carries no patch for a path.
+        let turn_patches = if changes
+            .iter()
+            .all(|change| file_change::has_text(change.diff.as_ref()))
+        {
+            Vec::new()
         } else {
-            div().text_sm().child(text).into_any_element()
-        })
-        .into_any_element()
+            transcript
+                .reviews
+                .get(&key.turn)
+                .map(|review| review.file_groups())
+                .unwrap_or_default()
+        };
+        let showable = changes.iter().any(|change| {
+            file_change::has_text(change.diff.as_ref())
+                || turn_patches.iter().any(|(path, patches)| {
+                    *path == change.path.as_str()
+                        && patches
+                            .iter()
+                            .any(|patch| file_change::has_text(patch.diff.as_ref()))
+                })
+        });
+        if showable {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Tap a file to show or hide its patch."),
+            );
+        }
+
+        for (file_index, change) in changes.iter().enumerate() {
+            let use_turn_patch = !file_change::has_text(change.diff.as_ref());
+            let patches: Vec<&FileChange> = if use_turn_patch {
+                turn_patches
+                    .iter()
+                    .filter(|(path, _)| *path == change.path.as_str())
+                    .flat_map(|(_, patches)| patches.iter().copied())
+                    .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                    .collect()
+            } else {
+                vec![change]
+            };
+            let path = if change.path.is_empty() {
+                "Patch"
+            } else {
+                change.path.as_str()
+            };
+            if patches.is_empty() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(div().text_sm().child(path.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if pending {
+                                    "Patch not available yet."
+                                } else {
+                                    "Diff unavailable in this transcript."
+                                }),
+                        ),
+                );
+                continue;
+            }
+
+            let patch_key = (key.turn.clone(), key.item.clone(), file_index);
+            let shown = self
+                .file_patch
+                .as_ref()
+                .filter(|(key, _)| key == &patch_key)
+                .map(|(_, offset)| *offset);
+            let open = shown.is_some();
+            let toggle_key = patch_key.clone();
+            let mut file = column().gap_1().child(
+                button(
+                    SharedString::from(format!("file-patch-{}-{file_index}", key.item)),
+                    format!("{} {path}", if open { "▾" } else { "▸" }),
+                )
+                .w_full()
+                .accessibility_label(format!(
+                    "{} patch for {path}",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    app.file_patch = if app
+                        .file_patch
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == toggle_key)
+                    {
+                        None
+                    } else {
+                        Some((toggle_key.clone(), 0))
+                    };
+                    app.list.remeasure_items(0..app.list_len);
+                    cx.notify();
+                })),
+            );
+
+            if let Some(shown) = shown {
+                if use_turn_patch {
+                    file = file.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("From this turn's transcript patch."),
+                    );
+                }
+                let mut block = column()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm();
+                let page = file_change::page(
+                    patches.iter().map(|patch| patch.diff.as_ref()),
+                    shown,
+                    file_change::PAGE_LINES,
+                );
+                block = block.children(page.lines.into_iter().map(|line| {
+                    let color = match line.kind {
+                        file_change::Kind::Added => Some(cx.theme().success),
+                        file_change::Kind::Removed => Some(cx.theme().danger),
+                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                        file_change::Kind::Other => None,
+                    };
+                    let row = div().w_full().child(line.text);
+                    if let Some(color) = color {
+                        row.text_color(color)
+                    } else {
+                        row
+                    }
+                }));
+                let controls = div().flex().gap_2().children(
+                    [
+                        (
+                            "Previous",
+                            (shown > 0).then_some(shown.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "Next",
+                            page.more
+                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, offset)| offset.map(|offset| (label, offset)))
+                    .map(|(label, offset)| {
+                        let key = patch_key.clone();
+                        button(
+                            SharedString::from(format!(
+                                "file-patch-{label}-{}-{file_index}",
+                                key.1
+                            )),
+                            label,
+                        )
+                        .on_click(window.listener_for(
+                            entity,
+                            move |app, _, _, cx| {
+                                if let Some((current, displayed)) = app.file_patch.as_mut()
+                                    && *current == key
+                                {
+                                    *displayed = offset;
+                                    app.list.remeasure_items(index..index + 1);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+                );
+                block = block.child(controls);
+                file = file.child(block);
+            }
+            card = card.child(file);
+        }
+        card.into_any_element()
+    }
+}
+
+fn patch_pending(status: &str) -> bool {
+    matches!(
+        status,
+        "inProgress" | "in_progress" | "running" | "pending" | "started"
+    )
 }
 
 fn excerpt(text: &str) -> String {

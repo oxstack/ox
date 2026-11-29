@@ -26,6 +26,13 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+On iPhone, open **Host settings → Approval alerts** on a paired host.
+**Turn on** asks for iOS notification permission and enrolls with that host.
+The setting shows **On** after the host confirms enrollment. If permission is
+off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
+saves your choice on the phone and updates the current host. Use **Check
+again** after reconnecting if an update could not reach the host.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -39,27 +46,11 @@ simulator launch check runs without one.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Tap **Host terminal** on the Sessions screen, or type `/terminal` in a
-   conversation, to open the host shell for the selected project. The host
-   still shows its command review first; tap **Run** to start it. Type a
-   command and press the keyboard's Enter key or **Send**, and use
-   **Interrupt** for Ctrl-C. **Back** or **Disconnect** drops the operator
-   socket, so the host reaps the shell; **Reconnect** opens a new one.
-6. Open **Settings → Host updates**. The card shows the installed version and
+5. Open **Settings → Host updates**. The card shows the installed version and
    the host's own state message. Change the update mode and release channel,
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
-
-The native terminal needs terminal access enabled for this device on the
-host (`ox host terminal <device> on`, or an invitation paired with
-`ox host pair --terminal`). It shows the host's default 24×80 screen,
-soft-wrapped to the phone, and does not resize the PTY to the viewport yet.
-
-On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
-iOS verifies the device owner before each open or reconnect and before
-changing the setting. The host still checks the phone's terminal grant and
-shows its command review. Set up a device passcode in iOS Settings first.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
@@ -68,14 +59,32 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Claude,
+Antigravity and a general terminal are later changes.
+
 ## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
 prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
-builds an app bundle with the extension in a separate output directory. See its
-[README](live-activity/README.md) and
+builds an app bundle with the extension in a separate output directory and
+links the app-side ActivityKit bridge and its C shim into the app binary. The
+standard app binary contains none of those symbols, and no host code calls them
+yet. See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
 ## Run on Android
@@ -201,8 +210,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Push, background approvals, native-session handoff and the rest of the phone
-web app settings are outside this build.
+Terminal access, push, background approvals, and the rest of the phone web
+app settings are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
@@ -243,6 +252,22 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Open the host terminal
+
+Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
+conversation. Review the command and project, then tap **Run**. Enter or
+**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
+**Disconnect** closes the shell. **Reconnect** opens a new one.
+
+The paired device needs terminal access. Enable it with
+`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
+terminal shows the host's 24×80 screen and wraps long lines on the phone.
+
+On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
+iOS verifies the device owner before each open or reconnect and before
+changing the setting. The host still checks the phone's terminal grant and
+shows its command review. Set up a device passcode in iOS Settings first.
 
 ## Parity and retirement
 

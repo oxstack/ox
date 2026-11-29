@@ -172,6 +172,28 @@ fn request_values_are_bounded_and_printable() {
         .unwrap_err(),
         Invalid::ExpiresAt
     );
+    let notification = Notification::new(InstallationId::new("a").unwrap(), event(), 1).unwrap();
+    assert_eq!(
+        notification
+            .clone()
+            .with_registration_version(0)
+            .unwrap_err(),
+        Invalid::RegistrationVersion
+    );
+    assert_eq!(
+        notification
+            .clone()
+            .with_registration_version(MAX_SAFE_INTEGER as u64 + 1)
+            .unwrap_err(),
+        Invalid::RegistrationVersion
+    );
+    assert_eq!(
+        notification
+            .with_registration_version(7)
+            .unwrap()
+            .registration_version(),
+        Some(7)
+    );
 }
 
 #[tokio::test]
@@ -509,4 +531,54 @@ async fn wire_requests_follow_the_relay_contract() {
         assert!(expiry >= mutation_started + MUTATION_LIFETIME_MS);
         assert!(expiry <= unix_ms() + MUTATION_LIFETIME_MS);
     }
+}
+
+#[tokio::test]
+async fn queue_carries_the_confirmed_registration_version_when_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([{"status": 202, "body": {"status": "queued"}}]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let ca =
+        reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let client = client_with("https://relay.fixture.test", http);
+    let id = InstallationId::new("installation-fixture").unwrap();
+    let notification = Notification::new(id, event(), unix_ms() + 60_000)
+        .unwrap()
+        .with_registration_version(7)
+        .unwrap();
+    assert_eq!(client.queue(&notification).await, Ok(QueueStatus::Queued));
+    assert!(server.wait().unwrap().success());
+
+    let record: Value = serde_json::from_str(
+        std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let body = record_body(&record);
+    assert_eq!(body["installationId"], "installation-fixture");
+    assert_eq!(body["registrationVersion"], 7);
+    // The generic fields are the only others sent.
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "eventRef",
+            "expiresAt",
+            "installationId",
+            "registrationVersion"
+        ]
+    );
 }

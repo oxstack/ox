@@ -51,6 +51,31 @@ impl Reviews {
         self.order.iter().map(|id| (id.as_str(), &self.turns[id]))
     }
 
+    pub(super) fn changed_file_turns<'a>(&'a self, next: &'a Self) -> HashSet<&'a str> {
+        self.turns
+            .keys()
+            .chain(
+                next.turns
+                    .keys()
+                    .filter(|turn| !self.turns.contains_key(*turn)),
+            )
+            .filter(|turn| {
+                let patches = |reviews: &'a Self| {
+                    reviews
+                        .turns
+                        .get(*turn)
+                        .into_iter()
+                        .flat_map(TurnReview::file_patches)
+                        .filter(|change| {
+                            change.diff.bytes().any(|byte| !byte.is_ascii_whitespace())
+                        })
+                };
+                !patches(self).eq(patches(next))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn get(&self, turn: &str) -> Option<&TurnReview> {
         self.turns.get(turn)
     }
@@ -115,15 +140,20 @@ impl TurnReview {
         result
     }
 
+    fn file_patches(&self) -> impl Iterator<Item = &FileChange> {
+        let items = self.items.iter().flat_map(|(_, files)| files);
+        self.aggregate
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .chain(items.take_while(|_| self.aggregate.is_none()))
+    }
+
     /// File groups borrow their patches so an unopened/closed file need not copy its text.
     pub fn file_groups(&self) -> Vec<(&str, Vec<&FileChange>)> {
-        let patches: &mut dyn Iterator<Item = &FileChange> = match &self.aggregate {
-            Some(files) => &mut files.iter(),
-            None => &mut self.items.iter().flat_map(|(_, files)| files),
-        };
         let mut groups = Vec::<(&str, Vec<&FileChange>)>::new();
         let mut index = HashMap::<&str, usize>::new();
-        for patch in patches {
+        for patch in self.file_patches() {
             let position = *index.entry(&patch.path).or_insert_with(|| {
                 groups.push((&patch.path, Vec::new()));
                 groups.len() - 1
