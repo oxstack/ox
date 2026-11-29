@@ -89,8 +89,8 @@ yet. See its [README](live-activity/README.md) and
 
 ## API keys
 
-Provider and Brave Search keys are entered in a native password field. iOS uses a secure UIKit
-alert with an ASCII keyboard and disables autocorrection, spell checking, and
+Provider and Brave Search keys are entered in a native password field. iOS uses
+a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. The

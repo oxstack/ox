@@ -1,5 +1,10 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_key_prompt;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_keys;
+
 #[cfg(target_os = "android")]
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -19,10 +24,6 @@ mod move_status;
 mod probe;
 #[cfg(target_os = "android")]
 mod qr_decode;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-mod provider_key_prompt;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-mod provider_keys;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
