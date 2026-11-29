@@ -2,6 +2,7 @@ use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{Client, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame},
     links::LinkEvent,
+    live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
     runtime::Route,
     store::{Store, replica::ReplicaTransport},
 };
@@ -12,6 +13,7 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
+    thread,
     time::Duration,
 };
 
@@ -221,4 +223,109 @@ pub(crate) fn subscribe(
         },
         incoming,
     ))
+}
+
+pub(crate) enum CatalogEvent {
+    Live(Box<LiveCatalogEvent>),
+    Disconnected(String),
+}
+
+/// A closed UI channel is how the screen asks the reader thread to stop.
+fn send_catalog(sender: &flume::Sender<CatalogEvent>, event: LiveCatalogEvent) -> io::Result<()> {
+    sender
+        .send(CatalogEvent::Live(Box::new(event)))
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+}
+
+/// A read-only link that follows the host's live multi-project catalog.
+///
+/// Dropping it shuts the socket down, which wakes the reader thread even while
+/// it waits on an idle stream. The reader also stops as soon as its bounded
+/// channel has no receiver.
+pub(crate) struct CatalogWatch {
+    socket: UnixStream,
+    events: Receiver<CatalogEvent>,
+}
+
+impl CatalogWatch {
+    pub(crate) fn events(&self) -> Receiver<CatalogEvent> {
+        self.events.clone()
+    }
+}
+
+impl Drop for CatalogWatch {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// Follow `Client::WatchCatalog` on its own authenticated link.
+///
+/// The host answers with a snapshot once. That frame is read under the
+/// handshake's timeout; only a successful snapshot clears it for the idle
+/// stream. There is no polling and no reconnection here: the caller decides
+/// when to retry.
+pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "live_catalog") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Update OX on the host to list sessions across projects.",
+        ));
+    }
+    write_frame(&mut link.socket, &Client::WatchCatalog)?;
+    let first = read_frame(&mut link.input)?;
+    let scopes = match first {
+        Server::Snapshot { scopes, .. } => scopes,
+        Server::Error { message, .. } => return Err(io::Error::other(message)),
+        _ => {
+            return Err(io::Error::other(
+                "This host did not send the live session list.",
+            ));
+        }
+    };
+    // The watch answers only the snapshot above, then stays idle.
+    link.socket.set_read_timeout(None)?;
+    let (sender, events) = flume::bounded::<CatalogEvent>(256);
+    let mut input = link.input;
+    thread::Builder::new()
+        .name("ox-mobile-catalog".into())
+        .spawn(move || {
+            // The UI consumes this channel as soon as `watch_catalog` returns,
+            // so the snapshot can be decoded here without blocking the caller.
+            if decode_snapshot(scopes, |event| send_catalog(&sender, event)).is_err() {
+                return;
+            }
+            loop {
+                let result = match read_frame(&mut input) {
+                    Ok(Server::Snapshot { scopes, .. }) => {
+                        decode_snapshot(scopes, |event| send_catalog(&sender, event))
+                    }
+                    Ok(Server::Delta {
+                        scope,
+                        changes,
+                        cursor,
+                    }) => {
+                        decode_delta(scope, cursor, changes, |event| send_catalog(&sender, event))
+                    }
+                    Ok(Server::Error { message, .. }) => {
+                        let _ = sender.send(CatalogEvent::Disconnected(message));
+                        break;
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let _ = sender.send(CatalogEvent::Disconnected(error.to_string()));
+                        break;
+                    }
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(io::Error::other)?;
+    Ok(CatalogWatch {
+        socket: link.socket,
+        events,
+    })
 }
