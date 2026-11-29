@@ -2065,7 +2065,7 @@ impl Render for Mobile {
             Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
-            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
+            Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
         let header = div()
             .flex()
@@ -2667,7 +2667,7 @@ impl Mobile {
             )
             .child(self.text_size_button(cx))
             .child(
-                button("provider-keys", "Provider API keys")
+                button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
