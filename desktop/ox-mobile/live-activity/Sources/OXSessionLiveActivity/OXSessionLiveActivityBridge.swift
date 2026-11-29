@@ -24,6 +24,9 @@ public final class OXSessionLiveActivityBridge {
     public static let shared = OXSessionLiveActivityBridge()
 
     private static let endedDismissalDelay: TimeInterval = 10
+    /// A non-ended state older than this is marked stale by ActivityKit, so
+    /// the widget stops claiming a phase it can no longer confirm.
+    private static let staleAfter: TimeInterval = 120
 
     private let authorization = ActivityAuthorizationInfo()
 
@@ -79,7 +82,10 @@ public final class OXSessionLiveActivityBridge {
             return record(.unavailable)
         }
 
-        let content = ActivityContent(state: snapshot, staleDate: nil)
+        let content = ActivityContent(
+            state: snapshot,
+            staleDate: Date().addingTimeInterval(Self.staleAfter)
+        )
         let activities = Activity<OXSessionActivityAttributes>.activities
         if let primary = activities.first {
             await primary.update(content)
