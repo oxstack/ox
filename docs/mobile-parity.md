@@ -132,8 +132,8 @@ need a real run before this document can call anything complete.
 
 | Gate | Why it is unverified |
 | --- | --- |
-| G1 First TestFlight upload from `main` | `.github/workflows/mobile.yml` builds unsigned on every selected run but its `upload` job is conditional on `refs/heads/main`, and PR #97 says the new main-only signing and upload path first runs after merge. No run from `main` is part of this change. |
-| G2 A signed app that can receive push | `desktop/ox-mobile/sign-testflight.sh` copies only `application-identifier`, `com.apple.developer.team-identifier`, `get-task-allow` and `beta-reports-active` into the entitlements it signs with. An `aps-environment` entitlement from the profile is dropped, and the app has no push registration code. Push cannot work until both change and a signed build is inspected. |
+| G1 TestFlight processing and tester access | The [first signed upload from `main`](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) succeeded for OX Mobile 0.1.0 (661.1). App Store Connect processing, internal tester availability, and installation remain to be verified. |
+| G2 A signed app that can receive push | The signing job supports `OX_IOS_REQUIRE_PRODUCTION_APNS=1` and verifies `aps-environment=production` in the profile and signed app. Enable that path for the pilot, verify the resulting signed build, and confirm native registration on a physical iPhone. |
 | G3 Camera QR scanning | `Info.plist` has no `NSCameraUsageDescription`, and the native app has no camera code. The browser scanner (`pair-camera.js`) does not carry over. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
@@ -141,7 +141,7 @@ need a real run before this document can call anything complete.
 | G7 Live Activity and biometric gate | No code path. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
 | G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
-| G10 PWA retirement | Native rows are still absent in every tier, and G1-G9 are open. The browser client must stay available. |
+| G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
 
 ## Retirement checklist
 
