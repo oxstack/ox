@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from ios_provisioning import distribution_entitlements, live_activity_signing
+from ios_provisioning import apns_entitlement_state, distribution_entitlements, live_activity_signing
 
 
 NOW = datetime.datetime(2026, 11, 29, tzinfo=datetime.timezone.utc)
@@ -53,10 +53,24 @@ def widget():
 
 
 class IosProvisioningTests(unittest.TestCase):
+    def test_apns_diagnostic_uses_only_fixed_states(self):
+        for entitlements, expected in [
+            ({}, "absent"),
+            ({"aps-environment": "production"}, "production"),
+            ({"aps-environment": "development"}, "development"),
+            ({"aps-environment": "private-fixture-value"}, "unrecognized"),
+            ({"aps-environment": ["production"]}, "unrecognized"),
+            (["private-fixture-value"], "unavailable"),
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(apns_entitlement_state(entitlements), expected)
+
     def test_ordinary_app_claims_its_distribution_entitlements(self):
         entitlements = distribution_entitlements(APP, profile(APP), NOW)
         self.assertEqual(entitlements["application-identifier"], f"{TEAM}.{APP}")
         self.assertNotIn("aps-environment", entitlements)
+        self.assertEqual(apns_entitlement_state(profile(APP)["Entitlements"]), "production")
+        self.assertEqual(apns_entitlement_state(entitlements), "absent")
 
     def test_widget_has_its_own_identifier_and_only_distribution_entitlements(self):
         entitlements, certificates = live_activity_signing(
