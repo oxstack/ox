@@ -16,7 +16,121 @@ pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
 }
 
-#[derive(Serialize)]
+/// The stock ChatGPT device sign-in page, when the terminal shows it.
+///
+/// `codex login --device-auth` prints `https://auth.openai.com/codex/device`
+/// and the one-time code separately (verified against codex-cli 0.172.0 and
+/// OpenAI's [headless login documentation](https://learn.chatgpt.com/docs/auth)).
+/// The phone may hand this exact page to the system browser after a tap, so
+/// every other URL that happens to appear in the output is ignored: a
+/// look-alike host, a port, credentials, a different path or any query is
+/// not the stock page.
+pub fn codex_device_url(screen: &str) -> Option<String> {
+    screen.split_ascii_whitespace().find_map(|candidate| {
+        let end = candidate
+            .find(['<', '>', '"', '\''])
+            .unwrap_or(candidate.len());
+        let url = url::Url::parse(candidate.get(..end)?).ok()?;
+        (url.scheme() == "https"
+            && url.host_str() == Some("auth.openai.com")
+            && url.port().is_none()
+            && url.path() == "/codex/device"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then(|| url.to_string())
+    })
+}
+
+/// Read the code on the line following the stock Codex device prompt.
+pub fn codex_device_code(screen: &str) -> Option<&str> {
+    let mut lines = screen.lines();
+    lines.find(|line| line.contains("Enter this one-time code"))?;
+    let code = lines.map(str::trim).find(|line| !line.is_empty())?;
+    ((6..=32).contains(&code.len())
+        && code.contains('-')
+        && code
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())))
+    .then_some(code)
+}
+
+/// The stock Claude Code sign-in page, when the terminal shows it.
+///
+/// `claude auth login --claudeai` prints the page on its own line or after a
+/// short "visit:" prefix. Keep the provider's existing OAuth origins and
+/// the exact `/cai/oauth/authorize` endpoint on `claude.com` used by stock
+/// Claude Code. Keep the same rules in the browser operator.
+pub fn claude_login_url(text: &str) -> Option<String> {
+    text.split_ascii_whitespace().find_map(|candidate| {
+        let end = candidate
+            .find(['<', '>', '"', '\''])
+            .unwrap_or(candidate.len());
+        let candidate = candidate.get(..end)?;
+        if !candidate.starts_with("https://") {
+            return None;
+        }
+        let url = url::Url::parse(candidate).ok()?;
+        let official = match url.host_str() {
+            Some("claude.ai" | "platform.claude.com" | "console.anthropic.com") => {
+                url.path().contains("/oauth/")
+            }
+            Some("claude.com") => url.path() == "/cai/oauth/authorize",
+            _ => false,
+        };
+        (official && url.port().is_none() && url.username().is_empty() && url.password().is_none())
+            .then(|| url.to_string())
+    })
+}
+
+/// A host-captured line can replace a screen fallback. Later terminal frames
+/// may contain a wrapped copy and cannot replace the URL already captured.
+pub fn capture_login_url(
+    parse: fn(&str) -> Option<String>,
+    has_url: bool,
+    host_line: Option<&str>,
+    screen: &str,
+) -> Option<String> {
+    host_line
+        .and_then(parse)
+        .or_else(|| if has_url { None } else { parse(screen) })
+}
+
+/// The code or redirect URL pasted at the stock Claude prompt, when it is
+/// text a single terminal line can receive. The caller sends it once and
+/// then drops it; this function never stores or reports a value.
+pub fn claude_auth_code(text: &str) -> Option<&str> {
+    let code = text.trim();
+    (!code.is_empty() && code.len() < MAX_KEY_BYTES && !code.chars().any(char::is_control))
+        .then_some(code)
+}
+
+/// The Google sign-in page `agy acp --login` prints as one complete line.
+///
+/// The CLI prints a long OAuth URL, and the host captures the line as the
+/// program wrote it before the terminal wraps it. Only that complete captured
+/// line may be opened: a URL pieced together from the screen is not evidence
+/// that the program printed it in one piece, so this takes a whole line and
+/// never searches for a candidate inside one. The bytes are returned
+/// unchanged after the origin, path and query are checked, so the browser
+/// receives exactly the URL Google printed.
+pub fn antigravity_login_url(line: &str) -> Option<&str> {
+    (line.bytes().all(|byte| byte.is_ascii_graphic())
+        && url::Url::parse(line).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("accounts.google.com")
+                && url.port().is_none()
+                && matches!(url.path(), "/o/oauth2/auth" | "/o/oauth2/v2/auth")
+                && url.query().is_some_and(|query| !query.is_empty())
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        }))
+    .then_some(line)
+}
+
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -198,5 +312,231 @@ mod tests {
         assert!(!size_allowed(MAX_ROWS + 1, MAX_COLS));
         assert!(!size_allowed(MIN_ROWS, MIN_COLS - 1));
         assert!(!size_allowed(MAX_ROWS, MAX_COLS + 1));
+    }
+
+    #[test]
+    fn only_the_stock_codex_device_page_is_opened() {
+        let stock = "\
+Follow these steps to sign in with ChatGPT using device code authorization:
+1. Open this link in your browser and sign in to your account
+   https://auth.openai.com/codex/device
+2. Enter this one-time code
+   ABCD-1234
+(expires in 15 minutes)";
+        assert_eq!(
+            codex_device_url(stock).as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        // The host may also hand the complete line over on its own.
+        assert_eq!(
+            codex_device_url("https://auth.openai.com/codex/device").as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        // A screen without the exact stock page yields no link at all, so
+        // nothing else the program prints can reach the browser.
+        for screen in [
+            "no link here",
+            "https://auth.openai.com.evil.test/codex/device",
+            "http://auth.openai.com/codex/device",
+            "https://auth.openai.com@evil.test/codex/device",
+            "https://auth.openai.com:8443/codex/device",
+            "https://auth.openai.com/codex/device/extra",
+            "https://auth.openai.com/codex/device?next=https://evil.test",
+            "https://evil.test/?next=https://auth.openai.com/codex/device",
+            "https://chatgpt.com/codex/device",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x",
+        ] {
+            assert_eq!(codex_device_url(screen), None, "{screen}");
+        }
+    }
+    #[test]
+    fn device_code_requires_the_stock_prompt_and_a_code_shaped_line() {
+        assert_eq!(
+            codex_device_code(
+                "2. Enter this one-time code (expires in 15 minutes)\n  ABCD-EFGH-1234 "
+            ),
+            Some("ABCD-EFGH-1234")
+        );
+        assert_eq!(codex_device_code("ABCD-EFGH-1234"), None);
+        assert_eq!(
+            codex_device_code("Enter this one-time code\nhttps://example.test/token"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_official_claude_sign_in_pages_are_opened() {
+        let stock = "\
+Opening your browser to sign in.
+If the browser didn't open, visit:
+https://platform.claude.com/oauth/authorize?code=true&client_id=fixture&state=fixture
+Paste code here if prompted > ";
+        assert_eq!(
+            claude_login_url(stock).as_deref(),
+            Some(
+                "https://platform.claude.com/oauth/authorize?code=true&client_id=fixture&state=fixture"
+            )
+        );
+        for (text, expected) in [
+            (
+                "Browser didn't open? Visit: https://claude.ai/oauth/authorize?code=true&client_id=x",
+                Some("https://claude.ai/oauth/authorize?code=true&client_id=x"),
+            ),
+            (
+                "https://console.anthropic.com/oauth/authorize?code=true&client_id=x",
+                Some("https://console.anthropic.com/oauth/authorize?code=true&client_id=x"),
+            ),
+            // The browser operator checks the origin and a `/oauth/` path, not
+            // one exact pathname.
+            (
+                "https://claude.ai/v1/oauth/authorize?code=true",
+                Some("https://claude.ai/v1/oauth/authorize?code=true"),
+            ),
+            // A different host, scheme, port, credentials or path is not the
+            // stock page and never reaches the system browser.
+            ("http://claude.ai/oauth/authorize?code=true", None),
+            (
+                "https://claude.ai.evil.test/oauth/authorize?code=true",
+                None,
+            ),
+            ("https://evil@claude.ai/oauth/authorize?code=true", None),
+            ("https://claude.ai:8443/oauth/authorize?code=true", None),
+            ("https://claude.ai/not-oauth/authorize?code=true", None),
+            (
+                "https://claude.com/cai/oauth/authorize?client_id=fixture&state=fixture",
+                Some("https://claude.com/cai/oauth/authorize?client_id=fixture&state=fixture"),
+            ),
+            ("https://claude.com/other/oauth/authorize?code=true", None),
+            (
+                "https://user@claude.com/cai/oauth/authorize?code=true",
+                None,
+            ),
+            ("https:claude.ai/oauth/authorize?code=true", None),
+            (
+                "https://evil.test/?next=https://claude.ai/oauth/authorize",
+                None,
+            ),
+            ("https://", None),
+            ("no link here", None),
+        ] {
+            assert_eq!(claude_login_url(text).as_deref(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn wrapped_terminal_frames_cannot_replace_the_host_captured_page() {
+        let complete = "https://claude.com/cai/oauth/authorize?client_id=fixture&state=long-state";
+        let wrapped = "https://claude.com/cai/oauth/authorize?client_id=fix\nture&state=long-state";
+        assert!(capture_login_url(claude_login_url, false, None, wrapped).is_some());
+        assert_eq!(
+            capture_login_url(claude_login_url, true, Some(complete), wrapped).as_deref(),
+            Some(complete),
+        );
+        assert_eq!(
+            capture_login_url(claude_login_url, true, None, wrapped),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pasted_claude_code_is_one_printable_line_inside_the_input_bound() {
+        assert_eq!(claude_auth_code("  fixture-code\n"), Some("fixture-code"));
+        assert_eq!(
+            claude_auth_code("https://claude.ai/oauth/authorize?code=fixture&state=fixture"),
+            Some("https://claude.ai/oauth/authorize?code=fixture&state=fixture")
+        );
+        assert_eq!(claude_auth_code("   "), None);
+        assert_eq!(claude_auth_code("one\ntwo"), None);
+        assert_eq!(claude_auth_code("code\rvalue"), None);
+        // One byte of the host's input bound is left for the line ending the
+        // caller appends, so the terminal receives the whole code.
+        let longest = "x".repeat(MAX_KEY_BYTES - 1);
+        assert_eq!(claude_auth_code(&longest), Some(longest.as_str()));
+        assert_eq!(claude_auth_code(&"x".repeat(MAX_KEY_BYTES)), None);
+    }
+
+    #[test]
+    fn login_presets_are_the_ones_the_host_accepts() {
+        for (terminal, preset) in [
+            (OpenTerminal::CodexLogin, "codex-login"),
+            (OpenTerminal::ClaudeLogin, "claude-login"),
+            (OpenTerminal::AntigravityLogin, "antigravity-login"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(terminal).unwrap(),
+                json!({"preset": preset})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(OpenTerminal::login(ox_desk_core::runtime::Runtime::Claude))
+                .unwrap(),
+            json!({"preset":"claude-login"})
+        );
+    }
+
+    #[test]
+    fn antigravity_login_url_keeps_the_complete_line_google_prints() {
+        // The shape `agy acp --login` prints, byte for byte as the host captures
+        // it and as the browser fixture expects to open it.
+        let stock = concat!(
+            "https://accounts.google.com/o/oauth2/auth?access_type=offline",
+            "&client_id=fixture.apps.googleusercontent.com&code_challenge=fixture",
+            "&code_challenge_method=S256",
+            "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback",
+            "&response_type=code",
+            "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email",
+            "&state=fixture%2Bstate%2Fvalue",
+        );
+        assert_eq!(antigravity_login_url(stock), Some(stock));
+        // The v2 endpoint is the other path the CLI is known to print, and the
+        // bytes survive untouched: no re-serialisation, plus signs stay plus.
+        let v2 = "https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=a+b&scope=s%3A1";
+        assert_eq!(antigravity_login_url(v2), Some(v2));
+        // A cut in the scheme, authority or path is refused, not repaired.
+        for cut in [
+            "https://acc",
+            "https://accounts.google.com",
+            "https://accounts.google.com/o/oauth2/aut",
+        ] {
+            assert_eq!(antigravity_login_url(cut), None, "{cut:?}");
+        }
+        // A cut inside the query is still a well-formed URL, so the parser
+        // cannot tell a wrapped tail from a complete page. That is why the
+        // caller must pass the host's captured line and never a screen: the
+        // capture keeps the line whole before the terminal wraps it.
+        assert!(antigravity_login_url(&stock[..stock.len() / 2]).is_some());
+    }
+
+    #[test]
+    fn antigravity_login_url_refuses_anything_but_the_exact_google_page() {
+        let stock = "https://accounts.google.com/o/oauth2/auth?client_id=x";
+        // The same URL inside a screen is not one complete captured line, so a
+        // terminal that wrapped or prefixed it cannot authorize a browser open.
+        for screen in [
+            format!("Open this link in a browser to log in with Google:\n\n{stock}"),
+            format!("{stock}\n\nEnter the authorization code: "),
+            format!("  {stock}"),
+            format!("{stock} extra"),
+            format!("{stock}\u{0}"),
+        ] {
+            assert_eq!(antigravity_login_url(&screen), None, "{screen:?}");
+        }
+        for line in [
+            "",
+            "Open this link in a browser to log in with Google:",
+            "http://accounts.google.com/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com.evil.test/o/oauth2/auth?client_id=x",
+            "https://evil.test/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com@evil.test/o/oauth2/auth?client_id=x",
+            "https://user:pass@accounts.google.com/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com:8443/o/oauth2/auth?client_id=x",
+            "https://accounts.google.com/o/oauth2/auth",
+            "https://accounts.google.com/o/oauth2/auth?",
+            "https://accounts.google.com/o/oauth2/auth/?client_id=x",
+            "https://accounts.google.com/o/oauth2/consent?client_id=x",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x#fragment",
+        ] {
+            assert_eq!(antigravity_login_url(line), None, "{line:?}");
+        }
     }
 }

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The pilot packages the Firebase Messaging SDK but does not request a token
+  yet. Disable automatic registration so merely launching the pilot does not
+  contact Firebase. A later, explicit register()/onRegistered flow turns this
+  on deliberately.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The pilot is the only build that asks for alert display. The normal
+         no-config APK keeps its existing permission set. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application>
+        <!-- Automatic Messaging registration stays off. The installation-ID
+             registration API is only usable when it is explicitly enabled;
+             Rust calls register()/unregister() and nothing else starts it. -->
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="firebase_messaging_installation_id_enabled"
+            android:value="true" />
+
+        <!-- A cold notification tap starts the existing exported GPUI activity
+             through the relay's click_action. This overlay adds only that
+             action filter; the base manifest keeps its launcher filter and
+             the normal no-config APK never sees this file. -->
+        <activity android:name="dev.gpui.mobile.GpuiInputActivity">
+            <intent-filter>
+                <action android:name="dev.ox.mobile.action.APPROVAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- The subclass receives onRegistered(String) only after an explicit
+             register() call. It never displays a notification. -->
+        <service
+            android:name="dev.ox.mobile.OXCloudMessagingService"
+            android:exported="false">
+            <intent-filter android:priority="-499">
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Owns the Android 13+ notification permission prompt for the
+             eventual settings UI. -->
+        <activity
+            android:name="dev.ox.mobile.OXNotificationPermissionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>

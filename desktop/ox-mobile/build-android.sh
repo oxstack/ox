@@ -56,12 +56,29 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
-cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target" "${profile_args[@]}"
-gpui_dir="$(cargo metadata --locked --format-version 1 --filter-platform "$target" | python3 -c '
-import json, pathlib, sys
-packages = json.load(sys.stdin)["packages"]
-print(next(pathlib.Path(p["manifest_path"]).parent for p in packages if p["name"] == "gpui-mobile"))
-')"
+cargo_args=(rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target")
+cargo_args+=("${profile_args[@]}")
+prototype_sources=()
+if [[ "${OX_ANDROID_PAIRING_PROTOTYPE:-0}" == 1 ]]; then
+    if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
+        echo "Build the native pairing prototype with build-android.sh so its Java form is packaged." >&2
+        exit 2
+    fi
+    cargo_args+=(--features native-pairing-prototype)
+    prototype_sources+=(android/java/dev/ox/mobile/NativePairing.java)
+fi
+if [[ "${OX_ANDROID_FCM_ADAPTER:-0}" == 1 ]]; then
+    # Only build-android-fcm.sh sets this. The normal no-config build leaves
+    # the Firebase adapter and its JNI symbols out of the library.
+    cargo_args+=(--features android-fcm)
+fi
+cargo "${cargo_args[@]}"
+if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
+    # The Firebase pilot stages this library in the Gradle project instead of
+    # repackaging the normal APK with a different feature set.
+    exit 0
+fi
+gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 android_app="$gpui_dir/example/android/gradle/app/src/main"
 java="$android_app/java/dev/gpui/mobile"
 out="$CARGO_TARGET_DIR/$target"
@@ -69,8 +86,11 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
+    android/java/dev/ox/mobile/ProviderKeyPrompt.java \
     "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \
-    android/java/dev/ox/mobile/OxKeyboardInset.java
+    android/java/dev/ox/mobile/OxKeyboardInset.java \
+    android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java \
+    "${prototype_sources[@]}"
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \

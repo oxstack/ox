@@ -29,6 +29,15 @@ enum InputDelivery {
 }
 
 impl Draft {
+    /// Text a relaunched client may put back in the composer. A submitted draft
+    /// lives in the transport's pending list instead, and an unconfirmed send is
+    /// filtered by `Store::unsent_drafts`. A draft with an attachment is left out
+    /// rather than restored as different text without its attachment.
+    pub(super) fn unsent_text(&self) -> Option<&str> {
+        (self.sent.is_none() && self.images.is_empty() && !self.text.is_empty())
+            .then_some(self.text.as_str())
+    }
+
     fn complete_delivery(&mut self, result: Result<(), String>) {
         if matches!(self.delivery, InputDelivery::Waiting) {
             self.delivery = InputDelivery::Complete(result);
@@ -276,6 +285,27 @@ impl Store {
     }
     pub fn edit(&mut self, id: Option<&str>, text: String) {
         self.drafts.entry(id.map(str::to_owned)).or_default().text = text;
+    }
+    /// The exact composer texts a new app process may restore as drafts. Text
+    /// with a send in flight, or a send the host never acknowledged, is not
+    /// included: a prompt the host may have received must not be rehydrated and
+    /// sent twice. Attachments are not included.
+    pub fn unsent_drafts(&self) -> Vec<(Option<String>, String)> {
+        let mut drafts: Vec<_> = self
+            .drafts
+            .iter()
+            .filter_map(|(owner, draft)| {
+                let text = draft.unsent_text()?;
+                (!text.trim().is_empty()).then_some((owner.clone(), text.to_owned()))
+            })
+            .filter(|(owner, _)| {
+                !self
+                    .remote()
+                    .is_some_and(|remote| remote.has_restored_unconfirmed(owner.as_deref()))
+            })
+            .collect();
+        drafts.sort_by(|left, right| left.0.cmp(&right.0));
+        drafts
     }
     /// Includes the interval between accepting a send and receiving turn/started.
     pub fn has_pending_turn(&self) -> bool {

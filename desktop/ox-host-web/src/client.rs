@@ -21,6 +21,11 @@ const LIMIT: usize = 64 * 1024 * 1024;
 mod operator;
 pub use operator::Operator;
 
+/// Accepts and normalizes exactly the canonical HTTPS Tailscale origin of an
+/// OX host. Shared with the phone's paired-host store so both sides judge a
+/// stored origin the same way.
+pub use crate::pairing::origin as canonical_origin;
+
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -96,6 +101,7 @@ pub struct Credential {
 #[derive(Clone)]
 pub struct PairedClient {
     origin: String,
+    local_pairing_id: String,
     key: DeviceKey,
     cookie: header::HeaderValue,
     http: Client,
@@ -121,8 +127,14 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
         };
         io::Error::new(kind, e.without_url())
     })?;
-    match response.status() {
-        s if s.is_success() => Ok(response),
+    status_result(response.status(), denied)?;
+    Ok(response)
+}
+
+/// Preserve the kind of HTTP conflicts for callers that can recover from them.
+fn status_result(status: reqwest::StatusCode, denied: &str) -> io::Result<()> {
+    match status {
+        s if s.is_success() => Ok(()),
         reqwest::StatusCode::BAD_REQUEST => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The OX host did not accept this request.",
@@ -140,6 +152,10 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
         reqwest::StatusCode::FORBIDDEN => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             denied.to_owned(),
+        )),
+        s @ reqwest::StatusCode::CONFLICT => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("OX host returned {s}"),
         )),
         s => Err(io::Error::other(format!("OX host returned {s}"))),
     }
@@ -337,6 +353,18 @@ async fn register_kind(
 impl Credential {
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// An opaque, non-secret identifier for this pairing. It scopes private
+    /// local state, including composer drafts, so a new pairing never reads
+    /// what the previous one left on the phone.
+    pub fn identity(&self) -> String {
+        let digest = Sha256::digest(self.token.as_bytes());
+        digest[..16].iter().fold(String::new(), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
     }
 
     pub fn discard_key(&self) -> io::Result<()> {
@@ -576,6 +604,7 @@ impl PairedClient {
         let http = http()?;
         Ok(Self {
             origin,
+            local_pairing_id: credential.identity(),
             key,
             cookie,
             http,
@@ -583,6 +612,11 @@ impl PairedClient {
             fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// A local storage key for this credential's per-pairing preferences.
+    pub fn local_pairing_id(&self) -> &str {
+        &self.local_pairing_id
     }
     pub(crate) async fn post(
         &self,
@@ -835,6 +869,20 @@ impl PairedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_is_reported_as_a_stale_snapshot() {
+        let error = status_result(reqwest::StatusCode::CONFLICT, "denied").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn forbidden_keeps_the_callers_denied_message() {
+        let error = status_result(reqwest::StatusCode::FORBIDDEN, "pair again").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "pair again");
+    }
+
     #[test]
     fn manual_pairing_defaults_to_serve_port_and_invites_preserve_their_origin() {
         for address in ["build.tail.ts.net", "https://build.tail.ts.net/"] {
@@ -863,6 +911,21 @@ mod tests {
             let link = format!("{origin}/#pair={}", "a".repeat(43));
             assert_eq!(Invitation::parse(&link, "").unwrap().origin, origin);
         }
+    }
+
+    #[test]
+    fn a_pairing_identity_is_stable_opaque_and_not_shared_with_another_pairing() {
+        let credential = |token: &str| Credential {
+            origin: "https://build.tail.ts.net".into(),
+            key: SavedKey::Software(B64.encode([0u8; 32])),
+            token: token.into(),
+        };
+        let first = credential("secret-token-a");
+        let second = credential("secret-token-b");
+        assert_eq!(first.identity(), first.identity());
+        assert_eq!(first.identity().len(), 32);
+        assert!(!first.identity().contains("secret-token"));
+        assert_ne!(first.identity(), second.identity());
     }
 }
 

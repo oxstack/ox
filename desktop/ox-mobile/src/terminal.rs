@@ -1,0 +1,520 @@
+//! The reviewed host shell or native session, shown as a live terminal screen.
+//!
+//! This view only speaks the typed operator protocol the paired client already
+//! opens for the web phone. The host authorizes the terminal, shows its explicit
+//! command review and owns the PTY; the screen here is the host's last frame,
+//! and input is one command line sent to that reviewed process.
+use crate::remote;
+use gpui::{
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TextInputAction, Window, div, prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    ActiveTheme as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+};
+use ox_desk_core::host_protocol::Scope;
+use ox_host_web::{
+    client::{Operator, PairedClient},
+    terminal_protocol::{Event, OpenTerminal},
+};
+use std::{io, path::PathBuf, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Connecting,
+    Review,
+    Starting,
+    Running,
+    Exited(Option<i32>),
+    Failed,
+    Closed,
+}
+
+#[derive(Clone)]
+struct Review {
+    command: String,
+    cwd: PathBuf,
+}
+
+/// One reviewed terminal on the paired host, bound to the selected target.
+///
+/// Dropping this view cancels its receive task and drops the operator socket,
+/// which is how the host learns to reap the process after back or disconnect.
+pub(crate) struct Terminal {
+    client: PairedClient,
+    request: OpenTerminal,
+    context: String,
+    command: Entity<InputState>,
+    operator: Option<Arc<Operator>>,
+    phase: Phase,
+    review: Option<Review>,
+    screen: String,
+    echo: Option<bool>,
+    error: Option<String>,
+    follow: bool,
+    scroll: ScrollHandle,
+    opening: Option<Task<()>>,
+    pump: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Terminal {
+    pub(crate) fn new(
+        client: PairedClient,
+        scope: Scope,
+        thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let context = format!("{} · {}", scope.project.display(), scope.route.label());
+        let request = match thread {
+            Some(thread) => OpenTerminal::NativeSession { scope, thread },
+            None => OpenTerminal::Shell {
+                project: scope.project,
+            },
+        };
+        let command = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Command")
+                .input_action(TextInputAction::Send)
+                .masked(true)
+        });
+        let subscription =
+            cx.subscribe_in(
+                &command,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Focus => gpui_mobile::show_keyboard(),
+                    InputEvent::Blur => gpui_mobile::hide_keyboard(),
+                    InputEvent::PressEnter { .. } => this.send_line(input, window, cx),
+                    InputEvent::Change => {
+                        if input.read(cx).value().is_empty() {
+                            this.sync_command_mask(window, cx);
+                        }
+                        cx.notify();
+                    }
+                },
+            );
+        let mut terminal = Self {
+            client,
+            request,
+            context,
+            command,
+            operator: None,
+            phase: Phase::Connecting,
+            review: None,
+            screen: String::new(),
+            echo: None,
+            error: None,
+            follow: true,
+            scroll: ScrollHandle::new(),
+            opening: None,
+            pump: None,
+            _subscriptions: vec![subscription],
+        };
+        terminal.open(window, cx);
+        terminal
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        match self.request {
+            OpenTerminal::NativeSession { .. } => "Session terminal",
+            _ => "Host terminal",
+        }
+    }
+
+    /// Open (or re-open) the operator socket for the exact reviewed target.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        self.pump = None;
+        self.operator = None;
+        self.review = None;
+        self.screen.clear();
+        self.echo = None;
+        self.clear_command(window, cx);
+        self.error = None;
+        self.phase = Phase::Connecting;
+        self.follow = true;
+        let client = self.client.clone();
+        let request = self.request.clone();
+        let executor = cx.background_executor().clone();
+        #[cfg(target_os = "ios")]
+        let authentication = crate::device_auth::required_for_terminal()
+            .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            #[cfg(target_os = "ios")]
+            if let Some(authentication) = authentication {
+                use crate::device_auth::Outcome;
+
+                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                if !matches!(result, Outcome::Allowed) {
+                    let _ = this.update_in(cx, |terminal, _, cx| {
+                        terminal.phase = Phase::Closed;
+                        terminal.error = result.error().map(str::to_owned);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let result = executor
+                .spawn(async move { remote::operator(client, request) })
+                .await;
+            let _ = this.update_in(cx, |terminal, window, cx| {
+                terminal.attach(result, window, cx)
+            });
+        }));
+        cx.notify();
+    }
+
+    fn attach(
+        &mut self,
+        result: io::Result<Operator>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let operator = match result {
+            Ok(operator) => Arc::new(operator),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.phase = Phase::Failed;
+                cx.notify();
+                return;
+            }
+        };
+        self.operator = Some(operator.clone());
+        self.phase = Phase::Connecting;
+        self.pump = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Some(event) = operator.next().await else {
+                    let _ = this.update_in(cx, |terminal, window, cx| terminal.ended(window, cx));
+                    break;
+                };
+                if this
+                    .update_in(cx, |terminal, window, cx| {
+                        terminal.observe(event, window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn observe(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Review { review, cwd } => {
+                self.review = Some(Review {
+                    command: review,
+                    cwd,
+                });
+                self.phase = Phase::Review;
+            }
+            Event::Running { running: true } => {
+                self.review = None;
+                self.phase = Phase::Running;
+            }
+            Event::Running { running: false } => {}
+            Event::Screen { screen, echo, .. } => {
+                self.screen = screen;
+                self.follow = true;
+                if let Some(echo) = echo
+                    && self.echo != Some(echo)
+                {
+                    self.echo = Some(echo);
+                    self.sync_command_mask(window, cx);
+                }
+            }
+            Event::Error { error } => {
+                self.error = Some(error);
+                self.operator = None;
+                self.phase = Phase::Failed;
+                window.blur(cx);
+            }
+            Event::Exit { exit } => {
+                self.operator = None;
+                self.phase = Phase::Exited(exit);
+                window.blur(cx);
+            }
+            Event::Unknown(_) => {}
+        }
+        cx.notify();
+    }
+
+    fn sync_command_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_echo = self.echo == Some(true);
+        // A remote program can restore echo while the phone still has an
+        // unsent secret. Keep the current mask until the field becomes empty.
+        if !can_echo || self.command.read(cx).value().is_empty() {
+            self.command
+                .update(cx, |input, cx| input.set_masked(!can_echo, window, cx));
+        }
+    }
+
+    fn clear_command(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.sync_command_mask(window, cx);
+    }
+
+    /// The host closed the socket without an exit or error frame.
+    fn ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.operator = None;
+        window.blur(cx);
+        if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
+            self.phase = Phase::Closed;
+        }
+        cx.notify();
+    }
+
+    fn run(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Review {
+            return;
+        }
+        let Some(operator) = self.operator.clone() else {
+            return;
+        };
+        match operator.run() {
+            Ok(()) => {
+                self.error = None;
+                self.review = None;
+                self.phase = Phase::Starting;
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.review = None;
+                self.phase = Phase::Failed;
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_line(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        let Some(operator) = self.operator.clone() else {
+            return;
+        };
+        let mut line = input.read(cx).value().to_string();
+        line.push('\r');
+        match operator.keys(&line) {
+            Ok(()) => {
+                self.clear_command(window, cx);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        gpui_mobile::show_keyboard();
+        cx.notify();
+    }
+
+    fn interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        if let Some(operator) = self.operator.clone()
+            && let Err(error) = operator.keys("\u{3}")
+        {
+            self.error = Some(error.to_string());
+        }
+        // Ctrl-C cancels the line the shell is reading, so drop it here too.
+        self.clear_command(window, cx);
+        self.command.read(cx).focus_handle(cx).focus(window, cx);
+        gpui_mobile::show_keyboard();
+        cx.notify();
+    }
+
+    /// Drop the socket without leaving the screen, so the host reaps the shell.
+    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        self.opening = None;
+        self.pump = None;
+        self.operator = None;
+        self.review = None;
+        self.phase = Phase::Closed;
+        cx.notify();
+    }
+
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(window, cx);
+    }
+
+    fn status(&self) -> (SharedString, bool) {
+        match self.phase {
+            Phase::Connecting => ("Verifying terminal access…".into(), false),
+            Phase::Review => ("Review before running.".into(), false),
+            Phase::Starting => ("Starting…".into(), false),
+            Phase::Running => ("Connected".into(), false),
+            Phase::Exited(Some(code)) => {
+                (format!("Process exited with status {code}.").into(), false)
+            }
+            Phase::Exited(None) => ("Process exited.".into(), false),
+            Phase::Failed => ("The terminal could not start.".into(), true),
+            Phase::Closed => (
+                "Terminal disconnected. Reconnect to open a new one.".into(),
+                true,
+            ),
+        }
+    }
+
+    fn review_card(&self, review: Review, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Working directory"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .child(review.cwd.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Command"),
+            )
+            .child(div().text_sm().font_family(mono).child(review.command))
+            .child(
+                button("terminal-run", "Run")
+                    .primary()
+                    .accessibility_label("Run the reviewed command")
+                    .on_click(cx.listener(|terminal, _, _, cx| terminal.run(cx))),
+            )
+    }
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).label(label).h(px(44.))
+}
+
+impl Render for Terminal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.follow {
+            self.follow = false;
+            self.scroll.scroll_to_bottom();
+        }
+        let (status, danger) = self.status();
+        let running = self.phase == Phase::Running;
+        let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
+        let active = !reconnect;
+        let review = self.review.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.context.clone()),
+            )
+            .child(
+                div()
+                    .id("terminal-status")
+                    .text_sm()
+                    .role(gpui::Role::Status)
+                    .text_color(if danger {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(status),
+            )
+            .when_some(self.error.clone(), |view, error| {
+                view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            })
+            .when_some(review, |view, review| {
+                view.child(self.review_card(review, cx))
+            })
+            .child(
+                div()
+                    .id("terminal-screen")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .role(gpui::Role::Terminal)
+                    .aria_label("Terminal screen")
+                    .child(self.screen.clone()),
+            )
+            .child(crate::keyboard_on_tap(
+                Input::new(&self.command)
+                    .aria_label("Terminal command")
+                    .disabled(!running),
+                self.command.read(cx).focus_handle(cx),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(running, |row| {
+                        row.child(
+                            button("terminal-send", "Send")
+                                .primary()
+                                .accessibility_label("Send the command line")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    let command = terminal.command.clone();
+                                    terminal.send_line(&command, window, cx);
+                                })),
+                        )
+                        .child(
+                            button("terminal-interrupt", "Interrupt")
+                                .danger()
+                                .accessibility_label("Interrupt the running command")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    terminal.interrupt(window, cx);
+                                })),
+                        )
+                    })
+                    .when(active, |row| {
+                        row.child(
+                            button("terminal-disconnect", "Disconnect")
+                                .accessibility_label("Close the socket and end the terminal")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    terminal.disconnect(window, cx);
+                                })),
+                        )
+                    })
+                    .when(reconnect, |row| {
+                        row.child(
+                            button("terminal-reconnect", "Reconnect")
+                                .primary()
+                                .accessibility_label("Open a new terminal on this host")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    terminal.reconnect(window, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+}

@@ -26,6 +26,13 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+On iPhone, open **Host settings → Approval alerts** on a paired host.
+**Turn on** asks for iOS notification permission and enrolls with that host.
+The setting shows **On** after the host confirms enrollment. If permission is
+off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
+saves your choice on the phone and updates the current host. Use **Check
+again** after reconnecting if an update could not reach the host.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -39,18 +46,120 @@ simulator launch check runs without one.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Open **Settings → Host updates**. The card shows the installed version and
+   Text typed in a conversation composer is also kept in app-private
+   storage across a relaunch. It is scoped to the current pairing, project,
+   runtime route and thread, restored only as a draft, and cleared when the
+   host is forgotten. Attachments and input whose send has no acknowledgement
+   are not written to that file. The writes are best effort: if private
+   storage refuses a write, sending still works, but a relaunch can restore
+   text the host already received.
+   The file also records which host draft restores were already put in a
+   composer, so a relaunch does not apply the same restore again over text the
+   user edited or deliberately cleared. A newer host recovery still applies.
+5. Open **Actions** in a conversation to rename, fork or archive the
+   session. The host decides which of them the session offers; a button it
+   would refuse stays visible with the reason. A fork opens as the new
+   conversation, an archive returns every client to its session list, and a
+   message draft is still in the composer when the sheet closes.
+6. Open **Settings → Host updates**. The card shows the installed version and
    the host's own state message. Change the update mode and release channel,
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
+6. Open **Settings → Running processes** to see the host's live sessions.
+   **End** ends one idle session and its idle workers; **End N idle sessions**
+   ends every idle session the list offered in one tap, with the count on the
+   control. Transcript history is kept. A tap freezes the sessions shown, asks
+   the host for a fresh list, and ends only those still idle, so a session that
+   started work is left alone and the host still decides every end. The screen
+   then shows the host's own list, and says so when only some ended or the link
+   broke. A running turn, the warm draft process, an OpenCode route and a Codex
+   process serving several sessions offer no end.
+
+OX Mobile upgrades its saved pairing on launch. Returning to an older build
+requires pairing again. If the saved record is unreadable, **Reset pairing
+data** clears it from this phone so you can pair again.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
 dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
+
+**Settings → Paired devices** lists the devices paired with this host, marks
+this phone, revokes another device, and approves or declines a device waiting
+in an open pairing window.
+
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+**Appearance** on the pairing screen and in Host settings offers System, Light
+and Dark. The choice applies at once to the GPUI screens, the system bars and
+the iPhone composer, and is stored on this phone. System follows the phone's
+own setting: a change made while OX Mobile is on screen is picked up at once,
+and one made while it was in the background when OX Mobile becomes active
+again. The iPhone composer keeps the system text size rather than OX Mobile's
+text size.
+
+Type `/` in the composer to see the commands available for the current
+conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+Type `@` to list files the host found in the open project and tap one to
+insert its path. On iPhone the list follows the UIKit caret through the
+whole draft, so a mention in the middle of a message works the same as on
+Android; the token is replaced in place and the text after it is kept. A tap
+only changes the draft; it never sends, reads the file or acts on another
+conversation.
+
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Antigravity
+and a general terminal are later changes.
+
+**Settings → Sign in with Claude** does the same for the host's stock
+`ox login claude`: review the command, tap Run, then open only the official
+Claude sign-in page the terminal printed. The phone accepts the same page as
+the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
+`platform.claude.com` or `console.anthropic.com`, or the stock endpoint
+`https://claude.com/cai/oauth/authorize`. When Claude Code asks for a
+code, paste it into the masked field; it is cleared when sent, when you go
+back and when the sign-in restarts. The terminal output, sign-in page and
+pasted code stay in memory only while the process runs and are discarded when
+it exits.
+
+## Providers on the host
+
+**Host settings → Providers** reads the host's provider registry through the
+same signed, allowlisted settings request as OX Desktop and the web settings
+page. It lists each provider's safe projected name, endpoint, protocol, key
+environment variable and static models; a value the host marks private stays on
+the host and is not shown.
+
+The form adds one custom endpoint and one static model through the typed,
+revision-checked `Edit` request. Required fields are the provider ID, API
+endpoint and upstream model ID. The endpoint must be HTTPS, or HTTP on a
+loopback host. The key environment variable is a name such as
+`OPENROUTER_API_KEY`, never the key value: the phone does not accept, store or
+show a key value. A duplicate provider ID, a validation error from the host and
+a registry that changed on the host are reported before the list is reloaded.
+Adding a provider keeps model discovery off, so OX uses only the static model
+listed. Editing, removing, presets, connection testing and discovery remain in
+the browser settings page.
+
+## Session permissions
+
+**Permissions** changes the open session’s mode or sets the next conversation’s
+mode when the host offers it. The picker uses the modes the host offers for the
+session and respects inherited worker limits and the host’s starting policy.
 
 ## Live Activity prototype (experimental, opt-in)
 
@@ -58,9 +167,33 @@ Command-Return submits from a hardware keyboard.
 prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
-builds an app bundle with the extension in a separate output directory. See its
-[README](live-activity/README.md) and
+builds an app bundle with the extension in a separate output directory and
+links the app-side ActivityKit bridge and its C shim into the app binary. That
+build also enables the Rust `live-activity` Cargo feature, which adds one
+explicit **Show lock-screen status** control to an open conversation. The
+control tracks only that conversation from the replica's active turn and
+matching pending ask, is never saved, and starts nothing by itself. The
+standard app binary and Android build contain none of those symbols or control.
+On the same Darwin host, `aarch64-apple-ios` instead of
+`aarch64-apple-ios-sim` writes an unsigned arm64 device package in its own
+output directory; the default device archive, signing, TestFlight delivery and
+APNs paths are unchanged, and the device package cannot be installed or
+uploaded as it is.
+See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
+
+## API keys
+
+Provider and Brave Search keys are entered in a native password field. iOS uses
+a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
+AutoFill. Android uses a password dialog and asks the keyboard to skip
+suggestions and personalized learning. **Save key** sends the value to the
+selected host in a signed settings request. **Cancel** clears the field. A row
+with a saved key has **Remove saved key** for the displayed name and scope.
+The signed request checks the key revision. Any environment key for that
+destination stays on the host.
+The phone does not keep saved keys or ask the host to return them.
+On iPhone, the masked prompt stays open while you switch to a password manager.
 
 ## Run on Android
 
@@ -114,6 +247,200 @@ desktop/ox-mobile/sign-android-apk.sh \
 The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
+
+## Opt-in Android Firebase pilot
+
+The normal Android build above stays config-free. A separately configured
+pilot can additionally package the official Firebase Messaging SDK for a
+Firebase Android app with package `dev.ox.mobile`. The project JSON is never
+part of the checkout or git; pass it by absolute path from outside the repo:
+
+```sh
+export OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json
+desktop/ox-mobile/build-android-fcm.sh x86_64-linux-android
+```
+
+The script first rebuilds the normal APK with `build-android.sh`, so the
+no-config path still has to work, then assembles
+`desktop/ox-mobile/target/x86_64-linux-android/OXMobile-fcm-debug.apk`. It
+keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
+targetSdk 36, the keyboard inset adapter,
+`extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
+the selected ABI is packaged.
+
+The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
+Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
+`com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
+`FirebaseMessaging.register()`/`unregister()` and
+`FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0
+artifacts expose only `getToken()`/`onNewToken()`. Caches live under
+`desktop/ox-mobile/target/`, not `/tmp`. A relative
+`OX_ANDROID_FCM_CACHE` or `OX_ANDROID_FCM_GRADLE_USER_HOME` is created and
+resolved to one absolute directory before Gradle, `TMPDIR` or
+`GRADLE_OPTS` see it, the way `build-android.sh` resolves `CARGO_TARGET_DIR`.
+
+Gradle itself is not pinned to a version number. An installed `gradle` is
+probed first: it is used when a configure pass over the whole
+`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`https://services.gradle.org/versions/all`, Gradle's own release metadata, and
+takes the newest official stable release of each minor line (`9.5`, `8.14`,
+...) that Gradle reports as built at least 24 hours earlier. Every managed run
+reads that small metadata file, so an earlier choice never hides a newer
+release indefinitely.
+
+Two more gates apply before a new archive is downloaded. The download URL must
+be the official gradle.org HTTPS distribution whose file name names that exact
+release, and the HTTP `Last-Modified` of the final response after the official
+redirects must also be at least 24 hours old. Gradle's published `.sha256`
+next to the archive then decides whether it is unpacked: it must match both the
+archive and the metadata's checksum. The unpacked release is probed with the
+same full task graph. A release that cannot configure the pinned Android Gradle
+Plugin is reported with its probe log, and the newest release of the next older
+line is used instead. When the pinned AGP is not in the recognized table, at
+most `OX_ANDROID_FCM_GRADLE_LINES` lines are tried in one run (six by default);
+a recognized range is already bounded. The plugin is never upgraded to chase
+Gradle.
+
+That is the compatibility rule: the newest Gradle that can configure Android
+Gradle Plugin 8.13.2, not the newest Gradle that exists. One candidate per
+minor line is enough because a patch release of a line keeps its API surface;
+a line whose newest stable patch cannot configure the plugin is treated as
+incompatible as a whole. The pinned AGP's published compatibility table gives
+its minimum Gradle (`8.13` for AGP 8.13), and Gradle's upgrade guide records
+that Gradle 9.6 removed an internal API Android Gradle Plugin 8.x uses and
+names Gradle 9.5 as the last line for it, so lines outside that range are not
+downloaded first. The dry-run probe still decides, and an unrecognized AGP
+falls back to probing the newest releases.
+
+A verified download stays cached under `target/fcm/gradle`, next to a
+`.ox-verified` digest inside the unpacked tree, so later and offline runs
+reuse it. The release a probe accepted is recorded under a digest of the
+plugin and pilot build files: it skips the probe only while it is still one of
+the currently eligible releases for those same files. Nothing records a
+rejection, so a transient network or cache problem never becomes a lasting
+blacklist. When the metadata cannot be read, the accepted release and then the
+verified distributions already in the cache are tried. A checksum
+disagreement stops the build instead of falling back, and a corrupted archive
+never removes a verified installation: only a verified unpack replaces this
+version's directory, and the previous one is kept beside it until the
+replacement is in place. `check-android-fcm.sh` exercises the selection rules
+against local metadata fixtures (release candidates, milestones, nightlies,
+broken releases, missing build times, foreign or multi-line URLs, the pinned
+AGP's range, the minimum age, the `Last-Modified` age gate, missing or
+malformed checksums and relative cache roots), so the rules are covered
+without a network or Gradle.
+
+The pilot also contains the optional Rust/Java adapter. It is compiled only
+with the `android-fcm` Cargo feature, which `build-android-fcm.sh` enables
+after the normal no-config APK has been built. The normal APK and emulator
+check keep the existing manifest, Java host and permission set; none of the
+Firebase Java classes are on their source path.
+
+Registration is explicit. `android_fcm::register(operation)` and
+`android_fcm::unregister(operation)` are the only callers of
+`FirebaseMessaging.register()`/`unregister()`, and every call carries a
+process-wide monotonic operation id from `android_fcm::next_operation()`.
+An explicit registration first completes `FirebaseMessaging.register()` and
+then reads `FirebaseInstallations.getId()` under the same operation, so the
+installation id Rust receives belongs to that exact request. The pilot
+manifest keeps `firebase_messaging_auto_init_enabled` off and enables
+`firebase_messaging_installation_id_enabled`, which the pinned 26.0.2
+installation-ID API requires. The service subclass still receives
+`onRegistered(String)`, but the SDK does not tag it with an operation: it is
+forwarded only as `RegistrationHint`, an app-level diagnostic or refresh
+hint that can never enroll the phone. That value is a Firebase installation
+ID, not the legacy registration token. No legacy-token API is present, the
+identifier is bounded and redacted from `Debug`, and neither side logs it.
+
+Rust receives typed events (`Registered`, `Unregistered`,
+`RegistrationFailed`, `NotificationPermission`, `RegistrationHint`,
+`ApprovalRef`) through a bounded inbox, matching the GPUI activity/JNI style
+used by the QR bridge. Every completion that can change enrollment carries
+the operation id of the explicit request that produced it, so a late result
+from before an opt-out or a second opt-in is rejected even when the pairing
+and generation match. `android_fcm::events()` is the single subscription; a
+future settings screen consumes it with `recv_async` or `try_recv`, which
+read the inbox directly. Publishing only signals a one-slot wake channel, so
+a slow receiver cannot strand the newest event, and subscribing again
+replaces the previous subscription: the old one reports disconnected and
+events still buffered go to the replacement.
+`android_fcm::notification_permission()` reads the Android 13+ state and
+`android_fcm::request_notification_permission(operation)` asks Java to show
+the system prompt under the same operation. Java keeps one ticket-bound
+request in flight, reports its result through a native callback and reports
+`Unknown` on a bounded timeout or Activity destruction, so no worker waits on
+a prompt that may never answer. The prompt runs in a small pilot-only
+transparent Activity because the shared GPUI host does not forward
+`onRequestPermissionsResult`.
+
+A cold notification tap whose FCM message sets
+`android.notification.click_action` to `dev.ox.mobile.action.APPROVAL` starts
+the existing exported GPUI activity. The pilot's debug manifest adds only an
+overlay intent filter for that exact action with the `DEFAULT` category; the
+base manifest keeps its launcher filter, the normal no-config APK never sees
+the overlay, and no new exported component is added. The typed
+`android.data.approval_ref` extra is captured at app start. Only a String
+value and the canonical 43-character base64url spelling of a 32-byte SHA-256
+value are accepted, matching the host lookup; the pilot keeps a deduplicated
+16-entry store. Other extras, notification bodies and malformed refs are
+ignored. A launch is an untrusted hint: nothing acts on an approval, displays
+a notification, opens host settings or contacts the host, and the static
+checks use synthetic configuration only.
+
+### Opt-in approval alerts in Android Settings
+
+The pilot adds an **Approval alerts** card to Host settings. It reads the
+paired host's signed `native_push_status` action and enables **Turn on** only
+when the host reports `disabled`, `pending` or `enabled`; a host without the
+action or without `mobile-push-relay.json` never gets a working toggle. The
+card is compiled only with the `android-fcm` Cargo feature, so the normal APK
+has no such control and no Firebase class on its source path.
+
+Turning on is the only path that asks Android 13+ for
+`POST_NOTIFICATIONS`. Registration starts only after the opt-in and an allowed
+permission: `android_fcm::register(operation)` completes the Firebase
+registration Task, reads the installation id under the same operation, and the
+phone sends it to its own paired host with `native_push_enable` and
+`provider: "fcm"`. The relay's FCM adapter targets Firebase installation IDs
+(`targetField: 'fid'`), so no legacy registration token is used. Turning off
+writes the local opt-out first, asks the host to revoke with
+`native_push_disable` and unregisters Firebase under its own operation; the
+host stops delivery as soon as it records the revocation. A failed host
+revocation is retried a bounded number of times, and the saved opt-out makes
+the next status check revoke again.
+
+The local preference is one bounded, owner-only record keyed by the exact
+credential identity plus a lifecycle generation. A record from another pairing
+is ignored, every asynchronous host reply and platform callback must match the
+current pairing and generation, and removing the pairing clears the record and
+invalidates pending work before the device is revoked. Permission, register
+and unregister completions additionally carry the monotonic operation id of
+the request that started them, so a completion that arrives after an opt-out
+and a new opt-in cannot attach to the newer request. A new registration waits
+for an in-flight unregistration so a late unregister cannot delete the new
+installation. The record contains no routing token, notification text, thread,
+prompt or approval reference. The settings event pump drains only control
+events; a notification tap stays queued for its own handler and is never
+consumed as a side effect of refreshing enrollment.
+
+This slice is local and offline-tested only. It is not verified against a real
+Firebase project or a physical Android device, the host API it calls is the
+merged enrollment contract, and the relay must have an FCM adapter configured
+before `enabled` can be confirmed.
+
+The pilot's debug manifest disables automatic Messaging registration, so
+launching it does not register with Firebase. The Settings opt-in above is the
+only caller of `register()`: it does so explicitly after the user allows
+notifications. No Firebase network request runs during the build or the checks.
+
+`desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
+rejects checked-in project JSON, service-account keys and signing keys, checks
+the pinned versions, verifies the explicit adapter activation and the
+unchanged no-config build, and verifies with synthetic fixtures that the guard
+accepts only a `dev.ox.mobile` app configuration outside the checkout. Gradle
+resolves the pinned artifacts from `google()` and `mavenCentral()` on first
+use. `tests/android_fcm_events.rs` exercises the typed parsers, deduplication
+and bounded queues on the host without loading Firebase.
 
 ## Run in vphone-linux
 
@@ -185,8 +512,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and the rest of the phone web
-app settings are outside this first remote-session build.
+Terminal access, push, background approvals, and settings other than paired
+devices are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
@@ -227,6 +554,22 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Open the host terminal
+
+Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
+conversation. Review the command and project, then tap **Run**. Enter or
+**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
+**Disconnect** closes the shell. **Reconnect** opens a new one.
+
+The paired device needs terminal access. Enable it with
+`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
+terminal shows the host's 24×80 screen and wraps long lines on the phone.
+
+On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
+iOS verifies the device owner before each open or reconnect and before
+changing the setting. The host still checks the phone's terminal grant and
+shows its command review. Set up a device passcode in iOS Settings first.
 
 ## Parity and retirement
 

@@ -24,6 +24,15 @@ pub struct Remote {
     tokens: HashMap<RequestId, String>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
+    /// The mode a saved session will resume in, published by the host before
+    /// `access` is confirmed (Claude and moved history).
+    pub(super) resume_access: HashMap<String, Access>,
+    /// The modes the host negotiated for one live session (Antigravity).
+    pub(super) access_choices: HashMap<String, Vec<Access>>,
+    /// The effective next mode the host last published in its scope detail.
+    /// `Some(None)` is an explicit host "none"; a missing detail key keeps the
+    /// older local clamp for a host that never sends it.
+    pub(super) next_access: Option<Option<Access>>,
     pub(super) changing: HashSet<String>,
     pub(super) unconfirmed_options: HashMap<String, String>,
     pub(super) commands: HashMap<String, Capabilities>,
@@ -75,6 +84,14 @@ impl Remote {
             .get(id)
             .is_some_and(|c| c.iter().any(|v| v == cap))
     }
+
+    /// An unacknowledged send copied back into the composer on reconnect has
+    /// unknown delivery. An in-flight send still lives outside the composer.
+    pub(super) fn has_restored_unconfirmed(&self, owner: Option<&str>) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
+    }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
@@ -103,6 +120,9 @@ impl Store {
             tokens: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
+            resume_access: HashMap::new(),
+            access_choices: HashMap::new(),
+            next_access: None,
             commands: HashMap::new(),
             changing: HashSet::new(),
             unconfirmed_options: HashMap::new(),
@@ -124,6 +144,11 @@ impl Store {
     /// The host's immutable lineage stamp for a worker session or its fork.
     pub fn origin(&self, id: &str) -> Option<&crate::origin::Origin> {
         self.remote()?.origins.get(id)
+    }
+    /// The modes the host negotiated for one live session. An old host that
+    /// publishes none stays closed rather than falling back to the runtime list.
+    pub fn host_access_choices(&self, id: &str) -> Option<&[Access]> {
+        self.remote()?.access_choices.get(id).map(Vec::as_slice)
     }
     pub fn last_result(&self, id: &str) -> Option<&SessionResult> {
         if let Some(remote) = self.remote() {
@@ -148,9 +173,42 @@ impl Store {
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
     }
+    /// The host restore identity already applied for each thread, so a phone
+    /// can keep them across a relaunch. Without them the first snapshot of the
+    /// new process puts the same restored text back over what the user typed
+    /// or cleared.
+    pub fn applied_restores(&self) -> Vec<(String, String)> {
+        let Some(remote) = self.remote() else {
+            return vec![];
+        };
+        let mut applied: Vec<_> = remote
+            .restored_seen
+            .iter()
+            .map(|(thread, message)| (thread.clone(), message.clone()))
+            .collect();
+        applied.sort();
+        applied
+    }
+    /// Take the restore identities saved by an earlier process before this
+    /// connection's first snapshot is drained into the store.
+    pub fn seed_applied_restores(&mut self, saved: impl IntoIterator<Item = (String, String)>) {
+        if self.remote().is_none() {
+            return;
+        }
+        let remote = self.remote_mut();
+        for (thread, message) in saved {
+            if !thread.is_empty() && !message.is_empty() {
+                remote.restored_seen.insert(thread, message);
+            }
+        }
+    }
     pub fn can_move_session(&self, id: &str) -> bool {
+        self.has_capability(id, "move_session")
+    }
+    /// Whether the host granted this session the named capability.
+    pub fn has_capability(&self, id: &str, capability: &str) -> bool {
         self.remote()
-            .is_some_and(|remote| remote.can(id, "move_session"))
+            .is_some_and(|remote| remote.can(id, capability))
     }
     pub(crate) fn remote(&self) -> Option<&Remote> {
         if let Link::Host(r) = &self.link {
@@ -231,6 +289,20 @@ impl Store {
         Ok(id)
     }
     /// Send an action that has no approval token and return its request id.
+    /// Start a handoff on this replica's scoped connection and return the id
+    /// of the signed reply. Other notices on the connection are unrelated.
+    pub fn start_replica_handoff(&self, start: crate::handoff::HandoffStart) -> io::Result<String> {
+        start.validate().map_err(io::Error::other)?;
+        self.forward_id(Action::StartHandoff(start))
+    }
+
+    /// Send a session move on this replica's scoped connection and return the
+    /// id of the host's signed reply. The reply says whether the source host
+    /// took the action; its progress then says what the move is doing.
+    pub fn start_replica_move(&self, session: crate::actions::MoveSession) -> io::Result<String> {
+        self.forward_id(Action::MoveSession(session))
+    }
+
     fn forward_id(&self, action: Action) -> io::Result<String> {
         let r = self
             .remote()
@@ -500,6 +572,7 @@ impl Store {
                     id.and_then(|id| self.remote_mut().pending.remove(&id))
                 {
                     draft.restore_before(self.drafts.entry(owner).or_default());
+                    self.changed.mark(Changed::DRAFT);
                 }
                 self.notice = Some(message);
                 // An unrelated host error must not cancel the auto-select of the
@@ -607,7 +680,7 @@ impl Store {
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
-                self.changed.mark(Changed::NOTICE);
+                self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 if let Some(o) = &u.owner {
                     self.changed.transcript(o);
                 }
@@ -683,7 +756,22 @@ impl Store {
                     self.remote_mut().sending.remove("");
                 }
                 self.next_options = bits(&detail["default_options"]);
+                if detail.get("next_access").is_some() {
+                    let next = bits(&detail["next_access"]);
+                    self.remote_mut().next_access = Some(next);
+                }
                 self.next_preset = bits(&detail["next_access"]);
+                match detail.get("starting_ceiling") {
+                    // An old host does not publish the bound live; keep the
+                    // one its signed Hello advertised.
+                    None => {}
+                    Some(Value::Null) => self.host_start = None,
+                    Some(value) => {
+                        if let Some(level) = bits(value) {
+                            self.host_start = Some(level);
+                        }
+                    }
+                }
                 self.notice = bits(&detail["notice"]);
                 self.commands.schema = bits(&detail["commands"]);
                 self.commands.loading = detail["loading_commands"] == true;
@@ -722,6 +810,8 @@ impl Store {
                 r.commands.clear();
                 r.options.clear();
                 r.access.clear();
+                r.resume_access.clear();
+                r.access_choices.clear();
                 for session in sessions {
                     self.apply_session(session);
                 }
@@ -846,6 +936,10 @@ impl Store {
             self.remote_mut()
                 .restored_seen
                 .insert(id.clone(), message.to_owned());
+            // The identity itself is state the phone has to keep: mark it even
+            // when the host text already matches the composer, or the marker
+            // would be forgotten and the same restore applied again on relaunch.
+            self.changed.mark(Changed::DRAFT | Changed::NOTICE);
             // The host took the send and then lost it: the text is back in its
             // composer, so it comes back here too, before anything typed since.
             let current = self.drafts.entry(Some(id.clone())).or_default();
@@ -856,7 +950,6 @@ impl Store {
                     format!("{text}\n{}", current.text)
                 };
             }
-            self.changed.mark(Changed::NOTICE);
         }
         let r = self.remote_mut();
         r.caps.insert(id.clone(), s.capabilities);
@@ -875,6 +968,18 @@ impl Store {
         }
         if let Some(access) = bits(&data["access"]) {
             r.access.insert(id.clone(), access);
+        } else if data.get("access").is_some_and(Value::is_null) {
+            r.access.remove(&id);
+        }
+        if let Some(access) = bits(&data["resume_access"]) {
+            r.resume_access.insert(id.clone(), access);
+        } else {
+            r.resume_access.remove(&id);
+        }
+        if let Some(choices) = bits(&data["access_choices"]) {
+            r.access_choices.insert(id.clone(), choices);
+        } else {
+            r.access_choices.remove(&id);
         }
         if let Some(opts) = bits(&data["options"]) {
             r.options.insert(id.clone(), opts);
@@ -927,7 +1032,7 @@ pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.error = bits(&d["error"]);
     t.cursor = (d["older"] == true).then(String::new);
     t.access = bits(&d["access"]);
-    t.reviews = bits(&d["reviews"]).unwrap_or_default();
+    t.replace_reviews(bits(&d["reviews"]).unwrap_or_default());
     t.usage = bits(&d["usage"]);
     t.command_notice = bits(&d["command_notice"]);
     t.model = bits(&d["model"]);
@@ -961,6 +1066,36 @@ mod local_command_tests {
         asks::CommandApproval,
         host_protocol::{AskView, Change},
     };
+    #[test]
+    fn turn_review_updates_remeasure_only_file_rows_for_the_changed_turn() {
+        let mut transcript = Transcript::default();
+        for turn in ["first", "second"] {
+            transcript.observe_item(
+                turn.into(),
+                "file".into(),
+                Item::FileChange {
+                    status: "completed".into(),
+                    changes: Vec::new(),
+                },
+                true,
+                None,
+            );
+        }
+        transcript.take_remeasure();
+
+        let mut reviews = crate::transcript::review::Reviews::default();
+        reviews.turn("first", false).diff(
+            "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        );
+        let details = serde_json::json!({"reviews": reviews});
+        apply_meta(&mut transcript, details.clone());
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+        apply_meta(&mut transcript, details);
+        assert!(transcript.take_remeasure().is_empty());
+        apply_meta(&mut transcript, Value::Null);
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+    }
+
     #[test]
     fn worker_replies_name_handoffs_and_yolo_waits() {
         let route = crate::runtime::Runtime::Claude.route(None);
@@ -1260,6 +1395,148 @@ mod local_command_tests {
     }
 
     #[test]
+    fn only_a_scope_that_advertises_access_offers_the_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let state = |capabilities: Vec<String>| Change::State {
+            connection: "ready".into(),
+            capabilities,
+            detail: serde_json::json!({}),
+        };
+        store.apply_change(state(vec!["start".into()])).unwrap();
+        assert!(!store.can_change_next_access());
+        store
+            .apply_change(state(vec!["start".into(), "access".into()]))
+            .unwrap();
+        assert!(store.can_change_next_access());
+    }
+
+    #[test]
+    fn a_host_session_projects_its_planned_resume_mode_and_session_choices() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access"] = serde_json::json!("yolo");
+        store.apply_host(snapshot(1, sessions.clone())).unwrap();
+        assert_eq!(
+            store.applied_access(Some("t00000")),
+            Some(crate::runtime::Access::Yolo)
+        );
+
+        sessions[0].detail["access"] = serde_json::Value::Null;
+        sessions[0].detail["resume_access"] = serde_json::json!("plan");
+        store
+            .apply_change(Change::Session {
+                session: sessions.remove(0),
+            })
+            .unwrap();
+        assert_eq!(store.applied_access(Some("t00000")), None);
+        assert_eq!(
+            store.claude_resume_access("t00000"),
+            Some(crate::runtime::Access::Plan)
+        );
+
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access_choices"] = serde_json::json!(["default", "plan"]);
+        store.apply_host(snapshot(2, sessions.clone())).unwrap();
+        assert_eq!(
+            store.host_access_choices("t00000"),
+            Some(
+                &[
+                    crate::runtime::Access::Default,
+                    crate::runtime::Access::Plan
+                ][..]
+            )
+        );
+
+        // The host withdrew the negotiated list; it must not leave stale choices.
+        sessions[0].detail = serde_json::json!({});
+        store.apply_host(snapshot(3, sessions)).unwrap();
+        assert_eq!(store.host_access_choices("t00000"), None);
+        assert_eq!(store.claude_resume_access("t00000"), None);
+    }
+
+    #[test]
+    fn a_host_start_bounds_the_advertised_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        assert_eq!(store.starting_ceiling(), None);
+        store.set_host_start(Some(crate::modes::Level::Write));
+        assert_eq!(store.starting_ceiling(), Some(crate::modes::Level::Write));
+        assert_eq!(
+            store.next_access(),
+            Some(crate::runtime::Access::Workspace),
+            "a fixed host start clamps the next conversation"
+        );
+        // A lower mode the host published for the draft still wins.
+        store.next_preset = Some(crate::runtime::Access::ReadOnly);
+        assert_eq!(store.next_access(), Some(crate::runtime::Access::ReadOnly));
+    }
+
+    #[test]
+    fn a_live_host_start_follows_the_signed_scope_detail() {
+        use crate::modes::Level;
+        use crate::runtime::Access;
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        // The signed Hello published AlwaysRead before the first scope state.
+        store.set_host_start(Some(Level::Read));
+        let state = |bound: Value, next: Value| Change::State {
+            connection: "ready".into(),
+            capabilities: vec!["start".into(), "access".into()],
+            detail: serde_json::json!({"starting_ceiling": bound, "next_access": next}),
+        };
+
+        store
+            .apply_change(state(
+                serde_json::json!("read"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+
+        // AlwaysWrite raises the bound without overwriting the host's lower
+        // chosen draft through the local clamp.
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Write));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("workspace"),
+            ))
+            .unwrap();
+        assert_eq!(store.next_access(), Some(Access::Workspace));
+
+        // Follow interface publishes an explicit null, which clears the old
+        // ceiling instead of leaving it stuck.
+        store
+            .apply_change(state(Value::Null, serde_json::json!("auto_review")))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(store.next_access(), Some(Access::AutoReview));
+
+        // An old host that does not publish the optional field keeps what its
+        // signed Hello said.
+        store.set_host_start(Some(Level::Read));
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                detail: serde_json::json!({"next_access": "yolo"}),
+            })
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(
+            store.next_access(),
+            Some(Access::Yolo),
+            "an old host's published next mode is not clamped by its Hello bound"
+        );
+    }
+
+    #[test]
     fn a_parked_composer_restores_new_and_existing_conversation_drafts() {
         let (mut old, _) = counting_replica();
         old.edit(None, "new conversation".into());
@@ -1501,5 +1778,227 @@ mod local_command_tests {
         // Its own echo (same path) still reconciles.
         fresh.apply_host(echo("/tmp/shot.png")).unwrap();
         assert_eq!(fresh.draft(Some("t00000")), "");
+    }
+
+    #[test]
+    fn only_parked_composer_text_is_offered_for_relaunch() {
+        use std::sync::{Arc, Mutex};
+
+        let sent = Arc::new(Mutex::new(Vec::<(String, Action)>::new()));
+        let log = sent.clone();
+        let mut store = Store::remote_client(profile(), move |action, _| {
+            let mut sent = log.lock().unwrap();
+            let id = format!("a-{}", sent.len());
+            sent.push((id.clone(), action));
+            Ok(id)
+        });
+        let mut rows = page(0, 1);
+        rows[0].capabilities = vec!["send".into()];
+        store.apply_host(snapshot(1, rows)).unwrap();
+        store.select_replica("t00000");
+        store.edit(Some("t00000"), "  keep indentation\n".into());
+        store.edit(None, "new conversation".into());
+        assert_eq!(
+            store.unsent_drafts(),
+            [
+                (None, "new conversation".into()),
+                (Some("t00000".into()), "  keep indentation\n".into()),
+            ]
+        );
+
+        // Once submitted, the text is the transport's pending input, not a draft.
+        store.submit(Some("t00000")).unwrap();
+        assert!(
+            store
+                .unsent_drafts()
+                .iter()
+                .all(|(owner, _)| owner.as_deref() != Some("t00000"))
+        );
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| matches!(action, Action::SendText(..)).then(|| id.clone()))
+            .expect("a send was written");
+        store.edit(Some("t00000"), "follow-up".into());
+        let follow_up = [
+            (None, "new conversation".into()),
+            (Some("t00000".into()), "follow-up".into()),
+        ];
+        assert_eq!(store.unsent_drafts(), follow_up);
+        store.apply_host(Server::Ack { id }).unwrap();
+        assert_eq!(store.unsent_drafts(), follow_up);
+
+        // A rejected send is a draft again and may be restored.
+        store.edit(Some("t00000"), "retry".into());
+        store.submit(Some("t00000")).unwrap();
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| {
+                matches!(action, Action::SendText(Some(owner), text) if owner == "t00000" && text == "retry")
+                    .then(|| id.clone())
+            })
+            .expect("the retry was written");
+        let changed = store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Error {
+                id: Some(id),
+                message: "The host refused the message".into(),
+            }))],
+            Instant::now(),
+        );
+        assert_ne!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            store
+                .unsent_drafts()
+                .into_iter()
+                .find(|(owner, _)| owner.as_deref() == Some("t00000")),
+            Some((Some("t00000".into()), "retry".into()))
+        );
+    }
+
+    #[test]
+    fn an_unacknowledged_send_stays_in_memory_and_out_of_the_draft_file() {
+        let mut old = store_whose_host_closed_the_socket();
+        let (mut fresh, _) = counting_replica();
+        fresh.recover_from(&mut old);
+        assert_eq!(fresh.draft(Some("t00000")), "do not lose me");
+        assert!(
+            fresh.unsent_drafts().is_empty(),
+            "delivery is unknown, so relaunch must not restore it"
+        );
+    }
+
+    /// A snapshot whose first session carries a host draft restore.
+    fn restored_snapshot(message: &str, text: &str) -> Server {
+        let mut rows = page(0, 1);
+        rows[0].detail["restored_draft"] = serde_json::json!({"message": message, "text": text});
+        snapshot(1, rows)
+    }
+
+    fn drain_one(store: &mut Store, frame: Server) -> Changed {
+        store.drain(vec![LinkEvent::Host(Box::new(frame))], Instant::now())
+    }
+
+    #[test]
+    fn an_edited_restored_draft_is_not_reapplied_after_relaunch() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        assert_eq!(first.draft(Some("t00000")), "host text");
+        assert_eq!(
+            first.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+        first.edit(Some("t00000"), "my edit".into());
+
+        // The next process starts from the saved identity and the saved text.
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.edit(Some("t00000"), "my edit".into());
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(&mut relaunched, restored_snapshot("restore-1", "host text"));
+        assert_eq!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "my edit",
+            "the same host restore is not put back over the edit"
+        );
+    }
+
+    #[test]
+    fn a_cleared_restored_draft_stays_clear_after_relaunch() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        first.edit(Some("t00000"), String::new());
+        assert!(
+            first.unsent_drafts().is_empty(),
+            "nothing typed means nothing to park"
+        );
+        assert_eq!(
+            first.applied_restores(),
+            [("t00000".into(), "restore-1".into())],
+            "the marker alone is still state the phone keeps"
+        );
+
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(&mut relaunched, restored_snapshot("restore-1", "host text"));
+        assert_eq!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "",
+            "the deliberate clear survives even though no text was saved"
+        );
+    }
+
+    #[test]
+    fn a_parked_replica_keeps_a_restore_marker_with_no_text() {
+        let (mut old, _) = counting_replica();
+        old.apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        old.edit(Some("t00000"), String::new());
+        let parked = old
+            .take_replica_drafts()
+            .expect("a marker alone is state worth carrying");
+
+        let (mut fresh, _) = counting_replica();
+        fresh.restore_replica_drafts(parked);
+        assert_eq!(fresh.draft(Some("t00000")), "");
+        assert_eq!(
+            fresh.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+    }
+
+    #[test]
+    fn a_genuinely_newer_host_recovery_still_applies() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "old text"))
+            .unwrap();
+        first.edit(Some("t00000"), "my edit".into());
+
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.edit(Some("t00000"), "my edit".into());
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(
+            &mut relaunched,
+            restored_snapshot("restore-2", "new recovery"),
+        );
+        assert_ne!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "new recovery\nmy edit",
+            "a new host identity is a new recovery"
+        );
+        assert_eq!(
+            relaunched.applied_restores(),
+            [("t00000".into(), "restore-2".into())]
+        );
+    }
+
+    #[test]
+    fn a_restore_marker_change_is_saved_even_when_the_text_already_matches() {
+        let (mut store, _) = counting_replica();
+        store.edit(Some("t00000"), "same text".into());
+        let changed = drain_one(&mut store, restored_snapshot("restore-1", "same text"));
+        assert_ne!(
+            changed.surfaces() & Changed::DRAFT,
+            0,
+            "the new identity needs a save even with no text change"
+        );
+        assert_eq!(store.draft(Some("t00000")), "same text");
+        assert_eq!(
+            store.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+
+        // The same identity in the next snapshot is not a change.
+        let again = drain_one(&mut store, restored_snapshot("restore-1", "same text"));
+        assert_eq!(again.surfaces() & Changed::DRAFT, 0);
     }
 }

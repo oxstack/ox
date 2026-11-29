@@ -16,8 +16,59 @@ bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
 
+bool ox_terminal_auth_required(void);
+void ox_terminal_auth_set_required(bool required);
+void ox_device_authenticate(int32_t reason, void *context,
+                            void (*reply)(void *context, int32_t result));
+
 // The native iPhone composer exchanges UTF-8 text with the shared draft store.
+// A row's `insert` is non-empty only for an @ file mention: tapping it sets the
+// whole draft to that exact text instead of replacing the draft with `command`.
+// A file row also carries the UTF-16 caret it was computed for and the UTF-16
+// caret after the inserted tag; the editor applies it only while its own
+// selection still matches `caret`.
+typedef struct {
+    const uint8_t *command;
+    size_t command_len;
+    const uint8_t *label;
+    size_t label_len;
+    const uint8_t *insert;
+    size_t insert_len;
+    bool has_caret;
+    size_t caret;
+    size_t caret_after;
+} OXComposerSuggestion;
+
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len);
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
+                          const OXComposerSuggestion *suggestions, size_t suggestion_count);
+// The editor's selection, reported after every text or selection change. The
+// bytes are the exact UTF-8 draft it shows and the range is UTF-16, as UIKit
+// keeps it. Rust maps a collapsed caret to the byte offset the draft store
+// uses and ignores a report that no longer matches the presented draft.
+void ox_mobile_composer_selection(uint64_t epoch, uint64_t revision,
+                                  const uint8_t *text, size_t text_len,
+                                  size_t location, size_t length);
 void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
                               const uint8_t *text, size_t text_len);
+
+// The phone's light or dark appearance changed while OX Mobile is on screen.
+// Rust re-reads it on its own turn, and only acts on the System choice.
+void ox_mobile_appearance_changed(void);
+
+// Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
+enum {
+    OXQRCodeScanResultCode = 0,
+    OXQRCodeScanResultCancelled = 1,
+    OXQRCodeScanResultDenied = 2,
+    OXQRCodeScanResultUnavailable = 3,
+    OXQRCodeScanResultFailed = 4,
+};
+
+// Payload bytes are valid only for the call.
+typedef void (*OXQRCodeScanCallback)(int result, const uint8_t *payload, size_t len);
+bool ox_mobile_is_pairing_qr(const uint8_t *payload, size_t len);
+
+// Presents the scanner from the foreground scene on the main queue. The
+// callback receives exactly one result; camera permission is requested first.
+void ox_qr_scan_start(OXQRCodeScanCallback callback);

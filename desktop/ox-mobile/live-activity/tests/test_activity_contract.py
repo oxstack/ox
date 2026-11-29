@@ -7,6 +7,7 @@ toolchain and an iOS host.
 
 import datetime
 import json
+import os
 import plistlib
 import re
 import subprocess
@@ -166,10 +167,54 @@ class ActivityContractTests(unittest.TestCase):
         self.assertIn("void ox_live_activity_end(void);", header)
 
 
+class ShimOrderingContractTests(unittest.TestCase):
+    """The C shim serialises start/update/end instead of racing Tasks."""
+
+    SHIM = "Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift"
+    DISPATCHER = "Sources/OXSessionLiveActivity/OXSessionLiveActivityDispatcher.swift"
+
+    def test_update_copies_the_phase_before_submitting(self):
+        source = read(self.SHIM)
+        start = source.index('@_cdecl("ox_live_activity_update")')
+        end = source.index('@_cdecl("ox_live_activity_end")')
+        body = source[start:end]
+        copy = body.index("String(cString: phaseName)")
+        submit = body.index(".submit(")
+        self.assertLess(copy, submit)
+
+    def test_each_c_function_only_submits_to_the_dispatcher(self):
+        source = read(self.SHIM)
+        self.assertNotIn("Task {", source)
+        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 3)
+        for request in (".start(startedAt:", ".update(phase:", ".end)"):
+            self.assertIn(request, source)
+
+    def test_dispatcher_keeps_one_pending_request(self):
+        source = read(self.DISPATCHER)
+        self.assertEqual(source.count("private var pending: Request?"), 1)
+        self.assertIn("pending = request", source)
+        self.assertIn("guard !scheduled else", source)
+        self.assertIn("private var scheduled = false", source)
+
+    def test_dispatcher_awaits_each_request_before_the_next(self):
+        source = read(self.DISPATCHER)
+        self.assertIn("while let request = mailbox.next()", source)
+        self.assertIn("await handler(request)", source)
+
+    def test_requests_preserve_the_c_start_update_end_meaning(self):
+        source = read(self.DISPATCHER)
+        for case in (
+            "case start(startedAt: Date?)",
+            "case update(phase: OXSessionActivityPhase, startedAt: Date?)",
+            "case end",
+        ):
+            self.assertIn(case, source)
+
+
 class ExtensionInfoTests(unittest.TestCase):
     """Exercise the generated plist locally, without Swift or an SDK."""
 
-    def run_extension_info(self, app_info, template=None):
+    def run_extension_info(self, app_info, template=None, platform="simulator"):
         template = template or ROOT / "Support/OXLiveActivityWidget-Info.plist"
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -177,8 +222,11 @@ class ExtensionInfoTests(unittest.TestCase):
         app_path = directory / "App-Info.plist"
         output = directory / "Widget-Info.plist"
         app_path.write_bytes(plistlib.dumps(app_info))
+        platform_arguments = [] if platform is None else ["--platform", platform]
         result = subprocess.run(
-            [sys.executable, str(EXTENSION_INFO), str(app_path), str(template), str(output)],
+            [sys.executable, str(EXTENSION_INFO)]
+            + platform_arguments
+            + [str(app_path), str(template), str(output)],
             capture_output=True,
             text=True,
         )
@@ -205,6 +253,10 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertEqual(info["CFBundleVersion"], "7")
         self.assertEqual(info["CFBundlePackageType"], "XPC!")
         self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneSimulator"])
+        self.assertEqual(
+            plistlib.loads(app_path.read_bytes())["CFBundleSupportedPlatforms"],
+            ["iPhoneSimulator"],
+        )
         self.assertEqual(info["MinimumOSVersion"], "17.0")
         self.assertEqual(
             info["NSExtension"]["NSExtensionPointIdentifier"],
@@ -223,6 +275,36 @@ class ExtensionInfoTests(unittest.TestCase):
         info = plistlib.loads(output.read_bytes())
         self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
         self.assertEqual(info["CFBundleVersion"], "99")
+
+    def test_device_release_metadata_is_copied_selectively(self):
+        build = {
+            "BuildMachineOSBuild": "27A000",
+            "DTPlatformBuild": "24A000",
+            "DTPlatformName": "iphoneos",
+            "DTPlatformVersion": "27.0",
+            "DTSDKBuild": "24A000",
+            "DTSDKName": "iphoneos27.0",
+            "DTXcode": "2700",
+            "DTXcodeBuild": "27A001",
+            "UIDeviceFamily": [1],
+        }
+        result, output, _ = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "42.2",
+                "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon"]}},
+                **build,
+            },
+            platform="device",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        widget = plistlib.loads(output.read_bytes())
+        self.assertEqual(widget["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(widget["CFBundleVersion"], "42.2")
+        self.assertEqual({key: widget[key] for key in build}, build)
+        self.assertNotIn("CFBundleIcons", widget)
+        self.assertNotIn("NSSupportsLiveActivities", widget)
 
     def test_a_missing_app_version_is_refused(self):
         result, output, _ = self.run_extension_info(
@@ -248,6 +330,320 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("WidgetKit extension", result.stderr)
         self.assertFalse(output.exists())
+
+    def test_device_platform_is_stated_in_both_plists(self):
+        result, output, app_path = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "42",
+                "MinimumOSVersion": "17.0",
+            },
+            platform="device",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneOS"])
+        self.assertEqual(
+            plistlib.loads(app_path.read_bytes())["CFBundleSupportedPlatforms"],
+            ["iPhoneOS"],
+        )
+        # The device package keeps the derived identity and versions.
+        self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.1.0")
+        self.assertEqual(info["CFBundleVersion"], "42")
+        self.assertIs(plistlib.loads(app_path.read_bytes())["NSSupportsLiveActivities"], True)
+
+    def test_platform_is_required_and_validated(self):
+        app_info = {
+            "CFBundleIdentifier": "dev.ox.mobile",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "1",
+        }
+        for platform in (None, "iphoneos"):
+            with self.subTest(platform=platform):
+                result, output, _ = self.run_extension_info(app_info, platform=platform)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--platform", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_generated_plists_are_exact_for_simulator_and_device(self):
+        app_info = {
+            "CFBundleIdentifier": "dev.ox.mobile",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "42",
+            "MinimumOSVersion": "17.0",
+        }
+        for platform, supported in (
+            ("simulator", "iPhoneSimulator"),
+            ("device", "iPhoneOS"),
+        ):
+            with self.subTest(platform=platform):
+                result, output, app_path = self.run_extension_info(
+                    app_info, platform=platform
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    plistlib.loads(output.read_bytes()),
+                    {
+                        "CFBundleDisplayName": "OX Live Activity",
+                        "CFBundleExecutable": "OXLiveActivityWidget",
+                        "CFBundleIdentifier": "dev.ox.mobile.LiveActivityWidget",
+                        "CFBundleName": "OXLiveActivityWidget",
+                        "CFBundlePackageType": "XPC!",
+                        "CFBundleShortVersionString": "0.1.0",
+                        "CFBundleSupportedPlatforms": [supported],
+                        "CFBundleVersion": "42",
+                        "MinimumOSVersion": "17.0",
+                        "NSExtension": {
+                            "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+                        },
+                    },
+                )
+                self.assertEqual(
+                    plistlib.loads(app_path.read_bytes()),
+                    {
+                        "CFBundleIdentifier": "dev.ox.mobile",
+                        "CFBundleShortVersionString": "0.1.0",
+                        "CFBundleSupportedPlatforms": [supported],
+                        "CFBundleVersion": "42",
+                        "MinimumOSVersion": "17.0",
+                        "NSSupportsLiveActivities": True,
+                    },
+                )
+
+
+class AppBinaryLinkTests(unittest.TestCase):
+    """The opt-in build links the bridge into the app; the default does not."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+
+    def opt_in_block(self):
+        start = self.build.index("app_bridge_link_flags=()")
+        return self.build[start : self.build.index("\nfi\n", start)]
+
+    def test_opt_in_block_builds_the_app_bridge_and_shim(self):
+        block = self.opt_in_block()
+        self.assertIn("-module-name OXSessionActivity", block)
+        self.assertIn("-module-name OXSessionLiveActivity", block)
+        self.assertIn("-module-name OXLiveActivityCShim", block)
+        self.assertIn("live-activity/Sources/OXSessionLiveActivity/*.swift", block)
+        self.assertIn(
+            "live-activity/Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift",
+            block,
+        )
+        # The fixture app owns an @main entry point; it must not enter the app.
+        self.assertNotIn("OXLiveActivityPrototypeApp.swift", block)
+        self.assertNotIn("FixtureView.swift", block)
+
+    def test_opt_in_link_force_loads_the_bridge_and_keeps_its_symbols(self):
+        block = self.opt_in_block()
+        for library in (
+            "libOXLiveActivityCShim.a",
+            "libOXSessionLiveActivity.a",
+            "libOXSessionActivity.a",
+        ):
+            self.assertIn(
+                f'-Xlinker -force_load -Xlinker "$modules/{library}"',
+                block,
+            )
+        for symbol in (
+            "ox_live_activity_start",
+            "ox_live_activity_update",
+            "ox_live_activity_end",
+        ):
+            self.assertIn(f"-Xlinker -u -Xlinker _{symbol}", block)
+
+    def test_opt_in_app_is_linked_by_the_swift_driver(self):
+        marker = 'xcrun --sdk "$platform" swiftc -target "$triple"'
+        self.assertIn(marker, self.build)
+        swift_link = self.build[self.build.index(marker) :]
+        swift_link = swift_link[: swift_link.index("else")]
+        self.assertIn('"${objects[@]}"', swift_link)
+        self.assertIn(
+            '${app_bridge_link_flags[@]+"${app_bridge_link_flags[@]}"}',
+            swift_link,
+        )
+
+    def test_default_app_link_does_not_use_the_bridge(self):
+        marker = '"${objects[@]}" -Wl,-force_load,"$archive"'
+        self.assertIn(marker, self.build)
+        default_link = self.build[self.build.index(marker) :]
+        default_link = default_link[: default_link.index('-o "$binary"')]
+        self.assertNotIn("app_bridge", default_link)
+
+
+class DevicePackageWiringTests(unittest.TestCase):
+    """The opt-in path builds an unsigned arm64 device bundle as well."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+
+    def live_activity_section(self):
+        return self.build[self.build.index('live_activity="${OX_LIVE_ACTIVITY:-0}"') :]
+
+    def test_swift_steps_use_the_selected_sdk_and_the_target_triple(self):
+        section = self.live_activity_section()
+        # No Swift step may pin the simulator SDK or its suffix any more.
+        self.assertEqual(section.count("xcrun --sdk iphonesimulator swiftc"), 0)
+        self.assertEqual(section.count('xcrun --sdk "$platform" swiftc'), 5)
+        self.assertIn('swift_target="$triple"', section)
+        self.assertNotIn("-simulator\"", section)
+
+    def test_opt_in_runs_on_darwin_for_device_and_simulator(self):
+        start = self.build.index('live_activity="${OX_LIVE_ACTIVITY:-0}"')
+        block = self.build[start : self.build.index("\nesac\n", start)]
+        self.assertIn('if [[ "$(uname)" != Darwin ]]', block)
+        self.assertNotIn("iphonesimulator", block)
+
+    def test_extension_plist_platform_follows_the_target(self):
+        self.assertIn("  iphoneos) plist_platform=device ;;", self.build)
+        self.assertIn("  iphonesimulator) plist_platform=simulator ;;", self.build)
+        self.assertIn(
+            "python3 live-activity/scripts/extension-info.py --platform "
+            '"$plist_platform"',
+            self.build,
+        )
+
+    def test_live_activity_output_is_isolated_per_target(self):
+        self.assertIn('out="$CARGO_TARGET_DIR/$target"', self.build)
+        self.assertIn('app="$out/live-activity/OXGPUIProbe.app"', self.build)
+        self.assertIn('modules="$out/live-activity/modules"', self.build)
+
+    def test_only_the_simulator_bundle_is_ad_hoc_signed(self):
+        guard = (
+            'if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then'
+        )
+        # The Keychain entitlements step uses the same guard earlier; the
+        # signing block is the last one.
+        start = self.build.rindex(guard)
+        block = self.build[start : self.build.index("\nfi\n", start)]
+        self.assertEqual(block.count("codesign --force --sign -"), 2)
+        self.assertEqual(self.build.count("codesign --force --sign -"), 2)
+
+
+class SessionPreviewWiringTests(unittest.TestCase):
+    """The app-side Rust call site exists only behind an explicit feature."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+        self.cargo = (ROOT.parent / "Cargo.toml").read_text(encoding="utf-8")
+        self.source = (ROOT.parent / "src/live_activity.rs").read_text(encoding="utf-8")
+        self.mobile = (ROOT.parent / "src/mobile.rs").read_text(encoding="utf-8")
+
+    def test_cargo_feature_is_opt_in(self):
+        self.assertIn("[features]", self.cargo)
+        features = self.cargo[self.cargo.index("[features]") :]
+        self.assertIn("live-activity = []", features)
+        self.assertNotIn('default = ["live-activity"]', features)
+
+    def test_build_enables_the_feature_only_in_the_opt_in_branch(self):
+        marker = "features=(--features live-activity)"
+        self.assertIn(marker, self.build)
+        start = self.build.rindex(
+            'if [[ "$live_activity" == 1 ]]; then', 0, self.build.index(marker)
+        )
+        end = self.build.index("\nfi\n", start)
+        self.assertLess(self.build.index(marker), end)
+        cargo_call = self.build.index("cargo rustc")
+        self.assertGreater(cargo_call, self.build.index(marker))
+        self.assertIn('${features[@]+"${features[@]}"}', self.build[cargo_call:])
+
+    def test_rust_call_site_is_feature_gated_and_generic(self):
+        self.assertIn(
+            '#[cfg(all(target_os = "ios", feature = "live-activity"))]',
+            self.source,
+        )
+        start = self.source.index('unsafe extern "C"')
+        end = self.source.index(
+            "}", self.source.index("ox_live_activity_end()", start)
+        ) + 1
+        block = self.source[start:end]
+        self.assertIn("fn ox_live_activity_start(started_at_epoch: f64);", block)
+        self.assertIn(
+            "fn ox_live_activity_update(phase: *const std::ffi::c_char, "
+            "started_at_epoch: f64);",
+            block,
+        )
+        self.assertIn("fn ox_live_activity_end();", block)
+        # The C boundary takes a phase and a start time, nothing else.
+        for fragment in BANNED_FRAGMENTS:
+            self.assertNotIn(fragment, block.lower(), f"the C bridge leaks {fragment}")
+        for phase in ('"running"', '"needs_approval"'):
+            self.assertIn(phase, self.source)
+
+    def test_preview_reads_replica_state_and_is_an_explicit_control(self):
+        start = self.mobile.index("fn live_activity_observation")
+        end = self.mobile.index("\n    }", start)
+        body = self.mobile[start:end]
+        self.assertIn("transcript.active_turn()", body)
+        self.assertIn("ask.thread.as_deref() == Some(thread)", body)
+        self.assertNotIn("sending", body)
+        self.assertIn('"Show lock-screen status"', self.mobile)
+        self.assertIn('"Stop lock-screen status"', self.mobile)
+        self.assertIn("Not saved", self.mobile)
+        self.assertIn("ox_desk_core::links::LinkEvent::Host(_)", self.mobile)
+        self.assertNotIn("live_activity_tick", self.mobile)
+
+
+    def test_new_conversation_ends_the_preview_without_waiting_for_the_host(self):
+        start = self.mobile.index("Some(Command::New) => {")
+        end = self.mobile.index("Some(Command::Resume)", start)
+        branch = self.mobile[start:end]
+        self.assertLess(
+            branch.index("self.stop_live_activity();"),
+            branch.index("self.creating = true;"),
+        )
+        self.assertNotIn("sync_live_activity", branch)
+
+
+class SymbolCheckTests(unittest.TestCase):
+    """Exercise the test-only binary symbol checker on tiny C programs."""
+
+    def run_checker(self, *binaries):
+        return subprocess.run(
+            ["sh", str(ROOT / "scripts/check-app-binary.sh"), *map(str, binaries)],
+            capture_output=True,
+            text=True,
+        )
+
+    def compile_binary(self, source):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        binary = Path(temporary.name) / "app"
+        result = subprocess.run(
+            [os.environ.get("CC", "cc"), "-x", "c", "-o", str(binary), "-"],
+            input=source,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return binary
+
+    def test_checker_accepts_the_linked_app_and_rejects_the_plain_app(self):
+        linked = self.compile_binary(
+            "void ox_live_activity_start(double epoch) { (void)epoch; }\n"
+            "void ox_live_activity_update(const char *phase, double epoch) {\n"
+            "    (void)phase; (void)epoch;\n"
+            "}\n"
+            "void ox_live_activity_end(void) {}\n"
+            "int main(void) { return 0; }\n"
+        )
+        plain = self.compile_binary("int main(void) { return 0; }\n")
+
+        result = self.run_checker(linked, plain)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("only into the opt-in app binary", result.stdout)
+
+        result = self.run_checker(plain, plain)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing defined symbol ox_live_activity_start", result.stderr)
+
+    def test_checker_refuses_a_missing_binary(self):
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
 
 
 if __name__ == "__main__":
