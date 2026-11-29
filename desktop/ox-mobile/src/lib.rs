@@ -77,6 +77,9 @@ pub(crate) mod live_activity;
 
 pub mod push;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_details;
 

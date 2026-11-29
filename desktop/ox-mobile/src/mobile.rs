@@ -65,6 +65,10 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod memory_view;
+
+use memory_view::ProjectMemoryState;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Usage,
@@ -74,6 +78,7 @@ enum Screen {
     Projects,
     Folders,
     Routes,
+    ProjectMemory,
     Catalog,
     Sessions,
     Conversation,
@@ -243,6 +248,7 @@ pub(crate) struct Mobile {
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
+    project_memory: ProjectMemoryState,
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
@@ -467,6 +473,7 @@ impl Mobile {
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
+            project_memory: ProjectMemoryState::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -1073,6 +1080,11 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        let leaving_project_memory =
+            self.screen == Screen::ProjectMemory && screen != Screen::ProjectMemory;
+        if leaving_project_memory {
+            self.project_memory.reset();
+        }
         // The destination list is a read for the conversation that was left.
         // Its reply must not land on a later review.
         if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
@@ -1093,6 +1105,9 @@ impl Mobile {
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
+        }
+        if leaving_project_memory && screen == Screen::Conversation {
+            self.refresh_conversation(window, cx);
         }
         cx.notify();
         // The preview belongs to one open conversation. Leaving it ends the
@@ -1229,6 +1244,7 @@ impl Mobile {
         // A new host is a new scope even when a project path repeats.
         self.stop_live_activity();
         self.running.reset();
+        self.project_memory.reset();
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
@@ -1476,6 +1492,8 @@ impl Mobile {
                     app.question_fields = None;
                     app.question_subscriptions.clear();
                     app.turn_review = None;
+                    // The memory screen read the previous scope's project.
+                    app.project_memory.reset();
                 }
                 app.events = None;
                 app.session = Some(session);
@@ -2397,6 +2415,7 @@ impl Mobile {
                         app.devices = devices::Devices::default();
                         app.updates.reset();
                         app.running.reset();
+                        app.project_memory.reset();
                         app.session = None;
                         app.events = None;
                         app.host_terminal = None;
@@ -2772,6 +2791,7 @@ impl Render for Mobile {
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
@@ -2833,6 +2853,7 @@ impl Render for Mobile {
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
@@ -3933,6 +3954,11 @@ impl Mobile {
             })
             .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
+            .when(self.scope.is_some() && owner.is_some(), |view| {
+                view.child(button("project-memory", "OX Memory").on_click(
+                    cx.listener(|app, _, window, cx| app.open_project_memory(window, cx)),
+                ))
+            })
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
                     column()
