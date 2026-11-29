@@ -12,16 +12,14 @@ use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Disableable as _};
 use ox_desk_core::host_protocol::ProcessView;
 
 #[derive(Default)]
 pub(crate) struct Running {
     /// The host's last reply. `None` until one request has succeeded.
-    pub(crate) processes: Option<Vec<ProcessView>>,
-    pub(crate) busy: bool,
-    /// Why the initial load failed. The screen offers a retry for it.
-    pub(crate) load_error: Option<String>,
+    processes: Option<Vec<ProcessView>>,
+    busy: bool,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -40,7 +38,6 @@ impl Running {
     pub(crate) fn reset(&mut self) {
         self.cancel();
         self.processes = None;
-        self.load_error = None;
     }
 }
 
@@ -51,7 +48,6 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
         return;
     };
     app.running.busy = true;
-    app.running.load_error = None;
     app.clear_error();
     let origin = app.origin.clone();
     let generation = app.running.generation;
@@ -66,13 +62,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
             }
             app.running.busy = false;
             match result {
-                Ok(processes) => {
-                    app.running.processes = Some(processes);
-                    app.running.load_error = None;
-                }
-                Err(error) if app.running.processes.is_none() => {
-                    app.running.load_error = Some(error.to_string());
-                }
+                Ok(processes) => app.running.processes = Some(processes),
                 Err(error) => app.failure(error, cx),
             }
             cx.notify();
@@ -93,9 +83,7 @@ fn kind_label(kind: &str) -> &str {
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let busy = app.running.busy;
-    let load_error = app.running.load_error.clone();
-    let failed = load_error.is_some();
-    let processes = app.running.processes.clone();
+    let processes = app.running.processes.as_ref();
     scroll("running-processes")
         .child(
             button(
@@ -105,24 +93,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .disabled(busy)
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
-        .when_some(load_error, |view, error| {
-            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                .child(
-                    button("retry-running", "Try again")
-                        .primary()
-                        .disabled(busy)
-                        .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
-                )
-        })
-        .when(processes.is_none() && !busy && !failed, |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No process list yet. Refresh to ask the host."),
-            )
-        })
-        .when(processes.as_ref().is_some_and(Vec::is_empty), |view| {
+        .when(processes.is_some_and(Vec::is_empty), |view| {
             view.child(
                 div()
                     .text_sm()
@@ -134,7 +105,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             processes
                 .into_iter()
                 .flatten()
-                .map(|process| card(&process, cx)),
+                .map(|process| card(process, cx)),
         )
 }
 
