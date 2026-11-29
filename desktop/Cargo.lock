@@ -5171,6 +5171,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-mobile",
  "gpui-pre",
+ "jni",
  "log",
  "ox-desk-core",
  "ox-host-web",

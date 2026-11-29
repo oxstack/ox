@@ -2,6 +2,8 @@
 
 mod credentials;
 mod mobile;
+#[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+mod native_pairing;
 mod probe;
 mod remote;
 

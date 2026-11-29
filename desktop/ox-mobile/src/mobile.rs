@@ -177,11 +177,22 @@ impl Mobile {
     }
 
     fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.address.read(cx).value().to_string();
+        let code = self.code.read(cx).value().to_string();
+        self.pair_values(address, code, false, window, cx);
+    }
+
+    fn pair_values(
+        &mut self,
+        address: String,
+        code: String,
+        _native_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
-        let address = self.address.read(cx).value().to_string();
-        let code = self.code.read(cx).value().to_string();
         if address.trim().is_empty() {
             return;
         }
@@ -201,7 +212,13 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        if _native_form {
+                            crate::native_pairing::show_error(&error.to_string());
+                        }
+                        app.failure(error, cx);
+                    }
                 }
             });
         }));
@@ -633,8 +650,28 @@ impl Mobile {
         self.navigate(Screen::InputTest, window, cx);
     }
 
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if let Some((address, code)) = result {
+                    app.pair_values(address, code, true, window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("pair-form")
+        let form = scroll("pair-form")
             .child("Enable Remote access on the OX host and connect this phone to the same tailnet.")
             .child(keyboard_on_tap(
                 Input::new(&self.address).disabled(self.busy),
@@ -649,7 +686,14 @@ impl Mobile {
             .child(button("pair", if self.busy { "Connecting…" } else { "Pair with host" })
                 .primary().disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))))
-            .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))))
+            .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))));
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let form = form.child(
+            button("native-pairing", "Try Android pairing form")
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+        );
+        form
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {

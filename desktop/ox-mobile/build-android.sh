@@ -31,7 +31,13 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
-cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target"
+cargo_options=()
+prototype_sources=()
+if [[ ${OX_ANDROID_PAIRING_PROTOTYPE:-0} == 1 ]]; then
+    cargo_options+=(--features native-pairing-prototype)
+    prototype_sources+=(android/java/dev/ox/mobile/NativePairing.java)
+fi
+cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target" "${cargo_options[@]}"
 gpui_dir="$(cargo metadata --locked --format-version 1 --filter-platform "$target" | python3 -c '
 import json, pathlib, sys
 packages = json.load(sys.stdin)["packages"]
@@ -44,7 +50,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
-    "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java"
+    "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" "${prototype_sources[@]}"
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \

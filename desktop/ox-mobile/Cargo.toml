@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+native-pairing-prototype = ["dep:jni"]
+
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
@@ -28,4 +31,5 @@ security-framework = "3"
 gpui-mobile = { workspace = true, features = ["default"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
+jni = { version = "0.22", optional = true }
 log = "0.4"
