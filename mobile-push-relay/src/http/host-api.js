@@ -31,7 +31,7 @@ const REVOCATION_FIELDS = new Set([
   'version',
   'operationExpiresAt',
 ]);
-const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt']);
+const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
 const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
 /**
@@ -274,6 +274,9 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
   const installationId = readString(input.installationId);
   const eventRef = readString(input.eventRef);
   const expiresAt = readInteger(input.expiresAt);
+  const registrationVersion = input.registrationVersion === undefined
+    ? {}
+    : { registrationVersion: readPositiveInteger(input.registrationVersion, 'registrationVersion') };
 
   const current = now();
   if (!Number.isSafeInteger(current)) throw new InvalidInputError('now');
@@ -290,6 +293,7 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
     installationId,
     eventRef,
     expiresAt,
+    ...registrationVersion,
   });
 
   switch (result.status) {
@@ -303,6 +307,8 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
       return { status: 404, body: { error: 'not_registered' } };
     case 'revoked':
       return { status: 410, body: { error: 'revoked' } };
+    case 'stale_registration':
+      return { status: 409, body: { error: 'stale' } };
     case 'rate_limited':
       return {
         status: 429,

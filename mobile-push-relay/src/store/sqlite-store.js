@@ -48,7 +48,7 @@ const REVOCATION_FIELDS = new Set([
   'version',
   'operationExpiresAt',
 ]);
-const DELIVERY_FIELDS = new Set(['hostId', 'installationId', 'eventRef', 'expiresAt']);
+const DELIVERY_FIELDS = new Set(['hostId', 'installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
 const CLAIM_FIELDS = new Set(['limit', 'hostId']);
 const COMPLETION_FIELDS = new Set(['leaseId']);
 const FAILURE_FIELDS = new Set(['leaseId', 'retryable', 'retryAfterMs']);
@@ -477,6 +477,9 @@ export class SqliteRelayStore extends RelayStore {
     const installationId = readOpaqueId(input.installationId, 'installationId');
     const eventRef = readEventRef(input.eventRef);
     const expiresAtMs = readExpiresAt(input.expiresAt);
+    const registrationVersion = input.registrationVersion === undefined
+      ? undefined
+      : positiveInteger(input.registrationVersion, 'registrationVersion');
     this.#ensureOpen();
 
     return this.#transaction(() => {
@@ -484,8 +487,16 @@ export class SqliteRelayStore extends RelayStore {
       const registration = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
       if (!registration) return { status: EnqueueStatus.NOT_REGISTERED };
 
-      // Deduplicate before expiry, revocation and rate limit. A retry of an
-      // accepted event is the same delivery forever, including after reopen.
+      if (registrationVersion !== undefined) {
+        if (registration.state !== 'active') return { status: EnqueueStatus.REVOKED };
+        const fence = this.#db.prepare(FIND_FENCE).get(hostId, installationId);
+        if (fence?.operation !== 'register' || fence.version !== registrationVersion) {
+          return { status: EnqueueStatus.STALE_REGISTRATION };
+        }
+      }
+
+      // Deduplicate before reserving capacity. The old unversioned request
+      // can also recover its original delivery after revocation or expiry.
       const existing = this.#db
         .prepare(FIND_DELIVERY)
         .get(hostId, registration.registration_id, eventRef);

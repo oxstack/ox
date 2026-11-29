@@ -356,7 +356,7 @@ is read.
 | --- | --- | --- | --- |
 | `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` plus the optional envelope | `200 {"status":"registered"}` |
 | `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
-| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 
 `provider` is `apns` or `fcm`. A deployment creates adapters only for the
 providers it configured, so a registration (`PUT`) for the other
@@ -370,6 +370,11 @@ clock; it must be in the future and no further ahead than
 semantics. The lifetime bound keeps a queued alert from outliving the approval
 it points at; a deployment that needs longer-lived approvals raises it on
 purpose.
+
+Native alerts include `registrationVersion`, the positive safe integer echoed
+by the last confirmed registration. The store checks it against the active
+registration in the enqueue transaction. A version mismatch returns
+`409 {"error":"stale"}` without adding a delivery or consuming enqueue capacity.
 
 ### Ordered registration
 
@@ -604,5 +609,6 @@ store and a bounded mechanism for dispatching queued work. Vercel Hobby also
 restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
 
 - [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+- [Host configuration](../docs/mobile-push-relay-host.md)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
