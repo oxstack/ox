@@ -77,6 +77,8 @@ mod transcript_find;
 mod updates;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod worker_launch;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod worker_links;
 
 #[cfg(any(
     target_os = "ios",
@@ -90,6 +92,8 @@ mod signin_policy;
 
 #[cfg(target_os = "android")]
 mod android_ime;
+#[cfg(target_os = "android")]
+mod android_text_scale;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod destination_review;
@@ -173,3 +177,6 @@ fn android_main(app: android_activity::AndroidApp) {
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
 }
+
+#[cfg(any(target_os = "ios", test))]
+mod image_attachments;

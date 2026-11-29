@@ -30,18 +30,63 @@ use crate::session_end::{self, Attempt, BulkAttempt, Target};
 /// private credentials model.
 pub(crate) use crate::credentials_store::PairedHost;
 
+/// A saved credential that decoded but cannot be opened locally.
+///
+/// `identity` identifies the saved credential and is compared under the
+/// storage lock and never displayed. `Display` names the kind of damage and
+/// no credential value.
+#[derive(Clone)]
+pub(crate) struct DamagedPairing {
+    pairing: String,
+    identity: String,
+    defect: client::LocalCorruption,
+}
+
+impl std::fmt::Debug for DamagedPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DamagedPairing")
+            .field("defect", &self.defect)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for DamagedPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.defect {
+            client::LocalCorruption::SigningKey => f.write_str(
+                "The device key saved for this pairing is damaged. Remove the pairing and pair again.",
+            ),
+            client::LocalCorruption::Cookie => f.write_str(
+                "The device session saved for this pairing is damaged. Remove the pairing and pair again.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DamagedPairing {}
+
 pub(crate) fn cached_client() -> io::Result<Option<(String, String, PairedClient, String)>> {
     let credential = crate::credentials::load()?;
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     eprintln!("OX Mobile Keychain lookup succeeded");
-    credential
-        .as_ref()
-        .map(|(pairing, credential)| {
-            let identity = credential.identity();
-            paired_client(credential)
-                .map(|(origin, client)| (pairing.clone(), origin, client, identity))
-        })
-        .transpose()
+    let Some((pairing, credential)) = credential else {
+        return Ok(None);
+    };
+    let identity = credential.identity();
+    match paired_client(&credential) {
+        Ok((origin, client)) => Ok(Some((pairing, origin, client, identity))),
+        Err(error) => match credential.local_corruption() {
+            Some(defect) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                DamagedPairing {
+                    pairing,
+                    identity,
+                    defect,
+                },
+            )),
+            None => Err(error),
+        },
+    }
 }
 
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
@@ -72,6 +117,19 @@ pub(crate) fn select(pairing: &str) -> io::Result<(String, PairedClient, String)
 /// screen calls this, after a decode failure.
 pub(crate) fn reset() -> io::Result<bool> {
     crate::credentials::reset()
+}
+
+/// Remove the exact active pairing whose local credential is damaged.
+pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
+    let removed = crate::credentials::discard_damaged(&damaged.pairing, &damaged.identity)?;
+    if removed {
+        let _ = crate::drafts::DraftStorage::clear_pairing(&damaged.pairing);
+        #[cfg(target_os = "ios")]
+        let _ = crate::push::settings::clear_intent(&damaged.identity);
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let _ = crate::android_alerts::Intent::clear(&damaged.identity);
+    }
+    Ok(removed)
 }
 
 pub(crate) fn pair(

@@ -14,7 +14,9 @@
 //!
 //! Decode failures surface as [`io::ErrorKind::InvalidData`], so the Pair
 //! screen can offer that reset only for unreadable data and not for a
-//! temporary access failure.
+//! temporary access failure. A credential that decodes but whose saved
+//! software key or cookie is definitively malformed gets its own explicit
+//! removal, revalidated under the same lock.
 
 use crate::credentials_store::{self, Storage};
 use ox_host_web::client::Credential;
@@ -116,6 +118,16 @@ fn invalid_credential() -> io::Error {
 pub(crate) fn reset() -> io::Result<bool> {
     let _guard = lock();
     credentials_store::reset(&mut storage())
+}
+
+/// Explicit recovery for one active pairing whose saved software key or
+/// cookie is malformed. Only the Pair screen calls this, after a startup
+/// load reported that exact defect. The record is revalidated against
+/// `identity` under the storage lock, so a changed or usable record is
+/// preserved. Returns whether the damaged pairing was removed.
+pub(crate) fn discard_damaged(pairing: &str, identity: &str) -> io::Result<bool> {
+    let _guard = lock();
+    credentials_store::discard_damaged_active(&mut storage(), pairing, identity)
 }
 
 #[cfg(target_os = "ios")]
