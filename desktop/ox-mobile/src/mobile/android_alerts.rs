@@ -142,6 +142,17 @@ pub(super) struct Alerts {
 }
 
 impl Alerts {
+    fn for_confirmed_tap(identity: &str, intent: Intent) -> Option<Self> {
+        intent.on.then(|| Self {
+            binding: Some(identity.into()),
+            generation: android_alerts::next_generation(intent.generation),
+            on: true,
+            host: Some(HostStatus::Enabled),
+            host_checked: true,
+            ..Self::default()
+        })
+    }
+
     fn configured(&self) -> bool {
         matches!(
             self.host,
@@ -273,6 +284,23 @@ impl Mobile {
         self.alerts = alerts;
         if self.alerts.error.is_none() {
             self.check_android_alerts(window, cx);
+        }
+    }
+
+    pub(super) fn bind_tapped_alerts(&mut self, identity: &str) {
+        if self
+            .client
+            .as_ref()
+            .is_none_or(|client| client.local_pairing_id() != identity)
+            || (self.alerts.binding.as_deref() == Some(identity) && self.alerts.on)
+        {
+            return;
+        }
+        if let Ok(Some(intent)) = Intent::load(identity)
+            && let Some(mut alerts) = Alerts::for_confirmed_tap(identity, intent)
+        {
+            alerts.permission = Some(android_fcm::notification_permission());
+            self.alerts = alerts;
         }
     }
 
@@ -516,7 +544,11 @@ impl Mobile {
     }
 
     fn sync_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.alerts.busy {
+        if self.alerts.busy
+            || self.client.as_ref().is_none_or(|client| {
+                self.alerts.binding.as_deref() != Some(client.local_pairing_id())
+            })
+        {
             return;
         }
         if !self.alerts.on {
@@ -709,5 +741,27 @@ impl Mobile {
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_tap_binds_the_saved_android_intent_without_reconciling() {
+        let mut intent = Intent {
+            generation: 12,
+            on: false,
+        };
+        assert!(Alerts::for_confirmed_tap("destination", intent).is_none());
+        intent.on = true;
+        let alerts = Alerts::for_confirmed_tap("destination", intent).unwrap();
+        assert_eq!(alerts.binding.as_deref(), Some("destination"));
+        assert_eq!(alerts.generation, 13);
+        assert!(alerts.on && alerts.host_checked);
+        assert!(alerts.host == Some(HostStatus::Enabled));
+        assert!(alerts.registration_attempt.is_none() && alerts.permission_attempt.is_none());
+        assert!(!alerts.busy && !alerts.revocation.is_pending());
     }
 }

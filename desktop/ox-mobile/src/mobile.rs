@@ -2305,6 +2305,9 @@ impl Mobile {
                         app.project = Some(resolved.project.clone());
                         app.directory = directory;
                     }
+                    if let Some(destination) = destination {
+                        app.bind_tapped_alerts(&destination.identity);
+                    }
                     Some(first)
                 } else {
                     None
@@ -3682,7 +3685,12 @@ impl Mobile {
             .store()
             .and_then(|store| store_in_view_ref(store, target.thread.as_deref()));
         match self.tap.confirm(generation, live.as_deref()) {
-            Some(true) => self.show_tapped(target.thread, window, cx),
+            Some(true) => {
+                if let Some(destination) = &target.destination {
+                    self.bind_tapped_alerts(&destination.identity);
+                }
+                self.show_tapped(target.thread, window, cx);
+            }
             _ => cx.notify(),
         }
     }
