@@ -68,6 +68,18 @@ pub struct Tier {
 }
 
 impl Capabilities {
+    /// Claude can report the concrete model while the picker offers its
+    /// symbolic `default` choice.
+    pub fn is_current_model(&self, current: &str, id: &str) -> bool {
+        id == current
+            || (id == "default"
+                && self
+                    .models
+                    .get(id)
+                    .and_then(|model| model.resolved.as_deref())
+                    .is_some_and(|resolved| resolved == current))
+    }
+
     pub fn read_schema(&mut self, schema: &Value) {
         *Arc::make_mut(&mut self.methods) = schema["oneOf"]
             .as_array()
@@ -543,6 +555,11 @@ mod tests {
             "Opus 5.5 (default)"
         );
         assert_eq!(caps.model_display("sonnet"), "Sonnet 5");
+        assert!(caps.is_current_model("default", "default"));
+        assert!(caps.is_current_model("claude-opus-5-5-20261101", "default"));
+        assert!(caps.is_current_model("sonnet", "sonnet"));
+        assert!(!caps.is_current_model("sonnet", "default"));
+        assert!(!caps.is_current_model("claude-opus-5-5-20261101", "sonnet"));
         assert_eq!(readable_model("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(readable_model("opencode/gpt-6.2-sol"), "GPT 6.2 Sol");
         assert_eq!(readable_model("o3"), "o3");
@@ -550,6 +567,7 @@ mod tests {
         std::sync::Arc::make_mut(&mut unresolved.models)
             .insert("default".into(), ModelInfo::default());
         assert_eq!(unresolved.model_display("default"), "default");
+        assert!(!unresolved.is_current_model("claude-opus-5-5-20261101", "default"));
     }
 
     use super::*;

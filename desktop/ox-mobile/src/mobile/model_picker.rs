@@ -4,9 +4,12 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _};
-use ox_desk_core::store::{
-    Connection, Store,
-    routes_thread::{Choice, ModelInfo},
+use ox_desk_core::{
+    slash::Capabilities,
+    store::{
+        Connection, Store,
+        routes_thread::{Choice, Options},
+    },
 };
 
 pub(super) use crate::session_usage::Binding;
@@ -24,10 +27,12 @@ fn editable(store: &Store, thread: &str) -> bool {
     store.has_capability(thread, "model_options") && !store.changing_options(thread)
 }
 
-fn model_label<'a>(id: &'a str, info: Option<&'a ModelInfo>) -> &'a str {
-    info.map(|info| info.label.trim())
-        .filter(|label| !label.is_empty())
-        .unwrap_or(id)
+fn current_model<'a>(options: &'a Options, schema: &'a Capabilities) -> &'a str {
+    if options.model.is_empty() {
+        &schema.model
+    } else {
+        &options.model
+    }
 }
 
 pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<AnyElement> {
@@ -73,11 +78,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
     let thread = binding.thread();
     let schema = store.command_caps(Some(thread));
     let options = store.options(Some(thread));
-    let current = if options.model.is_empty() {
-        &schema.model
-    } else {
-        &options.model
-    };
+    let current = current_model(&options, &schema);
     let mut rows: Vec<_> = schema
         .models
         .iter()
@@ -91,10 +92,11 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
     });
     let view = view
         .when(!current.is_empty(), |view| {
-            view.child(div().text_sm().child(format!(
-                "Current model: {}",
-                model_label(current, schema.models.get(current))
-            )))
+            view.child(
+                div()
+                    .text_sm()
+                    .child(format!("Current model: {}", schema.model_display(current))),
+            )
         })
         .when(store.changing_options(thread), |view| {
             view.child("Waiting for the host…")
@@ -111,12 +113,12 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         return view.child("The host has no model choices for this conversation’s route.");
     }
     let can_choose = editable(store, thread);
-    view.children(rows.into_iter().enumerate().map(|(index, (id, info))| {
-        let label = model_label(id, Some(info));
-        let selected = current == id;
+    view.children(rows.into_iter().enumerate().map(|(index, (id, _))| {
+        let label = schema.model_display(id);
+        let selected = schema.is_current_model(current, id);
         let model = id.clone();
         let binding = binding.clone();
-        button(("choose-conversation-model", index), label.to_owned())
+        button(("choose-conversation-model", index), label)
             .selected(selected)
             .disabled(selected || !can_choose)
             .on_click(cx.listener(move |app, _, window, cx| {
@@ -127,10 +129,12 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     return;
                 };
                 let thread = binding.thread();
+                let schema = store.command_caps(Some(thread));
+                let options = store.options(Some(thread));
                 if editable(store, thread)
                     && store.same_model_route(&model)
-                    && store.command_caps(Some(thread)).models.contains_key(&model)
-                    && store.options(Some(thread)).model != model
+                    && schema.models.contains_key(&model)
+                    && !schema.is_current_model(current_model(&options, &schema), &model)
                 {
                     app.action(
                         ox_desk_core::actions::Action::ModelOptions(
