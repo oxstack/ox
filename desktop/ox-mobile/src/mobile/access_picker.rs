@@ -696,6 +696,15 @@ mod tests {
     }
 
     fn apply(store: &mut Store, runtime: Runtime, sessions: Vec<SessionView>) {
+        apply_with_detail(store, runtime, json!({}), sessions);
+    }
+
+    fn apply_with_detail(
+        store: &mut Store,
+        runtime: Runtime,
+        detail: serde_json::Value,
+        sessions: Vec<SessionView>,
+    ) {
         store.drain(
             vec![LinkEvent::Host(Box::new(Server::Snapshot {
                 cursor: Cursor {
@@ -709,7 +718,7 @@ mod tests {
                     sessions,
                     asks: vec![],
                     transcripts: Default::default(),
-                    detail: json!({}),
+                    detail,
                 }],
             }))],
             Instant::now(),
@@ -903,6 +912,90 @@ mod tests {
             choices(&store, Target::Next, None),
             vec![Access::ReadOnly, Access::Workspace],
             "YOLO cannot be requested above the host's starting bound"
+        );
+    }
+
+    #[test]
+    fn a_live_host_policy_moves_the_next_mode_and_clears_when_selected() {
+        let mut store = remote(Runtime::Codex);
+        // The signed Hello said AlwaysRead before the first scope state.
+        store.set_host_start(Some(Level::Read));
+        let state = |bound: serde_json::Value, next: serde_json::Value| json!({"starting_ceiling": bound, "next_access": next});
+
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("read"), json!("read_only")),
+            vec![],
+        );
+        assert_eq!(current(&store, Target::Next, None), Some(Access::ReadOnly));
+        assert_eq!(choices(&store, Target::Next, None), vec![Access::ReadOnly]);
+
+        // The host moves to AlwaysWrite while its chosen draft stays lower.
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("write"), json!("read_only")),
+            vec![],
+        );
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::ReadOnly),
+            "the host's effective mode wins over the wider ceiling"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly, Access::Workspace],
+            "the Apply recheck sees the new policy's available modes"
+        );
+
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("write"), json!("workspace")),
+            vec![],
+        );
+        assert_eq!(current(&store, Target::Next, None), Some(Access::Workspace));
+
+        // Follow interface is an explicit null: clear the ceiling and use the
+        // mode the operator selected.
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(serde_json::Value::Null, json!("auto_review")),
+            vec![],
+        );
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::AutoReview)
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            Access::choices(Runtime::Codex).to_vec()
+        );
+    }
+
+    #[test]
+    fn an_old_host_detail_keeps_the_signed_hello_ceiling() {
+        let mut store = remote(Runtime::Codex);
+        store.set_host_start(Some(Level::Read));
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            json!({"next_access": "yolo"}),
+            vec![],
+        );
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::Yolo),
+            "the host's published next mode stays authoritative"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly],
+            "a host without the optional field keeps its Hello bound"
         );
     }
 

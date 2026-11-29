@@ -29,6 +29,10 @@ pub struct Remote {
     pub(super) resume_access: HashMap<String, Access>,
     /// The modes the host negotiated for one live session (Antigravity).
     pub(super) access_choices: HashMap<String, Vec<Access>>,
+    /// The effective next mode the host last published in its scope detail.
+    /// `Some(None)` is an explicit host "none"; a missing detail key keeps the
+    /// older local clamp for a host that never sends it.
+    pub(super) next_access: Option<Option<Access>>,
     pub(super) changing: HashSet<String>,
     pub(super) unconfirmed_options: HashMap<String, String>,
     pub(super) commands: HashMap<String, Capabilities>,
@@ -110,6 +114,7 @@ impl Store {
             access: HashMap::new(),
             resume_access: HashMap::new(),
             access_choices: HashMap::new(),
+            next_access: None,
             commands: HashMap::new(),
             changing: HashSet::new(),
             unconfirmed_options: HashMap::new(),
@@ -702,7 +707,22 @@ impl Store {
                     self.remote_mut().sending.remove("");
                 }
                 self.next_options = bits(&detail["default_options"]);
+                if detail.get("next_access").is_some() {
+                    let next = bits(&detail["next_access"]);
+                    self.remote_mut().next_access = Some(next);
+                }
                 self.next_preset = bits(&detail["next_access"]);
+                match detail.get("starting_ceiling") {
+                    // An old host does not publish the bound live; keep the
+                    // one its signed Hello advertised.
+                    None => {}
+                    Some(Value::Null) => self.host_start = None,
+                    Some(value) => {
+                        if let Some(level) = bits(value) {
+                            self.host_start = Some(level);
+                        }
+                    }
+                }
                 self.notice = bits(&detail["notice"]);
                 self.commands.schema = bits(&detail["commands"]);
                 self.commands.loading = detail["loading_commands"] == true;
@@ -1396,6 +1416,72 @@ mod local_command_tests {
         // A lower mode the host published for the draft still wins.
         store.next_preset = Some(crate::runtime::Access::ReadOnly);
         assert_eq!(store.next_access(), Some(crate::runtime::Access::ReadOnly));
+    }
+
+    #[test]
+    fn a_live_host_start_follows_the_signed_scope_detail() {
+        use crate::modes::Level;
+        use crate::runtime::Access;
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        // The signed Hello published AlwaysRead before the first scope state.
+        store.set_host_start(Some(Level::Read));
+        let state = |bound: Value, next: Value| Change::State {
+            connection: "ready".into(),
+            capabilities: vec!["start".into(), "access".into()],
+            detail: serde_json::json!({"starting_ceiling": bound, "next_access": next}),
+        };
+
+        store
+            .apply_change(state(
+                serde_json::json!("read"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+
+        // AlwaysWrite raises the bound without overwriting the host's lower
+        // chosen draft through the local clamp.
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Write));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("workspace"),
+            ))
+            .unwrap();
+        assert_eq!(store.next_access(), Some(Access::Workspace));
+
+        // Follow interface publishes an explicit null, which clears the old
+        // ceiling instead of leaving it stuck.
+        store
+            .apply_change(state(Value::Null, serde_json::json!("auto_review")))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(store.next_access(), Some(Access::AutoReview));
+
+        // An old host that does not publish the optional field keeps what its
+        // signed Hello said.
+        store.set_host_start(Some(Level::Read));
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                detail: serde_json::json!({"next_access": "yolo"}),
+            })
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(
+            store.next_access(),
+            Some(Access::Yolo),
+            "an old host's published next mode is not clamped by its Hello bound"
+        );
     }
 
     #[test]

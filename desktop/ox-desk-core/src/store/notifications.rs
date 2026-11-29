@@ -32,7 +32,11 @@ impl Store {
         t.ceiling
     }
     pub fn use_host_policy(&mut self, policy: crate::host_policy::HostPolicy) {
-        self.host_start = policy.starting_level();
+        let start = policy.starting_level();
+        if self.host_start != start {
+            self.host_start = start;
+            self.changed.mark(Changed::CONNECTION);
+        }
         self.review_yolo_resumes = policy == crate::host_policy::HostPolicy::YoloAsksEveryTime;
         if !self.review_yolo_resumes && !self.held_yolo_resumes.is_empty() {
             for id in self.held_yolo_resumes.keys().cloned().collect::<Vec<_>>() {
@@ -124,6 +128,14 @@ impl Store {
         (self.start_mode)(self.profile.route.runtime)
     }
     pub fn next_access(&self) -> Option<crate::codex::access::Access> {
+        // The host's published next mode is authoritative, even when its
+        // starting bound is not live (an older host): the local clamp must not
+        // overwrite it.
+        if let Some(remote) = self.remote()
+            && let Some(published) = remote.next_access
+        {
+            return published;
+        }
         self.starting_access(
             self.host_start
                 .map(|level| level.preset(self.profile.route.runtime)),
