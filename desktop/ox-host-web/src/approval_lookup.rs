@@ -213,6 +213,7 @@ mod tests {
             slots: Arc::new(Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         }
     }
 

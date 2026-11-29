@@ -1,0 +1,8 @@
+# Allowlist only what the image copies. Tests, fixtures, documentation,
+# credentials, state, node_modules and editor files stay out of the build
+# context even when they exist in this directory.
+**
+!package.json
+!package-lock.json
+!src
+!src/**

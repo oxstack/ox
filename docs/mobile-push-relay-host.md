@@ -59,3 +59,35 @@ at a time per installation.
 
 The file contains provider routing tokens. Protect the state directory and its
 backups as credentials. Diagnostics never include a token or the file path.
+
+## Paired-phone settings
+
+A paired phone uses the existing signed settings request to read or change its
+own native push enrollment. The caller is the authenticated paired device; the
+request carries no device id, and an expired, removed, desktop or worker-host
+pairing is refused. Every successful reply has exactly one field:
+
+```json
+{"status": "not_configured"}
+```
+
+| Request | Effect |
+| --- | --- |
+| `{"action":"native_push_status"}` | Read the current state. |
+| `{"action":"native_push_enable","provider":"apns","routing_token":"..."}` | Record this phone's opt-in. `provider` is `apns` or `fcm`; the token is the provider routing token. |
+| `{"action":"native_push_disable"}` | Make this phone ineligible at once and revoke it at the relay. |
+
+`status` is one of:
+
+- `not_configured` — no usable relay configuration, or the host cannot read
+  its enrollment state. The rest of the settings service is unaffected.
+- `disabled` — no enrollment, or a local revocation is still waiting for the
+  relay.
+- `pending` — a first registration or a rotation is waiting for the relay.
+- `enabled` — the relay confirmed the current provider and routing token.
+
+A reply never contains a routing token, an installation id, a generation or a
+diagnostic. Relay work happens in the background; a timeout is not success and
+only the relay's answer for the exact operation generation settles the record.
+A local revocation is written before the relay is told, so delivery stops even
+when the relay cannot be reached.
