@@ -244,6 +244,10 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
+    key_transfer: KeyTransferState,
+    /// Bumped for every paired connection, so a reply for an earlier client
+    /// cannot be mistaken for one from the client now on screen.
+    pairing_epoch: u64,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
     #[cfg(target_os = "ios")]
@@ -277,10 +281,6 @@ pub(crate) struct Mobile {
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
-    key_transfer: KeyTransferState,
-    /// Bumped for every paired connection, so a reply for an earlier client
-    /// cannot be mistaken for one from the client now on screen.
-    pairing_epoch: u64,
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
@@ -474,6 +474,8 @@ impl Mobile {
             #[cfg(target_os = "android")]
             android_mention_query: None,
             provider_keys: None,
+            key_transfer: KeyTransferState::default(),
+            pairing_epoch: 0,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
             #[cfg(target_os = "ios")]
@@ -503,8 +505,6 @@ impl Mobile {
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
-            key_transfer: KeyTransferState::default(),
-            pairing_epoch: 0,
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -1069,6 +1069,11 @@ impl Mobile {
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
         }
+        // A key transfer reply belongs to the selected destination and the
+        // screen that selected it. Leaving drops the wait and the selection.
+        if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
+            self.key_transfer.cancel();
+        }
         let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
             && screen == Screen::Conversation;
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
@@ -1104,11 +1109,6 @@ impl Mobile {
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
-        }
-        // A key transfer reply belongs to the selected destination and the
-        // screen that selected it. Leaving drops the wait and the selection.
-        if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
-            self.key_transfer.cancel();
         }
         // The destination list is a read for the conversation that was left.
         // Its reply must not land on a later review.
@@ -1262,12 +1262,12 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.key_transfer.reset();
         self.host_connection.reset();
         self.updates.reset();
         // A new host is a new scope even when a project path repeats.
         self.stop_live_activity();
         self.running.reset();
-        self.key_transfer.reset();
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
@@ -2396,7 +2396,6 @@ impl Mobile {
                         app.devices = devices::Devices::default();
                         app.updates.reset();
                         app.running.reset();
-                        app.key_transfer.reset();
                         app.session = None;
                         app.events = None;
                         app.host_terminal = None;
@@ -2421,6 +2420,7 @@ impl Mobile {
                         app.details.reset(window, cx);
                         app.browsing_unavailable = false;
                         app.provider_keys = None;
+                        app.key_transfer.reset();
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
@@ -3529,11 +3529,6 @@ impl Mobile {
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )
-            .child(
-                button("key-transfer", "Review key transfer")
-                    .disabled(self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
-            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
@@ -3574,6 +3569,11 @@ impl Mobile {
                 button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
+            )
+            .child(
+                button("key-transfer", "Review key transfer")
+                    .disabled(self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
             )
             .child(
                 button("settings-input-test", "Input test")
