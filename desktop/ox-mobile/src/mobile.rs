@@ -430,6 +430,12 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    no_saved_pairing: bool,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    native_pairing_entry: i64,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    _native_pairing_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
@@ -648,6 +654,22 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let native_pairing_events = {
+            let openings = crate::native_pairing::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(ticket) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.open_native_pairing(ticket, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             appearance,
@@ -764,6 +786,12 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            no_saved_pairing: false,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            native_pairing_entry: 0,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            _native_pairing_events: native_pairing_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
@@ -848,7 +876,14 @@ impl Mobile {
                     Ok(Some((pairing, origin, client, identity))) => {
                         app.connected(pairing, origin, client, identity, window, cx)
                     }
-                    Ok(None) => cx.notify(),
+                    Ok(None) => {
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        {
+                            app.no_saved_pairing = true;
+                            app.sync_native_pairing_entry();
+                        }
+                        cx.notify();
+                    }
                     Err(error) => app.load_failed(error, cx),
                 }
             });
@@ -1494,6 +1529,8 @@ impl Mobile {
         self.screen = screen;
         self.error = None;
         self.notice = None;
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        self.sync_native_pairing_entry();
         if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
         }
@@ -1590,8 +1627,13 @@ impl Mobile {
                             error
                         };
                         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-                        if _native_form {
-                            crate::native_pairing::show_error(&error.to_string());
+                        {
+                            app.sync_native_pairing_entry();
+                            if _native_form {
+                                crate::native_pairing::show_error(
+                                    "Check the host address and pairing code, then try again.",
+                                );
+                            }
                         }
                         app.failure(error, cx);
                     }
@@ -3815,17 +3857,43 @@ impl Mobile {
     }
 
     #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+    fn sync_native_pairing_entry(&mut self) {
+        let eligible = self.no_saved_pairing
+            && self.screen == Screen::Pair
+            && self.client.is_none()
+            && self.pair_back.is_none()
+            && !self.unreadable_storage;
+        if eligible && self.native_pairing_entry == 0 {
+            self.native_pairing_entry = crate::native_pairing::next_entry();
+            crate::native_pairing::set_entry(self.native_pairing_entry);
+        } else if !eligible && self.native_pairing_entry != 0 {
+            self.native_pairing_entry = 0;
+            crate::native_pairing::set_entry(0);
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, ticket: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.qr_scanning
+            || self.screen != Screen::Pair
+            || (ticket != 0 && self.native_pairing_entry != ticket)
+        {
             return;
         }
+        let epoch = self.pairing_epoch;
         self.busy = true;
-        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        window.blur(cx);
+        let prompt = cx.background_spawn(async move { crate::native_pairing::prompt(ticket) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = prompt.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
-                if let Some((address, code)) = result {
+                if let Some((address, code)) = result
+                    && app.screen == Screen::Pair
+                    && app.pairing_epoch == epoch
+                    && (ticket == 0 || app.native_pairing_entry == ticket)
+                {
                     app.pair_values(address, code, true, window, cx);
                 }
                 cx.notify();
@@ -3909,7 +3977,7 @@ impl Mobile {
         let form = form.child(
             button("native-pairing", "Try Android pairing form")
                 .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(0, window, cx))),
         );
         form
     }
