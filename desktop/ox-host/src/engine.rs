@@ -4313,6 +4313,9 @@ mod tests {
 
     #[test]
     fn a_slow_native_read_in_one_scope_does_not_stall_the_host() {
+        use ox_desk_core::codex::reply::Reply;
+
+        const WATCHDOG: Duration = Duration::from_secs(2);
         let root = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
@@ -4325,7 +4328,7 @@ mod tests {
             let project = root.path().join(dir);
             std::fs::create_dir_all(&project).unwrap();
             let scope = Scope {
-                project,
+                project: project.canonicalize().unwrap(),
                 route: Route::CODEX_SUBSCRIPTION,
             };
             let link =
@@ -4339,6 +4342,20 @@ mod tests {
                 link,
             )
             .unwrap();
+            store.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(1),
+                result: Ok(Reply::Acknowledged),
+            }));
+            store.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(2),
+                result: Ok(Reply::Account(
+                    serde_json::from_value(json!({
+                        "account": {"type": "chatgpt"}
+                    }))
+                    .unwrap(),
+                )),
+            }));
+            assert_eq!(store.state(), &Connection::Ready);
             if hold {
                 // The runtime never answers this read: it is "slow" for the whole test.
                 store.hold_native_read_for_test("thread-native");
@@ -4364,7 +4381,10 @@ mod tests {
                 },
             )
         };
-        for (scope, live) in [live("slow", true), live("quick", false)] {
+        let (slow_scope, slow) = live("slow", true);
+        let (quick_scope, quick) = live("quick", false);
+        let slow_generation = slow.generation;
+        for (scope, live) in [(slow_scope.clone(), slow), (quick_scope.clone(), quick)] {
             engine.running.insert(scope, live);
         }
         let (peer, frames) = crate::transport::test_peer();
@@ -4383,11 +4403,27 @@ mod tests {
             },
         );
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+        let (finished, stopped) = std::sync::mpsc::sync_channel(1);
         let host = std::thread::spawn(move || {
-            engine.serve(rx).unwrap();
+            let result = engine.serve(rx);
+            drop(engine);
+            let _ = finished.send(result);
         });
-        std::thread::sleep(Duration::from_millis(300));
-        let asked = Instant::now();
+        // Process the slow scope first on the same mailbox, without delivering
+        // its read reply. The following scoped snapshot proves the engine moved on.
+        mailbox
+            .send(Message::Runtime(slow_scope, slow_generation))
+            .unwrap();
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::Subscribe {
+                    scope: Some(quick_scope.clone()),
+                    after: None,
+                    terminal: false,
+                }),
+            ))
+            .unwrap();
         mailbox
             .send(Message::Request(
                 1,
@@ -4395,19 +4431,25 @@ mod tests {
             ))
             .unwrap();
         let packet = frames
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(WATCHDOG)
+            .expect("other scope subscribes while the read is outstanding");
+        assert!(matches!(
+            serde_json::from_slice::<Server>(&packet).unwrap(),
+            Server::Snapshot { scopes, .. }
+                if matches!(scopes.as_slice(), [snapshot] if snapshot.scope == quick_scope && snapshot.connection == "ready")
+        ));
+        let packet = frames
+            .recv_timeout(WATCHDOG)
             .expect("ListProcesses is answered while a native read is outstanding");
         assert!(matches!(
             serde_json::from_slice::<Server>(&packet).unwrap(),
-            Server::Processes { .. }
+            Server::Processes { id, .. } if id == "p"
         ));
-        assert!(asked.elapsed() < Duration::from_secs(1));
         mailbox.send(Message::Stop).unwrap();
-        let stopped = Instant::now();
-        while !host.is_finished() && stopped.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(host.is_finished(), "Stop is serviced promptly");
+        stopped
+            .recv_timeout(WATCHDOG)
+            .expect("Stop is serviced while the read is outstanding")
+            .unwrap();
         host.join().unwrap();
     }
 
