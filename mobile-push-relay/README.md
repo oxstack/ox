@@ -18,6 +18,10 @@ serves the host API until `SIGTERM` or `SIGINT`. See [RUNNING.md](RUNNING.md)
 for the variable table, the host credential and service account formats, the
 shutdown bounds and the fixed startup failure codes.
 
+For the self-operated container, see [CONTAINER.md](CONTAINER.md). The image
+runs as a non-root user, installs only the locked production dependencies, and
+expects the state directory and credential files as explicit mounts.
+
 ```sh
 npm ci
 npm start
@@ -81,6 +85,11 @@ the adapter with `targetField: 'fid'` and pass the installation ID as
 `routingToken`. The default `targetField: 'token'` accepts existing FCM
 registration tokens. Both send a single destination in the
 [FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
+The Android alert uses the app's `dev.ox.mobile.action.APPROVAL` intent action
+and carries only the opaque `approval_ref` in its data. The Firebase client
+handles the notification directly so the tap can carry the typed intent. The
+paired host remains responsible for looking up and authorizing the request.
 
 ## Durable event storage
 

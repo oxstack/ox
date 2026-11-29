@@ -1,9 +1,10 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 use crate::{
-    keyboard_on_tap,
+    catalog, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
+    updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -32,15 +33,19 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 mod session_actions;
 
+const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
     Projects,
     Folders,
     Routes,
+    Catalog,
     Sessions,
     Conversation,
     Settings,
+    Updates,
     InputTest,
 }
 
@@ -62,6 +67,7 @@ pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
+    pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
     #[cfg(target_os = "android")]
@@ -80,8 +86,9 @@ pub(crate) struct Mobile {
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     _subscriptions: Vec<Subscription>,
-    client: Option<PairedClient>,
-    origin: String,
+    pub(crate) client: Option<PairedClient>,
+    pub(crate) origin: String,
+    pub(crate) updates: updates::Updates,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -98,6 +105,13 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    /// Software-keyboard height in physical pixels; zero while it is hidden.
+    /// Only the Android host needs this: an edge-to-edge window no longer
+    /// resizes for the keyboard. See `crate::android_ime`.
+    #[cfg(target_os = "android")]
+    keyboard_px: i32,
+    #[cfg(target_os = "android")]
+    _keyboard_events: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -147,10 +161,12 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
+        let catalog = catalog::Catalog::new(window, cx);
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
+            catalog,
             address,
             code,
             #[cfg(target_os = "android")]
@@ -171,6 +187,7 @@ impl Mobile {
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
+            updates: updates::Updates::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -190,7 +207,32 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(target_os = "android")]
+            keyboard_px: 0,
+            #[cfg(target_os = "android")]
+            _keyboard_events: None,
         };
+        #[cfg(target_os = "android")]
+        {
+            // The keyboard inset arrives from the window-insets callback, which
+            // has no GPUI integration of its own.
+            let (bottom, changes) = crate::android_ime::watch();
+            app.keyboard_px = bottom;
+            app._keyboard_events = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bottom) = changes.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| {
+                            app.keyboard_px = bottom;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+            crate::android_ime::install();
+        }
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -352,14 +394,30 @@ impl Mobile {
         self.composer_owner = self.current_composer_owner();
     }
 
-    fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
+    pub(crate) fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
         self.error = Some(error.to_string());
         cx.notify();
     }
 
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Catalog && screen != Screen::Catalog {
+            if self.catalog.pending().is_some() {
+                self.request = None;
+                self.busy = false;
+            }
+            self.catalog.stop();
+        }
         window.blur(cx);
         self.session_actions.navigate();
+        // An update reply belongs to the screen that asked. Leaving it drops
+        // the wait, and coming back asks the host again.
+        if self.screen == Screen::Updates && screen != Screen::Updates {
+            self.updates.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -390,6 +448,18 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
                     }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        app.error = Some(
+                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
                     Err(error) => app.failure(error, cx),
                 }
             });
@@ -406,6 +476,7 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        self.updates.reset();
         self.folders = None;
         self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
@@ -489,25 +560,62 @@ impl Mobile {
     }
 
     fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(scope, None, window, cx);
+    }
+
+    fn connect(
+        &mut self,
+        scope: Scope,
+        opened: Option<catalog::PendingOpen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
         self.busy = true;
         self.error = None;
+        let from_catalog = opened.is_some();
         let subscribing = scope.clone();
         let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(opened) = &opened
+                    && (app.screen != Screen::Catalog
+                        || opened.origin != app.origin
+                        || app.catalog.pending() != Some(opened))
+                {
+                    return;
+                }
                 app.busy = false;
                 let (mut session, incoming) = match result {
                     Ok(connection) => connection,
-                    Err(error) => return app.failure(error, cx),
+                    Err(error) => {
+                        if from_catalog {
+                            app.catalog.clear_pending();
+                        }
+                        return app.failure(error, cx);
+                    }
                 };
                 let resolved = Scope {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if from_catalog
+                    && !opened.as_ref().is_some_and(|opened| {
+                        opened.scope.project == resolved.project
+                            && opened.scope.route == resolved.route
+                    })
+                {
+                    app.catalog.clear_pending();
+                    return app.failure(
+                        io::Error::other(
+                            "That session's project or route changed. Refresh the list.",
+                        ),
+                        cx,
+                    );
+                }
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -531,7 +639,9 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
-                if !reconnecting {
+                if from_catalog {
+                    app.creating = false;
+                } else if !reconnecting {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
                 }
@@ -576,6 +686,9 @@ impl Mobile {
                                     app.continue_new_conversation();
                                 }
                                 app.refresh_conversation(window, cx);
+                                if from_catalog {
+                                    app.advance_catalog_open(window, cx);
+                                }
                                 cx.notify();
                             })
                             .is_err()
@@ -589,6 +702,83 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.navigate(Screen::Catalog, window, cx);
+        self.catalog.start(client, window, cx);
+    }
+
+    /// Retry reads the catalog again on a fresh link; nothing is polled.
+    pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.busy && self.catalog.pending().is_none())
+        else {
+            return;
+        };
+        self.catalog.start(client, window, cx);
+    }
+
+    pub(crate) fn open_catalog_row(
+        &mut self,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        // Confirm the row is still live in this catalog before subscribing.
+        if !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
+        self.catalog
+            .begin_open(scope.clone(), id, self.origin.clone());
+        self.connect(scope, self.catalog.pending().cloned(), window, cx);
+    }
+
+    /// Select the opened thread once the shared subscription reports it, and
+    /// only while this catalog screen is still the one in front.
+    fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.catalog.pending().cloned() else {
+            return;
+        };
+        if self.screen != Screen::Catalog || self.scope.as_ref() != Some(&pending.scope) {
+            return;
+        }
+        let Some(store) = self.store() else {
+            return;
+        };
+        let retry = "Could not open this session. Refresh the live list and try again.";
+        let opened = match store.state() {
+            Connection::Connecting => return,
+            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
+            Connection::Closed(_) => Err(retry),
+            Connection::Ready => {
+                // Both subscriptions must still describe the same live thread.
+                let exists = store
+                    .threads()
+                    .iter()
+                    .any(|thread| thread.id == pending.thread)
+                    && self.catalog.row_exists(&pending.scope, &pending.thread);
+                exists.then_some(()).ok_or(retry)
+            }
+        };
+        self.catalog.clear_pending();
+        match opened {
+            Ok(()) => self.open_thread(pending.thread, window, cx),
+            Err(message) => self.failure(io::Error::other(message), cx),
+        }
     }
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -788,7 +978,9 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.catalog.stop();
                         app.client = None;
+                        app.updates.reset();
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -812,7 +1004,7 @@ impl Mobile {
     }
 }
 
-fn keyboard(event: &InputEvent) {
+pub(crate) fn keyboard(event: &InputEvent) {
     match event {
         InputEvent::Focus => gpui_mobile::show_keyboard(),
         InputEvent::Blur => gpui_mobile::hide_keyboard(),
@@ -820,15 +1012,15 @@ fn keyboard(event: &InputEvent) {
     }
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).label(label).h(px(44.))
 }
 
-fn column() -> gpui::Div {
+pub(crate) fn column() -> gpui::Div {
     div().flex().flex_col().min_h_0().gap_2()
 }
 
-fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
@@ -842,9 +1034,11 @@ impl Render for Mobile {
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -874,16 +1068,29 @@ impl Render for Mobile {
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
         #[cfg(target_os = "android")]
-        let insets = window.insets().effective();
+        let insets = {
+            // The host reports the system bars only; keep the content above the
+            // software keyboard as well, which an edge-to-edge window no longer
+            // does by itself.
+            let insets = window.insets().effective();
+            gpui::Edges {
+                bottom: insets
+                    .bottom
+                    .max(px(self.keyboard_px as f32 / window.scale_factor())),
+                ..insets
+            }
+        };
         #[cfg(target_os = "ios")]
         let insets = {
             // UIKit already confines the GPUI view to the safe area and keyboard guide.
@@ -969,6 +1176,11 @@ impl Mobile {
                 button("browse-folders", "Browse host folders")
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
+            )
+            .child(
+                button("live-sessions", "Live sessions")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
             )
             .when(self.browsing_unavailable, |view| {
                 view.child(
@@ -1189,6 +1401,12 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(button("host-updates", "Host updates").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.navigate(Screen::Updates, window, cx);
+                    updates::refresh(app, window, cx);
+                },
+            )))
             .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
@@ -1206,9 +1424,7 @@ impl Mobile {
             Some(Connection::Connecting) => {
                 return div().text_sm().child("Connecting…").into_any_element();
             }
-            Some(Connection::SignInRequired) => div()
-                .text_sm()
-                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
                 .text_color(cx.theme().danger)
@@ -1262,6 +1478,16 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
 
         column()
             .flex_1()
@@ -1284,6 +1510,30 @@ impl Mobile {
             )
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
                 view.child(sheet)
+            })
+            .when_some(memory_activity, |view, labels| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Recent memory activity"),
+                        )
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned())
+                        })),
+                )
             })
             .child(self.connection(cx))
             .when_some(store.and_then(Store::notice), |view, notice| {

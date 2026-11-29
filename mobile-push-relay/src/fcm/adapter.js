@@ -30,7 +30,14 @@ export function buildFcmMessage({ routingToken, approvalRef, ttlSeconds, targetF
       [targetField === 'fid' ? 'fid' : 'token']: routingToken,
       notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
       data: { approval_ref: approvalRef },
-      android: { priority: 'high', ttl: `${ttlSeconds}s` },
+      android: {
+        priority: 'high',
+        ttl: `${ttlSeconds}s`,
+        notification: {
+          click_action: 'dev.ox.mobile.action.APPROVAL',
+          proxy: 'DENY',
+        },
+      },
     },
   };
 }
