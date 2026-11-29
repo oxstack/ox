@@ -199,8 +199,12 @@ export GRADLE_OPTS="${GRADLE_OPTS:+$GRADLE_OPTS }$gradle_temp_option"
 cargo_target="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo_target="$(mkdir -p "$cargo_target" && cd "$cargo_target" && pwd -P)"
 out="$cargo_target/$target"
-native_lib="$out/debug/libox_mobile.so"
 keystore="$cargo_target/ox-android-debug.jks"
+# Rebuild only the native library with the opt-in adapter. This deliberately
+# leaves the normal APK above untouched and does not enable the feature for
+# any later no-config build.
+OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"
+native_lib="$out/debug/libox_mobile.so"
 [[ -f "$native_lib" ]] || die "expected the native library at $native_lib"
 [[ -f "$keystore" ]] || die "expected the debug key at $keystore"
 
@@ -528,18 +532,26 @@ manifest_tree="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$final"
 grep -Fq "com.google.firebase.messaging.FirebaseMessagingService" <<<"$manifest_tree" || die "the merged manifest has no Firebase messaging service"
 grep -Fq "com.google.firebase.provider.FirebaseInitProvider" <<<"$manifest_tree" || die "the merged manifest has no Firebase init provider"
 grep -Fq "firebase_messaging_auto_init_enabled" <<<"$manifest_tree" || die "automatic Firebase Messaging registration was not disabled"
+grep -Fq "firebase_messaging_installation_id_enabled" <<<"$manifest_tree" || die "the installation-ID registration API was not enabled"
+grep -Fq "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" || die "the pilot has no Firebase messaging service callback"
+grep -Fq "dev.ox.mobile.OXNotificationPermissionActivity" <<<"$manifest_tree" || die "the pilot has no notification permission activity"
 grep -Fq "dev.ox.mobile.OXQrScannerActivity" <<<"$manifest_tree" || die "the pilot APK lost the QR scanner activity"
+grep -Fq "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<<"$badging" || die "the pilot APK lost the notification permission"
 resources="$("$tools/aapt2" dump resources "$final")"
 grep -Fq "string/google_app_id" <<<"$resources" || die "the pilot APK has no generated Firebase app id"
 dex_dump="$cache_root/dexdump-$target.txt"
 "$tools/dexdump" -d "$final" >"$dex_dump"
 grep -Fq "Class descriptor  : 'Lcom/google/firebase/messaging/FirebaseMessaging;'" "$dex_dump" || die "the pilot APK has no FirebaseMessaging class"
 grep -Fq "Class descriptor  : 'Lcom/google/firebase/messaging/FirebaseMessagingService;'" "$dex_dump" || die "the pilot APK has no FirebaseMessagingService class"
+grep -Fq "Class descriptor  : 'Ldev/ox/mobile/OXCloudMessagingService;'" "$dex_dump" || die "the pilot APK has no OX Cloud Messaging service"
 firebase_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Lcom\/google\/firebase\/messaging\/FirebaseMessaging;/) } fb && /name *:/ { print }' "$dex_dump")"
 grep -Eq "name +: 'register'" <<<"$firebase_methods" || die "the packaged FirebaseMessaging has no register()"
 grep -Eq "name +: 'unregister'" <<<"$firebase_methods" || die "the packaged FirebaseMessaging has no unregister()"
 service_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Lcom\/google\/firebase\/messaging\/FirebaseMessagingService;/) } fb && /name *:/ { print }' "$dex_dump")"
 grep -Eq "name +: 'onRegistered'" <<<"$service_methods" || die "the packaged FirebaseMessagingService has no onRegistered(String)"
+adapter_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Ldev\/ox\/mobile\/OXCloudMessagingService;/) } fb && /name *:/ { print }' "$dex_dump")"
+grep -Eq "name +: 'onRegistered'" <<<"$adapter_methods" || die "the pilot service does not override onRegistered(String)"
+grep -Eq "name +: 'nativeOnRegistered'" <<<"$adapter_methods" || die "the pilot service has no Rust registration callback"
 
 ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
 llvm_readelf=""
@@ -552,6 +564,14 @@ done
 [[ -x "$llvm_readelf" ]] || die "missing llvm-readelf under $ndk"
 load_aligns="$("$llvm_readelf" -lW "$native_lib" | awk '/LOAD/ { print $NF }' | sort -u)"
 [[ "$load_aligns" == "0x4000" ]] || die "native library LOAD alignment is $load_aligns, expected 0x4000"
+llvm_nm="${llvm_readelf%llvm-readelf}llvm-nm"
+[[ -x "$llvm_nm" ]] || die "missing llvm-nm under $ndk"
+"$llvm_nm" -D --defined-only "$native_lib" |
+    grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistered" ||
+    die "the pilot native library has no registration callback"
+"$llvm_nm" -D --defined-only "$native_lib" |
+    grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered" ||
+    die "the pilot native library has no unregistration callback"
 
 printf 'Built %s\n' "$final"
 printf 'Firebase project: %s\n' "$project_id"

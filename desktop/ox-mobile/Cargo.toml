@@ -8,12 +8,15 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
+# Explicitly enabled by build-android-fcm.sh for the opt-in pilot only.
+android-fcm = []
 # The app-local Live Activity session preview calls the iOS C shim. Only the
 # opt-in OX_LIVE_ACTIVITY=1 Darwin simulator build turns it on; the default
 # build compiles no reference to those symbols.
 live-activity = []
 
 [dev-dependencies]
+flume = { version = "0.12", default-features = false, features = ["async"] }
 # The "Continue in…" form's checks are shared with the phone build and tested
 # on the host, so the core types they use are available to the test target.
 ox-desk-core = { path = "../ox-desk-core" }
