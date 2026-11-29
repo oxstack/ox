@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -12,8 +14,11 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod provider_key_prompt;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -27,6 +32,9 @@ mod updates;
 
 #[cfg(target_os = "android")]
 mod android_ime;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod file_change;
 
 pub mod push;
 
