@@ -785,7 +785,9 @@ mod tests {
 
     #[test]
     fn touch_targets_meet_apple_hig_minimum() {
-        assert!(TOUCH_TARGET >= 44.0);
-        assert!(PRIMARY_HEIGHT >= TOUCH_TARGET);
+        const {
+            assert!(TOUCH_TARGET >= 44.0);
+            assert!(PRIMARY_HEIGHT >= TOUCH_TARGET);
+        }
     }
 }
