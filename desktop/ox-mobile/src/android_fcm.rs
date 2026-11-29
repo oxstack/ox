@@ -1,0 +1,637 @@
+//! Opt-in Android Firebase Cloud Messaging adapter.
+//!
+//! The Firebase SDK is packaged only by `build-android-fcm.sh`, and this
+//! module is compiled only with the `android-fcm` feature that the pilot
+//! build enables. The Java side owns every Firebase call. Rust receives typed
+//! events through the same `#[no_mangle]` JNI callbacks that the QR camera
+//! bridge uses, and exposes one bounded subscription to the GPUI caller.
+//!
+//! Nothing here starts registration, requests permission or reads an intent
+//! at import time. `register`, `unregister`, `request_notification_permission`
+//! and `capture_launch_intent` are the explicit entry points a settings screen
+//! or launch path will call.
+//!
+//! Firebase Messaging 26.0.2 calls `onRegistered(String)` with a Firebase
+//! installation ID. That identifier is not the legacy FCM registration
+//! token, and no legacy token API is used here. The identifier is opaque,
+//! bounded and redacted from `Debug`; it is never logged.
+
+#![allow(dead_code)] // The settings UI that consumes this API is a follow-up.
+
+use std::{collections::VecDeque, fmt};
+
+/// The canonical opaque approval reference length carried by a typed intent.
+pub const APPROVAL_REF_LEN: usize = 43;
+/// Keep only the most recent refs when deduplicating launch intents.
+pub const MAX_RECENT_APPROVAL_REFS: usize = 16;
+/// Keep at most this many events until the Rust caller drains them.
+pub const MAX_PENDING_EVENTS: usize = 64;
+/// The relay's routing-token pattern bounds a Firebase installation ID.
+pub const REGISTRATION_ID_MAX_LEN: usize = 512;
+
+/// A Firebase installation ID from `FirebaseMessagingService.onRegistered`.
+///
+/// This is deliberately a different type from a legacy registration token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistrationId(String);
+
+impl RegistrationId {
+    fn parse(value: &str) -> Option<Self> {
+        let len = value.len();
+        if !(8..=REGISTRATION_ID_MAX_LEN).contains(&len) {
+            return None;
+        }
+        value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+            .then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RegistrationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RegistrationId(<redacted>)")
+    }
+}
+
+/// A canonical 43-character base64url approval reference from a typed intent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovalRef(String);
+
+impl ApprovalRef {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.len() != APPROVAL_REF_LEN {
+            return None;
+        }
+        value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            .then(|| Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApprovalRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ApprovalRef(<redacted>)")
+    }
+}
+
+/// The Android 13+ notification permission as the settings UI will show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPermission {
+    NotRequired,
+    NotRequested,
+    Granted,
+    Denied,
+    Unknown,
+}
+
+impl NotificationPermission {
+    pub(crate) fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::NotRequired,
+            1 => Self::NotRequested,
+            2 => Self::Granted,
+            3 => Self::Denied,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn allows_alerts(self) -> bool {
+        matches!(self, Self::NotRequired | Self::Granted)
+    }
+}
+
+/// A Firebase failure reduced to a stable category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FcmError {
+    pub code: i32,
+}
+
+/// Typed events handed from the Java adapter to the Rust caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Registered(RegistrationId),
+    Unregistered,
+    RegistrationFailed(FcmError),
+    NotificationPermission(NotificationPermission),
+    ApprovalRef(ApprovalRef),
+}
+
+#[derive(Debug, Default)]
+struct RecentRefs {
+    refs: VecDeque<ApprovalRef>,
+}
+
+impl RecentRefs {
+    /// Remember a ref and report whether it is new.
+    fn insert(&mut self, value: ApprovalRef) -> bool {
+        if self.refs.iter().any(|seen| seen == &value) {
+            return false;
+        }
+        self.refs.push_back(value);
+        if self.refs.len() > MAX_RECENT_APPROVAL_REFS {
+            self.refs.pop_front();
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Inbox {
+    events: VecDeque<Event>,
+    refs: RecentRefs,
+}
+
+impl Inbox {
+    pub(crate) const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            refs: RecentRefs {
+                refs: VecDeque::new(),
+            },
+        }
+    }
+
+    /// Buffer an event and report whether it was accepted.
+    ///
+    /// Approval refs are deduplicated against the bounded recent set. When the
+    /// queue is full, a non-ref event is dropped before any approval ref, and
+    /// an incoming ref evicts the oldest ref only when the queue holds refs
+    /// only. Every structure stays bounded.
+    pub(crate) fn push(&mut self, event: Event) -> bool {
+        if let Event::ApprovalRef(reference) = &event {
+            if self
+                .events
+                .iter()
+                .any(|pending| matches!(pending, Event::ApprovalRef(seen) if seen == reference))
+            {
+                return false;
+            }
+            if !self.refs.insert(reference.clone()) {
+                return false;
+            }
+        }
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            match self
+                .events
+                .iter()
+                .position(|pending| !matches!(pending, Event::ApprovalRef(_)))
+            {
+                Some(index) => {
+                    self.events.remove(index);
+                }
+                None if matches!(event, Event::ApprovalRef(_)) => {
+                    self.events.pop_front();
+                }
+                None => return false,
+            }
+        }
+        self.events.push_back(event);
+        true
+    }
+
+    pub(crate) fn peek(&self) -> Option<&Event> {
+        self.events.front()
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<Event> {
+        self.events.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.events.len()
+    }
+}
+
+/// Bounded hand-off from Java callbacks to one GPUI subscriber.
+#[derive(Debug)]
+pub(crate) struct Hub {
+    inbox: Inbox,
+    sender: Option<flume::Sender<Event>>,
+}
+
+impl Hub {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inbox: Inbox::new(),
+            sender: None,
+        }
+    }
+
+    /// Buffer one event and hand over what the channel accepts.
+    pub(crate) fn publish(&mut self, event: Event) {
+        if self.inbox.push(event) {
+            self.flush();
+        }
+    }
+
+    /// Create the one active subscription and deliver anything buffered
+    /// before it existed. Calling this again replaces the subscription.
+    pub(crate) fn subscribe(&mut self) -> flume::Receiver<Event> {
+        let (sender, receiver) = flume::bounded(MAX_PENDING_EVENTS);
+        self.sender = Some(sender);
+        self.flush();
+        receiver
+    }
+
+    fn flush(&mut self) {
+        while let Some(event) = self.inbox.peek().cloned() {
+            let Some(sender) = &self.sender else {
+                return;
+            };
+            match sender.try_send(event) {
+                Ok(()) => {
+                    self.inbox.pop_front();
+                }
+                Err(flume::TrySendError::Full(_)) => return,
+                Err(flume::TrySendError::Disconnected(_)) => {
+                    self.sender = None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::{ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId};
+    use jni::{
+        EnvUnowned,
+        errors::ThrowRuntimeExAndDefault,
+        objects::{JClass, JObject, JObjectArray, JString, JValue},
+    };
+    use std::sync::{Mutex, MutexGuard};
+
+    static HUB: Mutex<Hub> = Mutex::new(Hub::new());
+
+    fn hub() -> MutexGuard<'static, Hub> {
+        HUB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Subscribe to typed registration, permission and approval-ref events.
+    pub fn events() -> flume::Receiver<Event> {
+        hub().subscribe()
+    }
+
+    /// Ask Firebase to register, only because Rust called this.
+    pub fn register() {
+        if call_cloud_method("register").is_err() {
+            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+        }
+    }
+
+    /// Ask Firebase to unregister, only because Rust called this.
+    pub fn unregister() {
+        if call_cloud_method("unregister").is_err() {
+            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+        }
+    }
+
+    /// Read the current notification permission without prompting.
+    pub fn notification_permission() -> NotificationPermission {
+        match notification_permission_code() {
+            Ok(code) => NotificationPermission::from_code(code),
+            Err(_) => NotificationPermission::Unknown,
+        }
+    }
+
+    /// Show the Android 13+ permission prompt on a worker thread and deliver
+    /// its outcome as an event.
+    pub fn request_notification_permission() {
+        std::thread::spawn(|| {
+            let permission = match notification_permission_request() {
+                Ok(code) => NotificationPermission::from_code(code),
+                Err(_) => NotificationPermission::Unknown,
+            };
+            hub().publish(Event::NotificationPermission(permission));
+        });
+    }
+
+    /// Capture only a typed approval intent on the activity that launched the
+    /// app. The Java side validates the action, the extra's type and the
+    /// canonical 43-character ref, then deduplicates a bounded store.
+    pub fn capture_launch_intent() {
+        let Ok(refs) = approval_refs_from_launch_intent() else {
+            return;
+        };
+        let mut hub = hub();
+        for value in refs {
+            if let Some(reference) = ApprovalRef::parse(&value) {
+                hub.publish(Event::ApprovalRef(reference));
+            }
+        }
+    }
+
+    fn call_cloud_method(method: &'static str) -> Result<(), String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let class =
+                gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXCloudMessaging")?;
+            let result = match method {
+                "register" => env.call_static_method(
+                    &class,
+                    jni::jni_str!("register"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                ),
+                "unregister" => env.call_static_method(
+                    &class,
+                    jni::jni_str!("unregister"),
+                    jni::jni_sig!("()V"),
+                    &[],
+                ),
+                _ => return Err("unknown Cloud Messaging method".into()),
+            };
+            result.map(|_| ()).map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn notification_permission_code() -> Result<i32, String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class = gpui_mobile::android::jni::find_app_class(
+                env,
+                "dev.ox.mobile.OXNotificationPermission",
+            )?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("status"),
+                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.i())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn notification_permission_request() -> Result<i32, String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class = gpui_mobile::android::jni::find_app_class(
+                env,
+                "dev.ox.mobile.OXNotificationPermission",
+            )?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("request"),
+                jni::jni_sig!("(Landroid/app/Activity;)I"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.i())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })
+        })
+    }
+
+    fn approval_refs_from_launch_intent() -> Result<Vec<String>, String> {
+        gpui_mobile::android::jni::with_env(|env| {
+            let activity = gpui_mobile::android::jni::activity(env)?;
+            let class =
+                gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXApprovalIntents")?;
+            let value = env
+                .call_static_method(
+                    &class,
+                    jni::jni_str!("capture"),
+                    jni::jni_sig!("(Landroid/app/Activity;)[Ljava/lang/String;"),
+                    &[JValue::Object(&activity)],
+                )
+                .and_then(|value| value.l())
+                .map_err(|error| {
+                    env.exception_clear();
+                    error.to_string()
+                })?;
+            if value.is_null() {
+                return Ok(Vec::new());
+            }
+            let array = unsafe { JObjectArray::<JObject>::from_raw(env, value.as_raw()) };
+            let len = array.len(env).map_err(|error| error.to_string())?;
+            let mut refs = Vec::with_capacity(len);
+            for index in 0..len {
+                let item = array
+                    .get_element(env, index)
+                    .map_err(|error| error.to_string())?;
+                let value = gpui_mobile::android::jni::get_string(env, &item);
+                if !value.is_empty() {
+                    refs.push(value);
+                }
+            }
+            Ok(refs)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistered<'local>(
+        mut env: EnvUnowned<'local>,
+        _class: JClass<'local>,
+        value: JString<'local>,
+    ) {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            if let Ok(value) = value.try_to_string(env)
+                && let Some(registration_id) = RegistrationId::parse(&value)
+            {
+                hub().publish(Event::Registered(registration_id));
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) {
+        hub().publish(Event::Unregistered);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationFailed(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+        code: jni::sys::jint,
+    ) {
+        hub().publish(Event::RegistrationFailed(FcmError { code }));
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android::{
+    capture_launch_intent, events, notification_permission, register,
+    request_notification_permission, unregister,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(value: &str) -> ApprovalRef {
+        ApprovalRef::parse(value).expect("valid fixture ref")
+    }
+
+    #[test]
+    fn approval_refs_accept_only_canonical_43_character_base64url() {
+        assert!(ApprovalRef::parse(&"a".repeat(43)).is_some());
+        assert!(ApprovalRef::parse(&format!("{}-_", "A".repeat(41))).is_some());
+        assert!(ApprovalRef::parse(&"a".repeat(42)).is_none());
+        assert!(ApprovalRef::parse(&"a".repeat(44)).is_none());
+        assert!(ApprovalRef::parse("").is_none());
+        for value in [
+            format!("{} ", "a".repeat(42)),
+            format!("{}.", "a".repeat(42)),
+            format!("{}/", "a".repeat(42)),
+            format!("{}+", "a".repeat(42)),
+            format!("{}é", "a".repeat(42)),
+            format!("{}\n", "a".repeat(42)),
+        ] {
+            assert!(ApprovalRef::parse(&value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn registration_ids_are_bounded_and_debug_redacts_them() {
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        assert_eq!(id.as_str(), "fixture-fid-123456");
+        assert!(RegistrationId::parse("short").is_none());
+        assert!(RegistrationId::parse(&"a".repeat(REGISTRATION_ID_MAX_LEN + 1)).is_none());
+        assert!(RegistrationId::parse("has space").is_none());
+        let formatted = format!("{id:?}");
+        assert!(!formatted.contains(id.as_str()));
+        assert!(formatted.contains("<redacted>"));
+
+        let event = Event::Registered(id);
+        let formatted = format!("{event:?}");
+        assert!(!formatted.contains("fixture-fid-123456"));
+        assert!(formatted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn approval_refs_are_deduplicated_within_a_bounded_window() {
+        let first = reference(&"a".repeat(43));
+        let second = reference(&"b".repeat(43));
+        let mut seen = RecentRefs::default();
+        assert!(seen.insert(first.clone()));
+        assert!(!seen.insert(first.clone()));
+        assert!(seen.insert(second.clone()));
+        assert_eq!(seen.refs.len(), 2);
+
+        for index in 0..MAX_RECENT_APPROVAL_REFS {
+            let value = format!("{index:0>43}");
+            seen.insert(reference(&value));
+        }
+        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+        assert!(
+            seen.insert(first),
+            "the oldest ref aged out, so it may be captured again"
+        );
+        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+    }
+
+    #[test]
+    fn inbox_stays_bounded_and_keeps_approval_refs() {
+        let mut inbox = Inbox::new();
+        for _ in 0..MAX_PENDING_EVENTS {
+            assert!(inbox.push(Event::RegistrationFailed(FcmError { code: 1 })));
+        }
+        let tap = reference(&"c".repeat(43));
+        assert!(inbox.push(Event::ApprovalRef(tap.clone())));
+        assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
+        let drained = inbox.drain();
+        assert!(matches!(
+            drained.last(),
+            Some(Event::ApprovalRef(value)) if value == &tap
+        ));
+
+        let mut inbox = Inbox::new();
+        for index in 0..MAX_PENDING_EVENTS {
+            let value = format!("{index:0>43}");
+            inbox.push(Event::ApprovalRef(reference(&value)));
+        }
+        assert!(
+            !inbox.push(Event::RegistrationFailed(FcmError { code: 2 })),
+            "a non-ref event is discarded rather than evicting a ref"
+        );
+        assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
+    }
+
+    #[test]
+    fn a_duplicate_launch_ref_does_not_enter_the_inbox() {
+        let mut inbox = Inbox::new();
+        let value = reference(&"d".repeat(43));
+        assert!(inbox.push(Event::ApprovalRef(value.clone())));
+        assert!(!inbox.push(Event::ApprovalRef(value)));
+        assert_eq!(inbox.len(), 1);
+    }
+
+    #[test]
+    fn a_ref_still_queued_is_not_readded_after_the_recent_window_moves() {
+        let mut inbox = Inbox::new();
+        let old = reference(&"e".repeat(43));
+        assert!(inbox.push(Event::ApprovalRef(old.clone())));
+        for index in 0..MAX_RECENT_APPROVAL_REFS {
+            let value = format!("{index:0>43}");
+            assert!(inbox.push(Event::ApprovalRef(reference(&value))));
+        }
+        assert!(!inbox.push(Event::ApprovalRef(old)));
+        assert_eq!(inbox.len(), MAX_RECENT_APPROVAL_REFS + 1);
+    }
+
+    #[test]
+    fn a_subscriber_receives_events_buffered_before_it_subscribed() {
+        let mut hub = Hub::new();
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::Registered(id.clone()));
+        let receiver = hub.subscribe();
+        assert_eq!(receiver.try_recv(), Ok(Event::Registered(id)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn permission_codes_map_to_a_typed_status() {
+        assert_eq!(
+            NotificationPermission::from_code(0),
+            NotificationPermission::NotRequired
+        );
+        assert_eq!(
+            NotificationPermission::from_code(1),
+            NotificationPermission::NotRequested
+        );
+        assert_eq!(
+            NotificationPermission::from_code(2),
+            NotificationPermission::Granted
+        );
+        assert_eq!(
+            NotificationPermission::from_code(3),
+            NotificationPermission::Denied
+        );
+        assert_eq!(
+            NotificationPermission::from_code(99),
+            NotificationPermission::Unknown
+        );
+        assert!(NotificationPermission::Granted.allows_alerts());
+        assert!(NotificationPermission::NotRequired.allows_alerts());
+        assert!(!NotificationPermission::Denied.allows_alerts());
+        assert!(!NotificationPermission::NotRequested.allows_alerts());
+    }
+}

@@ -31,7 +31,18 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
-cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target"
+cargo_args=(rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target")
+if [[ "${OX_ANDROID_FCM_ADAPTER:-0}" == 1 ]]; then
+    # Only build-android-fcm.sh sets this. The normal no-config build leaves
+    # the Firebase adapter and its JNI symbols out of the library.
+    cargo_args+=(--features android-fcm)
+fi
+cargo "${cargo_args[@]}"
+if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
+    # The Firebase pilot stages this library in the Gradle project instead of
+    # repackaging the normal APK with a different feature set.
+    exit 0
+fi
 gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 android_app="$gpui_dir/example/android/gradle/app/src/main"
 java="$android_app/java/dev/gpui/mobile"

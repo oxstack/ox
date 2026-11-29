@@ -4,6 +4,11 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = []
+# Explicitly enabled by build-android-fcm.sh for the opt-in pilot only.
+android-fcm = []
+
 [lib]
 crate-type = ["staticlib"]
 
@@ -38,3 +43,4 @@ quircs = "0.10.3"
 ox-host-web = { path = "../ox-host-web", features = ["client"] }
 qrcode = { version = "0.14", default-features = false }
 quircs = "0.10.3"
+flume = { version = "0.12", default-features = false, features = ["async"] }
