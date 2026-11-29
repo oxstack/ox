@@ -139,6 +139,12 @@ Adding a provider keeps model discovery off, so OX uses only the static model
 listed. Editing, removing, presets, connection testing and discovery remain in
 the browser settings page.
 
+## Session permissions
+
+**Permissions** changes the open session’s mode or sets the next conversation’s
+mode when the host offers it. The picker uses the modes the host offers for the
+session and respects inherited worker limits and the host’s starting policy.
+
 ## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
