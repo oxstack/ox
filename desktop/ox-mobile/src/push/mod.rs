@@ -306,9 +306,8 @@ impl State {
     ///
     /// A late callback from an earlier prompt must not overwrite a newer
     /// grant with a stale denial: that would enable an opt-out the user did
-    /// not choose. A status read that started before a prompt is stale once
-    /// that prompt begins, but a read started after a prompt is not allowed to
-    /// cancel the prompt's own outcome.
+    /// not choose. A status read can capture pre-prompt settings at any point
+    /// before the prompt completes, so only later reads can update that result.
     pub(crate) fn accept_authorization(
         &mut self,
         sequence: u64,
@@ -318,13 +317,18 @@ impl State {
             AuthorizationSource::Requested => {
                 if self.pending_request == Some(sequence) {
                     self.pending_request = None;
+                    self.request_floor = self.next_sequence;
+                    self.pending_read = None;
                     true
                 } else {
                     false
                 }
             }
             AuthorizationSource::Read => {
-                if self.pending_read == Some(sequence) && sequence > self.request_floor {
+                if self.pending_request.is_none()
+                    && self.pending_read == Some(sequence)
+                    && sequence > self.request_floor
+                {
                     self.pending_read = None;
                     true
                 } else {

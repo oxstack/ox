@@ -49,6 +49,8 @@ static const NSUInteger OXMaxSeenResponses = 16;
             return NO;
         }
         _requestSequence = 0;
+        _requestFloor = MAX(_requestFloor, _readSequence);
+        _readSequence = 0;
         return YES;
     }
 }
@@ -61,7 +63,7 @@ static const NSUInteger OXMaxSeenResponses = 16;
 
 - (BOOL)consumeRead:(uint64_t)sequence {
     @synchronized (self) {
-        if (_readSequence != sequence || sequence <= _requestFloor) {
+        if (_requestSequence != 0 || _readSequence != sequence || sequence <= _requestFloor) {
             return NO;
         }
         _readSequence = 0;

@@ -167,20 +167,30 @@ fn a_stale_status_read_cannot_override_a_newer_prompt() {
 }
 
 #[test]
-fn a_status_read_started_after_the_prompt_does_not_cancel_it() {
+fn a_status_read_overlapping_the_prompt_cannot_overwrite_its_result() {
     let mut state = State::new();
     let prompt = state.begin_request();
     let read = state.begin_read();
-    let (sequence, outcome) = approved(prompt, AuthorizationStatus::Authorized);
-    assert!(state.accept_authorization(sequence, outcome));
-
-    let status = AuthorizationOutcome {
+    let stale = AuthorizationOutcome {
         source: AuthorizationSource::Read,
-        status: AuthorizationStatus::Authorized,
-        granted: true,
+        status: AuthorizationStatus::NotDetermined,
+        granted: false,
         error: None,
     };
-    assert!(state.accept_authorization(read, status));
+    assert!(!state.accept_authorization(read, stale));
+
+    let (sequence, outcome) = approved(prompt, AuthorizationStatus::Authorized);
+    assert!(state.accept_authorization(sequence, outcome));
+    assert!(!state.accept_authorization(read, stale));
+
+    let fresh = state.begin_read();
+    let status = AuthorizationOutcome {
+        source: AuthorizationSource::Read,
+        status: AuthorizationStatus::Denied,
+        granted: false,
+        error: None,
+    };
+    assert!(state.accept_authorization(fresh, status));
     assert_eq!(
         state.drain(),
         vec![
