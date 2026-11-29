@@ -66,6 +66,10 @@ Command-Return submits from a hardware keyboard.
 
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+Type `@` to list files the host found in the open project and tap one to
+insert its path. On iPhone the list is offered for the mention at the end of
+the draft, where the caret is while typing. A tap only changes the draft; it
+never sends, reads the file or acts on another conversation.
 
 ## Sign in to ChatGPT from the phone
 

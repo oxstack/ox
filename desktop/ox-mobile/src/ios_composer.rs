@@ -1,4 +1,3 @@
-use ox_desk_core::slash::Suggestion;
 use std::{cell::RefCell, slice};
 
 pub(crate) struct Event {
@@ -26,7 +25,16 @@ struct Presentation {
     revision: u64,
     controls: Controls,
     text: String,
-    suggestions: Vec<(String, String)>,
+    suggestions: Vec<(String, String, String)>,
+}
+
+/// One row handed to UIKit. A command row inserts `command` as the whole
+/// draft. A file row shows `path` and, when tapped, replaces the draft with
+/// the exact text in `insert` (the token replaced, nothing else touched).
+pub(crate) struct Suggestion {
+    pub(crate) command: String,
+    pub(crate) label: String,
+    pub(crate) insert: String,
 }
 
 thread_local! {
@@ -56,13 +64,14 @@ unsafe extern "C" {
     );
 }
 
-/// One row handed to UIKit: the exact command a tap inserts, and its label.
 #[repr(C)]
 struct FfiSuggestion {
     command: *const u8,
     command_len: usize,
     label: *const u8,
     label_len: usize,
+    insert: *const u8,
+    insert_len: usize,
 }
 
 pub(crate) fn show(
@@ -72,9 +81,9 @@ pub(crate) fn show(
     text: &str,
     suggestions: &[Suggestion],
 ) {
-    let rows: Vec<(String, String)> = suggestions
+    let rows: Vec<(String, String, String)> = suggestions
         .iter()
-        .map(|row| (row.command.clone(), row.label.clone()))
+        .map(|row| (row.command.clone(), row.label.clone(), row.insert.clone()))
         .collect();
     PRESENTATION.with_borrow_mut(|previous| {
         if previous.as_ref().is_some_and(|view| {
@@ -93,6 +102,12 @@ pub(crate) fn show(
                 command_len: row.command.len(),
                 label: row.label.as_ptr(),
                 label_len: row.label.len(),
+                insert: if row.insert.is_empty() {
+                    std::ptr::null()
+                } else {
+                    row.insert.as_ptr()
+                },
+                insert_len: row.insert.len(),
             })
             .collect();
         // UIKit copies the text during this call and applies it after GPUI has

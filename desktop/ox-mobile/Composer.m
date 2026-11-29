@@ -33,6 +33,7 @@ static __weak OXComposer *composer;
     UIStackView *_suggestionsStack;
     UIStackView *_content;
     NSArray<NSArray<NSString *> *> *_suggestions;
+    NSString *_suggestionsText;
     NSString *_deliveredText;
     NSLayoutConstraint *_editorHeight;
     NSLayoutConstraint *_suggestionsHeight;
@@ -41,6 +42,7 @@ static __weak OXComposer *composer;
     uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
+    BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 }
@@ -208,9 +210,14 @@ static __weak OXComposer *composer;
         [_suggestionsStack removeArrangedSubview:row];
         [row removeFromSuperview];
     }
+    _mentionRows = NO;
     for (NSUInteger index = 0; index < suggestions.count; index++) {
         NSString *command = suggestions[index][0];
         NSString *label = suggestions[index][1];
+        NSString *insert = suggestions[index][2];
+        if (insert.length) {
+            _mentionRows = YES;
+        }
         UIButtonConfiguration *configuration = [UIButtonConfiguration grayButtonConfiguration];
         configuration.title = command;
         configuration.subtitle = label;
@@ -247,8 +254,11 @@ static __weak OXComposer *composer;
 - (void)updateSuggestions {
     // Composing with marked text owns the editor; a suggestion must never
     // replace the marked range. The list returns when composition ends.
+    // A file row replaces the token at the end of the presented draft, so the
+    // list disappears as soon as the caret leaves that end.
     BOOL hidden = _suggestions.count == 0 || _suggestionsRevision != _revision ||
-        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden;
+        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden ||
+        (_mentionRows && _editor.selectedRange.location != _editor.text.length);
     _suggestionsScroll.hidden = hidden;
     NSUInteger visible = MIN(_suggestions.count, (NSUInteger)4);
     _suggestionsHeight.constant = hidden || visible == 0 ? 0 : visible * 50 - 6;
@@ -263,10 +273,23 @@ static __weak OXComposer *composer;
         return;
     }
     NSString *command = _suggestions[index][0];
+    NSString *insert = _suggestions[index][2];
     // Fill the draft and keep the editor ready; submitting stays the person's
     // decision, so no command leaves the phone from this tap.
-    _editor.text = command;
-    _editor.selectedRange = NSMakeRange(command.length, 0);
+    if (insert.length) {
+        // The insert text was computed for the exact draft Rust presented.
+        // Anything else (an older text, or a caret that moved into the line)
+        // must not overwrite the person's edit.
+        if (![_editor.text isEqualToString:_suggestionsText] ||
+            _editor.selectedRange.location != _editor.text.length) {
+            return;
+        }
+        _editor.text = insert;
+        _editor.selectedRange = NSMakeRange(insert.length, 0);
+    } else {
+        _editor.text = command;
+        _editor.selectedRange = NSMakeRange(command.length, 0);
+    }
     [_editor becomeFirstResponder];
     [self updateActions];
     [self updateEditorHeight];
@@ -310,6 +333,7 @@ static __weak OXComposer *composer;
     [_send setTitle:running ? @"Steer" : @"Send" forState:UIControlStateNormal];
     if (revision == _revision) {
         _suggestionsRevision = revision;
+        _suggestionsText = [text copy];
         [self rebuildSuggestions:conversation ? suggestions : @[]];
     }
     [self updateActions];
@@ -381,7 +405,10 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
         NSString *label = [[NSString alloc] initWithBytes:suggestions[index].label
                                                    length:suggestions[index].label_len
                                                  encoding:NSUTF8StringEncoding];
-        [rows addObject:@[command ?: @"", label ?: @""]];
+        NSString *insert = [[NSString alloc] initWithBytes:suggestions[index].insert
+                                                   length:suggestions[index].insert_len
+                                                 encoding:NSUTF8StringEncoding];
+        [rows addObject:@[command ?: @"", label ?: @"", insert ?: @""]];
     }
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{

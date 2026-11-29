@@ -17,11 +17,15 @@ void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
 
 // The native iPhone composer exchanges UTF-8 text with the shared draft store.
+// A row's `insert` is non-empty only for an @ file mention: tapping it sets the
+// whole draft to that exact text instead of replacing the draft with `command`.
 typedef struct {
     const uint8_t *command;
     size_t command_len;
     const uint8_t *label;
     size_t label_len;
+    const uint8_t *insert;
+    size_t insert_len;
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
