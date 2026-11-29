@@ -1683,7 +1683,6 @@ impl Mobile {
         self.client = Some(client);
         self.pair_back = None;
         self.unreadable_storage = false;
-        self.damaged_pairing = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1756,6 +1755,7 @@ impl Mobile {
         // them for the next one.
         self.host_connection.reset();
         self.account = Account::default();
+        self.damaged_pairing = None;
         self.terminal = None;
         self.login = None;
         self.status = None;
