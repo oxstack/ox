@@ -1,4 +1,3 @@
-use crate::session_end::{self, Attempt, Target};
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
@@ -23,6 +22,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use crate::session_end::{self, Attempt, Target};
 
 pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
     let credential = crate::credentials::load()?;
