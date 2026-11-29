@@ -45,6 +45,11 @@ simulator launch check runs without one.
    command and press the keyboard's Enter key or **Send**, and use
    **Interrupt** for Ctrl-C. **Back** or **Disconnect** drops the operator
    socket, so the host reaps the shell; **Reconnect** opens a new one.
+6. Open **Settings → Host updates**. The card shows the installed version and
+   the host's own state message. Change the update mode and release channel,
+   and schedule or cancel an update; the host keeps the update itself. An
+   installation `install.sh` did not create shows its status and guidance with
+   no controls.
 
 The native terminal needs terminal access enabled for this device on the
 host (`ox host terminal <device> on`, or an invitation paired with
@@ -63,12 +68,13 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
-## Live Activity prototype (experimental, not built)
+## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
-prototype for a generic lock-screen and Dynamic Island status view. It is not
-part of the current `build.sh`, TestFlight or signing path, and no CI lane
-builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+prototype for a generic lock-screen and Dynamic Island status view. The default
+`build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
+simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
+builds an app bundle with the extension in a separate output directory. See its
 [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 

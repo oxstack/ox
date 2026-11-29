@@ -12,6 +12,20 @@ case "$target" in
   *) echo "Unsupported Rust target: $target" >&2; exit 2 ;;
 esac
 
+# Opt-in only: embed the experimental Live Activity extension in the real app.
+# The default build and every release path stay unchanged.
+live_activity="${OX_LIVE_ACTIVITY:-0}"
+case "$live_activity" in
+  0) ;;
+  1)
+    if [[ "$(uname)" != Darwin || "$platform" != iphonesimulator ]]; then
+      echo "OX_LIVE_ACTIVITY=1 is supported only for a Darwin simulator build." >&2
+      exit 2
+    fi
+    ;;
+  *) echo "Set OX_LIVE_ACTIVITY to 0 or 1." >&2; exit 2 ;;
+esac
+
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$probe_dir/target}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
@@ -31,6 +45,9 @@ fi
 
 out="$CARGO_TARGET_DIR/$target"
 app="$out/OXGPUIProbe.app"
+if [[ "$live_activity" == 1 ]]; then
+  app="$out/live-activity/OXGPUIProbe.app"
+fi
 mkdir -p "$app"
 cargo rustc --locked -p ox-mobile --lib --target "$target" -- --print native-static-libs 2>&1 |
   tee "$out/build.log"
@@ -44,6 +61,13 @@ objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o")
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
+
+# The camera adapter uses AVFoundation in the device and simulator apps.
+qr_object="$out/QRScanner.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c QRScanner.m -o "$qr_object"
+objects+=("$qr_object")
+native_libraries+=(-framework AVFoundation)
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated
@@ -76,7 +100,27 @@ else
     -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications -framework LocalAuthentication -no_adhoc_codesign -o "$binary"
 fi
 cp Info.plist "$app/Info.plist"
+if [[ "$live_activity" == 1 ]]; then
+  extension="$app/PlugIns/OXLiveActivityWidget.appex"
+  modules="$out/live-activity/modules"
+  swift_target="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator"
+  mkdir -p "$modules/module-cache" "$extension"
+  python3 live-activity/scripts/extension-info.py \
+    "$app/Info.plist" live-activity/Support/OXLiveActivityWidget-Info.plist \
+    "$extension/Info.plist"
+  flags=(-parse-as-library -swift-version 6 -sdk "$SDKROOT" -target "$swift_target" \
+    -I "$modules" -L "$modules" -module-cache-path "$modules/module-cache")
+  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionActivity \
+    -emit-module-path "$modules/OXSessionActivity.swiftmodule" \
+    -o "$modules/libOXSessionActivity.a" live-activity/Sources/OXSessionActivity/*.swift
+  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-executable -module-name OXLiveActivityWidget \
+    -lOXSessionActivity -o "$extension/OXLiveActivityWidget" \
+    live-activity/Sources/OXLiveActivityWidget/*.swift
+fi
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
+  if [[ "$live_activity" == 1 ]]; then
+    codesign --force --sign - "$extension"
+  fi
   codesign --force --sign - "$app"
 fi
 printf 'Built %s\n' "$app"
