@@ -26,9 +26,9 @@ on the host without shipping the host service or PTY implementation.
 without a host. It is available on the pairing screen and in host settings.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
-## Provider API keys
+## API keys
 
-Provider keys are entered in a native password field. iOS uses a secure UIKit
+Provider and Brave Search keys are entered in a native password field. iOS uses a secure UIKit
 alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the

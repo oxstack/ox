@@ -636,7 +636,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
-            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
+            Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -981,7 +981,7 @@ impl Mobile {
         scroll("host-settings")
             .child(self.origin.clone())
             .child(
-                button("provider-keys", "Provider API keys")
+                button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
