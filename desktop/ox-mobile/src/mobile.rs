@@ -79,6 +79,7 @@ enum Screen {
     Updates,
     HostDetails,
     Running,
+    Claude,
     Providers,
     InputTest,
     ProviderKeys,
@@ -169,7 +170,7 @@ pub(crate) struct Mobile {
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
-    login: Option<ChatGptLogin>,
+    login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) devices: devices::Devices,
@@ -222,7 +223,7 @@ pub(crate) struct Mobile {
 
 #[path = "signin.rs"]
 mod signin;
-use signin::{Account, ChatGptLogin, TerminalAccess};
+use signin::{Account, SubscriptionLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -788,10 +789,11 @@ impl Mobile {
         if self.screen == Screen::Providers && screen != Screen::Providers {
             self.providers = None;
         }
-        if screen != Screen::ChatGpt {
+        if !matches!(screen, Screen::ChatGpt | Screen::Claude) {
             // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output outlives the view.
-            self.login = None;
+            // host reaps the process and no terminal output or pasted code
+            // outlives the view.
+            self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
         // it, so no later sample lands on another screen.
@@ -2012,6 +2014,7 @@ impl Render for Mobile {
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
@@ -2065,6 +2068,7 @@ impl Render for Mobile {
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Providers => self
                 .providers
                 .clone()
@@ -2553,6 +2557,29 @@ impl Mobile {
                             })),
                     )
                     .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Claude Code"),
+                    )
+                    .child(div().text_sm().child(self.claude_status()))
+                    .child(
+                        button("claude-sign-in", "Sign in with Claude")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Claude, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-claude", "Refresh account").on_click(
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )
