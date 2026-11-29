@@ -73,10 +73,10 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
-    LinkedWorkers,
     Terminal,
     Handoff,
     MoveDestinations,
+    LinkedWorkers,
     Settings,
     Connection,
     ChatGpt,
@@ -798,17 +798,18 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
-            self.provider_keys = None;
-        }
+        let returning_from_linked_workers =
+            self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
         // The linked-worker list belongs to the conversation in front. Leaving
         // either surface closes it; opening it again re-reads the active thread.
         if screen != Screen::LinkedWorkers {
             self.linked_workers_owner = None;
         }
+        if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
+            self.provider_keys = None;
+        }
         let returning_to_conversation =
-            matches!(self.screen, Screen::LinkedWorkers | Screen::Handoff)
-                && screen == Screen::Conversation;
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
@@ -851,7 +852,7 @@ impl Mobile {
         }
         self.screen = screen;
         self.error = None;
-        if returning_to_conversation {
+        if returning_to_conversation || returning_from_linked_workers {
             self.refresh_conversation(window, cx);
         }
         if screen == Screen::Settings {
@@ -2147,10 +2148,10 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
-            Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
@@ -2200,13 +2201,13 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
-            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
