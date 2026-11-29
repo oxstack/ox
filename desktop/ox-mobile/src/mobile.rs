@@ -19,14 +19,14 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
-#[cfg(target_os = "android")]
-use gpui::EntityInputHandler as _;
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    list, prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
+    prelude::FluentBuilder, px, relative,
 };
+#[cfg(target_os = "android")]
+use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
@@ -6930,43 +6930,68 @@ impl Mobile {
             let Some(offset) = shown else {
                 continue;
             };
+            let whole_patch = turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT);
             let patches: Vec<&FileChange> = patches
                 .into_iter()
                 .filter(|patch| file_change::has_text(patch.diff.as_ref()))
                 .collect();
             let page = patch_page(&patches, offset);
             let more = page.more;
-            let copy = page
-                .plain()
-                .zip(self.client.as_ref())
-                .map(|(text, client)| {
-                    let binding = state.binding.clone();
-                    let pairing = client.local_pairing_id().to_owned();
-                    let path = path.to_owned();
+            let copy_target =
+                self.pairing
+                    .as_deref()
+                    .zip(self.client.as_ref())
+                    .map(|(pairing, client)| {
+                        state.copy_target(path, offset, pairing, client.local_pairing_id())
+                    });
+            let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
+                button(
+                    SharedString::from(format!("review-copy-{index}-{offset}")),
+                    if state.copied(turn_review::CopyKind::Page) {
+                        "Copied"
+                    } else {
+                        "Copy page"
+                    },
+                )
+                .accessibility_label(if state.copied(turn_review::CopyKind::Page) {
+                    format!("Page copied for {label}. Copy again")
+                } else {
+                    format!("Copy visible patch page for {label}")
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let current = app.current_review_patches(&target).and_then(|mut patches| {
+                        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+                        patch_page(&patches, target.offset).plain()
+                    });
+                    if current.as_deref() == Some(text.as_str()) {
+                        app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
+                    }
+                }))
+            });
+            let file_copy = whole_patch
+                .filter(|text| turn_review::file_spans_pages(text, &page, offset))
+                .cloned()
+                .zip(copy_target)
+                .map(|(text, target)| {
                     button(
-                        SharedString::from(format!("review-copy-{index}-{offset}")),
-                        if state.page_copied() {
-                            "Copied"
+                        SharedString::from(format!("review-copy-file-{index}")),
+                        if state.copied(turn_review::CopyKind::File) {
+                            "File patch copied"
                         } else {
-                            "Copy page"
+                            "Copy file patch"
                         },
                     )
-                    .accessibility_label(if state.page_copied() {
-                        format!("Page copied for {label}. Copy again")
+                    .accessibility_label(if state.copied(turn_review::CopyKind::File) {
+                        format!("File patch copied for {label}. Copy again")
                     } else {
-                        format!("Copy visible patch page for {label}")
+                        format!("Copy full patch for {label}")
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if app
-                            .current_review_page(&binding, &pairing, &path, offset)
-                            .as_deref()
-                            == Some(text.as_str())
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            if let Some(state) = app.turn_review.as_mut() {
-                                state.mark_page_copied();
-                            }
-                            cx.notify();
+                        if app.current_review_patches(&target).is_some_and(|patches| {
+                            turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT)
+                                .is_some_and(|current| current == &text)
+                        }) {
+                            app.copy_review_patch(&text, turn_review::CopyKind::File, cx);
                         }
                     }))
                 });
@@ -6982,6 +7007,7 @@ impl Mobile {
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
                 .children(copy)
+                .children(file_copy)
                 .children(
                     [
                         (
@@ -7012,33 +7038,56 @@ impl Mobile {
             let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
             let block = column()
                 .child(controls)
+                .when(state.copy_failed(), |block| {
+                    block.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().warning)
+                            .child("Could not copy the patch. Try again."),
+                    )
+                })
                 .child(Self::patch_block(scroll_id, page, cx));
             view = view.child(block);
         }
         view
     }
 
-    fn current_review_page(
-        &self,
-        binding: &turn_review::Binding,
-        pairing: &str,
-        path: &str,
-        offset: usize,
-    ) -> Option<String> {
+    fn copy_review_patch(
+        &mut self,
+        text: &str,
+        kind: turn_review::CopyKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.turn_review.as_mut() else {
+            return;
+        };
+        let succeeded = turn_review::write_clipboard(text);
+        // GPUI's Android editor reads its own clipboard store for in-app paste.
+        #[cfg(target_os = "android")]
+        if succeeded {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+        state.record_copy(kind, succeeded);
+        cx.notify();
+    }
+
+    fn current_review_patches(&self, target: &turn_review::CopyTarget) -> Option<Vec<&FileChange>> {
         let state = self.turn_review.as_ref()?;
         let client = self.client.as_ref()?;
         if self.screen != Screen::TurnReview
-            || client.local_pairing_id() != pairing
-            || !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
-            || !state.matches_page(binding, path, offset)
+            || !target
+                .binding
+                .is_current(self.scope.as_ref(), self.owner(), &self.origin)
         {
             return None;
         }
         let transcript = self.store()?.transcript(self.owner()?)?;
-        let files = turn_review::changed_files(&transcript.reviews, &binding.turn)?;
-        let (_, mut patches) = files.into_iter().find(|(file, _)| *file == path)?;
-        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
-        patch_page(&patches, offset).plain()
+        target.patches(
+            state,
+            self.pairing.as_deref()?,
+            client.local_pairing_id(),
+            &transcript.reviews,
+        )
     }
 }
 
