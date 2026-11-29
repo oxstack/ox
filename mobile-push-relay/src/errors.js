@@ -39,6 +39,41 @@ export class StoreError extends Error {
   }
 }
 
+/**
+ * A versioned registration operation lost to the ordering fence: it is older
+ * than the recorded operation, reuses the recorded version with a different
+ * operation, provider or token, arrived without a version for a binding that
+ * has ever been versioned, or tried to register a final revoked binding.
+ *
+ * It carries no field, identifier or token. HTTP reports every case with the
+ * same fixed `409 {"error":"stale"}`, so a caller cannot use the answer to
+ * enumerate a binding's history.
+ */
+export class StaleOperationError extends Error {
+  constructor() {
+    super('stale registration operation');
+    this.name = 'StaleOperationError';
+  }
+}
+
+/**
+ * The host already holds the maximum number of registration fences this relay
+ * keeps. The operation was not applied. `retryAfterMs` is present only when a
+ * revoke fence is expected to become prunable; it is derived from that fence's
+ * retention deadline, never from request input, and is absent when no fence
+ * is eligible to age out.
+ */
+export class FenceCapacityError extends Error {
+  constructor(retryAfterMs) {
+    super('registration fence capacity reached');
+    this.name = 'FenceCapacityError';
+    this.retryAfterMs =
+      Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0
+        ? retryAfterMs
+        : undefined;
+  }
+}
+
 const SERVICE_ERROR_CODES = new Set(['listen', 'started', 'stopped']);
 
 /**
