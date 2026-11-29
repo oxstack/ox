@@ -6,6 +6,8 @@ mod provider_key_prompt;
 mod provider_keys;
 
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
@@ -136,6 +138,8 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    #[cfg(feature = "android-fcm")]
+    android_alerts::initialize(app.internal_data_path());
     preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     #[cfg(feature = "android-fcm")]

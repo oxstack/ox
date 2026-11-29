@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -307,6 +309,10 @@ pub(crate) struct Mobile {
     tap: Taps<TappedApproval>,
     #[cfg(target_os = "ios")]
     tap_task: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alerts: android_alerts::Alerts,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    _alert_events: Task<()>,
 }
 
 #[path = "signin.rs"]
@@ -422,6 +428,25 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_events = {
+            let events = crate::android_fcm::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(events) = events.recv_controls().await {
+                    if events.is_empty() {
+                        continue;
+                    }
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.android_alert_events(events, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             appearance,
@@ -521,6 +546,10 @@ impl Mobile {
             tap: Taps::new(),
             #[cfg(target_os = "ios")]
             tap_task: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            _alert_events: alert_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -1262,6 +1291,8 @@ impl Mobile {
             self.bind_alerts(window, cx);
             self.tapped(window, cx);
         }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.bind_android_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2357,6 +2388,10 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        // Drop the alert opt-in and every in-flight enrollment before the
+        // pairing changes, so no completion can bind the removed device.
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.clear_android_alerts();
         self.busy = true;
         let task = cx.background_spawn(async move { remote::remove(client) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2403,7 +2438,14 @@ impl Mobile {
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        // The pairing is still usable. Reload the (now off)
+                        // alert preference instead of leaving the card stuck
+                        // in its unbound "checking" state.
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        app.bind_android_alerts(window, cx);
+                        app.failure(error, cx);
+                    }
                 }
                 #[cfg(target_os = "ios")]
                 app.pump_tap(window, cx);
@@ -3383,6 +3425,10 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
@@ -3395,6 +3441,7 @@ impl Mobile {
                     host_details::refresh(app, window, cx);
                 },
             )))
+            .children(android_alert_controls)
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {
