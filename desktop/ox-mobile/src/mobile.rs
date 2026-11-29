@@ -7406,6 +7406,7 @@ impl Mobile {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_shrink_0()
                                 .overflow_hidden()
                                 .rounded(px(arcade::CARD_RADIUS))
                                 .bg(rgb(palette.panel))

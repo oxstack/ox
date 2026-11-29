@@ -260,6 +260,7 @@ mod gpui_gallery {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(p.panel))
@@ -294,6 +295,7 @@ mod gpui_gallery {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(p.panel))
@@ -305,12 +307,12 @@ mod gpui_gallery {
                             .flex_1()
                             .min_w_0()
                             .p(px(12.))
-                            .child(arcade::status_pill(
+                            .child(div().flex().items_center().child(arcade::status_pill(
                                 p,
                                 Tone::Warning,
                                 "NEEDS YOU · INSERT COIN",
                                 cx,
-                            ))
+                            )))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
