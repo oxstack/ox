@@ -68,6 +68,11 @@ qr_object="$out/QRScanner.o"
   -c QRScanner.m -o "$qr_object"
 objects+=("$qr_object")
 native_libraries+=(-framework AVFoundation)
+
+key_prompt_object="$out/ProviderKeyPrompt.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c ProviderKeyPrompt.m -o "$key_prompt_object"
+objects+=("$key_prompt_object")
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated
