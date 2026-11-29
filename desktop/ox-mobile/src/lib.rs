@@ -5,6 +5,8 @@ mod provider_key_prompt;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod provider_keys;
 
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -119,6 +121,8 @@ fn android_main(app: android_activity::AndroidApp) {
     credentials::android::initialize(app.internal_data_path());
     preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
+    #[cfg(feature = "android-fcm")]
+    android_fcm::capture_launch_intent();
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())
         .with_assets(gpui_kit_assets::Assets)
