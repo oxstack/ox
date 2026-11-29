@@ -11,8 +11,6 @@ pub mod android_fcm;
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
-#[cfg(any(target_os = "ios", target_os = "android", test))]
-mod catalog_rows;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -63,6 +61,9 @@ mod android_ime;
 mod destination_review;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod move_destinations;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod catalog_rows;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
