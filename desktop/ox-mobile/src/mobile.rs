@@ -4,6 +4,7 @@ use crate::android_qr as qr;
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
+use crate::preferences::{self, TextSize};
 use crate::{
     catalog, destination_review, handoff, host_connection, keyboard_on_tap, move_destinations,
     move_status,
@@ -21,7 +22,7 @@ use gpui::{
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -60,6 +61,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
+    TextSize,
     Projects,
     Folders,
     Routes,
@@ -122,8 +124,20 @@ struct HandoffForm {
     done: bool,
 }
 
+/// The host and scope the lock-screen preview was opted in for. This identity
+/// stays in memory and never crosses the C bridge.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    origin: String,
+    scope: Scope,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
+    /// This phone's choice, applied to the GPUI theme's base font size.
+    text_size: TextSize,
+    text_size_back: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
@@ -180,6 +194,8 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    preview: Option<crate::live_activity::Preview<PreviewKey>>,
     qr_scanning: bool,
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
@@ -205,6 +221,7 @@ use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
         let code = cx.new(|cx| {
@@ -289,6 +306,8 @@ impl Mobile {
         };
         let mut app = Self {
             screen: Screen::Pair,
+            text_size,
+            text_size_back: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
             catalog,
@@ -346,6 +365,8 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            preview: None,
             qr_scanning: false,
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
@@ -382,6 +403,11 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice. Setting it before the first render also
+        // means a large-text user never sees a frame at the default size.
+        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -423,6 +449,166 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn preview_key(&self) -> Option<PreviewKey> {
+        Some(PreviewKey {
+            origin: self.origin.clone(),
+            scope: self.scope.clone()?,
+        })
+    }
+
+    /// Read the replica, not a local send: a matching pending ask first, then
+    /// the transcript's active turn, then a confirmed idle. Anything the
+    /// replica cannot confirm is `Unknown`, which leaves the widget to go
+    /// stale instead of claiming a phase.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_observation(&self) -> crate::live_activity::Observation {
+        use crate::live_activity::Observation;
+        let Some(store) = self.store() else {
+            return Observation::Unknown;
+        };
+        if store.state() != &Connection::Ready {
+            return Observation::Unknown;
+        }
+        let Some(thread) = self.owner() else {
+            return Observation::Unknown;
+        };
+        let Some(transcript) = store.transcript(thread) else {
+            return Observation::Unknown;
+        };
+        if let Some(ask) = store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == Some(thread))
+        {
+            return Observation::NeedsApproval {
+                turn: ask
+                    .turn
+                    .clone()
+                    .or_else(|| transcript.active_turn().map(str::to_owned)),
+            };
+        }
+        if let Some(turn) = transcript.active_turn() {
+            return Observation::Running {
+                turn: turn.to_owned(),
+            };
+        }
+        if transcript.is_ready() && !transcript.is_loading() && transcript.error().is_none() {
+            Observation::Idle
+        } else {
+            Observation::Unknown
+        }
+    }
+
+    /// Apply the current authoritative state to the one tracked conversation.
+    ///
+    /// The tracker refreshes a confirmed phase after a new host update.
+    /// Leaving the conversation, changing host or scope, and confirmed idle
+    /// each end the activity. A quiet link lets the last phase expire.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn sync_live_activity(&mut self) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let tracked = self.screen == Screen::Conversation
+            && self.owner() == Some(preview.thread())
+            && self
+                .preview_key()
+                .is_some_and(|key| preview.scope() == &key);
+        if !tracked {
+            self.stop_live_activity();
+            return;
+        }
+        let observation = self.live_activity_observation();
+        let command = self
+            .preview
+            .as_mut()
+            .and_then(|preview| preview.observe(observation, epoch_seconds()));
+        if let Some(command) = command {
+            crate::live_activity::issue(command);
+        }
+    }
+
+    /// End the shown activity (if any) and forget the in-memory opt-in.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn stop_live_activity(&mut self) {
+        if let Some(mut preview) = self.preview.take()
+            && let Some(command) = preview.end()
+        {
+            crate::live_activity::issue(command);
+        }
+    }
+
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn toggle_live_activity(&mut self, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.stop_live_activity();
+        } else {
+            let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
+            else {
+                return;
+            };
+            self.preview = Some(crate::live_activity::Preview::new(
+                PreviewKey {
+                    origin: self.origin.clone(),
+                    scope,
+                },
+                thread,
+            ));
+            self.sync_live_activity();
+        }
+        cx.notify();
+    }
+
+    /// The explicit, per-conversation opt-in. It is offered only for a real
+    /// open thread, and the wording says what the preview tracks and that it
+    /// is not saved.
+    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    fn live_activity_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.owner()?;
+        let showing = self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.is_shown());
+        let opted_in = self.preview.is_some();
+        let caption = if showing {
+            "Showing this open conversation's status. Not saved; iOS Settings can turn Live Activities off."
+        } else if opted_in {
+            "Tracking this open conversation. The lock screen updates when it runs."
+        } else {
+            "Show this open conversation's running or approval status. Not saved."
+        };
+        Some(
+            column()
+                .child(
+                    button(
+                        "live-activity",
+                        if opted_in {
+                            "Stop lock-screen status"
+                        } else {
+                            "Show lock-screen status"
+                        },
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_live_activity(cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(caption),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn stop_live_activity(&mut self) {}
+
+    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+    fn live_activity_control(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
     }
 
     /// The host's move mark for exactly the opened conversation. A mark kept
@@ -625,6 +811,11 @@ impl Mobile {
             self.interrupt_tap();
         }
         cx.notify();
+        // The preview belongs to one open conversation. Leaving it ends the
+        // activity and clears the in-memory opt-in.
+        if screen != Screen::Conversation {
+            self.stop_live_activity();
+        }
     }
 
     fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,6 +933,8 @@ impl Mobile {
         self.client = Some(client);
         self.host_connection.reset();
         self.updates.reset();
+        // A new host is a new scope even when a project path repeats.
+        self.stop_live_activity();
         self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
@@ -1008,9 +1201,13 @@ impl Mobile {
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
                     while let Ok(first) = incoming.recv_async().await {
-                        let events = std::iter::once(first)
+                        let events: Vec<_> = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
                             .collect::<Vec<_>>();
+                        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                        let host_update = events
+                            .iter()
+                            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
@@ -1063,6 +1260,10 @@ impl Mobile {
                                 #[cfg(target_os = "ios")]
                                 app.pump_tap(window, cx);
                                 cx.notify();
+                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                                if host_update {
+                                    app.sync_live_activity();
+                                }
                             })
                             .is_err()
                         {
@@ -1316,6 +1517,7 @@ impl Mobile {
         use ox_desk_core::slash::Action as Command;
         let action = match store.parse_command(owner.as_deref(), draft) {
             Some(Command::New) => {
+                self.stop_live_activity();
                 self.creating = true;
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
@@ -1542,6 +1744,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.stop_live_activity();
                         app.catalog.stop();
                         app.client = None;
                         app.host_connection.reset();
@@ -1796,6 +1999,15 @@ pub(crate) fn keyboard(event: &InputEvent) {
     }
 }
 
+/// The wall-clock epoch the Live Activity timer is anchored to. The C API
+/// stores it as a start date; a non-positive value means "unknown".
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+fn epoch_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).label(label).h(px(44.))
 }
@@ -1815,6 +2027,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
+            Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
@@ -1862,6 +2075,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
@@ -1990,6 +2204,7 @@ impl Mobile {
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
+            .child(self.text_size_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -2096,6 +2311,42 @@ impl Mobile {
                             )
                     }),
             )
+    }
+
+    fn text_size_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-text-size", "Text size").on_click(cx.listener(|app, _, window, cx| {
+            app.text_size_back = app.screen;
+            app.navigate(Screen::TextSize, window, cx);
+        }))
+    }
+
+    fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let detail = "The message box follows your iPhone's system text size.";
+        #[cfg(target_os = "android")]
+        let detail = "This changes text size throughout OX Mobile.";
+        scroll("text-size")
+            .child(div().text_sm().child(detail))
+            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                let selected = self.text_size == size;
+                button(("phone-text-size", index), size.label())
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(size.accessibility_label())
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+            }))
+    }
+
+    fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        if self.text_size == size {
+            return;
+        }
+        self.text_size = size;
+        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        self.error = preferences::save_text_size(size)
+            .err()
+            .map(|_| "Could not save text size for the next launch.".into());
+        cx.notify();
     }
 
     fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2343,6 +2594,7 @@ impl Mobile {
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
+            .child(self.text_size_button(cx))
             .child(
                 button("provider-keys", "Provider API keys")
                     .disabled(self.busy || self.client.is_none())
@@ -2544,6 +2796,7 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        let live_activity = self.live_activity_control(cx);
         // Only the opened thread's signed detail projection is read, and only the
         // labels it already carries. A missing or malformed entry leaves the rest
         // of the conversation untouched.
@@ -2595,6 +2848,7 @@ impl Mobile {
                         )
                     }),
             )
+            .when_some(live_activity, |view, control| view.child(control))
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()

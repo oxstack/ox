@@ -49,7 +49,15 @@ if [[ "$live_activity" == 1 ]]; then
   app="$out/live-activity/OXGPUIProbe.app"
 fi
 mkdir -p "$app"
-cargo rustc --locked -p ox-mobile --lib --target "$target" -- --print native-static-libs 2>&1 |
+# The app-side Rust call site is behind an explicit Cargo feature. Only the
+# opt-in simulator build enables it, so the default archive keeps no reference
+# to the ActivityKit shim.
+features=()
+if [[ "$live_activity" == 1 ]]; then
+  features=(--features live-activity)
+fi
+cargo rustc --locked -p ox-mobile --lib --target "$target" \
+  ${features[@]+"${features[@]}"} -- --print native-static-libs 2>&1 |
   tee "$out/build.log"
 read -r -a native_libraries <<< "$(sed -n 's/.*note: native-static-libs: //p' "$out/build.log" | awk 'END { print }')"
 if (("${#native_libraries[@]}" == 0)); then
