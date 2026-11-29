@@ -45,6 +45,8 @@ use ox_desk_core::{
 };
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+#[cfg(target_os = "ios")]
+use {crate::device_auth, gpui_component::switch::Switch};
 
 use crate::{devices, file_change};
 
@@ -271,6 +273,8 @@ pub(crate) struct Mobile {
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
+    #[cfg(target_os = "ios")]
+    terminal_protection_request: Option<Task<()>>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -488,6 +492,8 @@ impl Mobile {
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
+            #[cfg(target_os = "ios")]
+            terminal_protection_request: None,
             creating: false,
             list,
             list_owner: None,
@@ -1039,6 +1045,10 @@ impl Mobile {
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
+        }
+        #[cfg(target_os = "ios")]
+        if screen != Screen::Settings {
+            self.terminal_protection_request = None;
         }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
@@ -3377,7 +3387,7 @@ impl Mobile {
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
-        scroll("host-settings")
+        let settings = scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-details", "Host details").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -3483,7 +3493,50 @@ impl Mobile {
             .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            )
+            );
+        #[cfg(target_os = "ios")]
+        let settings = settings.child(
+            Switch::new("terminal-protection")
+                .label("Require Face ID or passcode for terminal")
+                .checked(device_auth::required_for_terminal())
+                .disabled(self.terminal_protection_request.is_some())
+                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                    app.change_terminal_protection(*required, window, cx);
+                })),
+        );
+        settings
+    }
+
+    #[cfg(target_os = "ios")]
+    fn change_terminal_protection(
+        &mut self,
+        required: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_protection_request.is_some()
+            || required == device_auth::required_for_terminal()
+        {
+            return;
+        }
+        self.error = None;
+        let authentication =
+            device_auth::authenticate(device_auth::Reason::ChangeTerminalProtection);
+        self.terminal_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+            use device_auth::Outcome;
+
+            let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.terminal_protection_request = None;
+                if matches!(result, Outcome::Allowed) {
+                    device_auth::set_required_for_terminal(required);
+                } else {
+                    app.error = result.error().map(str::to_owned);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {

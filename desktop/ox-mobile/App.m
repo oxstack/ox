@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -163,6 +164,37 @@
     self.window = nil;
 }
 @end
+
+static NSString *const OXTerminalAuthRequired = @"OXTerminalAuthRequired";
+
+bool ox_terminal_auth_required(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:OXTerminalAuthRequired];
+}
+
+void ox_terminal_auth_set_required(bool required) {
+    [NSUserDefaults.standardUserDefaults setBool:required forKey:OXTerminalAuthRequired];
+}
+
+void ox_device_authenticate(int32_t reason, void *context,
+                            void (*reply)(void *, int32_t)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LAContext *auth = [[LAContext alloc] init];
+        LAPolicy policy = LAPolicyDeviceOwnerAuthentication;
+        if (![auth canEvaluatePolicy:policy error:NULL]) {
+            reply(context, 2);
+            return;
+        }
+        NSString *message = reason == 0
+            ? @"Unlock the OX host terminal."
+            : @"Change terminal protection in OX Mobile.";
+        [auth evaluatePolicy:policy localizedReason:message reply:^(BOOL success, NSError *error) {
+            BOOL cancelled = error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel
+                || error.code == LAErrorAppCancel;
+            reply(context, success ? 0 : cancelled ? 1 : 3);
+            [auth invalidate];
+        }];
+    });
+}
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {

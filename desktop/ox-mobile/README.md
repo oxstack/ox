@@ -504,6 +504,11 @@ The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`. The
 terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
+On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
+iOS verifies the device owner before each open or reconnect and before
+changing the setting. The host still checks the phone's terminal grant and
+shows its command review. Set up a device passcode in iOS Settings first.
+
 ## Parity and retirement
 
 [docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
