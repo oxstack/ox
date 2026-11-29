@@ -383,11 +383,6 @@ fn processes_on(link: &mut Link) -> io::Result<Vec<ProcessView>> {
     }
 }
 
-/// The request id for the one move-destination inventory this phone asks for.
-/// The host echoes it, so a frame answering another request is not taken as
-/// this answer.
-const MOVE_DESTINATIONS_REQUEST: &str = "mobile-move-destinations";
-
 /// The authenticated `Client::WorkerHosts` inventory the browser's move
 /// controls read. It is a read: the host answers with the same rows the
 /// desktop picker uses, and this phone sends no move or grant change.
@@ -395,34 +390,42 @@ pub(crate) fn move_destinations(
     client: PairedClient,
     project: PathBuf,
 ) -> io::Result<serde_json::Value> {
+    worker_hosts(
+        client,
+        project,
+        "mobile-move-destinations",
+        crate::move_destinations::OLDER_HOST,
+        "The host did not return move destinations.",
+    )
+}
+
+pub(crate) fn worker_hosts(
+    client: PairedClient,
+    project: PathBuf,
+    request: &str,
+    unsupported: &'static str,
+    missing: &'static str,
+) -> io::Result<serde_json::Value> {
     let mut link = Link::open(&client)?;
     if !link.caps.iter().any(|cap| cap == "worker_placement") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::move_destinations::OLDER_HOST,
-        ));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, unsupported));
     }
     write_frame(
         &mut link.socket,
         &Client::WorkerHosts {
-            id: MOVE_DESTINATIONS_REQUEST.into(),
+            id: request.into(),
             project,
         },
     )?;
     loop {
         match read_frame(&mut link.input)? {
-            Server::WorkerReply { id, result, error } if id == MOVE_DESTINATIONS_REQUEST => {
+            Server::WorkerReply { id, result, error } if id == request => {
                 if let Some(error) = error {
                     return Err(io::Error::other(error));
                 }
-                return result
-                    .ok_or_else(|| io::Error::other("The host did not return move destinations."));
+                return result.ok_or_else(|| io::Error::other(missing));
             }
-            Server::Error { id, message }
-                if id
-                    .as_deref()
-                    .is_none_or(|id| id == MOVE_DESTINATIONS_REQUEST) =>
-            {
+            Server::Error { id, message } if id.as_deref().is_none_or(|id| id == request) => {
                 return Err(io::Error::other(message));
             }
             _ => {}
