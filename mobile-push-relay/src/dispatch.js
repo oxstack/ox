@@ -90,6 +90,18 @@ export class PushDispatcher {
   }
 
   /**
+   * The provider names this dispatcher can send through, taken from the
+   * adapters its constructor validated. The relay service gives this list to
+   * the host API so a registration for a provider with no adapter is refused
+   * instead of being stored for a delivery that can never run.
+   *
+   * @returns {ReadonlyArray<string>}
+   */
+  providers() {
+    return Object.freeze(Object.keys(this.#adapters));
+  }
+
+  /**
    * Claim and dispatch at most `limit` deliveries (1–100), one at a time, so every
    * delivery gets a fresh lease when its own send starts. `hostId` narrows the
    * batch to one host's work, as `claimDeliveries` does.
