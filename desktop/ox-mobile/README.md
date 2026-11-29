@@ -33,9 +33,9 @@ alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. A row
-with a saved key has **Remove key**, which asks for confirmation on that row
-before deleting the saved key on the host. Removing a saved key never unsets
-an environment key of the same name; the confirmation says so when one remains.
+with a saved key has **Remove saved key** for the displayed name and scope.
+The signed request checks the key revision. Any environment key for that
+destination stays on the host.
 The phone does not keep saved keys or ask the host to return them.
 On iPhone, the masked prompt stays open while you switch to a password manager.
 

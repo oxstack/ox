@@ -25,7 +25,6 @@ pub(crate) struct ProviderKeys {
     rows: Vec<Row>,
     revision: String,
     message: Option<Message>,
-    remove: Option<RemoveTarget>,
     busy: bool,
     request: Option<Task<()>>,
 }
@@ -42,25 +41,10 @@ struct Row {
 }
 
 #[derive(Clone)]
-struct SaveTarget {
+struct KeyTarget {
     revision: String,
     name: String,
     scope: String,
-}
-
-/// One row's pending confirmation. Everything the confirmation shows and the
-/// request it authorizes is captured here, so a stale row, a refreshed
-/// revision or a reordered list cannot remove a key the user did not see.
-#[derive(Clone, PartialEq, Eq)]
-struct RemoveTarget {
-    revision: String,
-    name: String,
-    scope: String,
-    label: String,
-    detail: String,
-    configured: bool,
-    saved: bool,
-    environment: bool,
 }
 
 impl Row {
@@ -112,7 +96,6 @@ impl ProviderKeys {
             rows: Vec::new(),
             revision: String::new(),
             message: None,
-            remove: None,
             busy: false,
             request: None,
         };
@@ -124,9 +107,6 @@ impl ProviderKeys {
         if self.busy {
             return;
         }
-        // Rows and their revision are about to change; a confirmation against
-        // the old snapshot must not survive the refresh.
-        self.remove = None;
         self.busy = true;
         let client = self.client.clone();
         let task = cx.background_spawn(async move {
@@ -159,23 +139,20 @@ impl ProviderKeys {
         cx.notify();
     }
 
-    fn destination(&self, target: &SaveTarget) -> Option<&Row> {
+    fn destination(&self, target: &KeyTarget) -> Option<&Row> {
         if target.revision != self.revision {
             return None;
         }
         self.rows
             .iter()
-            .find(|row| row.configured && row.name == target.name && row.scope == target.scope)
+            .find(|row| row.name == target.name && row.scope == target.scope)
     }
 
-    fn prompt(&mut self, target: SaveTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        // Saving and removing are alternatives for one row; abandon a pending
-        // removal confirmation when the user starts a save.
-        self.remove = None;
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             return;
         };
         let title = format!("{} for {}", row.action(), row.label);
@@ -209,12 +186,12 @@ impl ProviderKeys {
 
     fn save(
         &mut self,
-        target: SaveTarget,
+        target: KeyTarget,
         value: Secret,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.destination(&target) else {
+        let Some(row) = self.destination(&target).filter(|row| row.configured) else {
             self.message = Some(Message::error(
                 "Provider settings changed. Refresh before saving.",
             ));
@@ -243,57 +220,25 @@ impl ProviderKeys {
         );
     }
 
-    fn confirm_remove(&mut self, target: RemoveTarget, cx: &mut Context<Self>) {
+    fn remove(&mut self, target: KeyTarget, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        self.remove = Some(target);
-        self.message = None;
-        cx.notify();
-    }
-
-    fn cancel_remove(&mut self, target: &RemoveTarget, cx: &mut Context<Self>) {
-        if self.busy || self.remove.as_ref() != Some(target) {
-            return;
-        }
-        self.remove = None;
-        cx.notify();
-    }
-
-    fn remove(&mut self, target: RemoveTarget, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.remove.as_ref() != Some(&target) {
-            return;
-        }
-        // The confirmation is consumed once. Compare the live snapshot again,
-        // right before the signed request, so a refresh or a host-side change
-        // between the tap and the request cannot remove a row the user did not
-        // confirm.
-        self.remove = None;
-        let current = self.revision == target.revision
-            && self.rows.iter().any(|row| {
-                row.saved
-                    && target.saved
-                    && row.name == target.name
-                    && row.scope == target.scope
-                    && row.label == target.label
-                    && row.detail == target.detail
-                    && row.configured == target.configured
-                    && row.environment == target.environment
-            });
-        if !current {
+        let Some(row) = self.destination(&target).filter(|row| row.saved) else {
             self.message = Some(Message::error(
                 "Provider settings changed. Review the refreshed list before removing a key.",
             ));
             self.load(window, cx);
             return;
-        }
-        let mut success = format!("{} saved key removed from the host.", target.label);
-        if target.environment {
-            success.push_str(&format!(
-                " The environment key {} remains on the host.",
-                target.name
-            ));
-        }
+        };
+        let success = if row.environment {
+            format!(
+                "{} saved key removed. The environment key {} remains on the host.",
+                row.label, row.name
+            )
+        } else {
+            format!("{} saved key removed from the host.", row.label)
+        };
         let request = protocol::Request::EditKey {
             revision: target.revision,
             name: target.name,
@@ -316,7 +261,6 @@ impl ProviderKeys {
         let client = self.client.clone();
         self.busy = true;
         self.message = None;
-        self.remove = None;
         let task = cx.background_spawn(async move {
             let runtime = client::runtime()?;
             let request = serde_json::to_value(request).map_err(io::Error::other)?;
@@ -499,92 +443,31 @@ impl Render for ProviderKeys {
                             .child(row.detail.clone()),
                     )
                     .child(div().text_sm().child(row.status()));
-                let pending = self.remove.clone().filter(|target| {
-                    target.revision == self.revision
-                        && target.name == row.name
-                        && target.scope == row.scope
-                });
-                if let Some(target) = pending {
-                    let name = target.name.clone();
-                    let cancel_target = target.clone();
-                    card = card
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(format!("Remove the saved key for {}?", target.label)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(target.detail.clone()),
-                        )
-                        .when(target.environment, |view| {
-                            view.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .child(format!(
-                                        "An environment key named {name} remains on the host and will keep being used."
-                                    )),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    button(("confirm-remove-provider-key", index), "Remove")
-                                        .danger()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.remove(target.clone(), window, cx)
-                                        })),
-                                )
-                                .child(
-                                    button(("cancel-remove-provider-key", index), "Cancel")
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_remove(&cancel_target, cx)
-                                        })),
-                                ),
-                        );
-                } else {
-                    if row.configured {
-                        let target = SaveTarget {
-                            revision: self.revision.clone(),
-                            name: row.name.clone(),
-                            scope: row.scope.clone(),
-                        };
-                        card = card.child(
-                            button(("save-provider-key", index), row.action())
-                                .primary()
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.prompt(target.clone(), window, cx)
-                                })),
-                        );
-                    }
-                    if row.saved {
-                        let target = RemoveTarget {
-                            revision: self.revision.clone(),
-                            name: row.name.clone(),
-                            scope: row.scope.clone(),
-                            label: row.label.clone(),
-                            detail: row.detail.clone(),
-                            configured: row.configured,
-                            saved: row.saved,
-                            environment: row.environment,
-                        };
-                        card = card.child(
-                            button(("remove-provider-key", index), "Remove key")
-                                .danger()
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm_remove(target.clone(), cx)
-                                })),
-                        );
-                    }
+                let target = KeyTarget {
+                    revision: self.revision.clone(),
+                    name: row.name.clone(),
+                    scope: row.scope.clone(),
+                };
+                if row.configured {
+                    let save_target = target.clone();
+                    card = card.child(
+                        button(("save-provider-key", index), row.action())
+                            .primary()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.prompt(save_target.clone(), window, cx)
+                            })),
+                    );
+                }
+                if row.saved {
+                    card = card.child(
+                        button(("remove-provider-key", index), "Remove saved key")
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove(target.clone(), window, cx)
+                            })),
+                    );
                 }
                 card
             }))
