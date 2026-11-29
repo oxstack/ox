@@ -282,6 +282,23 @@ targetSdk 36, the keyboard inset adapter,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
 the selected ABI is packaged.
 
+To build the unsigned ARM64 Firebase release, pass the same version variables
+as the standard APK:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
+```
+
+This writes `desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.apk`
+with the release Rust library and the same Firebase manifest as the debug
+pilot. Pass that APK to `sign-android-apk.sh` on the separate signing machine.
+The Firebase client JSON is bundled as app configuration. Keep the release
+keystore on the signing machine and the Firebase service account on the relay.
+Use one increasing Android version-code sequence for both variants because
+they share the same package name. Delivery also needs a relay configured for
+the Firebase project registered to this app.
+
 The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
 Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
@@ -295,7 +312,7 @@ resolved to one absolute directory before Gradle, `TMPDIR` or
 
 Gradle itself is not pinned to a version number. An installed `gradle` is
 probed first: it is used when a configure pass over the whole
-`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`:app:assembleDebug` or `:app:assembleRelease` task graph succeeds. Otherwise the script reads
 `https://services.gradle.org/versions/all`, Gradle's own release metadata, and
 takes the newest official stable release of each minor line (`9.5`, `8.14`,
 ...) that Gradle reports as built at least 24 hours earlier. Every managed run
@@ -346,7 +363,7 @@ without a network or Gradle.
 
 The pilot also contains the optional Rust/Java adapter. It is compiled only
 with the `android-fcm` Cargo feature, which `build-android-fcm.sh` enables
-after the normal no-config APK has been built. The normal APK and emulator
+for both Firebase variants. The normal APK and emulator
 check keep the existing manifest, Java host and permission set; none of the
 Firebase Java classes are on their source path.
 
