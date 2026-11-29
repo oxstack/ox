@@ -83,6 +83,9 @@ use gpui::{
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod turn_review;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
     // Dismissing the system keyboard can leave the GPUI editor focused.
