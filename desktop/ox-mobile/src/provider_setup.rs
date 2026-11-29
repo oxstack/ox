@@ -125,12 +125,6 @@ pub(crate) fn add_provider(
     if base_url.is_empty() {
         return Err("Enter the provider's API endpoint URL.".into());
     }
-    if !base_url.starts_with("https://") && !is_loopback_http(base_url) {
-        return Err(
-            "The API endpoint must be HTTPS, or HTTP on a loopback host such as 127.0.0.1 or localhost."
-                .into(),
-        );
-    }
 
     let wire = if add.wire_api.trim().is_empty() {
         "responses"
@@ -235,27 +229,6 @@ fn valid_env_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-/// `http://` is allowed only for a loopback host, matching the host's own
-/// `parse_provider_url`.
-fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']').map_or(rest, |(host, _)| host)
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
@@ -393,16 +366,15 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_http_endpoint_is_allowed_but_plain_http_is_not() {
-        let mut form = NewProvider {
+    fn the_host_validates_the_endpoint_without_client_rewriting() {
+        let form = NewProvider {
             id: "local".into(),
-            base_url: "http://127.0.0.1:11434/v1".into(),
+            base_url: "HTTPS://example.test/v1".into(),
             model_id: "m".into(),
             ..NewProvider::default()
         };
-        assert!(add_provider("", &[], &form).is_ok());
-        form.base_url = "http://example.test/v1".into();
-        assert!(add_provider("", &[], &form).is_err());
+        let request = serde_json::to_value(add_provider("", &[], &form).unwrap()).unwrap();
+        assert!(request.to_string().contains("HTTPS://example.test/v1"));
     }
 
     #[test]
