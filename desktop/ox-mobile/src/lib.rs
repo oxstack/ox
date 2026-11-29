@@ -37,6 +37,8 @@ mod host_status;
 mod ios_composer;
 #[cfg(target_os = "ios")]
 mod ios_qr;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod key_transfer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_status;
