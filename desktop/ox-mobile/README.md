@@ -62,6 +62,10 @@ again** after reconnecting if an update could not reach the host.
    shows the host's own list. A running turn, the warm draft process, an
    OpenCode route and a Codex process serving several sessions offer no end.
 
+OX Mobile upgrades its saved pairing on launch. Returning to an older build
+requires pairing again. If the saved record is unreadable, **Reset pairing
+data** clears it from this phone so you can pair again.
+
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
