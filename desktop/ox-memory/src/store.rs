@@ -70,6 +70,14 @@ impl UpsertOutcome {
     }
 }
 
+/// Result of an exact, revision-checked text edit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EditOutcome {
+    Saved(MemoryEntry),
+    Stale,
+    Unavailable,
+}
+
 /// Summary of a remote LWW sync merge.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MergeStats {
@@ -279,27 +287,63 @@ impl MemoryStore {
         text: &str,
         source_host: &str,
     ) -> Result<MemoryEntry, MemoryError> {
+        match self
+            .edit_text_matching(id, expected_seq, text, source_host, |entry| !entry.deleted)?
+        {
+            EditOutcome::Saved(saved) => Ok(saved),
+            EditOutcome::Stale => Err(MemoryError::InvalidInput(
+                "This memory changed on the host. Refresh it before editing.".into(),
+            )),
+            EditOutcome::Unavailable => Err(MemoryError::NotFound(
+                "This memory is no longer available.".into(),
+            )),
+        }
+    }
+
+    /// Edit only a private, local preference in this canonical project.
+    pub fn edit_project_preference(
+        &self,
+        project: &str,
+        id: &str,
+        expected_seq: u64,
+        text: &str,
+        host: &str,
+    ) -> Result<EditOutcome, MemoryError> {
+        self.edit_text_matching(id, expected_seq, text, host, |entry| {
+            entry.is_editable_project_preference(project, host)
+        })
+    }
+
+    fn edit_text_matching(
+        &self,
+        id: &str,
+        expected_seq: u64,
+        text: &str,
+        source_host: &str,
+        eligible: impl Fn(&MemoryEntry) -> bool,
+    ) -> Result<EditOutcome, MemoryError> {
         let text = normalize_text(text)?;
         let _lock = self.lock_exclusive()?;
         let mut file = self.read_unlocked()?;
-        let seq = file.alloc_seq();
-        let entry = file
+        let Some(index) = file
             .entries
-            .iter_mut()
-            .find(|e| e.id == id && !e.deleted)
-            .ok_or_else(|| MemoryError::NotFound("This memory is no longer available.".into()))?;
-        if entry.seq != expected_seq {
-            return Err(MemoryError::InvalidInput(
-                "This memory changed on the host. Refresh it before editing.".into(),
-            ));
+            .iter()
+            .position(|entry| entry.id == id && eligible(entry))
+        else {
+            return Ok(EditOutcome::Unavailable);
+        };
+        if file.entries[index].seq != expected_seq {
+            return Ok(EditOutcome::Stale);
         }
+        let seq = file.alloc_seq();
+        let entry = &mut file.entries[index];
         entry.text = text;
         entry.seq = seq;
         entry.updated_at_ms = now_ms().max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = source_host.to_owned();
         let saved = entry.clone();
         self.write_unlocked(&file)?;
-        Ok(saved)
+        Ok(EditOutcome::Saved(saved))
     }
 
     /// Pin or unpin an active memory entry.
@@ -363,7 +407,17 @@ impl MemoryStore {
         host: &str,
         max_sensitivity: Sensitivity,
     ) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let project_scope = Scope::Project(crate::canonical_project_id(project));
+        self.list_for_project_id(&crate::canonical_project_id(project), host, max_sensitivity)
+    }
+
+    /// Use an already resolved project ID for a single request's write and readback.
+    pub fn list_for_project_id(
+        &self,
+        project: &str,
+        host: &str,
+        max_sensitivity: Sensitivity,
+    ) -> Result<Vec<MemoryEntry>, MemoryError> {
+        let project_scope = Scope::Project(project.to_owned());
         let host_scope = Scope::Host(host.to_owned());
         let mut entries = self.list(None, None, max_sensitivity)?;
         entries.retain(|entry| {
@@ -655,6 +709,129 @@ mod tests {
             store.list(None, None, Sensitivity::LocalOnly).unwrap(),
             vec![updated]
         );
+    }
+
+    #[test]
+    fn a_project_preference_edit_updates_only_text_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(dir.path().join("memory.json"));
+        let initial = store
+            .upsert(new_mem(
+                "Use the sandbox.",
+                Scope::Project("project".into()),
+                Kind::Preference,
+                Sensitivity::Private,
+                true,
+            ))
+            .unwrap()
+            .entry()
+            .clone();
+        let EditOutcome::Saved(saved) = store
+            .edit_project_preference(
+                "project",
+                &initial.id,
+                initial.seq,
+                " Keep tests\nin the sandbox. ",
+                "host-a",
+            )
+            .unwrap()
+        else {
+            panic!("the current local preference is editable")
+        };
+        assert!(saved.seq > initial.seq);
+        assert!(saved.updated_at_ms > initial.updated_at_ms);
+        assert_eq!(
+            saved,
+            MemoryEntry {
+                text: "Keep tests in the sandbox.".into(),
+                seq: saved.seq,
+                updated_at_ms: saved.updated_at_ms,
+                ..initial.clone()
+            }
+        );
+        let before = fs::read(store.path()).unwrap();
+        assert_eq!(
+            store
+                .edit_project_preference(
+                    "project",
+                    &initial.id,
+                    initial.seq,
+                    "Stale edit",
+                    "host-a"
+                )
+                .unwrap(),
+            EditOutcome::Stale
+        );
+        assert_eq!(
+            store
+                .edit_project_preference(
+                    "other-project",
+                    &initial.id,
+                    saved.seq,
+                    "Wrong project",
+                    "host-a"
+                )
+                .unwrap(),
+            EditOutcome::Unavailable
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn project_edit_rechecks_eligibility_after_the_projected_version_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(dir.path().join("memory.json"));
+        type Change = (&'static str, fn(&mut MemoryEntry));
+        let changes: [Change; 4] = [
+            ("scope", |entry| {
+                entry.scope = Scope::Project("other-project".into())
+            }),
+            ("kind", |entry| entry.kind = Kind::Fact),
+            ("source", |entry| entry.source_host = "host-b".into()),
+            ("gone", |entry| entry.deleted = true),
+        ];
+        for (change, update) in changes {
+            let initial = store
+                .upsert(new_mem(
+                    change,
+                    Scope::Project("project".into()),
+                    Kind::Preference,
+                    Sensitivity::Private,
+                    false,
+                ))
+                .unwrap()
+                .entry()
+                .clone();
+            assert!(initial.is_editable_project_preference("project", "host-a"));
+            let mut replacement = initial.clone();
+            replacement.updated_at_ms += 1;
+            update(&mut replacement);
+            assert_eq!(store.merge_remote(&[replacement]).unwrap().updated, 1);
+            let before = fs::read(store.path()).unwrap();
+            let current = store
+                .snapshot_entries()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.id == initial.id)
+                .unwrap();
+            assert!(!current.is_editable_project_preference("project", "host-a"));
+            for seq in [initial.seq, current.seq] {
+                assert_eq!(
+                    store
+                        .edit_project_preference(
+                            "project",
+                            &initial.id,
+                            seq,
+                            "Refused edit",
+                            "host-a"
+                        )
+                        .unwrap(),
+                    EditOutcome::Unavailable,
+                    "{change}"
+                );
+            }
+            assert_eq!(fs::read(store.path()).unwrap(), before);
+        }
     }
 
     fn new_mem(
