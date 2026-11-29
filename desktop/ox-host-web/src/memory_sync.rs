@@ -1,9 +1,9 @@
 //! Authenticated Tailscale peer memory synchronization (`/api/memory/sync`).
 //!
 //! Uses the same Ed25519 device proof as `linked_jobs`, plus a separate
-//! receiver-side `may_sync_memory` grant: a worker link is consent to launch
-//! workers, not consent to read this host's memories. `Sensitivity::LocalOnly`
-//! records are never exported or accepted across hosts.
+//! receiver-side `may_sync_memory` grant. New links start with it on and the
+//! receiving host can turn it off per link. `Sensitivity::LocalOnly` records
+//! are never exported or accepted across hosts.
 
 use crate::{
     paired_hosts::valid_id,
@@ -67,7 +67,7 @@ pub(crate) async fn handle(
 
     let memory_path = {
         let mut state = app.state.lock().unwrap();
-        // The explicit `may_sync_memory` grant and the source binding are both
+        // The `may_sync_memory` grant and the source binding are both
         // checked while holding the state lock, so a concurrent revoke or grant
         // edit is serialized with authorization.
         if !state.prove_worker(

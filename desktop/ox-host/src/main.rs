@@ -200,6 +200,7 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   terminal <device> on|off  change a paired device’s terminal grant
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
+  moves <device> on|off     change whether a worker link may move sessions to this host
   revoke <device-id>        disconnect a paired device
   pending                   list devices waiting to pair through a window
   approve <request-id>      accept one of them, registering the device
@@ -342,6 +343,9 @@ fn entry() -> io::Result<()> {
         }
         (Some("memory-sync"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::memory_sync(&paths, id, setting == "on").map_err(io::Error::other)
+        }
+        (Some("moves"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
+            pairing::session_moves(&paths, id, setting == "on").map_err(io::Error::other)
         }
         _ => Err(io::Error::other(USAGE)),
     }
