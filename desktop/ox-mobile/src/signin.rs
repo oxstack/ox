@@ -1,5 +1,5 @@
 use super::{Mobile, button, column, scroll};
-use crate::{keyboard_on_tap, remote};
+use crate::{keyboard_on_tap, remote, signin_policy::SignInRuntime};
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -13,10 +13,7 @@ use gpui_component::{
 };
 use ox_host_web::{
     client::Operator,
-    terminal_protocol::{
-        Event, OpenTerminal, capture_login_url, claude_auth_code, claude_login_url,
-        codex_device_code, codex_device_url,
-    },
+    terminal_protocol::{Event, codex_device_code},
 };
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -34,28 +31,12 @@ pub(super) struct TerminalAccess {
     device: Option<String>,
 }
 
-/// Which stock subscription sign-in a login screen drives.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SignInRuntime {
-    ChatGpt,
-    Claude,
-}
-
-impl SignInRuntime {
-    fn request(self) -> OpenTerminal {
-        match self {
-            Self::ChatGpt => OpenTerminal::CodexLogin,
-            Self::Claude => OpenTerminal::ClaudeLogin,
-        }
-    }
-}
-
 /// One reviewed stock subscription sign-in on a paired host.
 ///
 /// The host owns the reviewed command, the PTY and any one-time code. This
 /// value only mirrors the frames it sends: the screen text, the sign-in page
-/// and a pasted Claude code stay in memory while the process runs and are
-/// discarded when it exits. Nothing here is written to disk or to a log.
+/// and a pasted code stay in memory while the process runs and are discarded
+/// when it exits. Nothing here is written to disk or to a log.
 pub(super) struct SubscriptionLogin {
     runtime: SignInRuntime,
     phase: LoginPhase,
@@ -102,12 +83,18 @@ impl SubscriptionLogin {
             _opening: None,
             _events: None,
         };
-        if runtime == SignInRuntime::Claude {
+        if runtime.asks_for_code() {
             // The prompt may echo nothing; keep the typed value masked in the
             // app as well. The field is dropped or cleared when the view leaves.
+            let placeholder = match runtime {
+                SignInRuntime::Antigravity => "Code Google shows",
+                SignInRuntime::Claude | SignInRuntime::ChatGpt => {
+                    "Code or redirect URL Claude Code shows"
+                }
+            };
             let code = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Code or redirect URL Claude Code shows")
+                    .placeholder(placeholder)
                     .masked(true)
             });
             login._code_events = Some(cx.subscribe_in(&code, window, |app, _, event, _, cx| {
@@ -139,13 +126,13 @@ impl SubscriptionLogin {
 
     /// Keep the first official page the terminal showed. Later frames may
     /// scroll it away, and the host may hand over the complete line before
-    /// terminal wrapping split it on screen.
+    /// terminal wrapping split it on screen. Antigravity accepts only that
+    /// host-captured line; its screen text is never parsed for a URL.
     fn capture_url(&mut self, host_line: Option<&str>, screen: &str) {
-        let parse = match self.runtime {
-            SignInRuntime::ChatGpt => codex_device_url,
-            SignInRuntime::Claude => claude_login_url,
-        };
-        if let Some(url) = capture_login_url(parse, self.sign_in_url.is_some(), host_line, screen) {
+        if let Some(url) = self
+            .runtime
+            .sign_in_url(self.sign_in_url.is_some(), host_line, screen)
+        {
             self.sign_in_url = Some(url);
         }
     }
@@ -229,8 +216,17 @@ impl Mobile {
     /// Open the reviewed stock login. Nothing starts until the host's preview
     /// arrives and the operator answers it with an explicit Run.
     fn open_login(&mut self, runtime: SignInRuntime, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login.is_some() {
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|login| login.runtime == runtime)
+        {
             return;
+        }
+        // Switching provider must not leave the previous host terminal running
+        // behind the new screen.
+        if self.login.is_some() {
+            self.cancel_login(window, cx);
         }
         let Some(client) = self.client.clone() else {
             return;
@@ -314,7 +310,8 @@ impl Mobile {
                 } => {
                     // The host's output stays in this view only. The app opens
                     // just the official page these parsers accept, never a URL
-                    // it guesses at.
+                    // it guesses at. Antigravity has no screen fallback and its
+                    // raw screen is dropped because it may echo a pasted code.
                     login.capture_url(login_url.as_deref(), &screen);
                     if login.runtime == SignInRuntime::ChatGpt
                         && login.sign_in_url.is_some()
@@ -322,7 +319,9 @@ impl Mobile {
                     {
                         login.device_code = Some(code.to_owned());
                     }
-                    login.screen = screen;
+                    if login.runtime.shows_terminal_output() {
+                        login.screen = screen;
+                    }
                     false
                 }
                 Event::Error { error } => {
@@ -398,13 +397,13 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Send one pasted Claude code to the stock prompt, then clear it. The
-    /// value is not kept anywhere and the terminal frame is the only copy.
-    fn send_claude_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Send one pasted code to the stock prompt, then clear it. The value is
+    /// not kept anywhere and the terminal frame is the only copy.
+    fn send_login_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(login) = self.login.as_mut() else {
             return;
         };
-        if login.runtime != SignInRuntime::Claude || login.phase != LoginPhase::Running {
+        if !login.runtime.asks_for_code() || login.phase != LoginPhase::Running {
             return;
         }
         let Some(input) = login.code.clone() else {
@@ -414,8 +413,13 @@ impl Mobile {
             return;
         };
         let value = input.read(cx).value().to_string();
-        let Some(code) = claude_auth_code(&value) else {
-            login.code_error = Some("Paste the code or redirect URL Claude Code shows.".to_owned());
+        let Some(code) = login.runtime.auth_code(&value) else {
+            login.code_error = Some(match login.runtime {
+                SignInRuntime::Antigravity => "Paste the code Google shows.".to_owned(),
+                SignInRuntime::Claude | SignInRuntime::ChatGpt => {
+                    "Paste the code or redirect URL Claude Code shows.".to_owned()
+                }
+            });
             cx.notify();
             return;
         };
@@ -459,6 +463,13 @@ impl Mobile {
         }
     }
 
+    /// The host exposes no Antigravity account snapshot, so the app says only
+    /// what it knows: Antigravity uses the Google account already signed in
+    /// on the host.
+    pub(super) fn antigravity_status(&self) -> String {
+        "Uses the Google account signed in on the host.".to_owned()
+    }
+
     fn grant_command(&self) -> String {
         match self
             .terminal
@@ -482,6 +493,10 @@ impl Mobile {
         self.login_screen(SignInRuntime::Claude, cx)
     }
 
+    pub(super) fn antigravity_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.login_screen(SignInRuntime::Antigravity, cx)
+    }
+
     fn login_screen(&self, runtime: SignInRuntime, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
@@ -496,6 +511,11 @@ impl Mobile {
                 self.claude_status(),
                 "Review the command to start Claude Code sign-in on the host.",
             ),
+            SignInRuntime::Antigravity => (
+                "antigravity-sign-in",
+                self.antigravity_status(),
+                "Review the command to start Antigravity sign-in on the host.",
+            ),
         };
         let mut view = scroll(view_id)
             .child(div().text_sm().child(status))
@@ -503,6 +523,11 @@ impl Mobile {
         if runtime == SignInRuntime::ChatGpt {
             view = view.child(div().text_xs().text_color(muted).child(
                 "Device sign-in must be enabled in the ChatGPT account's security settings.",
+            ));
+        }
+        if runtime == SignInRuntime::Antigravity {
+            view = view.child(div().text_xs().text_color(muted).child(
+                "The host prints Google's sign-in page and accepts the code Google gives you. This phone opens only the complete page the host captured.",
             ));
         }
 
@@ -556,6 +581,7 @@ impl Mobile {
         let start_id = match runtime {
             SignInRuntime::ChatGpt => "start-chatgpt-login",
             SignInRuntime::Claude => "start-claude-login",
+            SignInRuntime::Antigravity => "start-antigravity-login",
         };
         if self.login.is_none() {
             let allowed = self.terminal.as_ref().is_some_and(|access| access.allowed);
@@ -585,7 +611,12 @@ impl Mobile {
             }
             LoginPhase::Review => "Review the command before it runs.",
             LoginPhase::Starting => "Starting the reviewed command on the host…",
-            LoginPhase::Running => "Waiting for the browser sign-in to finish.",
+            LoginPhase::Running => match runtime {
+                SignInRuntime::Antigravity => "Waiting for Google sign-in on the host to finish.",
+                SignInRuntime::ChatGpt | SignInRuntime::Claude => {
+                    "Waiting for the browser sign-in to finish."
+                }
+            },
             LoginPhase::Finished | LoginPhase::Failed => "The sign-in terminal has ended.",
         };
         let mut card = column()
@@ -613,6 +644,7 @@ impl Mobile {
             let (run_id, cancel_id) = match runtime {
                 SignInRuntime::ChatGpt => ("run-chatgpt-login", "cancel-chatgpt-login"),
                 SignInRuntime::Claude => ("run-claude-login", "cancel-claude-login"),
+                SignInRuntime::Antigravity => ("run-antigravity-login", "cancel-antigravity-login"),
             };
             card =
                 card.child(
@@ -630,6 +662,7 @@ impl Mobile {
                 );
         }
         if login.runtime == SignInRuntime::ChatGpt
+            && login.runtime.shows_terminal_output()
             && login.device_code.is_none()
             && !login.screen.is_empty()
         {
@@ -658,7 +691,10 @@ impl Mobile {
                     )),
                 );
         }
-        if login.runtime == SignInRuntime::Claude && !login.screen.is_empty() {
+        if login.runtime == SignInRuntime::Claude
+            && login.runtime.shows_terminal_output()
+            && !login.screen.is_empty()
+        {
             let screen = rendered_screen(&login.screen);
             card = card.child(
                 div()
@@ -668,24 +704,32 @@ impl Mobile {
             );
             card = card.child(terminal_output("claude-terminal", screen, &mono, cx));
         }
-        if login.runtime == SignInRuntime::Claude
+        if login.runtime.asks_for_code()
             && login.phase == LoginPhase::Running
             && let Some(input) = &login.code
         {
             let value = input.read(cx).value();
-            let ready = claude_auth_code(&value).is_some();
+            let ready = login.runtime.auth_code(&value).is_some();
+            let (label, send_id) = match login.runtime {
+                SignInRuntime::Antigravity => {
+                    ("Paste the code Google shows.", "send-antigravity-code")
+                }
+                SignInRuntime::Claude | SignInRuntime::ChatGpt => {
+                    ("Paste the code Claude Code shows.", "send-claude-code")
+                }
+            };
             card = card
-                .child(div().text_sm().child("Paste the code Claude Code shows."))
+                .child(div().text_sm().child(label))
                 .child(keyboard_on_tap(
                     Input::new(input),
                     input.read(cx).focus_handle(cx),
                 ))
                 .child(
-                    button("send-claude-code", "Send code")
+                    button(send_id, "Send code")
                         .primary()
                         .disabled(!ready)
                         .on_click(
-                            cx.listener(|app, _, window, cx| app.send_claude_code(window, cx)),
+                            cx.listener(|app, _, window, cx| app.send_login_code(window, cx)),
                         ),
                 );
             if let Some(error) = &login.code_error {
@@ -702,6 +746,7 @@ impl Mobile {
             let (id, label) = match runtime {
                 SignInRuntime::ChatGpt => ("chatgpt-device-page", "Open ChatGPT sign-in"),
                 SignInRuntime::Claude => ("claude-sign-in-page", "Open Claude sign-in"),
+                SignInRuntime::Antigravity => ("antigravity-sign-in-page", "Open Google sign-in"),
             };
             card = card.child(
                 Link::new(id)
@@ -716,6 +761,9 @@ impl Mobile {
             let (retry_id, close_id) = match runtime {
                 SignInRuntime::ChatGpt => ("retry-chatgpt-login", "close-chatgpt-login"),
                 SignInRuntime::Claude => ("retry-claude-login", "close-claude-login"),
+                SignInRuntime::Antigravity => {
+                    ("retry-antigravity-login", "close-antigravity-login")
+                }
             };
             card =
                 card.child(
