@@ -35,5 +35,9 @@ let package = Package(
             name: "OXSessionActivityTests",
             dependencies: ["OXSessionActivity"]
         ),
+        .testTarget(
+            name: "OXSessionLiveActivityTests",
+            dependencies: ["OXSessionLiveActivity"]
+        ),
     ]
 )
