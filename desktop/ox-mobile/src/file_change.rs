@@ -35,9 +35,42 @@ pub(crate) struct Page {
     pub lines: Vec<Line>,
     /// The patch has more display rows after this page.
     pub more: bool,
+    ends_mid_line: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VisibleLine {
+    pub rows: std::ops::Range<usize>,
+    pub text: String,
+    pub partial: bool,
 }
 
 impl Page {
+    /// Rejoin the visible fragments of the source line that contains `row`.
+    /// When it also crosses a page boundary, only the displayed bytes match.
+    pub(crate) fn visible_line(&self, row: usize) -> Option<VisibleLine> {
+        let before = self.lines.get(..=row)?;
+        let start = before
+            .iter()
+            .rposition(|line| line.starts_line)
+            .unwrap_or(0);
+        let end = self.lines[row + 1..]
+            .iter()
+            .position(|line| line.starts_line)
+            .map_or(self.lines.len(), |position| row + 1 + position);
+        let rows = start..end;
+        let text = self.lines[rows.clone()]
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        (!text.is_empty()).then_some(VisibleLine {
+            rows,
+            text,
+            partial: !self.lines[start].starts_line
+                || (end == self.lines.len() && self.ends_mid_line),
+        })
+    }
+
     /// The exact visible bytes of this page, with a line break only where a
     /// visible row starts a new source line. A first row that is the middle of
     /// a split line, or a last row that is only its beginning, contributes just
@@ -81,7 +114,11 @@ pub(crate) fn page<'a>(
                     skip -= 1;
                 } else {
                     if lines.len() == limit {
-                        return Page { lines, more: true };
+                        return Page {
+                            lines,
+                            more: true,
+                            ends_mid_line: !starts_line,
+                        };
                     }
                     lines.push(Line {
                         text: rest[..end].to_owned(),
@@ -97,7 +134,10 @@ pub(crate) fn page<'a>(
             }
         }
     }
-    Page { lines, more: false }
+    Page {
+        lines,
+        ..Page::default()
+    }
 }
 
 fn kind(line: &str) -> Kind {
@@ -181,6 +221,32 @@ mod tests {
         let page = page(["+one\n+two\n"], 0, 2);
         assert_eq!(page.lines.len(), 2);
         assert!(!page.more);
+    }
+
+    #[test]
+    fn selected_lines_keep_the_visible_bytes_and_mark_page_fragments() {
+        let long_line = format!("+{}  ", "🌍".repeat(170));
+        let diff = format!("{long_line}\n\n-next\n");
+        let complete = page([diff.as_str()], 0, 4);
+        let long = complete.visible_line(1).unwrap();
+        assert_eq!(long.rows, 0..2);
+        assert_eq!(long.text, long_line);
+        assert!(!long.partial);
+        assert!(complete.visible_line(2).is_none());
+        assert!(complete.visible_line(4).is_none());
+
+        let first = page([diff.as_str()], 0, 1).visible_line(0).unwrap();
+        let second = page([diff.as_str()], 1, 3);
+        let tail = second.visible_line(0).unwrap();
+        assert!(first.partial && tail.partial);
+        assert_eq!(first.text + &tail.text, long_line);
+        assert_eq!(second.visible_line(2).unwrap().text, "-next");
+        assert!(
+            !page(["+one\n+two\n"], 0, 1)
+                .visible_line(0)
+                .unwrap()
+                .partial
+        );
     }
 
     #[test]

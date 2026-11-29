@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::{ActiveTheme as _, progress::Progress};
+use gpui_component::{ActiveTheme as _, button::Button, progress::Progress};
 
 pub(crate) use crate::session_usage::Binding;
 
@@ -59,9 +59,9 @@ fn title(app: &Mobile) -> Option<String> {
 }
 
 /// The compact entry above the transcript. It is always present for an open
-/// conversation, and carries the same total and context percentage the
-/// detail view shows.
-pub(crate) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<AnyElement> {
+/// conversation. At large text sizes on a narrow screen, keep the visual
+/// label short enough to fit alongside the other conversation details.
+pub(super) fn entry(app: &Mobile, compact: bool, cx: &mut Context<Mobile>) -> Option<Button> {
     if app.screen != Screen::Conversation || app.owner().is_none() {
         return None;
     }
@@ -77,11 +77,12 @@ pub(crate) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<AnyElement
         epoch_seconds(),
     )
     .entry_label();
-    Some(
+    let entry = if compact {
+        button("session-usage", "Usage").accessibility_label(label)
+    } else {
         button("session-usage", label)
-            .on_click(cx.listener(|app, _, window, cx| open(app, window, cx)))
-            .into_any_element(),
-    )
+    };
+    Some(entry.on_click(cx.listener(|app, _, window, cx| open(app, window, cx))))
 }
 
 pub(crate) fn open(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {

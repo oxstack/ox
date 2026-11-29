@@ -13,6 +13,20 @@ TEAM_KEY = "com.apple.developer.team-identifier"
 WIDGET_SUFFIX = ".LiveActivityWidget"
 
 
+def apns_entitlement_state(entitlements):
+    """Return one fixed diagnostic without exposing any entitlement value."""
+    if not isinstance(entitlements, dict):
+        return "unavailable"
+    if "aps-environment" not in entitlements:
+        return "absent"
+    value = entitlements["aps-environment"]
+    if value == "production":
+        return "production"
+    if value == "development":
+        return "development"
+    return "unrecognized"
+
+
 def distribution_entitlements(bundle, profile, now):
     entitlements = profile["Entitlements"]
     if not any(

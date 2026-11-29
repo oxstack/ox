@@ -722,7 +722,7 @@ impl PairedClient {
     pub async fn settings(&self, action: Value) -> io::Result<Value> {
         let timeout = match action["action"].as_str() {
             // The host gives provider catalog discovery 20 seconds.
-            Some("test_provider") => Duration::from_secs(25),
+            Some("test_provider" | "discover_provider_models") => Duration::from_secs(25),
             Some(
                 "add_worker_link"
                 | "add_worker_link_window"
