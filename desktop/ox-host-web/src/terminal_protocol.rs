@@ -150,6 +150,12 @@ pub enum OpenTerminal {
     Shell {
         project: PathBuf,
     },
+    /// The reviewed host shell: the same `{"preset":"shell"}` request the
+    /// browser sends, with the project omitted so the host chooses its own
+    /// folder. Kept as its own variant so the typed project shell above cannot
+    /// be mistaken for it.
+    #[serde(rename = "shell")]
+    HostShell,
     NativeSession {
         scope: ox_desk_core::host_protocol::Scope,
         thread: String,
@@ -508,6 +514,23 @@ Paste code here if prompted > ";
             ))
             .unwrap(),
             json!({"preset":"antigravity-login"})
+        );
+    }
+
+    #[test]
+    fn shell_requests_keep_the_project_and_host_wire_forms_distinct() {
+        // The browser opens the host shell with no project, and each paired
+        // shell names its exact registered project. Both are `shell` presets.
+        assert_eq!(
+            serde_json::to_value(OpenTerminal::HostShell).unwrap(),
+            json!({"preset": "shell"})
+        );
+        assert_eq!(
+            serde_json::to_value(OpenTerminal::Shell {
+                project: "/srv/work".into()
+            })
+            .unwrap(),
+            json!({"preset": "shell", "project": "/srv/work"})
         );
     }
 

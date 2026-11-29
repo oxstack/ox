@@ -113,6 +113,64 @@ pub(crate) fn select(pairing: &str) -> io::Result<(String, PairedClient, String)
     Ok((origin, client, identity))
 }
 
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+#[derive(Clone)]
+pub(crate) struct ApprovalPairing {
+    pub(crate) pairing: String,
+    pub(crate) identity: String,
+    pub(crate) origin: String,
+    pub(crate) client: PairedClient,
+    hint: crate::approval_routing::PairingHint,
+}
+
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+impl ApprovalPairing {
+    /// Open the unique saved credential without changing the startup choice.
+    pub(crate) fn open(hint: &crate::approval_routing::PairingHint) -> io::Result<Option<Self>> {
+        let Some((pairing, identity)) = crate::credentials::approval_pairing(hint)? else {
+            return Ok(None);
+        };
+        let credential = crate::credentials::credential(&pairing)?;
+        if credential.identity() != identity || !Self::opted_in(&identity)? {
+            return Ok(None);
+        }
+        let (origin, client) = paired_client(&credential)?;
+        Ok(Some(Self {
+            pairing,
+            identity,
+            origin,
+            client,
+            hint: hint.clone(),
+        }))
+    }
+
+    fn opted_in(identity: &str) -> io::Result<bool> {
+        #[cfg(target_os = "ios")]
+        return crate::push::settings::Intent::enabled(identity);
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        return Ok(crate::android_alerts::Intent::load(identity)?.is_some_and(|intent| intent.on));
+    }
+
+    pub(crate) fn still_eligible(&self) -> bool {
+        use crate::approval_routing::TapHint;
+        matches!(Self::opted_in(&self.identity), Ok(true))
+            && matches!(
+                crate::credentials::accepts_approval_tap(
+                    &self.pairing,
+                    &self.identity,
+                    &TapHint::Routed(self.hint.clone()),
+                ),
+                Ok(true)
+            )
+    }
+
+    pub(crate) fn host_confirms(&self) -> io::Result<bool> {
+        let status =
+            client::runtime()?.block_on(crate::approval_routing::read_status(&self.client))?;
+        Ok(crate::approval_routing::status_hint(&status).as_ref() == Some(&self.hint))
+    }
+}
+
 /// Resolve an exact canonical destination locally. Reading it does not record a
 /// different active host or contact either host.
 pub(crate) fn move_pairing(origin: &str) -> io::Result<Option<MovePairing>> {
@@ -683,6 +741,16 @@ pub(crate) fn subscribe(
     scope.project =
         client::runtime()?.block_on(client.choose_project(&scope.project, &scope.route))?;
     subscribe_link(Link::open(&client)?, scope, None)
+}
+
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+pub(crate) fn subscribe_approval(
+    client: &PairedClient,
+    scope: Scope,
+) -> io::Result<((Session, Receiver<LinkEvent>), Directory)> {
+    let link = Link::open(client)?;
+    let directory = link.directory.clone();
+    Ok((subscribe_link(link, scope, None)?, directory))
 }
 
 pub(crate) struct MovedSession {

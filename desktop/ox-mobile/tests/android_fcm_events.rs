@@ -4,3 +4,5 @@
 
 #[path = "../src/android_fcm.rs"]
 mod android_fcm;
+#[path = "../src/approval_routing.rs"]
+mod approval_routing;

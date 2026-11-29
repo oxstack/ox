@@ -18,8 +18,15 @@ requests no authorization and no APNs token until a Rust caller calls
 authorization, registration, token-rotation and tap events with
 `push::drain_events`, or just approval taps with `push::drain_taps`.
 
-A tap carries only the relay's opaque `ox.approval_ref`, validated against
-`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+A tap carries the relay's opaque `ox.approval_ref` and may include an opaque
+`ox.pairing_hint`. Approval decisions remain in the signed paired session.
+The app follows a hinted tap when exactly one saved pairing matches and
+the same host confirms its enabled enrollment through signed status. A tap
+for another paired host opens the verified live approval temporarily and
+keeps the phone's startup host choice. For older alerts with no hint, the
+current credential must be the phone's sole saved pairing. Open the alert's
+host in **Paired hosts** to review pending approvals if a tap cannot be
+matched.
 Both the queue and the duplicate-response memory are bounded. A newer
 request makes an earlier callback stale, so a late denial cannot turn a newer
 grant into an opt-out, and a status read cannot cancel the prompt that was
@@ -428,14 +435,11 @@ A cold notification tap whose FCM message sets
 the existing exported GPUI activity. The pilot's debug manifest adds only an
 overlay intent filter for that exact action with the `DEFAULT` category; the
 base manifest keeps its launcher filter, the normal no-config APK never sees
-the overlay, and no new exported component is added. The typed
-`android.data.approval_ref` extra is captured at app start. Only a String
-value and the canonical 43-character base64url spelling of a 32-byte SHA-256
-value are accepted, matching the host lookup; the pilot keeps a deduplicated
-16-entry store. Other extras, notification bodies and malformed refs are
-ignored. A launch is an untrusted hint: nothing acts on an approval, displays
-a notification, opens host settings or contacts the host, and the static
-checks use synthetic configuration only.
+the overlay, and no new exported component is added. The pilot captures the
+typed `approval_ref` and optional `pairing_hint` extras at app start. Both
+values use the canonical 43-character base64url spelling of a 32-byte digest.
+The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
+app applies the same saved-pairing and signed status checks used on iOS.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -617,10 +621,12 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
 
-## Open the host terminal
+## Open a terminal
 
-Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
-conversation. Review the command and project, then tap **Run**. Enter or
+Tap **Host terminal** in Host settings to start in the host's home folder.
+Tap **Project terminal** on the Sessions screen, or enter `/terminal` in a
+conversation, to start in that project. Review the command and working directory,
+then tap **Run**. Enter or
 **Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
 **Disconnect** closes the shell. **Reconnect** opens a new one.
 
