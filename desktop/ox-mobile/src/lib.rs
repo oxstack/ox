@@ -59,6 +59,9 @@ mod native_pairing;
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+#[path = "providers/catalog.rs"]
+mod provider_catalog;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod provider_setup;
 #[cfg(any(target_os = "ios", target_os = "android"))]
