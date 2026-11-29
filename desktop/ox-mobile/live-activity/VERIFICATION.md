@@ -21,3 +21,10 @@ Live Activity state.
 Physical-device rendering, authorization and restart behavior remain open.
 Production packaging requires an embedded WidgetKit extension and matching
 App Store provisioning.
+
+The opt-in build embedded and ad-hoc signed the widget and installed and
+launched the OX Mobile app on the iOS 27 simulator with the merged Keychain
+check. A second build in the same target directory verified that the standard
+bundle had its original plist and no extension. This exercise covered bundle
+installation and launch. Session state still needs to call the ActivityKit
+bridge. [Packaging check](https://github.com/oxstack/ox/actions/runs/46216790514/job/141202614279)
