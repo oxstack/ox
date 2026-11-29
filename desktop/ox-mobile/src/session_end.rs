@@ -61,8 +61,9 @@ impl Target {
 
     /// Whether a newer authoritative list still shows this session, idle.
     pub(crate) fn still_idle(&self, processes: &[ProcessView]) -> bool {
-        self.find(processes)
-            .is_some_and(|process| !process.running && !process.draft)
+        processes
+            .iter()
+            .any(|process| Self::idle(process).as_ref() == Some(self))
     }
 
     /// The typed end the paired link carries. No approval: the web phone's

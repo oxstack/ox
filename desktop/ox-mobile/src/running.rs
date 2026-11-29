@@ -33,6 +33,8 @@ pub(crate) struct Running {
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
+    host_generation: u64,
+    refresh_after_end: bool,
     request: Option<Task<()>>,
     end_request: Option<Task<()>>,
 }
@@ -41,15 +43,18 @@ impl Running {
     /// Stop waiting for a reply. The next load starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
-        self.end_request = None;
         self.busy = false;
-        self.pending.reset();
+        self.refresh_after_end = false;
+        self.pending.cancel();
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// Forget everything shown for the previous host.
     pub(crate) fn reset(&mut self) {
         self.cancel();
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.end_request = None;
+        self.pending.reset();
         self.processes = None;
         self.note = None;
     }
@@ -67,11 +72,11 @@ impl Running {
 /// Ask this host for its process list. A request already in flight owns the
 /// screen until its reply lands, so a second tap cannot race it.
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
-    let Some(client) = app
-        .client
-        .clone()
-        .filter(|_| !app.running.busy && !app.running.pending.ending())
-    else {
+    if app.running.pending.ending() {
+        app.running.refresh_after_end = true;
+        return;
+    }
+    let Some(client) = app.client.clone().filter(|_| !app.running.busy) else {
         return;
     };
     app.running.busy = true;
@@ -124,24 +129,29 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, confirme
     };
     app.running.note = None;
     app.clear_error();
-    let origin = app.origin.clone();
+    let host_generation = app.running.host_generation;
     let generation = app.running.generation;
     let sent = target.clone();
     let task = cx.background_spawn(async move { remote::end_session(client, sent) });
     app.running.end_request = Some(cx.spawn_in(window, async move |view, cx| {
         let attempt = task.await;
         let _ = view.update_in(cx, |app, window, cx| {
-            // The host was re-paired, or the screen was left, while the end was
-            // out. Its answer describes the previous one now.
-            if app.origin != origin || app.running.generation != generation {
+            if app.running.host_generation != host_generation {
                 return;
             }
             app.running.pending.finish();
-            match attempt.processes.clone() {
+            if app.running.generation != generation {
+                if std::mem::take(&mut app.running.refresh_after_end) {
+                    refresh(app, window, cx);
+                }
+                return;
+            }
+            let note = session_end::end_note(&target, &attempt);
+            match attempt.processes {
                 Some(processes) => app.running.processes = Some(processes),
                 None => refresh(app, window, cx),
             }
-            if let Some(note) = session_end::end_note(&target, &attempt) {
+            if let Some(note) = note {
                 if note.refused() {
                     app.error = Some(note.text());
                 } else {
@@ -271,7 +281,7 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
                 .gap_2()
                 .child(
                     div().text_sm().child(format!(
-                        "End {project}? This idle session ends on the host. Its transcript history is kept."
+                        "End the idle session in {project}? This also ends its idle workers. Transcript history is kept."
                     )),
                 )
                 .child(
