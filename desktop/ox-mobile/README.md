@@ -73,15 +73,67 @@ keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
 the selected ABI is packaged.
 
-The pilot is an isolated Gradle project in `android/fcm-pilot`. It uses an
-installed Gradle that can configure the APK build and otherwise downloads
-Gradle 8.14.3 and checks its published SHA-256. The project pins Android
-Gradle Plugin 8.13.2, `google-services` 4.4.4 and
+The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
+Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
 `FirebaseMessaging.register()`/`unregister()` and
 `FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0
 artifacts expose only `getToken()`/`onNewToken()`. Caches live under
-`desktop/ox-mobile/target/`, not `/tmp`.
+`desktop/ox-mobile/target/`, not `/tmp`. A relative
+`OX_ANDROID_FCM_CACHE` or `OX_ANDROID_FCM_GRADLE_USER_HOME` is created and
+resolved to one absolute directory before Gradle, `TMPDIR` or
+`GRADLE_OPTS` see it, the way `build-android.sh` resolves `CARGO_TARGET_DIR`.
+
+Gradle itself is not pinned to a version number. An installed `gradle` is
+probed first: it is used when a configure pass over the whole
+`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`https://services.gradle.org/versions/all`, Gradle's own release metadata, and
+takes the newest official stable release of each minor line (`9.5`, `8.14`,
+...) that Gradle reports as built at least 24 hours earlier. Every managed run
+reads that small metadata file, so an earlier choice never hides a newer
+release indefinitely.
+
+Two more gates apply before a new archive is downloaded. The download URL must
+be the official gradle.org HTTPS distribution whose file name names that exact
+release, and the HTTP `Last-Modified` of the final response after the official
+redirects must also be at least 24 hours old. Gradle's published `.sha256`
+next to the archive then decides whether it is unpacked: it must match both the
+archive and the metadata's checksum. The unpacked release is probed with the
+same full task graph. A release that cannot configure the pinned Android Gradle
+Plugin is reported with its probe log, and the newest release of the next older
+line is used instead. When the pinned AGP is not in the recognized table, at
+most `OX_ANDROID_FCM_GRADLE_LINES` lines are tried in one run (six by default);
+a recognized range is already bounded. The plugin is never upgraded to chase
+Gradle.
+
+That is the compatibility rule: the newest Gradle that can configure Android
+Gradle Plugin 8.13.2, not the newest Gradle that exists. One candidate per
+minor line is enough because a patch release of a line keeps its API surface;
+a line whose newest stable patch cannot configure the plugin is treated as
+incompatible as a whole. The pinned AGP's published compatibility table gives
+its minimum Gradle (`8.13` for AGP 8.13), and Gradle's upgrade guide records
+that Gradle 9.6 removed an internal API Android Gradle Plugin 8.x uses and
+names Gradle 9.5 as the last line for it, so lines outside that range are not
+downloaded first. The dry-run probe still decides, and an unrecognized AGP
+falls back to probing the newest releases.
+
+A verified download stays cached under `target/fcm/gradle`, next to a
+`.ox-verified` digest inside the unpacked tree, so later and offline runs
+reuse it. The release a probe accepted is recorded under a digest of the
+plugin and pilot build files: it skips the probe only while it is still one of
+the currently eligible releases for those same files. Nothing records a
+rejection, so a transient network or cache problem never becomes a lasting
+blacklist. When the metadata cannot be read, the accepted release and then the
+verified distributions already in the cache are tried. A checksum
+disagreement stops the build instead of falling back, and a corrupted archive
+never removes a verified installation: only a verified unpack replaces this
+version's directory, and the previous one is kept beside it until the
+replacement is in place. `check-android-fcm.sh` exercises the selection rules
+against local metadata fixtures (release candidates, milestones, nightlies,
+broken releases, missing build times, foreign or multi-line URLs, the pinned
+AGP's range, the minimum age, the `Last-Modified` age gate, missing or
+malformed checksums and relative cache roots), so the rules are covered
+without a network or Gradle.
 
 This slice packages the SDK only. It adds no token or tap bridge, no Java
 service, no deployment and no live Firebase call during the build or checks.

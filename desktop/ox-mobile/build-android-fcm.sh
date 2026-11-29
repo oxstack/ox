@@ -20,7 +20,18 @@ Environment:
   OX_FIREBASE_GOOGLE_SERVICES_JSON  pilot google-services.json, outside this
                                     checkout (required)
   ANDROID_HOME, JAVA_HOME           Android SDK and JDK 21 or newer
-  OX_ANDROID_FCM_CACHE              cache root (default: target/fcm)
+  OX_ANDROID_FCM_CACHE              cache root, made absolute (default: target/fcm)
+  OX_ANDROID_FCM_GRADLE_USER_HOME   Gradle home, made absolute
+                                    (default: target/gradle-user-home)
+  OX_ANDROID_FCM_GRADLE_LINES       Gradle minor lines to try when the pinned
+                                    AGP's compatibility range is unknown
+                                    (default: 6)
+
+The pilot uses an installed Gradle when it can configure the build, otherwise
+the newest official stable Gradle release that is at least 24 hours old and
+can configure the pinned Android Gradle Plugin. The release an earlier probe
+accepted is reused without probing only while it is one of the currently
+eligible releases; editing the plugin or a build file probes again.
 EOF
 }
 
@@ -165,13 +176,18 @@ esac
 export PATH="$JAVA_HOME/bin:$PATH"
 
 # Gradle, its caches and the staging area stay under the checkout's target/
-# (itself under /home/oscar/Work here), not /tmp.
+# (itself under /home/oscar/Work here), not /tmp. Both cache roots are made
+# absolute, with symlinks resolved, the way build-android.sh makes
+# CARGO_TARGET_DIR absolute, so a relative or symlinked OX_ANDROID_FCM_CACHE or
+# OX_ANDROID_FCM_GRADLE_USER_HOME reaches Gradle, TMPDIR and the checks below
+# as one and the same directory.
 cache_root="${OX_ANDROID_FCM_CACHE:-$PWD/target/fcm}"
-gradle_tmp="$cache_root/tmp"
-mkdir -p "$gradle_tmp"
+cache_root="$(mkdir -p "$cache_root" && cd "$cache_root" && pwd -P)"
+gradle_tmp="$(mkdir -p "$cache_root/tmp" && cd "$cache_root/tmp" && pwd -P)"
 export TMPDIR="$gradle_tmp"
-export GRADLE_USER_HOME="${OX_ANDROID_FCM_GRADLE_USER_HOME:-$PWD/target/gradle-user-home}"
-mkdir -p "$GRADLE_USER_HOME"
+gradle_user_home="${OX_ANDROID_FCM_GRADLE_USER_HOME:-$PWD/target/gradle-user-home}"
+gradle_user_home="$(mkdir -p "$gradle_user_home" && cd "$gradle_user_home" && pwd -P)"
+export GRADLE_USER_HOME="$gradle_user_home"
 export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.io.tmpdir=$gradle_tmp"
 
 # Rebuild the normal APK first. It proves the no-config path still works and
@@ -179,7 +195,7 @@ export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.io.tmpdir=$gradle_tmp"
 ./build-android.sh "$target"
 
 cargo_target="${CARGO_TARGET_DIR:-$PWD/target}"
-cargo_target="$(mkdir -p "$cargo_target" && cd "$cargo_target" && pwd)"
+cargo_target="$(mkdir -p "$cargo_target" && cd "$cargo_target" && pwd -P)"
 out="$cargo_target/$target"
 native_lib="$out/debug/libox_mobile.so"
 keystore="$cargo_target/ox-android-debug.jks"
@@ -201,8 +217,6 @@ for name in GpuiInputActivity.java GpuiClipboard.java GpuiPathPicker.java; do
     cp "$gpui_java/$name" "$staging/java/dev/gpui/mobile/"
 done
 
-gradle_version=8.14.3
-gradle_sha256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
 gradle_args=(
     --no-daemon --console=plain
     --project-dir "$PWD/android/fcm-pilot"
@@ -217,43 +231,270 @@ gradle_args=(
     -Pox.keyAlias=androiddebugkey
 )
 
-verify_sha256() {
-    local expected=$1 file=$2 actual
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$file" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$file" | awk '{print $1}')"
-    else
-        die "sha256sum or shasum is required to verify the Gradle distribution"
+# Gradle is not pinned here. An installed Gradle is tried first; otherwise the
+# pilot reads Gradle's own release metadata and keeps the newest stable release
+# of each minor line (9.5, 8.14, ...) that Gradle built at least 24 hours ago.
+# The archive itself must also have been available that long (the HTTP
+# Last-Modified of the final response, after the official redirects), its
+# published SHA-256 decides whether it is unpacked, and a full dry-run over the
+# task graph proves it can configure the pinned Android Gradle Plugin. A newer
+# release that cannot configure the plugin is skipped in favour of the newest
+# release of the next older line; the plugin is never raised to chase Gradle.
+gradle_root="$cache_root/gradle"
+mkdir -p "$gradle_root"
+release_tool="$PWD/gradle-release.py"
+metadata_url=https://services.gradle.org/versions/all
+metadata="$gradle_root/versions-all.json"
+candidates="$gradle_root/candidates.tsv"
+accepted="$gradle_root/accepted"
+gradle_min_age_hours=24
+gradle_line_limit="${OX_ANDROID_FCM_GRADLE_LINES:-6}"
+now="$(date +%s)"
+# The pinned plugin, so the walk can skip Gradle lines its published
+# compatibility range rules out instead of downloading them first.
+agp_version="$(awk -F'"' '/com\.android\.application/ && /version/ { print $4; exit }' \
+    android/fcm-pilot/build.gradle.kts)"
+[[ "$agp_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
+    die "cannot read the pinned Android Gradle Plugin version"
+
+# A probe verdict is a statement about the pinned plugin and these build files,
+# so the accepted release is recorded under their digest; editing any of them
+# makes the next run probe again.
+probe_key="$(python3 "$release_tool" fingerprint \
+    --file android/fcm-pilot/build.gradle.kts \
+    --file android/fcm-pilot/settings.gradle.kts \
+    --file android/fcm-pilot/gradle.properties \
+    --file android/fcm-pilot/app/build.gradle.kts)" ||
+    die "cannot read the pilot's Gradle build files"
+
+accepted_version() { # the release an earlier probe accepted for these files
+    [[ -f "$accepted" ]] || return 0
+    awk -F '\t' -v key="$probe_key" '$1 == key { print $2; exit }' "$accepted"
+}
+
+remember_accepted() { # VERSION
+    printf '%s\t%s\n' "$probe_key" "$1" >"$accepted.tmp"
+    mv "$accepted.tmp" "$accepted"
+}
+
+fetch() { # URL DEST
+    curl --fail --silent --show-error --location --retry 2 --max-redirs 5 \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 15 -o "$2" "$1"
+}
+
+# archive_available URL VERSION: a NEW online archive needs a usable date at
+# least 24 hours old. services.gradle.org redirects to GitHub's release storage,
+# so only the final response carries Last-Modified; a redirect may not leave
+# HTTPS.
+archive_available() {
+    local url=$1 version=$2 response headers last_modified
+    response="$(curl --fail --silent --show-error --location --head --retry 2 \
+        --max-redirs 5 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 15 --max-time 60 "$url")" || return 1
+    headers="$(printf '%s\n' "$response" | tr -d '\r')"
+    # Each redirect has its own response block; only the final one speaks for
+    # the archive, so a new HTTP status line clears the previous header.
+    last_modified="$(awk '
+        /^HTTP\// { value = "" }
+        tolower($1) == "last-modified:" {
+        sub(/^[^:]*:[[:space:]]*/, ""); value = $0
+        }
+        END { print value }
+    ' <<<"$headers")"
+    [[ -n "$last_modified" ]] || return 1
+    python3 "$release_tool" http-date --now "$now" \
+        --min-age-hours "$gradle_min_age_hours" "$last_modified" >/dev/null
+}
+
+# install_gradle_distribution VERSION DOWNLOAD_URL PUBLISHED_CHECKSUM
+#
+# Makes one verified installation available and sets distribution_bin. The
+# SHA-256 Gradle publishes next to the archive is checked before anything is
+# unpacked, and only a verified unpack replaces this version's directory; a
+# working installation is moved aside, not deleted, until its replacement is
+# in place. A download that fails is a "not usable" result so the caller can
+# try the next line; an integrity failure stops the build.
+install_gradle_distribution() {
+    local version=$1 download_url=$2 published=$3
+    local zip="$gradle_root/gradle-$version-bin.zip"
+    local checksum_file="$zip.sha256"
+    local target="$gradle_root/gradle-$version"
+    local stamp="$target/.ox-verified"
+    local unpack="$gradle_root/.unpack-$version.$$"
+    local expected="" stamp_digest=""
+
+    distribution_bin=""
+    if [[ -s "$checksum_file" ]]; then
+        expected="$(python3 "$release_tool" parse-checksum --file "$checksum_file")" ||
+            die "the published checksum for Gradle $version is not a SHA-256 digest"
     fi
-    [[ "$actual" == "$expected" ]] || die "Gradle distribution checksum mismatch: expected $expected, got $actual"
+    if [[ -s "$stamp" ]]; then
+        stamp_digest="$(python3 "$release_tool" parse-checksum --file "$stamp")" || stamp_digest=""
+    fi
+    # The release metadata and the checksum Gradle publishes next to the
+    # archive have to agree, and an installation has to match them, before the
+    # cached installation may be used. A disagreement is never hidden behind a
+    # working copy.
+    if [[ -n "$published" && -n "$expected" && "$published" != "$expected" ]]; then
+        die "the Gradle release metadata and the published checksum disagree for Gradle $version ($published, $expected); nothing was unpacked"
+    fi
+    if [[ -n "$published" && -n "$stamp_digest" && "$published" != "$stamp_digest" ]]; then
+        die "the cached Gradle $version installation does not match its release metadata checksum ($published, $stamp_digest); nothing was executed"
+    fi
+    if [[ -x "$target/bin/gradle" && -n "$stamp_digest" ]] &&
+        { [[ -z "$expected" && -z "$published" ]] || [[ "$stamp_digest" == "${expected:-$published}" ]]; }; then
+        distribution_bin="$target/bin/gradle"
+        return 0
+    fi
+
+    if [[ ! -s "$zip" ]]; then
+        [[ -n "$download_url" ]] || return 1
+        command -v curl >/dev/null 2>&1 || die "curl is required to download Gradle $version"
+        if ! fetch "$download_url" "$zip.tmp"; then
+            rm -f "$zip.tmp"
+            printf 'Gradle %s is not downloadable from %s\n' "$version" "$download_url" >&2
+            return 1
+        fi
+        mv "$zip.tmp" "$zip"
+    fi
+    if [[ ! -s "$checksum_file" ]]; then
+        [[ -n "$download_url" ]] || return 1
+        command -v curl >/dev/null 2>&1 || die "curl is required to download the Gradle $version checksum"
+        if ! fetch "$download_url.sha256" "$checksum_file.tmp"; then
+            rm -f "$checksum_file.tmp"
+            printf 'The published checksum for Gradle %s is not reachable at %s.sha256\n' "$version" "$download_url" >&2
+            return 1
+        fi
+        mv "$checksum_file.tmp" "$checksum_file"
+    fi
+    expected="$(python3 "$release_tool" parse-checksum --file "$checksum_file")" ||
+        die "the published checksum for Gradle $version is not a SHA-256 digest"
+    if [[ -n "$published" && "$published" != "$expected" ]]; then
+        die "the Gradle release metadata and the published checksum disagree for Gradle $version ($published, $expected); nothing was unpacked"
+    fi
+    python3 "$release_tool" verify --file "$zip" --expected "$expected" ||
+        die "the Gradle $version archive does not match its published SHA-256; nothing was unpacked or replaced"
+
+    command -v unzip >/dev/null 2>&1 || die "unzip is required to unpack Gradle $version"
+    rm -rf "$unpack"
+    mkdir -p "$unpack"
+    if ! unzip -q "$zip" -d "$unpack"; then
+        rm -rf "$unpack"
+        printf 'The Gradle %s archive could not be unpacked\n' "$version" >&2
+        return 1
+    fi
+    if [[ ! -x "$unpack/gradle-$version/bin/gradle" ]]; then
+        rm -rf "$unpack"
+        printf 'The Gradle %s archive holds no gradle executable\n' "$version" >&2
+        return 1
+    fi
+    # Keep a working installation until its verified replacement is in place.
+    if [[ -e "$target" ]]; then
+        mv "$target" "$unpack/previous"
+    fi
+    if ! mv "$unpack/gradle-$version" "$target"; then
+        if [[ -e "$unpack/previous" ]]; then
+            mv "$unpack/previous" "$target"
+        fi
+        rm -rf "$unpack"
+        return 1
+    fi
+    printf '%s\n' "$expected" >"$stamp"
+    rm -rf "$unpack"
+    distribution_bin="$target/bin/gradle"
+}
+
+# probe_gradle BIN LOG: the capability test for a Gradle installation. A
+# configure pass over the whole :app:assembleDebug task graph proves the
+# version can read this project and the pinned Android Gradle Plugin; a plain
+# --version check does not.
+probe_gradle() {
+    "$1" "${gradle_args[@]}" --dry-run >"$2" 2>&1
 }
 
 gradle_bin=""
+distribution_bin=""
 if installed_gradle="$(command -v gradle)"; then
-    if "$installed_gradle" "${gradle_args[@]}" --dry-run > "$staging/gradle-probe.log" 2>&1; then
+    if probe_gradle "$installed_gradle" "$staging/gradle-probe.log"; then
         gradle_bin="$installed_gradle"
+        printf 'Using the installed Gradle at %s\n' "$installed_gradle"
     else
         printf 'Installed Gradle could not configure the pilot. See %s\n' "$staging/gradle-probe.log" >&2
     fi
 fi
+
 if [[ -z "$gradle_bin" ]]; then
-    gradle_root="$cache_root/gradle"
-    zip="$gradle_root/gradle-$gradle_version-bin.zip"
-    gradle_bin="$gradle_root/gradle-$gradle_version/bin/gradle"
-    if [[ ! -x "$gradle_bin" ]]; then
-        mkdir -p "$gradle_root"
-        if [[ ! -f "$zip" ]]; then
-            command -v curl >/dev/null 2>&1 || die "curl is required to download Gradle $gradle_version"
-            curl --fail --location --proto '=https' --tlsv1.2 \
-                --output "$zip.tmp" \
-                "https://services.gradle.org/distributions/gradle-$gradle_version-bin.zip"
-            mv "$zip.tmp" "$zip"
-        fi
-        verify_sha256 "$gradle_sha256" "$zip"
-        rm -rf "$gradle_root/gradle-$gradle_version"
-        unzip -q "$zip" -d "$gradle_root"
+    # Discovery reads the small official metadata every time a managed Gradle
+    # is needed. A release accepted earlier only shortcuts the probe while it
+    # is still one of the eligible releases, so an old verdict never hides a
+    # newer release indefinitely.
+    previous="$(accepted_version)"
+    [[ "$previous" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || previous=""
+    : >"$candidates"
+    online=false
+    if fetch "$metadata_url" "$metadata.tmp" 2>/dev/null; then
+        mv "$metadata.tmp" "$metadata"
+        python3 "$release_tool" select --now "$now" \
+            --min-age-hours "$gradle_min_age_hours" --limit "$gradle_line_limit" \
+            --agp-version "$agp_version" --keep-version "$previous" \
+            "$metadata" >"$candidates" ||
+            die "cannot choose a Gradle release from $metadata"
+        [[ -s "$candidates" ]] ||
+            die "no official stable Gradle release in $metadata_url was built at least $gradle_min_age_hours hours ago; check the system clock"
+        online=true
+    else
+        rm -f "$metadata.tmp"
+        printf 'Could not read %s; using the verified Gradle already in %s\n' "$metadata_url" "$gradle_root" >&2
+        {
+            if [[ -n "$previous" ]]; then
+                printf '%s\n' "$previous"
+            fi
+            python3 "$release_tool" cached --root "$gradle_root"
+        } | awk 'NF && !seen[$0]++' >"$candidates" ||
+            die "cannot list the Gradle distributions in $gradle_root"
+        [[ -s "$candidates" ]] ||
+            die "cannot read $metadata_url and no verified Gradle distribution is cached in $gradle_root; connect to the network or point OX_ANDROID_FCM_CACHE at a cache that holds one"
     fi
+    while IFS=$'\t' read -r version download_url published || [[ -n "${version:-}" ]]; do
+        [[ -n "${version:-}" ]] || continue
+        if [[ "$published" == "-" ]]; then
+            published=""
+        fi
+        if $online; then
+            python3 "$release_tool" check-url --url "$download_url" --version "$version" ||
+                die "refusing an untrusted Gradle $version distribution URL"
+            if [[ ! -s "$gradle_root/gradle-$version-bin.zip" ]] &&
+                ! archive_available "$download_url" "$version"; then
+                printf 'Skipping Gradle %s: its archive has no usable date at least %s hours old.\n' \
+                    "$version" "$gradle_min_age_hours" >&2
+                continue
+            fi
+        fi
+        if ! install_gradle_distribution "$version" "${download_url:-}" "$published"; then
+            printf 'Skipping Gradle %s: its official distribution is not available.\n' "$version" >&2
+            continue
+        fi
+        if [[ -n "$previous" && "$version" == "$previous" ]]; then
+            gradle_bin="$distribution_bin"
+            printf 'Using Gradle %s, which an earlier probe accepted for these build files.\n' "$version"
+            break
+        fi
+        probe_log="$gradle_root/probe-$version.log"
+        if probe_gradle "$distribution_bin" "$probe_log"; then
+            gradle_bin="$distribution_bin"
+            remember_accepted "$version"
+            printf 'Using Gradle %s from its verified official distribution.\n' "$version"
+            break
+        fi
+        # An incompatible release is not remembered: only one that passed this
+        # probe for these build files is, so a transient failure never becomes
+        # a lasting rejection.
+        printf 'Gradle %s cannot configure the pilot with the pinned Android Gradle Plugin; trying the next older stable line. See %s\n' \
+            "$version" "$probe_log" >&2
+    done <"$candidates"
+    [[ -n "$gradle_bin" ]] ||
+        die "no Gradle release could configure the pilot; read the probe logs under $gradle_root"
 fi
 
 "$gradle_bin" "${gradle_args[@]}"
