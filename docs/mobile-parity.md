@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the code on `main` at `f69effb`. The gates
+The status column reflects the code on `main` at `d608902`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -43,7 +43,7 @@ memory, 6 advanced configuration.
 | --- | --- | --- | --- |
 | P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows Tailscale and host-start guidance (#160). |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
-| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent`. Host sign-in is available in the browser and CLI. |
+| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `partial` - **Host settings → Sign in with ChatGPT** starts the host’s device-code flow once that paired phone has terminal access (#110). Claude Code and Antigravity are available in the browser and CLI. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `absent`. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `absent`. |
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
@@ -92,7 +92,7 @@ memory, 6 advanced configuration.
 | P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `absent`. |
 | P30 | Start a worker: placement host, hardware needs, task, runtime, model, mode and permission; read worker results. `index.html` `#worker-sheet`, `#worker-results`, `app.js` worker handlers. | native · 5 | `absent`. |
 | P31 | Continue in another runtime or model with a handoff request. `index.html` `#handoff-form`, `app.js` `handoffRoutes()`. | native · 5 | `present` - **Continue in…** offers supported runtime routes and waits for the paired host to confirm the requested handoff (#169). |
-| P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `absent`. |
+| P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial` - an open conversation shows the host’s queued move progress (#171). Choosing a destination and queuing the move from mobile remain open. |
 | P33 | OX Memory: recent activity, manage project memory, and worker-link memory grants. `index.html` `#memory-activity`, `settings.js` `memory()`, `workerLinks()`. | native · 5 | `absent`. |
 
 ### 6. Advanced configuration
@@ -132,7 +132,7 @@ need a real run before this document can call anything complete.
 
 | Gate | Why it is unverified |
 | --- | --- |
-| G1 TestFlight processing and tester access | Apple accepted the [first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) and a [signed build with iPhone QR and session handoff](https://github.com/oxstack/ox/actions/runs/46232529377/job/141256485420). Processing, tester availability, and device installation remain open. |
+| G1 TestFlight processing and tester access | Apple accepted the [first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) and the [signed build with iPhone QR, session handoff, and approval alert settings](https://github.com/oxstack/ox/actions/runs/46235669662/job/141264561547). Processing, tester availability, and device installation remain open. |
 | G2 A signed app that can receive push | The signing job can require `aps-environment=production` in the profile and signed app. The entitlement check and native registration on a physical iPhone remain open. |
 | G3 Camera QR scanning | iPhone QR (#101) linked with xtool on Linux and passed the iOS 27 simulator launch check. The Android camera implementation (#124) scanned a synthetic invitation in the Android 15 emulator and returned to the pairing form. Physical camera permission, rotation, and live pairing remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. The iOS check now verifies Keychain access. [Simulator check for #113](https://github.com/oxstack/ox/actions/runs/46212337403/job/141188662187) |
@@ -140,7 +140,7 @@ need a real run before this document can call anything complete.
 | G6 Approval push and tap-through | The [relay on main passed tests and the non-root OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582). The signed host sender and iPhone enrollment controls have merged. Verify relay deployment, production APNs and FCM credentials, delivery, and cold-start tap-through on devices. Include expired and resolved approvals and an offline host. |
 | G7 Live Activity and biometric gate | The synthetic Live Activity fixture and opt-in simulator widget are on `main`. Test live session status, signed extension packaging, and Face ID or passcode on a physical iPhone. |
 | G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks for #100. The Android API 36 emulator exercised the onscreen keyboard. VoiceOver, TalkBack, Dynamic Type, dictation, selection, and hardware keyboard behavior remain open. |
-| G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
+| G9 A phone-only setup | ChatGPT device-code sign-in is available in the app. Provider setup, API-key entry, device management, and the end-to-end setup run from a physical phone remain open. |
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
 
 ## Retirement checklist
