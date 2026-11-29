@@ -394,6 +394,20 @@ impl Hub {
             generation,
         }
     }
+
+    fn discard_taps(&mut self) {
+        self.shared
+            .lock()
+            .inbox
+            .events
+            .retain(|event| !matches!(event, Event::ApprovalRef(_)));
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Events {
+    pub(crate) controls: Vec<Event>,
+    pub(crate) tap: Option<ApprovalRef>,
 }
 
 /// The one active event subscription returned by [`Hub::subscribe`].
@@ -409,6 +423,36 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// Drain the single consumer's inbox. Keep every control in order and
+    /// at most the most recent tap.
+    pub async fn recv_events(&self) -> Result<Events, flume::RecvError> {
+        loop {
+            match self.take_events() {
+                Ok(events) if !events.controls.is_empty() || events.tap.is_some() => {
+                    return Ok(events);
+                }
+                Ok(_) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            self.wake.recv_async().await?;
+        }
+    }
+
+    fn take_events(&self) -> Result<Events, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        let mut events = Events::default();
+        while let Some(event) = state.inbox.pop_front() {
+            match event {
+                Event::ApprovalRef(reference) => events.tap = Some(reference),
+                control => events.controls.push(control),
+            }
+        }
+        Ok(events)
+    }
+
     /// Take the oldest retained event, or report that none is waiting.
     pub fn try_recv(&self) -> Result<Event, flume::TryRecvError> {
         self.take()?.ok_or(flume::TryRecvError::Empty)
@@ -492,6 +536,10 @@ mod android {
     /// Subscribe to typed registration, permission and approval-ref events.
     pub fn events() -> Subscription {
         hub().subscribe()
+    }
+
+    pub fn discard_pending_taps() {
+        hub().discard_taps();
     }
 
     /// Ask Firebase to register under one explicit operation.
@@ -737,7 +785,7 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{
-    capture_launch_intent, events, notification_permission, register,
+    capture_launch_intent, discard_pending_taps, events, notification_permission, register,
     request_notification_permission, unregister,
 };
 
@@ -1002,6 +1050,53 @@ mod tests {
         let received: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
         assert_eq!(received.len(), MAX_PENDING_EVENTS);
         assert_eq!(received.last(), Some(&Event::ApprovalRef(tap)));
+    }
+
+    #[test]
+    fn a_cold_start_drains_the_newest_tap_and_every_control_in_order() {
+        let mut hub = Hub::new();
+        let newest = reference(b'e');
+        let first_control = Event::Unregistered { operation: 1 };
+        let second_control = Event::RegistrationFailed {
+            operation: 2,
+            error: FcmError { code: 9 },
+        };
+        hub.publish(Event::ApprovalRef(reference(b'd')));
+        hub.publish(first_control.clone());
+        hub.publish(Event::ApprovalRef(newest.clone()));
+        hub.publish(second_control.clone());
+
+        let superseded = hub.subscribe();
+        let receiver = hub.subscribe();
+        assert_eq!(
+            superseded.take_events(),
+            Err(flume::TryRecvError::Disconnected)
+        );
+        assert_eq!(
+            receiver.take_events(),
+            Ok(Events {
+                controls: vec![first_control, second_control],
+                tap: Some(newest)
+            })
+        );
+        assert_eq!(receiver.take_events(), Ok(Events::default()));
+    }
+
+    #[test]
+    fn clearing_buffered_taps_keeps_notification_enrollment_controls() {
+        let mut hub = Hub::new();
+        let control = Event::Unregistered { operation: 1 };
+        hub.publish(Event::ApprovalRef(reference(b'd')));
+        hub.publish(control.clone());
+        hub.discard_taps();
+
+        assert_eq!(
+            hub.subscribe().take_events(),
+            Ok(Events {
+                controls: vec![control],
+                tap: None
+            })
+        );
     }
 
     #[test]

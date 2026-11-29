@@ -27,6 +27,7 @@ enum {
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
+           enterSends:(BOOL)enterSends
                  text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
 @end
@@ -57,6 +58,7 @@ static __weak OXComposer *composer;
     uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
+    BOOL _enterSends;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
@@ -191,7 +193,14 @@ static __weak OXComposer *composer;
                                             modifierFlags:UIKeyModifierCommand
                                                    action:@selector(send)];
     send.discoverabilityTitle = _send.currentTitle;
-    return @[send];
+    if (!_enterSends) {
+        return @[send];
+    }
+    UIKeyCommand *enter = [UIKeyCommand keyCommandWithInput:@"\r"
+                                             modifierFlags:0
+                                                    action:@selector(send)];
+    enter.wantsPriorityOverSystemBehavior = YES;
+    return @[send, enter];
 }
 
 - (void)updateEditorHeight {
@@ -343,6 +352,7 @@ static __weak OXComposer *composer;
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
+           enterSends:(BOOL)enterSends
                  text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
     if (_epoch != epoch) {
@@ -371,6 +381,7 @@ static __weak OXComposer *composer;
     _showingInputTest = visible && !conversation;
     self.hidden = !visible;
     _canSubmit = canSubmit;
+    _enterSends = enterSends;
     _stop.hidden = !running;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
@@ -425,7 +436,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)send {
-    if (_send.enabled) {
+    if (_send.enabled && !_editor.markedTextRange) {
         NSString *text = _editor.text;
         // Begin the next draft now, even if the host's reply takes a moment.
         // The shared store restores the submitted text on failure.
@@ -477,7 +488,8 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
+                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
     // Copy every string now: Rust owns the buffers only for this call, and the
@@ -504,7 +516,8 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
-                      canSubmit:can_submit running:running text:value ?: @"" suggestions:rows];
+                      canSubmit:can_submit running:running enterSends:enter_sends
+                            text:value ?: @"" suggestions:rows];
     });
 }
 

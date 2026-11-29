@@ -276,6 +276,36 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
         self.assertEqual(info["CFBundleVersion"], "99")
 
+    def test_device_release_metadata_is_copied_selectively(self):
+        build = {
+            "BuildMachineOSBuild": "27A000",
+            "DTPlatformBuild": "24A000",
+            "DTPlatformName": "iphoneos",
+            "DTPlatformVersion": "27.0",
+            "DTSDKBuild": "24A000",
+            "DTSDKName": "iphoneos27.0",
+            "DTXcode": "2700",
+            "DTXcodeBuild": "27A001",
+            "UIDeviceFamily": [1],
+        }
+        result, output, _ = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "42.2",
+                "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon"]}},
+                **build,
+            },
+            platform="device",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        widget = plistlib.loads(output.read_bytes())
+        self.assertEqual(widget["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(widget["CFBundleVersion"], "42.2")
+        self.assertEqual({key: widget[key] for key in build}, build)
+        self.assertNotIn("CFBundleIcons", widget)
+        self.assertNotIn("NSSupportsLiveActivities", widget)
+
     def test_a_missing_app_version_is_refused(self):
         result, output, _ = self.run_extension_info(
             {"CFBundleIdentifier": "dev.ox.mobile", "CFBundleVersion": "1"}

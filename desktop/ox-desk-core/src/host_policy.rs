@@ -4,7 +4,11 @@ use crate::{
     runtime::Runtime,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,10 +55,33 @@ impl HostPolicy {
         ))
     }
     pub fn save(self, dir: &Path) -> io::Result<()> {
+        self.save_checked(dir, None)
+    }
+
+    pub fn save_if_current(self, dir: &Path, before: Self) -> io::Result<()> {
+        self.save_checked(dir, Some(before))
+    }
+
+    fn save_checked(self, dir: &Path, before: Option<Self>) -> io::Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("host-mode-policy.lock"))?;
+        lock.lock()?;
+        if let Some(before) = before
+            && Self::read(dir)? != before
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The host's starting mode changed. Refresh it and choose again.",
+            ));
+        }
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(temp.as_file_mut(), &self)?;
         temp.as_file().sync_all()?;
@@ -142,5 +169,30 @@ mod tests {
         );
         fs::write(dir.path().join("host-mode-policy.json"), "broken").unwrap();
         assert!(HostPolicy::read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn concurrent_edits_cannot_both_replace_the_same_starting_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let barrier = std::sync::Barrier::new(2);
+        let (write, classifier) = std::thread::scope(|scope| {
+            let write = scope.spawn(|| {
+                barrier.wait();
+                HostPolicy::AlwaysWrite.save_if_current(dir, HostPolicy::FollowInterface)
+            });
+            let classifier = scope.spawn(|| {
+                barrier.wait();
+                HostPolicy::AlwaysClassifier.save_if_current(dir, HostPolicy::FollowInterface)
+            });
+            (write.join().unwrap(), classifier.join().unwrap())
+        });
+        let (applied, refused) = match (write, classifier) {
+            (Ok(()), Err(error)) => (HostPolicy::AlwaysWrite, error),
+            (Err(error), Ok(())) => (HostPolicy::AlwaysClassifier, error),
+            other => panic!("expected one successful edit: {other:?}"),
+        };
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(HostPolicy::read(dir).unwrap(), applied);
     }
 }

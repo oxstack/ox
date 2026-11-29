@@ -776,7 +776,13 @@ def reuse(f):
         f.press("composer")
         f.x("type", f"Create thread {i}")
         f.x("key", "ctrl+Return")
-        wait(lambda: len(f.events("send")) == i + 1)
+        sent = wait(lambda: events[-1] if len(events := f.events("send")) == i + 1 else None)
+        thread = sent["id"]
+        # The fake server can record the send before the replica selects the
+        # newly created thread. The route picker binds its callback to the
+        # selected thread when it opens.
+        f.wait_for(f"the newly created thread {thread} to be selected",
+                   lambda: f.stats()["selected_thread"] == thread)
     created = len(f.events("new-thread"))
     before_route = len(f.events("spawn")) + len(f.events("helper"))
     first_route_spawns = 0
