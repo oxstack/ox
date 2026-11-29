@@ -236,6 +236,34 @@ async function register({ call }, credential, body = registerBody()) {
   });
 }
 
+test('native enqueue accepts the current registration version only', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 1 });
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const notify = (registrationVersion) => call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ registrationVersion }),
+  });
+
+  assert.equal((await register({ call }, credential, versionedRegisterBody())).status, 200);
+  assert.equal((await register({ call }, credential, versionedRegisterBody({
+    version: 2,
+    routingToken: TOKEN_B,
+  }))).status, 200);
+
+  const earlier = await notify(1);
+  assert.equal(earlier.status, 409);
+  assert.deepEqual(earlier.json, { error: 'stale' });
+  assert.equal((await notify(0)).status, 400);
+
+  const current = await notify(2);
+  assert.equal(current.status, 202);
+  assert.deepEqual(current.json, { status: 'queued' });
+  assert.deepEqual((await notify(2)).json, { status: 'duplicate' });
+});
+
 test('registers, queues and deduplicates through the loopback handler', async (t) => {
   const ws = workspace(t);
   const { call } = await ws.start();
@@ -293,6 +321,36 @@ test('PUT is idempotent and accepts a rotated provider token', async (t) => {
     body: notifyBody(),
   });
   assert.equal(queued.status, 202);
+});
+
+test('accepts both providers by default and narrows to an explicit provider set', async (t) => {
+  const ws = workspace(t);
+
+  // A standalone handler has no adapter list of its own. Its default keeps
+  // both providers accepted, exactly as before the option existed.
+  const standalone = await ws.start();
+  const both = await register(
+    { call: standalone.call },
+    ws.credentials.a,
+    registerBody({ provider: Provider.FCM }),
+  );
+  assert.equal(both.status, 200);
+  assert.deepEqual(both.json, { status: 'registered' });
+
+  const apnsOnly = await ws.start({ providers: ['apns'] });
+  const refused = await register(
+    { call: apnsOnly.call },
+    ws.credentials.a,
+    registerBody({ installationId: 'install-bravo', provider: Provider.FCM }),
+  );
+  assert.equal(refused.status, 422);
+  assert.deepEqual(refused.json, { error: 'provider_unavailable' });
+
+  // The configured provider still registers through the same handler.
+  assert.equal(
+    (await register({ call: apnsOnly.call }, ws.credentials.a)).status,
+    200,
+  );
 });
 
 test('rejects an expired event and an expiry past the configured bound', async (t) => {
@@ -889,6 +947,12 @@ test('validates handler configuration before serving', () => {
     () => createHostApi({ store, hosts, now: 1 }),
     { name: 'InvalidInputError' },
   );
+  for (const providers of [null, 'apns', [], ['apns', 'gcm']]) {
+    assert.throws(
+      () => createHostApi({ store, hosts, providers }),
+      { name: 'InvalidInputError' },
+    );
+  }
   assert.throws(
     () => createHostApi({ store, hosts: [] }),
     { name: 'InvalidInputError' },
