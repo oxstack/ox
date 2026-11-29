@@ -228,8 +228,12 @@ reopened on tap after dismissal. Live host testing on a phone is pending.
 
 ### Build and sign an Android APK for direct distribution
 
+The mobile CI run on `main` provides `mobile-android-arm64-unsigned`. Its
+version code is the CI run number times 1,000 plus the attempt number. Use the
+APK from the exact run you intend to release.
+
 Build the release APK without access to the signing key. Set the version code
-to an integer greater than the previous release's code.
+to an integer greater than the previous release's code when building locally.
 
 ```sh
 OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
