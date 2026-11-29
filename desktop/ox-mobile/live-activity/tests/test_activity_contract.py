@@ -7,6 +7,7 @@ toolchain and an iOS host.
 
 import datetime
 import json
+import os
 import plistlib
 import re
 import subprocess
@@ -248,6 +249,115 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("WidgetKit extension", result.stderr)
         self.assertFalse(output.exists())
+
+
+class AppBinaryLinkTests(unittest.TestCase):
+    """The opt-in build links the bridge into the app; the default does not."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+
+    def opt_in_block(self):
+        start = self.build.index("app_bridge_link_flags=()")
+        return self.build[start : self.build.index("\nfi\n", start)]
+
+    def test_opt_in_block_builds_the_app_bridge_and_shim(self):
+        block = self.opt_in_block()
+        self.assertIn("-module-name OXSessionActivity", block)
+        self.assertIn("-module-name OXSessionLiveActivity", block)
+        self.assertIn("-module-name OXLiveActivityCShim", block)
+        self.assertIn("live-activity/Sources/OXSessionLiveActivity/*.swift", block)
+        self.assertIn(
+            "live-activity/Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift",
+            block,
+        )
+        # The fixture app owns an @main entry point; it must not enter the app.
+        self.assertNotIn("OXLiveActivityPrototypeApp.swift", block)
+        self.assertNotIn("FixtureView.swift", block)
+
+    def test_opt_in_link_force_loads_the_bridge_and_keeps_its_symbols(self):
+        block = self.opt_in_block()
+        for library in (
+            "libOXLiveActivityCShim.a",
+            "libOXSessionLiveActivity.a",
+            "libOXSessionActivity.a",
+        ):
+            self.assertIn(
+                f'-Xlinker -force_load -Xlinker "$modules/{library}"',
+                block,
+            )
+        for symbol in (
+            "ox_live_activity_start",
+            "ox_live_activity_update",
+            "ox_live_activity_end",
+        ):
+            self.assertIn(f"-Xlinker -u -Xlinker _{symbol}", block)
+
+    def test_opt_in_app_is_linked_by_the_swift_driver(self):
+        marker = 'xcrun --sdk iphonesimulator swiftc -target "$triple"'
+        self.assertIn(marker, self.build)
+        swift_link = self.build[self.build.index(marker) :]
+        swift_link = swift_link[: swift_link.index("else")]
+        self.assertIn('"${objects[@]}"', swift_link)
+        self.assertIn(
+            '${app_bridge_link_flags[@]+"${app_bridge_link_flags[@]}"}',
+            swift_link,
+        )
+
+    def test_default_app_link_does_not_use_the_bridge(self):
+        marker = '"${objects[@]}" -Wl,-force_load,"$archive"'
+        self.assertIn(marker, self.build)
+        default_link = self.build[self.build.index(marker) :]
+        default_link = default_link[: default_link.index('-o "$binary"')]
+        self.assertNotIn("app_bridge", default_link)
+
+
+class SymbolCheckTests(unittest.TestCase):
+    """Exercise the test-only binary symbol checker on tiny C programs."""
+
+    def run_checker(self, *binaries):
+        return subprocess.run(
+            ["sh", str(ROOT / "scripts/check-app-binary.sh"), *map(str, binaries)],
+            capture_output=True,
+            text=True,
+        )
+
+    def compile_binary(self, source):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        binary = Path(temporary.name) / "app"
+        result = subprocess.run(
+            [os.environ.get("CC", "cc"), "-x", "c", "-o", str(binary), "-"],
+            input=source,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return binary
+
+    def test_checker_accepts_the_linked_app_and_rejects_the_plain_app(self):
+        linked = self.compile_binary(
+            "void ox_live_activity_start(double epoch) { (void)epoch; }\n"
+            "void ox_live_activity_update(const char *phase, double epoch) {\n"
+            "    (void)phase; (void)epoch;\n"
+            "}\n"
+            "void ox_live_activity_end(void) {}\n"
+            "int main(void) { return 0; }\n"
+        )
+        plain = self.compile_binary("int main(void) { return 0; }\n")
+
+        result = self.run_checker(linked, plain)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("only into the opt-in app binary", result.stdout)
+
+        result = self.run_checker(plain, plain)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing defined symbol ox_live_activity_start", result.stderr)
+
+    def test_checker_refuses_a_missing_binary(self):
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
 
 
 if __name__ == "__main__":
