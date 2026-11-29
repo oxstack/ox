@@ -13,10 +13,18 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { InvalidInputError, StoreError } from '../src/errors.js';
+import {
+  FenceCapacityError,
+  InvalidInputError,
+  StaleOperationError,
+  StoreError,
+} from '../src/errors.js';
 import { DeliveryState, EnqueueStatus, Provider, RelayStore } from '../src/store/relay-store.js';
-import { SCHEMA_VERSION } from '../src/store/schema.js';
-import { SqliteRelayStore } from '../src/store/sqlite-store.js';
+import { SCHEMA_V1_SQL, SCHEMA_VERSION } from '../src/store/schema.js';
+import {
+  MAX_OPERATION_LIFETIME_MS,
+  SqliteRelayStore,
+} from '../src/store/sqlite-store.js';
 import { NOW } from './helpers.js';
 
 const HOST_A = 'host-alpha';
@@ -95,6 +103,28 @@ function enqueue(store, event, overrides = {}) {
     installationId: INSTALL_A,
     eventRef: event,
     expiresAt: NOW + 60_000,
+    ...overrides,
+  });
+}
+
+function versionedRegister(store, overrides = {}) {
+  return store.registerInstallation({
+    hostId: HOST_A,
+    installationId: INSTALL_A,
+    provider: Provider.APNS,
+    routingToken: TOKEN_A,
+    version: 1,
+    operationExpiresAt: NOW + 60_000,
+    ...overrides,
+  });
+}
+
+function versionedRevoke(store, overrides = {}) {
+  return store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: INSTALL_A,
+    version: 2,
+    operationExpiresAt: NOW + 60_000,
     ...overrides,
   });
 }
@@ -909,4 +939,555 @@ test('validates fields without echoing values or a provider token', async (t) =>
       error.code === 'closed' &&
       !error.message.includes(TOKEN_A),
   );
+});
+
+test('a versioned revoke fences off older and same-version operations', async (t) => {
+  const { open } = workspace(t);
+  const store = open();
+
+  const first = await versionedRegister(store);
+  assert.equal(first.created, true);
+  assert.equal(first.version, 1);
+
+  // The exact repeat is the same operation; it does not rotate, invalidate or
+  // rewrite the registration row.
+  const repeat = await versionedRegister(store, {
+    operationExpiresAt: NOW + 30_000,
+  });
+  assert.equal(repeat.created, false);
+  assert.equal(repeat.rotated, false);
+  assert.equal(repeat.version, 1);
+  assert.equal(repeat.registration.generation, first.registration.generation);
+  assert.equal(repeat.registration.updatedAt, first.registration.updatedAt);
+
+  const revoked = await versionedRevoke(store);
+  assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.version, 2);
+  assert.equal(revoked.registration.state, 'revoked');
+
+  for (const version of [1, 2, 3]) {
+    await assert.rejects(
+      versionedRegister(store, { version }),
+      (error) => error instanceof StaleOperationError,
+      `register at version ${version} after revoke 2`,
+    );
+  }
+  await assert.rejects(
+    versionedRevoke(store, { version: 1 }),
+    (error) => error instanceof StaleOperationError,
+  );
+
+  const again = await versionedRevoke(store);
+  assert.equal(again.status, 'revoked');
+  assert.equal(again.version, 2);
+  assert.equal(again.registration.state, 'revoked');
+});
+
+test('a same-version operation must match the recorded provider and token', async (t) => {
+  const { open, path } = workspace(t);
+  const store = open();
+  await versionedRegister(store);
+
+  await assert.rejects(
+    versionedRegister(store, { routingToken: TOKEN_B }),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    versionedRegister(store, { provider: Provider.FCM }),
+    (error) => error instanceof StaleOperationError,
+  );
+
+  // Neither rejection changed the binding: the next send uses TOKEN_A.
+  await enqueue(store, eventRef('after-stale-register'));
+  const [lease] = await store.claimDeliveries();
+  assert.equal(lease.provider, Provider.APNS);
+  assert.equal(lease.routingToken, TOKEN_A);
+
+  const db = new DatabaseSync(path);
+  try {
+    const fence = db
+      .prepare(
+        `SELECT version, operation
+         FROM registration_fences`,
+      )
+      .get();
+    assert.equal(fence.version, 1);
+    assert.equal(fence.operation, 'register');
+    const fenceColumns = new Set(
+      db
+        .prepare('PRAGMA table_info(registration_fences)')
+        .all()
+        .map((column) => column.name),
+    );
+    // The active registration row is the provider/token witness, so the fence
+    // keeps no second copy of either value.
+    assert.equal(fenceColumns.has('provider'), false);
+    assert.equal(fenceColumns.has('token_hash'), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('an unversioned operation cannot follow a fence', async (t) => {
+  const { open } = workspace(t);
+  const store = open();
+  await versionedRegister(store);
+
+  await assert.rejects(
+    register(store),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    store.revokeInstallation({ hostId: HOST_A, installationId: INSTALL_A }),
+    (error) => error instanceof StaleOperationError,
+  );
+
+  // The fence is per binding, so another installation on the same host is
+  // still registered by the existing unversioned contract.
+  const other = await register(store, { installationId: INSTALL_B });
+  assert.equal(other.created, true);
+  assert.equal('version' in other, false);
+});
+
+test('a versioned revoke of a missing binding records a final tombstone', async (t) => {
+  const { open, path } = workspace(t);
+  const store = open();
+  const missing = 'install-never-registered';
+
+  const revoked = await store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: missing,
+    version: 7,
+    operationExpiresAt: NOW + 60_000,
+  });
+  assert.equal(revoked.status, 'revoked');
+  assert.equal(revoked.version, 7);
+  assert.equal(revoked.invalidatedDeliveries, 0);
+  assert.equal('registration' in revoked, false);
+
+  const db = new DatabaseSync(path);
+  try {
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS count FROM registrations').get().count,
+      0,
+      'a tombstone does not invent a registration',
+    );
+    const fence = db
+      .prepare('SELECT version, operation FROM registration_fences')
+      .get();
+    assert.equal(fence.version, 7);
+    assert.equal(fence.operation, 'revoke');
+  } finally {
+    db.close();
+  }
+
+  await assert.rejects(
+    register(store, { installationId: missing }),
+    (error) => error instanceof StaleOperationError,
+  );
+  for (const version of [6, 7, 8]) {
+    await assert.rejects(
+      versionedRegister(store, { installationId: missing, version }),
+      (error) => error instanceof StaleOperationError,
+    );
+  }
+
+  const again = await store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: missing,
+    version: 7,
+    operationExpiresAt: NOW + 60_000,
+  });
+  assert.equal(again.status, 'revoked');
+  assert.equal(again.version, 7);
+});
+
+test('the version envelope is all-or-nothing and expires on the store clock', async (t) => {
+  const { open, clock } = workspace(t);
+  const store = open();
+
+  await assert.rejects(
+    versionedRegister(store, { operationExpiresAt: undefined }),
+    (error) =>
+      error instanceof InvalidInputError &&
+      error.field === 'operationExpiresAt',
+  );
+  await assert.rejects(
+    versionedRegister(store, {
+      version: undefined,
+      operationExpiresAt: NOW + 1_000,
+    }),
+    (error) => error instanceof InvalidInputError && error.field === 'version',
+  );
+  for (const version of [0, -1, 1.5, '1']) {
+    await assert.rejects(
+      versionedRegister(store, { version }),
+      (error) => error instanceof InvalidInputError && error.field === 'version',
+    );
+  }
+  await assert.rejects(
+    versionedRegister(store, { operationExpiresAt: NOW }),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    versionedRegister(store, {
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS + 1,
+    }),
+    (error) =>
+      error instanceof InvalidInputError &&
+      error.field === 'operationExpiresAt',
+  );
+
+  const atBound = await versionedRegister(store, {
+    operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+  });
+  assert.equal(atBound.version, 1);
+
+  // The same envelope that was valid before is late once the store clock has
+  // moved; the check runs inside the registration write transaction.
+  clock.advance(MAX_OPERATION_LIFETIME_MS);
+  await assert.rejects(
+    versionedRevoke(store, {
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+    (error) => error instanceof StaleOperationError,
+  );
+});
+
+test('active register fences are never pruned after the operation lifetime', async (t) => {
+  const { open, clock } = workspace(t, { maxFencesPerHost: 1 });
+  const store = open();
+  const firstExpiry = NOW + MAX_OPERATION_LIFETIME_MS;
+
+  const first = await store.registerInstallation({
+    hostId: HOST_A,
+    installationId: 'install-one',
+    provider: Provider.APNS,
+    routingToken: TOKEN_A,
+    version: 1,
+    operationExpiresAt: firstExpiry,
+  });
+  assert.equal(first.created, true);
+
+  const rotated = await store.registerInstallation({
+    hostId: HOST_A,
+    installationId: 'install-one',
+    provider: Provider.APNS,
+    routingToken: TOKEN_B,
+    version: 2,
+    operationExpiresAt: firstExpiry,
+  });
+  assert.equal(rotated.rotated, true);
+  assert.equal(rotated.registration.generation, 2);
+
+  // The cap is full of active register fences, so there is no retry date to
+  // offer: time alone will not free one.
+  await assert.rejects(
+    store.registerInstallation({
+      hostId: HOST_A,
+      installationId: 'install-two',
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+      operationExpiresAt: firstExpiry,
+    }),
+    (error) =>
+      error instanceof FenceCapacityError && error.retryAfterMs === undefined,
+  );
+
+  clock.advance(10 * MAX_OPERATION_LIFETIME_MS);
+  const fresh = NOW + 11 * MAX_OPERATION_LIFETIME_MS;
+
+  // A restarted host still holding the pre-rotation token and computing a
+  // fresh deadline is older than the retained fence and cannot roll back the
+  // live rotation.
+  await assert.rejects(
+    store.registerInstallation({
+      hostId: HOST_A,
+      installationId: 'install-one',
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+      operationExpiresAt: fresh,
+    }),
+    (error) => error instanceof StaleOperationError,
+  );
+
+  // The current generation is still an exact repeat.
+  const repeat = await store.registerInstallation({
+    hostId: HOST_A,
+    installationId: 'install-one',
+    provider: Provider.APNS,
+    routingToken: TOKEN_B,
+    version: 2,
+    operationExpiresAt: fresh,
+  });
+  assert.equal(repeat.version, 2);
+  assert.equal(repeat.registration.generation, 2);
+
+  // The active fence was not pruned, so the cap still has not freed.
+  await assert.rejects(
+    store.registerInstallation({
+      hostId: HOST_A,
+      installationId: 'install-two',
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+      operationExpiresAt: fresh,
+    }),
+    (error) =>
+      error instanceof FenceCapacityError && error.retryAfterMs === undefined,
+  );
+});
+
+test('a pruned revoke fence leaves a known revoked binding final', async (t) => {
+  const { open, clock, path } = workspace(t, { maxFencesPerHost: 2 });
+  const store = open();
+  const firstExpiry = NOW + MAX_OPERATION_LIFETIME_MS;
+
+  for (const installationId of ['install-one', 'install-two']) {
+    const result = await store.registerInstallation({
+      hostId: HOST_A,
+      installationId,
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+      operationExpiresAt: firstExpiry,
+    });
+    assert.equal(result.created, true);
+  }
+
+  const revoked = await store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: 'install-one',
+    version: 2,
+    operationExpiresAt: firstExpiry,
+  });
+  assert.equal(revoked.status, 'revoked');
+
+  // One active register fence and one revoke fence fill the host. The revoke
+  // fence will age out, so a retry date is real.
+  await assert.rejects(
+    store.registerInstallation({
+      hostId: HOST_A,
+      installationId: 'install-three',
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+      operationExpiresAt: firstExpiry,
+    }),
+    (error) =>
+      error instanceof FenceCapacityError &&
+      error.retryAfterMs === MAX_OPERATION_LIFETIME_MS,
+  );
+
+  clock.advance(MAX_OPERATION_LIFETIME_MS);
+  const fresh = NOW + 2 * MAX_OPERATION_LIFETIME_MS;
+  const third = await store.registerInstallation({
+    hostId: HOST_A,
+    installationId: 'install-three',
+    provider: Provider.APNS,
+    routingToken: TOKEN_A,
+    version: 1,
+    operationExpiresAt: fresh,
+  });
+  assert.equal(third.created, true);
+
+  const db = new DatabaseSync(path);
+  try {
+    assert.equal(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM registration_fences
+           WHERE host_id = ? AND installation_id = ?`,
+        )
+        .get(HOST_A, 'install-one').count,
+      0,
+      'the aging revoke fence was pruned',
+    );
+    const row = db
+      .prepare(
+        `SELECT state, ordered, routing_token FROM registrations
+         WHERE host_id = ? AND installation_id = ?`,
+      )
+      .get(HOST_A, 'install-one');
+    assert.equal(row.state, 'revoked');
+    assert.equal(row.ordered, 1);
+    assert.equal(row.routing_token, null, 'the final row keeps no token');
+  } finally {
+    db.close();
+  }
+
+  // The ordered revoked row, not the missing fence, keeps the binding final.
+  await assert.rejects(
+    store.registerInstallation({
+      hostId: HOST_A,
+      installationId: 'install-one',
+      provider: Provider.APNS,
+      routingToken: TOKEN_B,
+      version: 3,
+      operationExpiresAt: fresh,
+    }),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    register(store, { installationId: 'install-one' }),
+    (error) => error instanceof StaleOperationError,
+  );
+
+  // A versioned revoke stays idempotent, and it does not need to recreate a
+  // fence that could hit the cap.
+  const again = await store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: 'install-one',
+    version: 3,
+    operationExpiresAt: fresh,
+  });
+  assert.equal(again.status, 'revoked');
+  assert.equal(again.version, 3);
+
+  const after = new DatabaseSync(path);
+  try {
+    assert.equal(
+      after
+        .prepare(
+          `SELECT COUNT(*) AS count FROM registration_fences
+           WHERE host_id = ? AND installation_id = ?`,
+        )
+        .get(HOST_A, 'install-one').count,
+      0,
+      'the idempotent revoke does not recreate the pruned fence',
+    );
+  } finally {
+    after.close();
+  }
+});
+
+test('a missing-binding revocation keeps its finality and capacity slot', async (t) => {
+  const { open, clock } = workspace(t, { maxFencesPerHost: 1 });
+  const store = open();
+  const missing = 'install-missing';
+
+  const revoked = await store.revokeInstallation({
+    hostId: HOST_A,
+    installationId: missing,
+    version: 5,
+    operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+  });
+  assert.equal(revoked.status, 'revoked');
+
+  clock.advance(MAX_OPERATION_LIFETIME_MS);
+  const expiresAt = NOW + 2 * MAX_OPERATION_LIFETIME_MS;
+  const registration = {
+    hostId: HOST_A,
+    installationId: missing,
+    provider: Provider.APNS,
+    routingToken: TOKEN_A,
+  };
+  await assert.rejects(
+    store.registerInstallation(registration),
+    (error) => error instanceof StaleOperationError,
+  );
+  await assert.rejects(
+    store.registerInstallation({
+      ...registration,
+      installationId: 'install-other',
+      version: 1,
+      operationExpiresAt: expiresAt,
+    }),
+    (error) =>
+      error instanceof FenceCapacityError && error.retryAfterMs === undefined,
+  );
+  await assert.rejects(
+    store.registerInstallation({
+      ...registration,
+      version: 6,
+      operationExpiresAt: expiresAt,
+    }),
+    (error) => error instanceof StaleOperationError,
+  );
+});
+
+test('opens a version 1 database without rewriting its rows', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ox-relay-migrate-'));
+  const path = join(dir, 'relay.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const createdAt = NOW - 60_000;
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(SCHEMA_V1_SQL);
+    legacy.exec('PRAGMA user_version = 1');
+    legacy
+      .prepare(
+        `INSERT INTO registrations
+           (registration_id, host_id, installation_id, provider, routing_token,
+            generation, state, created_at, updated_at)
+         VALUES ('legacy-registration', ?, ?, 'apns', ?, 4, 'active', ?, ?)`,
+      )
+      .run(HOST_A, INSTALL_A, TOKEN_A, createdAt, createdAt);
+  } finally {
+    legacy.close();
+  }
+
+  const store = new SqliteRelayStore({
+    path,
+    now: () => NOW,
+    maxAttempts: 3,
+  });
+  try {
+    const unchanged = await register(store);
+    assert.equal(unchanged.created, false);
+    assert.equal(unchanged.rotated, false);
+    assert.equal(unchanged.registration.registrationId, 'legacy-registration');
+    assert.equal(unchanged.registration.generation, 4);
+    assert.equal(unchanged.registration.createdAt, createdAt);
+    assert.equal(unchanged.registration.updatedAt, createdAt);
+
+    const db = new DatabaseSync(path);
+    try {
+      assert.equal(
+        db.prepare('PRAGMA user_version').get().user_version,
+        SCHEMA_VERSION,
+      );
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS count FROM registration_fences').get()
+          .count,
+        0,
+        'migration invents no fence for an existing binding',
+      );
+      assert.equal(
+        db
+          .prepare(
+            'SELECT ordered FROM registrations WHERE registration_id = ?',
+          )
+          .get('legacy-registration').ordered,
+        0,
+        'a migrated row is legacy until its first versioned operation',
+      );
+    } finally {
+      db.close();
+    }
+
+    const versioned = await versionedRegister(store);
+    assert.equal(versioned.version, 1);
+    assert.equal(versioned.registration.generation, 4);
+    assert.equal(versioned.registration.createdAt, createdAt);
+
+    const marked = new DatabaseSync(path);
+    try {
+      assert.equal(
+        marked
+          .prepare(
+            'SELECT ordered FROM registrations WHERE registration_id = ?',
+          )
+          .get('legacy-registration').ordered,
+        1,
+      );
+    } finally {
+      marked.close();
+    }
+  } finally {
+    await store.close();
+  }
 });

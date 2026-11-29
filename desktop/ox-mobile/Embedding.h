@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Rust entry point defined by the probe.
@@ -19,3 +20,9 @@ bool ox_terminal_auth_required(void);
 void ox_terminal_auth_set_required(bool required);
 void ox_device_authenticate(int32_t reason, void *context,
                             void (*reply)(void *context, int32_t result));
+
+// The native iPhone composer exchanges UTF-8 text with the shared draft store.
+void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len);
+void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
+                              const uint8_t *text, size_t text_len);
