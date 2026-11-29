@@ -52,8 +52,8 @@ again** after reconnecting if an update could not reach the host.
    installation `install.sh` did not create shows its status and guidance with
    no controls.
 6. Open **Settings → Running processes** to see the host's live sessions.
-   **End** on an idle session asks first and says its transcript history is
-   kept; the host refuses a session that started work, and the screen then
+   **End** ends an idle session and its idle workers. Transcript history is
+   kept. The host refuses a session that started work, and the screen then
    shows the host's own list. A running turn, the warm draft process, an
    OpenCode route and a Codex process serving several sessions offer no end.
 

@@ -20,7 +20,7 @@ use ox_desk_core::{
 };
 
 /// One session the screen offered to end: its route and the exact thread the
-/// host listed. Ending is bound to this pair so a reply or a confirmation that
+/// host listed. Ending is bound to this pair so a reply or a tap that
 /// belongs to another card, host or snapshot cannot act.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Target {
@@ -164,75 +164,6 @@ pub(crate) fn end_note(target: &Target, attempt: &Attempt) -> Option<Note> {
             // refusal and let the screen refresh.
             None => Some(Note::Refused(error.to_string())),
         },
-    }
-}
-
-/// The confirmation in front of the one end, and the end itself.
-///
-/// A confirmation is taken exactly once, and a second tap cannot start another
-/// action while one is in flight. Both are keyed by the `Target` so a stale
-/// tap on an old card cannot end the session now drawn in its place.
-#[derive(Default)]
-pub(crate) struct Pending {
-    confirming: Option<Target>,
-    ending: Option<Target>,
-}
-
-impl Pending {
-    /// Put a card in front of the person. Another card's confirmation replaces
-    /// it, but nothing opens while an end is in flight.
-    pub(crate) fn confirm(&mut self, target: Target) -> bool {
-        if self.ending.is_some() {
-            return false;
-        }
-        self.confirming = Some(target);
-        true
-    }
-
-    pub(crate) fn confirming(&self) -> Option<&Target> {
-        self.confirming.as_ref()
-    }
-
-    /// Close the open confirmation without sending anything.
-    pub(crate) fn cancel(&mut self) {
-        self.confirming = None;
-    }
-
-    /// Take the confirmation the person just approved, once. `None` when it is
-    /// not the card in front of them any more or an end is already in flight.
-    pub(crate) fn begin(&mut self, expect: &Target) -> Option<Target> {
-        if self.ending.is_some() || self.confirming.as_ref() != Some(expect) {
-            return None;
-        }
-        let target = self.confirming.take()?;
-        self.ending = Some(target.clone());
-        Some(target)
-    }
-
-    /// Give the in-flight slot back and return what it held.
-    pub(crate) fn finish(&mut self) -> Option<Target> {
-        self.ending.take()
-    }
-
-    pub(crate) fn ending(&self) -> bool {
-        self.ending.is_some()
-    }
-
-    /// Drop a confirmation whose card a newer host list no longer shows idle.
-    pub(crate) fn retain(&mut self, processes: &[ProcessView]) {
-        if self
-            .confirming
-            .as_ref()
-            .is_some_and(|target| !target.still_idle(processes))
-        {
-            self.confirming = None;
-        }
-    }
-
-    /// Forget both for another host or screen.
-    pub(crate) fn reset(&mut self) {
-        self.confirming = None;
-        self.ending = None;
     }
 }
 
@@ -437,55 +368,13 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_is_taken_once_and_never_while_ending() {
-        let mut pending = Pending::default();
-        let card = target();
-        assert!(pending.confirm(card.clone()));
-        assert_eq!(pending.confirming(), Some(&card));
-        let taken = pending.begin(&card).expect("the confirmed card begins");
-        assert_eq!(taken, card);
-        assert!(pending.ending());
-        assert_eq!(pending.begin(&card), None, "one end per confirmation");
-        assert!(!pending.confirm(card.clone()), "nothing opens while ending");
-        assert_eq!(pending.finish(), Some(card.clone()));
-        assert!(!pending.ending());
-        assert!(pending.confirm(card.clone()));
-        pending.cancel();
-        assert_eq!(pending.confirming(), None, "cancel closes it unsent");
-        assert!(pending.confirm(card.clone()));
-        assert_eq!(pending.begin(&card), Some(card));
-    }
-
-    #[test]
-    fn a_stale_tap_cannot_start_the_card_now_in_its_place() {
-        let mut pending = Pending::default();
-        let card = target();
-        assert!(pending.confirm(card.clone()));
-        let mut other = card.clone();
-        other.thread = "two".into();
-        assert_eq!(
-            pending.begin(&other),
-            None,
-            "the button belongs to the card it was drawn for"
-        );
-        assert_eq!(pending.begin(&card), Some(card));
-    }
-
-    #[test]
-    fn a_refresh_drops_a_confirmation_the_host_no_longer_lists_idle() {
-        let mut pending = Pending::default();
-        let card = target();
-        assert!(pending.confirm(card.clone()));
-        pending.retain(&[process(&["one"], false, false)]);
-        assert_eq!(pending.confirming(), Some(&card), "still idle, kept");
-        pending.retain(&[process(&["one"], true, false)]);
-        assert_eq!(pending.confirming(), None, "now busy, closed");
-        assert!(pending.confirm(card.clone()));
-        pending.retain(&[]);
-        assert_eq!(pending.confirming(), None, "gone, closed");
-        assert!(pending.confirm(card));
-        pending.reset();
-        assert_eq!(pending.confirming(), None);
-        assert!(!pending.ending());
+    fn a_stale_action_must_still_name_a_single_idle_session() {
+        let target = target();
+        assert!(target.still_idle(&[process(&["one"], false, false)]));
+        assert!(!target.still_idle(&[process(&["two"], false, false)]));
+        assert!(!target.still_idle(&[process(&["one"], true, false)]));
+        assert!(!target.still_idle(&[process(&["one"], false, true)]));
+        assert!(!target.still_idle(&[process(&["one", "two"], false, false)]));
+        assert!(!target.still_idle(&[]));
     }
 }

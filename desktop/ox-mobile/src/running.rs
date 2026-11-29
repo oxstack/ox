@@ -12,7 +12,7 @@
 use crate::{
     mobile::{Mobile, button, column, scroll},
     remote,
-    session_end::{self, Pending, Target},
+    session_end::{self, Target},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
@@ -28,8 +28,7 @@ pub(crate) struct Running {
     busy: bool,
     /// What the host's own list says about the last end attempt.
     note: Option<String>,
-    /// The confirmation in front of the one end, and the end in flight.
-    pending: Pending,
+    ending: bool,
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
@@ -45,7 +44,6 @@ impl Running {
         self.request = None;
         self.busy = false;
         self.refresh_after_end = false;
-        self.pending.cancel();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -54,25 +52,16 @@ impl Running {
         self.cancel();
         self.host_generation = self.host_generation.wrapping_add(1);
         self.end_request = None;
-        self.pending.reset();
+        self.ending = false;
         self.processes = None;
         self.note = None;
-    }
-
-    /// Open the confirmation for one idle card. Nothing is sent until the
-    /// person approves it, and a second card cannot open while one ends.
-    pub(crate) fn confirm(&mut self, target: Target) -> bool {
-        if self.busy {
-            return false;
-        }
-        self.pending.confirm(target)
     }
 }
 
 /// Ask this host for its process list. A request already in flight owns the
 /// screen until its reply lands, so a second tap cannot race it.
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
-    if app.running.pending.ending() {
+    if app.running.ending {
         app.running.refresh_after_end = true;
         return;
     }
@@ -95,7 +84,6 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
             app.running.busy = false;
             match result {
                 Ok(processes) => {
-                    app.running.pending.retain(&processes);
                     app.running.note = None;
                     app.running.processes = Some(processes);
                 }
@@ -107,26 +95,25 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     cx.notify();
 }
 
-/// Close the open confirmation without ending anything.
-fn dismiss(app: &mut Mobile, cx: &mut Context<Mobile>) {
-    app.running.pending.cancel();
-    cx.notify();
-}
-
-/// Send the one confirmed end. A second tap cannot start another: the
-/// confirmation is taken exactly once and the in-flight slot stays taken until
-/// the host answers.
-fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, confirmed: &Target) {
+/// Keep one request in flight until the host answers, including across a
+/// departure from and return to Running processes.
+fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: Target) {
     let Some(client) = app
         .client
         .clone()
-        .filter(|_| !app.running.busy && !app.running.pending.ending())
+        .filter(|_| !app.running.busy && !app.running.ending)
     else {
         return;
     };
-    let Some(target) = app.running.pending.begin(confirmed) else {
+    if !app
+        .running
+        .processes
+        .as_deref()
+        .is_some_and(|processes| target.still_idle(processes))
+    {
         return;
-    };
+    }
+    app.running.ending = true;
     app.running.note = None;
     app.clear_error();
     let host_generation = app.running.host_generation;
@@ -139,7 +126,7 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, confirme
             if app.running.host_generation != host_generation {
                 return;
             }
-            app.running.pending.finish();
+            app.running.ending = false;
             if app.running.generation != generation {
                 if std::mem::take(&mut app.running.refresh_after_end) {
                     refresh(app, window, cx);
@@ -176,7 +163,7 @@ fn kind_label(kind: &str) -> &str {
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
     let busy = app.running.busy;
-    let ending = app.running.pending.ending();
+    let ending = app.running.ending;
     let processes = app.running.processes.as_ref();
     let note = app.running.note.clone();
     scroll("running-processes")
@@ -196,6 +183,17 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     .child(note),
             )
         })
+        .when(
+            processes.is_some_and(|rows| rows.iter().any(|row| Target::idle(row).is_some())),
+            |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Ending a session also ends its idle workers. Transcript history is kept."),
+                )
+            },
+        )
         .when(processes.is_some_and(Vec::is_empty), |view| {
             view.child(
                 div()
@@ -269,43 +267,14 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
     let Some(target) = Target::idle(process) else {
         return card;
     };
-    let ending = app.running.pending.ending();
-    if app.running.pending.confirming() == Some(&target) {
-        let approved = target.clone();
-        let cancel = button(("cancel-end", index), "Cancel");
-        let go = button(("confirm-end", index), "End session")
-            .danger()
-            .disabled(ending);
-        return card.child(
-            column()
-                .gap_2()
-                .child(
-                    div().text_sm().child(format!(
-                        "End the idle session in {project}? This also ends its idle workers. Transcript history is kept."
-                    )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(cancel.on_click(cx.listener(|app, _, _, cx| dismiss(app, cx))))
-                        .child(go.on_click(cx.listener(move |app, _, window, cx| {
-                            // The button is drawn for this card; `begin` refuses
-                            // it when another card or action got there first.
-                            end(app, window, cx, &approved);
-                        }))),
-                ),
-        );
-    }
-    let next = target.clone();
+    let host_generation = app.running.host_generation;
     card.child(
         button(("end-session", index), "End")
-            .disabled(ending || app.running.busy)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if app.running.confirm(next.clone()) {
-                    app.running.note = None;
-                    app.clear_error();
-                    cx.notify();
+            .danger()
+            .disabled(app.running.ending || app.running.busy)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if app.running.host_generation == host_generation {
+                    end(app, window, cx, target.clone());
                 }
             })),
     )
