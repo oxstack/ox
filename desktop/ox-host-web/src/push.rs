@@ -744,8 +744,7 @@ struct NewAsk {
     kind: NotificationKind,
     digest: [u8; 32],
     /// The opaque alert reference, derived only from the exact live ask token.
-    /// `None` for a draft or any token the host did not mint, which cannot be
-    /// addressed from a notification.
+    /// `None` for a token outside the host's native approval reference format.
     reference: Option<String>,
     done: watch::Receiver<()>,
 }

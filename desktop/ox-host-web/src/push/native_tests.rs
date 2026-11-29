@@ -293,9 +293,25 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
         crate::approval_ref::ask_ref(&token).unwrap()
     );
 
-    // A draft, or any token the host did not mint, still produces the browser
-    // payload but cannot be addressed from a native alert.
+    // A draft approval uses the same live token, without a thread id.
     let draft = json!({
+        "type": "delta",
+        "cursor": {"epoch": "e", "seq": 1},
+        "scope": {"project": "/p", "route": {"runtime": "codex", "billing": "subscription"}},
+        "changes": [{"kind": "asks", "asks": [{"id": "ox-yolo-draft", "token": token, "questions": []}]}]
+    });
+    let (_, native) = notices_native(
+        &serde_json::to_vec(&draft).unwrap(),
+        None,
+        &mut ActiveAsks::default(),
+        |_| true,
+    )
+    .unwrap();
+    assert_eq!(native.len(), 1);
+    assert!(crate::approval_ref::matches(&token, &native[0].reference));
+
+    // The old browser path can still carry a token outside the native format.
+    let legacy = json!({
         "type": "delta",
         "cursor": {"epoch": "e", "seq": 1},
         "scope": {"project": "/p", "route": {"runtime": "codex", "billing": "subscription"}},
@@ -305,7 +321,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
         ]
     });
     let (Notices::Delta(_, payloads), native) = notices_native(
-        &serde_json::to_vec(&draft).unwrap(),
+        &serde_json::to_vec(&legacy).unwrap(),
         None,
         &mut ActiveAsks::default(),
         |_| true,
