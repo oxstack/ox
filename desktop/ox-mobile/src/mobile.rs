@@ -50,6 +50,7 @@ enum Screen {
     Updates,
     Running,
     InputTest,
+    TextSize,
 }
 
 #[cfg(target_os = "ios")]
@@ -106,6 +107,7 @@ pub(crate) struct Mobile {
     pub(crate) origin: String,
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
+    text_size_back: Screen,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     directory: Directory,
@@ -236,6 +238,7 @@ impl Mobile {
             client: None,
             origin: String::new(),
             text_size,
+            text_size_back: Screen::Pair,
             updates: updates::Updates::default(),
             running: running::Running::default(),
             directory: Directory {
@@ -1249,7 +1252,9 @@ impl Mobile {
         }
         self.text_size = size;
         Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
-        preferences::save_text_size(size);
+        self.error = preferences::save_text_size(size)
+            .err()
+            .map(|_| "Could not save text size for the next launch.".into());
         cx.notify();
     }
 }
@@ -1288,10 +1293,11 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
-            Screen::Settings => ("Settings", Some(Screen::Projects)),
+            Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
+            Screen::TextSize => ("Text size", Some(self.text_size_back)),
         };
         let header = div()
             .flex()
@@ -1325,6 +1331,7 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
@@ -1435,7 +1442,7 @@ impl Mobile {
                 .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
         )
         .child(pair)
-        .child(
+        .child(self.text_size_button(cx)).child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
         )
@@ -1681,47 +1688,32 @@ impl Mobile {
             })
     }
 
+    fn text_size_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-text-size", "Text size").on_click(cx.listener(|app, _, window, cx| {
+            app.text_size_back = app.screen;
+            app.navigate(Screen::TextSize, window, cx);
+        }))
+    }
+
+    fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let detail = "The message box follows your iPhone's system text size.";
+        #[cfg(target_os = "android")]
+        let detail = "This changes text size throughout OX Mobile.";
+        scroll("text-size")
+            .child(div().text_sm().child(detail))
+            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                let selected = self.text_size == size;
+                button(("phone-text-size", index), size.label())
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(size.accessibility_label())
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+            }))
+    }
+
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let text_size_note = if cfg!(target_os = "ios") {
-            "Applies immediately. The message box follows the iPhone's system text size."
-        } else {
-            "Applies immediately to OX Mobile text, including the message box."
-        };
         scroll("host-settings")
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Phone"),
-            )
-            .child(div().text_sm().child("Text size"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text_size_note),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(TextSize::ALL.map(|size| {
-                        let selected = self.text_size == size;
-                        button(("phone-text-size", size.key()), size.label())
-                            .selected(selected)
-                            .toggled(selected)
-                            .accessibility_label(size.accessibility_label())
-                            .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
-                    })),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Host"),
-            )
             .child(self.origin.clone())
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -1743,6 +1735,7 @@ impl Mobile {
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
+            .child(self.text_size_button(cx))
             .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),

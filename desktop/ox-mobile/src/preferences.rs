@@ -70,10 +70,8 @@ pub(crate) fn load_text_size() -> TextSize {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_text_size(size: TextSize) {
-    // A missing preference store only means the next launch starts at the
-    // default; it must not interrupt the user's current session.
-    let _ = store::save(size);
+pub(crate) fn save_text_size(size: TextSize) -> std::io::Result<()> {
+    store::save(size)
 }
 
 #[cfg(target_os = "ios")]
@@ -202,7 +200,7 @@ mod tests {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn the_host_build_has_a_private_no_op_store() {
-        super::save_text_size(TextSize::Largest);
+        super::save_text_size(TextSize::Largest).unwrap();
         assert_eq!(super::load_text_size(), TextSize::Default);
     }
 }

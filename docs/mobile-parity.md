@@ -66,7 +66,7 @@ memory, 6 advanced configuration.
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
 | P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - see N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
-| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `partial` - Settings offers Default/Larger/Largest text size, applies it through the GPUI theme, and remembers it in phone-private storage (`preferences.rs`). Theme, Enter behaviour and reduced motion are absent. |
+| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `partial` - **Text size** is available before pairing and in Host settings. It applies to GPUI text and is saved on this phone. The iPhone composer follows system Dynamic Type. Theme, Enter behavior, and motion settings are pending. |
 
 ### 3. Terminal
 
