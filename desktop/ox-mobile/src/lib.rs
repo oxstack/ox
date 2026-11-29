@@ -1,36 +1,67 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_key_prompt;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_keys;
+
 #[cfg(target_os = "android")]
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_connection;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod host_status;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod provider_setup;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod tap;
 
 #[cfg(target_os = "android")]
 mod android_ime;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod file_change;
+#[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
+pub(crate) mod live_activity;
+
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
@@ -79,6 +110,7 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())

@@ -34,8 +34,8 @@ bridge. [Packaging check](https://github.com/oxstack/ox/actions/runs/46216790514
 `build.sh` now compiles `OXSessionActivity`, `OXSessionLiveActivity` and
 `OXLiveActivityCShim.swift` into static libraries and links them into the
 app binary only inside `OX_LIVE_ACTIVITY=1`. The default branch is byte-for-byte
-the same link command as before. No Objective-C source includes the C header
-and no runtime call site was added.
+the same link command as before. That slice added no runtime call site; the
+session preview below adds the Rust one.
 
 Checked on this Linux host:
 
@@ -93,3 +93,31 @@ The second command compiles `OXSessionActivity`, `OXSessionLiveActivity`
 (including the dispatcher) and `OXLiveActivityCShim.swift` with the iPhone
 simulator SDK and links them into the opt-in app, which exercises the
 concurrency checking and the `@_cdecl` signatures on Apple Swift.
+
+## Session preview call site (this slice)
+
+The opt-in simulator build now passes `--features live-activity` to the Rust
+`ox-mobile` build. `desktop/ox-mobile/src/live_activity.rs` is the only call
+site: the conversation screen has an explicit in-memory control, the phase
+comes from the replica's active turn or a matching pending ask, and only
+`running`/`needs_approval` plus a start time cross the C header. Leaving the
+conversation, switching host or scope, or a confirmed idle end the activity.
+A lost link sends nothing, so the Swift bridge's two-minute stale window turns
+the widget into its neutral state.
+
+Checked on this Linux host:
+
+- `cargo fmt`, `cargo test -p ox-mobile` (30 tests, 13 new preview state
+  machine tests) and `cargo clippy -p ox-mobile --all-targets -- -D warnings`.
+- All 32 platform-neutral contract tests pass, including four new checks for
+  the opt-in Cargo feature, the `build.sh` feature branch, the generic C
+  boundary and the replica-driven control.
+- `cargo check -p ox-mobile --target aarch64-apple-ios --features
+  live-activity` type-checked the iOS-gated module and the conversation wiring
+  against the extracted iPhoneOS 27.1 SDK.
+
+Not verified here: no Darwin simulator link, Swift compile, installation or
+lock-screen render was run. The feature is enabled only for the
+`OX_LIVE_ACTIVITY=1` Darwin simulator path, so that path still needs one run
+on an Apple host, and the rendered transitions still need a simulator or
+device check.
