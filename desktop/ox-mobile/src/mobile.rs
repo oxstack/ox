@@ -1679,8 +1679,21 @@ impl Mobile {
             if self.catalog.pending().is_some() {
                 self.request = None;
                 self.busy = false;
+                self.catalog.clear_pending();
             }
+        }
+        // Keep the host-wide catalog watch running across the top-level tabs so
+        // the bottom LIVE badge reflects pending approvals from every project.
+        let top_level_tab = matches!(
+            screen,
+            Screen::Projects | Screen::Catalog | Screen::Settings
+        );
+        if !top_level_tab {
             self.catalog.stop();
+        } else if !self.catalog.is_active()
+            && let Some(client) = self.client.clone()
+        {
+            self.catalog.start(client, window, cx);
         }
         let returning_from_linked_workers =
             self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
@@ -2728,7 +2741,9 @@ impl Mobile {
             return;
         };
         self.navigate(Screen::Catalog, window, cx);
-        self.catalog.start(client, window, cx);
+        if !self.catalog.is_active() {
+            self.catalog.start(client, window, cx);
+        }
     }
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
