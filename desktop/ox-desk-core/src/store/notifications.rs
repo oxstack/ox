@@ -73,13 +73,20 @@ impl Store {
         Ok(())
     }
     pub fn claude_resume_access(&self, id: &str) -> Option<crate::runtime::Access> {
-        self.resume_access.get(id).copied()
+        self.remote()
+            .and_then(|remote| remote.resume_access.get(id).copied())
+            .or_else(|| self.resume_access.get(id).copied())
     }
     pub fn choose_resume_access(&mut self, id: &str, mode: crate::runtime::Access) {
         self.resume_access.insert(id.into(), mode);
     }
     pub fn set_host_start(&mut self, level: Option<crate::modes::Level>) {
         self.host_start = level;
+    }
+    /// The host's fixed starting bound, if it advertised one. A new
+    /// conversation cannot start above it.
+    pub fn starting_ceiling(&self) -> Option<crate::modes::Level> {
+        self.host_start
     }
     pub fn restore_worker_ceiling(&mut self, id: &str, level: crate::modes::Level) {
         self.worker_ceilings.insert(id.into(), level);

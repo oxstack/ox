@@ -24,6 +24,11 @@ pub struct Remote {
     tokens: HashMap<RequestId, String>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
+    /// The mode a saved session will resume in, published by the host before
+    /// `access` is confirmed (Claude and moved history).
+    pub(super) resume_access: HashMap<String, Access>,
+    /// The modes the host negotiated for one live session (Antigravity).
+    pub(super) access_choices: HashMap<String, Vec<Access>>,
     pub(super) changing: HashSet<String>,
     pub(super) unconfirmed_options: HashMap<String, String>,
     pub(super) commands: HashMap<String, Capabilities>,
@@ -103,6 +108,8 @@ impl Store {
             tokens: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
+            resume_access: HashMap::new(),
+            access_choices: HashMap::new(),
             commands: HashMap::new(),
             changing: HashSet::new(),
             unconfirmed_options: HashMap::new(),
@@ -124,6 +131,11 @@ impl Store {
     /// The host's immutable lineage stamp for a worker session or its fork.
     pub fn origin(&self, id: &str) -> Option<&crate::origin::Origin> {
         self.remote()?.origins.get(id)
+    }
+    /// The modes the host negotiated for one live session. An old host that
+    /// publishes none stays closed rather than falling back to the runtime list.
+    pub fn host_access_choices(&self, id: &str) -> Option<&[Access]> {
+        self.remote()?.access_choices.get(id).map(Vec::as_slice)
     }
     pub fn last_result(&self, id: &str) -> Option<&SessionResult> {
         if let Some(remote) = self.remote() {
@@ -729,6 +741,8 @@ impl Store {
                 r.commands.clear();
                 r.options.clear();
                 r.access.clear();
+                r.resume_access.clear();
+                r.access_choices.clear();
                 for session in sessions {
                     self.apply_session(session);
                 }
@@ -882,6 +896,16 @@ impl Store {
         }
         if let Some(access) = bits(&data["access"]) {
             r.access.insert(id.clone(), access);
+        }
+        if let Some(access) = bits(&data["resume_access"]) {
+            r.resume_access.insert(id.clone(), access);
+        } else {
+            r.resume_access.remove(&id);
+        }
+        if let Some(choices) = bits(&data["access_choices"]) {
+            r.access_choices.insert(id.clone(), choices);
+        } else {
+            r.access_choices.remove(&id);
         }
         if let Some(opts) = bits(&data["options"]) {
             r.options.insert(id.clone(), opts);
@@ -1310,6 +1334,54 @@ mod local_command_tests {
             .apply_change(state(vec!["start".into(), "access".into()]))
             .unwrap();
         assert!(store.can_change_next_access());
+    }
+
+    #[test]
+    fn a_host_session_projects_its_planned_resume_mode_and_session_choices() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access"] = serde_json::Value::Null;
+        sessions[0].detail["resume_access"] = serde_json::json!("plan");
+        store.apply_host(snapshot(1, sessions)).unwrap();
+        assert_eq!(
+            store.claude_resume_access("t00000"),
+            Some(crate::runtime::Access::Plan)
+        );
+
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access_choices"] = serde_json::json!(["default", "plan"]);
+        store.apply_host(snapshot(2, sessions.clone())).unwrap();
+        assert_eq!(
+            store.host_access_choices("t00000"),
+            Some(
+                &[
+                    crate::runtime::Access::Default,
+                    crate::runtime::Access::Plan
+                ][..]
+            )
+        );
+
+        // The host withdrew the negotiated list; it must not leave stale choices.
+        sessions[0].detail = serde_json::json!({});
+        store.apply_host(snapshot(3, sessions)).unwrap();
+        assert_eq!(store.host_access_choices("t00000"), None);
+        assert_eq!(store.claude_resume_access("t00000"), None);
+    }
+
+    #[test]
+    fn a_host_start_bounds_the_advertised_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        assert_eq!(store.starting_ceiling(), None);
+        store.set_host_start(Some(crate::modes::Level::Write));
+        assert_eq!(store.starting_ceiling(), Some(crate::modes::Level::Write));
+        assert_eq!(
+            store.next_access(),
+            Some(crate::runtime::Access::Workspace),
+            "a fixed host start clamps the next conversation"
+        );
+        // A lower mode the host published for the draft still wins.
+        store.next_preset = Some(crate::runtime::Access::ReadOnly);
+        assert_eq!(store.next_access(), Some(crate::runtime::Access::ReadOnly));
     }
 
     #[test]

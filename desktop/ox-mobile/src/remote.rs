@@ -187,6 +187,8 @@ struct Link {
     version: u32,
     directory: Directory,
     overview: ConnectionOverview,
+    /// The host's fixed starting bound, if its Hello advertised one.
+    host_start: Option<ox_desk_core::modes::Level>,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -240,6 +242,10 @@ impl Link {
                 routes,
                 host,
             } if ox_desk_core::host_protocol::supported(version) => {
+                let host_start = host
+                    .as_ref()
+                    .and_then(|host| host.mode_policy)
+                    .and_then(ox_desk_core::host_policy::HostPolicy::starting_level);
                 let overview = ConnectionOverview::new(
                     host.as_ref().and_then(|host| host.name.as_deref()),
                     host.as_ref().map(|host| host.version.as_str()),
@@ -255,6 +261,7 @@ impl Link {
                     version,
                     directory: Directory { projects, routes },
                     overview,
+                    host_start,
                 })
             }
             Server::Error { message, .. } => Err(io::Error::other(message)),
@@ -324,7 +331,8 @@ pub(crate) fn subscribe(
         .send(LinkEvent::Host(Box::new(first)))
         .map_err(io::Error::other)?;
     let client_id = getrandom::u64().map_err(io::Error::other)?;
-    let store = ReplicaTransport {
+    let host_start = link.host_start;
+    let mut store = ReplicaTransport {
         request_prefix: format!("mobile-{client_id:016x}"),
         native_commands: true,
         worker_placement: link.caps.iter().any(|cap| cap == "worker_placement"),
@@ -332,6 +340,7 @@ pub(crate) fn subscribe(
     .attach(scope, link.input, link.socket, move |event| {
         let _ = events.send(event);
     })?;
+    store.set_host_start(host_start);
     Ok((
         Session {
             store,

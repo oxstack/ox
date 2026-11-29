@@ -122,7 +122,9 @@ fn confirmed(store: &Store, target: Target, thread: Option<&str>) -> Option<Acce
 /// mode planned for a start or resume, exactly as the web picker shows it.
 fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
     confirmed(store, target, thread).or_else(|| match target {
-        Target::Session => None,
+        // A saved Claude session has no applied mode until it resumes. The host
+        // still publishes the mode it will resume in.
+        Target::Session => thread.and_then(|id| store.claude_resume_access(id)),
         Target::Next => store.next_access(),
     })
 }
@@ -131,9 +133,16 @@ fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access
 /// launch stamp recorded; a handoff target belongs to the operator and has no
 /// parent ceiling. Antigravity gets its own runtime list.
 fn allowed(runtime: Runtime, ceiling: Option<Level>) -> Vec<Access> {
-    Access::choices(runtime)
-        .iter()
-        .copied()
+    bounded(runtime, Access::choices(runtime).iter().copied(), ceiling)
+}
+
+fn bounded(
+    runtime: Runtime,
+    modes: impl IntoIterator<Item = Access>,
+    ceiling: Option<Level>,
+) -> Vec<Access> {
+    modes
+        .into_iter()
         .filter(|&mode| ceiling.is_none_or(|level| level.allows(runtime, mode)))
         .collect()
 }
@@ -143,13 +152,24 @@ fn ceiling(store: &Store, target: Target, thread: Option<&str>) -> Option<Level>
         Target::Session => thread
             .and_then(|id| store.origin(id))
             .and_then(Origin::limits_children),
-        Target::Next => None,
+        // A fixed host policy clamps the next conversation's starting mode too.
+        Target::Next => store.starting_ceiling(),
     }
 }
 
 fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
     let runtime = store.profile().route.runtime;
-    allowed(runtime, ceiling(store, target, thread))
+    let ceiling = ceiling(store, target, thread);
+    match (target, thread) {
+        // An open Antigravity session is limited to the modes the host
+        // negotiated for that session; new conversations use the runtime list.
+        (Target::Session, Some(id)) if runtime == Runtime::Antigravity => bounded(
+            runtime,
+            store.host_access_choices(id).unwrap_or(&[]).iter().copied(),
+            ceiling,
+        ),
+        _ => allowed(runtime, ceiling),
+    }
 }
 
 impl AccessPicker {
@@ -266,7 +286,16 @@ impl AccessPicker {
             Pending::Session { thread, .. } => store.applied_access(Some(thread)),
             Pending::Next { .. } => None,
         };
-        let applied = wait_applied(&pending, applied_session, store.next_access());
+        let planned_session = match &pending {
+            Pending::Session { thread, .. } => store.claude_resume_access(thread),
+            Pending::Next { .. } => None,
+        };
+        let applied = wait_applied(
+            &pending,
+            applied_session,
+            planned_session,
+            store.next_access(),
+        );
         if applied {
             self.cancel_pending();
             if let Some(open) = self.open.as_mut() {
@@ -276,7 +305,13 @@ impl AccessPicker {
             let mode = match &pending {
                 Pending::Session { mode, .. } | Pending::Next { mode } => *mode,
             };
+            let planned = matches!(&pending, Pending::Session { .. })
+                && applied_session.is_none()
+                && planned_session.is_some();
             self.feedback = Some(match pending {
+                Pending::Session { .. } if planned => {
+                    format!("The saved session will resume in {}.", mode.label())
+                }
                 Pending::Session { .. } => {
                     format!("Permissions for this session are now {}.", mode.label())
                 }
@@ -294,10 +329,16 @@ impl AccessPicker {
 fn wait_applied(
     pending: &Pending,
     applied_session: Option<Access>,
+    planned_session: Option<Access>,
     next_access: Option<Access>,
 ) -> bool {
     match pending {
-        Pending::Session { mode, .. } => applied_session == Some(*mode),
+        // A live session confirms through `access`; a saved one through the
+        // resume mode the host publishes until it starts.
+        Pending::Session { mode, .. } => {
+            applied_session == Some(*mode)
+                || (applied_session.is_none() && planned_session == Some(*mode))
+        }
         // The host publishes the next draft's chosen mode as `next_access`.
         Pending::Next { mode } => next_access == Some(*mode),
     }
@@ -616,6 +657,64 @@ impl Mobile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::{
+        host_protocol::{Cursor, ScopeState, Server, SessionView},
+        links::LinkEvent,
+        store::Profile,
+    };
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn remote(runtime: Runtime) -> Store {
+        Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: runtime.route(None),
+                provider: "test".into(),
+            },
+            |_, _| Ok("request".into()),
+        )
+    }
+
+    fn scope(runtime: Runtime) -> Scope {
+        Scope {
+            project: "/p".into(),
+            route: runtime.route(None),
+        }
+    }
+
+    fn session(id: &str, detail: serde_json::Value) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 0,
+            capabilities: vec!["access".into()],
+            detail,
+        }
+    }
+
+    fn apply(store: &mut Store, runtime: Runtime, sessions: Vec<SessionView>) {
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope(runtime),
+                    connection: "ready".into(),
+                    capabilities: vec!["access".into()],
+                    sessions,
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({}),
+                }],
+            }))],
+            Instant::now(),
+        );
+    }
 
     #[test]
     fn a_worker_ceiling_limits_the_modes_the_phone_lists() {
@@ -648,20 +747,163 @@ mod tests {
             thread: "thread".into(),
             mode: Access::Yolo,
         };
-        assert!(wait_applied(&session, Some(Access::Yolo), None));
-        assert!(!wait_applied(&session, Some(Access::Workspace), None));
+        assert!(wait_applied(&session, Some(Access::Yolo), None, None));
+        assert!(!wait_applied(&session, Some(Access::Workspace), None, None));
         assert!(
-            !wait_applied(&session, None, Some(Access::Yolo)),
+            !wait_applied(&session, None, None, Some(Access::Yolo)),
             "a draft mode cannot confirm a live session"
+        );
+        assert!(
+            wait_applied(&session, None, Some(Access::Yolo), None),
+            "a saved session confirms through its advertised resume mode"
+        );
+        assert!(
+            !wait_applied(&session, Some(Access::Plan), Some(Access::Yolo), None),
+            "a confirmed live mode wins over a stale resume mode"
         );
 
         let next = Pending::Next { mode: Access::Auto };
-        assert!(wait_applied(&next, None, Some(Access::Auto)));
+        assert!(wait_applied(&next, None, None, Some(Access::Auto)));
         assert!(
-            !wait_applied(&next, Some(Access::Auto), None),
+            !wait_applied(&next, Some(Access::Auto), None, None),
             "a live session mode cannot confirm the next draft"
         );
-        assert!(!wait_applied(&next, None, Some(Access::Plan)));
+        assert!(!wait_applied(&next, None, None, Some(Access::Plan)));
+    }
+
+    #[test]
+    fn a_saved_claude_session_shows_the_mode_it_will_resume_in() {
+        let mut store = remote(Runtime::Claude);
+        apply(
+            &mut store,
+            Runtime::Claude,
+            vec![session(
+                "saved",
+                json!({"row": {"id": "saved"}, "access": null, "resume_access": "plan"}),
+            )],
+        );
+        assert_eq!(
+            current(&store, Target::Session, Some("saved")),
+            Some(Access::Plan)
+        );
+
+        let mut picker = AccessPicker {
+            open: Some(Open {
+                scope: scope(Runtime::Claude),
+                thread: Some("saved".into()),
+                target: Target::Session,
+                choice: Some(Access::Plan),
+                problem: None,
+            }),
+            pending: Some(Pending::Session {
+                thread: "saved".into(),
+                mode: Access::Plan,
+            }),
+            ..AccessPicker::default()
+        };
+        picker.reconcile(&store, Some(&scope(Runtime::Claude)), Some("saved"));
+        assert!(picker.pending.is_none(), "the planned mode confirms it");
+        assert!(
+            picker
+                .feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("resume in Plan"))
+        );
+    }
+
+    #[test]
+    fn an_open_antigravity_session_uses_only_the_host_session_choices() {
+        let mut store = remote(Runtime::Antigravity);
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session(
+                "agent",
+                json!({
+                    "row": {"id": "agent"},
+                    "access_choices": ["default", "plan"]
+                }),
+            )],
+        );
+        assert_eq!(
+            choices(&store, Target::Session, Some("agent")),
+            vec![Access::Default, Access::Plan],
+            "the runtime list would also offer YOLO"
+        );
+    }
+
+    #[test]
+    fn an_old_host_without_session_choices_offers_none() {
+        let mut store = remote(Runtime::Antigravity);
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session("agent", json!({"row": {"id": "agent"}}))],
+        );
+        assert!(choices(&store, Target::Session, Some("agent")).is_empty());
+    }
+
+    #[test]
+    fn host_session_choices_still_respect_the_inherited_ceiling() {
+        let mut store = remote(Runtime::Antigravity);
+        let origin = json!({
+            "relation": "worker",
+            "parent": {"project": "/p", "scope": null, "session": null, "runtime": null},
+            "launch": "test",
+            "by_operator": false,
+            "runtime": "antigravity",
+            "route": {"runtime": "antigravity", "billing": "subscription"},
+            "mode": "session",
+            "job_id": 1,
+            "requested": "write",
+            "ceiling": "write"
+        });
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session(
+                "agent",
+                json!({
+                    "row": {"id": "agent"},
+                    "origin": origin,
+                    "access_choices": ["default", "accept_edits", "yolo"]
+                }),
+            )],
+        );
+        assert_eq!(
+            choices(&store, Target::Session, Some("agent")),
+            vec![Access::Default, Access::AcceptEdits]
+        );
+    }
+
+    #[test]
+    fn a_new_antigravity_conversation_keeps_the_runtime_choices() {
+        let store = remote(Runtime::Antigravity);
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![
+                Access::Default,
+                Access::Plan,
+                Access::AcceptEdits,
+                Access::Yolo
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fixed_host_start_bounds_the_next_mode_and_its_choices() {
+        let mut store = remote(Runtime::Codex);
+        store.set_host_start(Some(Level::Write));
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::Workspace),
+            "the host would clamp YOLO to Workspace"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly, Access::Workspace],
+            "YOLO cannot be requested above the host's starting bound"
+        );
     }
 
     #[test]
