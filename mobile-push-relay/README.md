@@ -31,6 +31,23 @@ There are no default live credentials and no credential discovery. The
 listener defaults to `127.0.0.1`; it writes plain HTTP, so a deployment names
 its private interface and terminates TLS at an ingress in front of it.
 
+## Pilot hosting
+
+Run the pilot as one continuously running container with a persistent state
+mount. Vercel Hobby is for personal, non-commercial use, and its Git
+integration excludes repositories owned by an organization. [Hobby plan](https://vercel.com/docs/plans/hobby) · [Vercel limits](https://vercel.com/docs/limits)
+
+The current relay needs one durable SQLite file and a running dispatcher.
+Vercel Functions give each instance temporary scratch space, and Hobby cron
+runs at most once a day. The relay would require a shared durable store and
+a dispatcher that wakes within the two-minute event expiry to use that
+runtime. [Vercel function storage](https://vercel.com/docs/functions/runtimes#file-system-support) · [Vercel cron limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
+
+On the relay host, verify outbound TLS on port 443 to `api.push.apple.com` with
+HTTP/2 and to Google OAuth and FCM. Then send through each enabled provider
+to a signed phone enrolled in the pilot. Check cold-start routing for a live
+approval, a resolved approval, and an offline paired host. [Container setup](CONTAINER.md)
+
 ## APNs transport
 
 ```js
