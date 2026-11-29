@@ -6,8 +6,26 @@ registrations and queued events for a single-container pilot. Node 22.13 or
 newer runs the local tests.
 
 ```sh
-node --test mobile-push-relay/test/*.test.js
+cd mobile-push-relay && npm ci && npm test
 ```
+
+## Running the relay
+
+`npm start` in this directory runs the production entry point: it reads the
+trusted configuration from mounted files named by `OX_RELAY_*` variables,
+opens one SQLite store, creates only the configured provider adapters, and
+serves the host API until `SIGTERM` or `SIGINT`. See [RUNNING.md](RUNNING.md)
+for the variable table, the host credential and service account formats, the
+shutdown bounds and the fixed startup failure codes.
+
+```sh
+npm ci
+npm start
+```
+
+There are no default live credentials and no credential discovery. The
+listener defaults to `127.0.0.1`; it writes plain HTTP, so a deployment names
+its private interface and terminates TLS at an ingress in front of it.
 
 ## APNs transport
 
@@ -63,6 +81,11 @@ the adapter with `targetField: 'fid'` and pass the installation ID as
 `routingToken`. The default `targetField: 'token'` accepts existing FCM
 registration tokens. Both send a single destination in the
 [FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
+The Android alert uses the app's `dev.ox.mobile.action.APPROVAL` intent action
+and carries only the opaque `approval_ref` in its data. The Firebase client
+handles the notification directly so the tap can carry the typed intent. The
+paired host remains responsible for looking up and authorizing the request.
 
 ## Durable event storage
 
@@ -340,7 +363,12 @@ is read.
 | `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
 | `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 
-`provider` is `apns` or `fcm`. `expiresAt` is epoch milliseconds on the relay
+`provider` is `apns` or `fcm`. A deployment creates adapters only for the
+providers it configured, so a registration (`PUT`) for the other
+provider is refused with `422 {"error":"provider_unavailable"}` before the
+store is touched. The check runs after authentication and does not apply to
+revocation (`DELETE`): an installation registered while that provider was
+configured can still be removed. `expiresAt` is epoch milliseconds on the relay
 clock; it must be in the future and no further ahead than
 `maxNotificationLifetimeMs`. A repeated `(host, installation, eventRef)` returns
 `duplicate` and is the same delivery, matching the store's at-least-once
@@ -464,6 +492,7 @@ a value copied from the request.
 | `410` | `{"error":"revoked"}` | the installation was revoked |
 | `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
 | `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
+| `422` | `{"error":"provider_unavailable"}` | this deployment configured no adapter for the registration's provider |
 | `429` | `{"error":"fence_capacity"}` | host fence set full; `Retry-After` only when a revoke fence will age out |
 | `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
 | `500` | `{"error":"internal"}` | unexpected handler failure |
@@ -506,6 +535,13 @@ its private interface and a fixed port. `start()` resolves with the bound
 address; `address()` returns it while the listener is open and `null` before
 start and after stop. `stop()` is idempotent, and a stopped service cannot
 start again; create another one over the same store instead.
+
+The host API accepts a registration only for a provider in the adapter set the
+service built, so an APNs-only service answers an FCM registration with `422
+{"error":"provider_unavailable"}` and the reverse. That set comes from the
+adapters `PushDispatcher` validated. A standalone `createHostApi` without a
+`providers` option keeps accepting both providers, as before; pass `providers`
+to narrow it.
 
 ### Bounds and the dispatch loop
 

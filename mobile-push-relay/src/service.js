@@ -41,7 +41,8 @@ const MAX_CONNECTIONS_CHECK_INTERVAL_MS = 1_000;
  *
  * - `store`: an open `RelayStore`; the service never opens or closes it.
  * - `hosts`: the trusted credential configuration for `createHostApi`.
- * - `adapters`: the provider adapters for `PushDispatcher`.
+ * - `adapters`: the provider adapters for `PushDispatcher`. Their keys are the
+ *   only providers the host API accepts registrations for.
  *
  * The service owns one HTTP listener and one dispatch loop. It starts no
  * timer when idle beyond the loop's bounded sleep, creates no socket before
@@ -191,6 +192,10 @@ class RelayService {
     const handle = createHostApi({
       store,
       hosts,
+      // An APNs-only or FCM-only deployment answers a registration for the
+      // missing provider with a fixed `provider_unavailable` instead of
+      // storing a delivery no adapter can send.
+      providers: this.#dispatcher.providers(),
       maxBodyBytes,
       maxNotificationLifetimeMs,
       now,

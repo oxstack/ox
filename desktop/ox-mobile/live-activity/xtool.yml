@@ -1,0 +1,7 @@
+version: 1
+bundleID: dev.ox.mobile.liveactivity-probe
+product: OXLiveActivityPrototype
+infoPath: Support/OXLiveActivityPrototype-Info.plist
+extensions:
+  - product: OXLiveActivityWidget
+    infoPath: Support/OXLiveActivityWidget-Info.plist
