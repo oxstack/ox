@@ -280,6 +280,24 @@ pub(crate) struct Session {
     socket: UnixStream,
 }
 
+/// Whether `event` is the snapshot for exactly this scope.
+///
+/// A fresh scoped subscription is answered with one snapshot holding the
+/// state whose scope is exactly the requested one. A tap checks this before
+/// it trusts the provisional store.
+#[cfg(target_os = "ios")]
+pub(crate) fn is_scope_snapshot(event: &LinkEvent, scope: &Scope) -> bool {
+    matches!(
+        event,
+        LinkEvent::Host(frame)
+            if matches!(
+                frame.as_ref(),
+                Server::Snapshot { scopes, .. }
+                    if scopes.len() == 1 && &scopes[0].scope == scope
+            )
+    )
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Both);
