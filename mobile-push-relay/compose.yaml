@@ -1,0 +1,59 @@
+# Self-operated single-container pilot. See CONTAINER.md for the host setup,
+# credential permissions, TLS ingress, upgrade and backup procedure.
+#
+# Create these directories first, owned by uid/gid 10001 with mode 0700:
+#   state/    durable SQLite directory (relay.sqlite, -wal, -shm)
+#   secrets/  hosts.json, apns.p8 and/or firebase.json, each mode 0400
+# These defaults are relative to this file. To use the /srv layout in
+# CONTAINER.md, set OX_RELAY_STATE_DIR and OX_RELAY_CREDENTIALS_DIR in .env.
+#
+# Put the non-secret provider ids in .env beside this file. Leave a provider's
+# variables unset to disable it; at least one provider must be complete.
+name: ox-push-relay
+
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ox-mobile-push-relay:local
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    restart: unless-stopped
+    # Must exceed OX_RELAY_SHUTDOWN_TIMEOUT_MS (default 15000) with margin.
+    stop_grace_period: 25s
+    ports:
+      # Keep this on the loopback interface of the host that terminates TLS.
+      # For a proxy in another container, remove the port and use an internal
+      # network instead.
+      - "127.0.0.1:8080:8080"
+    environment:
+      OX_RELAY_STATE_DIR: /var/lib/ox-push-relay
+      OX_RELAY_HOST: 0.0.0.0
+      OX_RELAY_PORT: "8080"
+      OX_RELAY_HOSTS_FILE: /run/secrets/hosts.json
+      OX_RELAY_APNS_KEY_FILE: ${OX_RELAY_APNS_KEY_FILE:-}
+      OX_RELAY_APNS_KEY_ID: ${OX_RELAY_APNS_KEY_ID:-}
+      OX_RELAY_APNS_TEAM_ID: ${OX_RELAY_APNS_TEAM_ID:-}
+      OX_RELAY_APNS_TOPIC: ${OX_RELAY_APNS_TOPIC:-}
+      OX_RELAY_FCM_SERVICE_ACCOUNT_FILE: ${OX_RELAY_FCM_SERVICE_ACCOUNT_FILE:-}
+      OX_RELAY_FCM_PROJECT_ID: ${OX_RELAY_FCM_PROJECT_ID:-}
+    volumes:
+      - type: bind
+        source: ${OX_RELAY_STATE_DIR:-./state}
+        target: /var/lib/ox-push-relay
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OX_RELAY_CREDENTIALS_DIR:-./secrets}
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
