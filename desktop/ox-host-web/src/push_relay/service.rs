@@ -2,8 +2,9 @@
 //!
 //! The settings surface exposes three signed actions:
 //!
-//! - `native_push_status` reads the durable enrollment record and answers with
-//!   exactly one of `not_configured`, `disabled`, `pending` or `enabled`.
+//! - `native_push_status` reads the durable enrollment record and reports
+//!   `not_configured`, `disabled`, `pending` or `enabled`. An opted-in status
+//!   read for an active enrollment also gets its opaque routing hint.
 //! - `native_push_enable` records the provider and routing token for the
 //!   calling paired phone and leaves the installation pending until the relay
 //!   confirms the operation generation.
@@ -165,26 +166,40 @@ impl Service {
     /// Read the fixed status for one authenticated phone. This touches only
     /// the relay configuration and the local enrollment file.
     pub(crate) async fn status(&self, device: &str) -> Status {
+        self.read_status(device, false).await.0
+    }
+
+    /// Read status and its routing hint from the same durable enrollment record.
+    pub(crate) async fn status_with_hint(&self, device: &str) -> (Status, Option<String>) {
+        self.read_status(device, true).await
+    }
+
+    async fn read_status(&self, device: &str, include_hint: bool) -> (Status, Option<String>) {
         let Some(device) = device_id(device) else {
-            return Status::NotConfigured;
+            return (Status::NotConfigured, None);
         };
         if !self.configured().await {
-            return Status::NotConfigured;
+            return (Status::NotConfigured, None);
         }
         match self
             .file(move |store| {
                 store.settle()?;
-                Ok(store.view(&device).map(|view| view.state()))
+                Ok(store.view(&device))
             })
             .await
         {
-            Ok(Some(enrollment::State::PendingRegistration)) => Status::Pending,
-            Ok(Some(enrollment::State::Active)) => Status::Enabled,
-            Ok(Some(enrollment::State::PendingRevocation)) => Status::Disabled,
-            Ok(None) => Status::Disabled,
+            Ok(Some(view)) => match view.state() {
+                enrollment::State::PendingRegistration => (Status::Pending, None),
+                enrollment::State::Active => (
+                    Status::Enabled,
+                    include_hint.then(|| view.installation_id().routing_hint_v1()),
+                ),
+                enrollment::State::PendingRevocation => (Status::Disabled, None),
+            },
+            Ok(None) => (Status::Disabled, None),
             // A host that cannot read its own enrollment state cannot promise
             // delivery either. The reason is never put in the reply.
-            Err(_) => Status::NotConfigured,
+            Err(_) => (Status::NotConfigured, None),
         }
     }
 

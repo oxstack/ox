@@ -17,6 +17,7 @@ import {
   MAX_OPERATION_LIFETIME_MS,
   SqliteRelayStore,
 } from '../src/store/sqlite-store.js';
+import { PAIRING_HINT } from './helpers.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOST_A = 'host-alpha';
@@ -812,6 +813,8 @@ test('refuses malformed, non-object, duplicate-key and unknown-field bodies', as
 
   for (const body of [
     JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: NOW + 1_000, hostId: HOST_A }),
+    notifyBody({ pairingHint: PAIRING_HINT }),
+    notifyBody({ pairing_hint: PAIRING_HINT }),
     JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: '1000' }),
     JSON.stringify({ installationId: INSTALLATION, eventRef: eventRef('x'), expiresAt: 1.5 }),
     JSON.stringify({ installationId: INSTALLATION, eventRef: 7, expiresAt: NOW + 1_000 }),

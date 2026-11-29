@@ -17,11 +17,14 @@ const MAX_PAYLOAD_BYTES = 4096;
 /** Never wait past the moment the alert stops being useful. */
 const REQUEST_TIMEOUT_MS = 10_000;
 
-/** The alert body is fixed here; only the opaque reference is added. */
-export function buildApnsPayload(approvalRef) {
+/** The alert copy is fixed. Its data carries the opaque reference and optional hint. */
+export function buildApnsPayload(approvalRef, pairingHint) {
   return {
     aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
-    ox: { approval_ref: approvalRef },
+    ox: {
+      approval_ref: approvalRef,
+      ...(pairingHint === undefined ? {} : { pairing_hint: pairingHint }),
+    },
   };
 }
 
@@ -55,13 +58,13 @@ export class ApnsPushAdapter {
   }
 
   /**
-   * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number }} request
+   * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number, pairingHint?: string }} request
    */
   async send(request) {
     const parsed = readApprovalRequest(request);
     if (parsed.expiresAtMs <= this.#now()) return expired('apns');
 
-    const payload = JSON.stringify(buildApnsPayload(parsed.approvalRef));
+    const payload = JSON.stringify(buildApnsPayload(parsed.approvalRef, parsed.pairingHint));
     if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) {
       return invalidRequest('apns', 'payload_too_large');
     }

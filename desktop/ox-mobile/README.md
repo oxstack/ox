@@ -266,6 +266,16 @@ The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
 
+For CI signing, configure an `android-release` environment restricted to
+`main`. Set its `OX_ANDROID_SIGNING_KEYSTORE_BASE64` and
+`OX_ANDROID_SIGNING_STORE_PASSWORD` secrets, and add the optional
+`OX_ANDROID_SIGNING_KEY_PASSWORD` secret if the key uses a separate password.
+Set `OX_ANDROID_SIGNING_ALIAS` and `OX_ANDROID_SIGNING_CERT_SHA256` as
+environment variables. Then set the repository variable
+`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the unsigned APK
+from the same run and publishes `mobile-android-arm64-signed` after checking
+the release certificate and alignment. Keep the signing key for future updates.
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
@@ -286,6 +296,23 @@ targetSdk 36, the keyboard inset adapter,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
 the selected ABI is packaged.
 
+To build the unsigned ARM64 Firebase release, pass the same version variables
+as the standard APK:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
+```
+
+This writes `desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.apk`
+with the release Rust library and the same Firebase manifest as the debug
+pilot. Pass that APK to `sign-android-apk.sh` on the separate signing machine.
+The Firebase client JSON is bundled as app configuration. Keep the release
+keystore on the signing machine and the Firebase service account on the relay.
+Use one increasing Android version-code sequence for both variants because
+they share the same package name. Delivery also needs a relay configured for
+the Firebase project registered to this app.
+
 The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
 Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
@@ -299,7 +326,7 @@ resolved to one absolute directory before Gradle, `TMPDIR` or
 
 Gradle itself is not pinned to a version number. An installed `gradle` is
 probed first: it is used when a configure pass over the whole
-`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`:app:assembleDebug` or `:app:assembleRelease` task graph succeeds. Otherwise the script reads
 `https://services.gradle.org/versions/all`, Gradle's own release metadata, and
 takes the newest official stable release of each minor line (`9.5`, `8.14`,
 ...) that Gradle reports as built at least 24 hours earlier. Every managed run
@@ -350,7 +377,7 @@ without a network or Gradle.
 
 The pilot also contains the optional Rust/Java adapter. It is compiled only
 with the `android-fcm` Cargo feature, which `build-android-fcm.sh` enables
-after the normal no-config APK has been built. The normal APK and emulator
+for both Firebase variants. The normal APK and emulator
 check keep the existing manifest, Java host and permission set; none of the
 Firebase Java classes are on their source path.
 
@@ -553,9 +580,11 @@ The signing environment uses these values with the existing App Store Connect ke
 | `APPLE_IOS_APP_STORE_PROFILE_BASE64` | Base64 App Store Connect provisioning profile for `dev.ox.mobile` using that identity |
 
 The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
-`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After Apple processes
-the build, select it in an internal TestFlight group and add your
-App Store Connect user as a tester.
+`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After an accepted upload,
+the release job checks the processing state of that exact build and records it
+in the run summary. Apple can still be processing the build when this check
+ends. After processing, select the build in an internal TestFlight group and
+add your App Store Connect user as a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
 
 For the internal Live Activity pilot, register the extension App ID
 `dev.ox.mobile.LiveActivityWidget` and create an App Store Connect provisioning profile

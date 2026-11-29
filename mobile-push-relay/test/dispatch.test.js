@@ -14,6 +14,8 @@ import {
   DEVICE_TOKEN,
   KEY_ID,
   NOW,
+  PAIRING_HINT,
+  PAIRING_HINT_INSTALLATION,
   TEAM_ID,
   TOPIC,
   apnsKey,
@@ -173,15 +175,17 @@ test('dispatches an APNs lease and settles it as delivered', async (t) => {
   assert.equal(encoded.includes(ref), false);
 });
 
-test('dispatches an FCM lease and settles it as delivered', async (t) => {
+test('derives the host wire vector from a validated FCM lease and settles it', async (t) => {
   const { open, clock } = workspace(t);
   const store = open();
   await register(store, {
+    installationId: PAIRING_HINT_INSTALLATION,
     provider: Provider.FCM,
     routingToken: FCM_TOKEN,
   });
   const ref = eventRef('dispatch-fcm');
-  await enqueue(store, ref);
+  const target = { installationId: PAIRING_HINT_INSTALLATION };
+  await enqueue(store, ref, target);
 
   const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
   const fcm = new FcmPushAdapter({
@@ -203,25 +207,44 @@ test('dispatches an FCM lease and settles it as delivered', async (t) => {
   const [call] = transport.calls;
   assert.equal(call.projectId, FCM_PROJECT);
   assert.equal(JSON.parse(call.body).message.token, FCM_TOKEN);
-  assert.equal(JSON.parse(call.body).message.data.approval_ref, ref);
+  assert.deepEqual(JSON.parse(call.body).message.data, { approval_ref: ref, pairing_hint: PAIRING_HINT });
+  for (const value of [HOST, PAIRING_HINT_INSTALLATION, FCM_ACCESS_TOKEN]) {
+    assert.ok(!call.body.includes(value));
+  }
+  assert.ok(!JSON.stringify(result).includes(PAIRING_HINT));
   assert.equal(
-    (await enqueue(store, ref)).delivery.state,
+    (await enqueue(store, ref, target)).delivery.state,
     DeliveryState.DELIVERED,
   );
+});
+
+test('dispatches a legacy 43-character installation ID without a hint', async (t) => {
+  const { open } = workspace(t);
+  const store = open();
+  const target = { installationId: `${PAIRING_HINT_INSTALLATION.slice(0, -1)}B` };
+  await register(store, target);
+  const ref = eventRef('legacy-installation');
+  await enqueue(store, ref, target);
+  const apns = stubAdapter([outcome(Status.DELIVERED)]);
+  const dispatcher = new PushDispatcher({ store, adapters: { apns } });
+
+  assert.equal((await dispatcher.dispatchBatch()).delivered, 1);
+  assert.deepEqual(apns.calls, [{ routingToken: TOKEN_A, approvalRef: ref, expiresAt: NOW + 60_000 }]);
 });
 
 test('revalidates the lease before the send and skips a rotated registration', async (t) => {
   const { open } = workspace(t);
   const base = open();
-  await register(base);
-  await enqueue(base, eventRef('rotate-before-send'));
+  const target = { installationId: PAIRING_HINT_INSTALLATION };
+  await register(base, target);
+  await enqueue(base, eventRef('rotate-before-send'), target);
 
   // Rotate after the claim and before the dispatcher's own lease check, which
   // is the window a real rotation or revocation lands in.
   const store = delegate(base, {
     async claimDeliveries(request) {
       const leases = await base.claimDeliveries(request);
-      if (leases.length > 0) await register(base, { routingToken: TOKEN_B });
+      if (leases.length > 0) await register(base, { ...target, routingToken: TOKEN_B });
       return leases;
     },
   });
@@ -234,7 +257,7 @@ test('revalidates the lease before the send and skips a rotated registration', a
   assert.equal(result.sent, 0);
   assert.equal(apns.calls.length, 0, 'the old token was never sent');
 
-  const fresh = await enqueue(base, eventRef('after-rotation'));
+  const fresh = await enqueue(base, eventRef('after-rotation'), target);
   assert.equal(fresh.status, EnqueueStatus.QUEUED);
   const [lease] = await base.claimDeliveries();
   assert.equal(lease.routingToken, TOKEN_B);

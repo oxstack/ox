@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test App Store Connect processing status
+        run: python3 -m unittest discover -s desktop/ox-mobile/tests -p test_testflight_processing.py
       - name: Install Rust for iPhone
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios
       - name: Select the TestFlight package
@@ -59,10 +61,19 @@ jobs:
         run: |
           bash desktop/ox-mobile/check-ios-launch.sh \
             "$RUNNER_TEMP/ox-ios-target/aarch64-apple-ios-sim/OXGPUIProbe.app" "$RUNNER_TEMP/ox-ios-launch"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload iOS simulator diagnostics
+        id: ios_launch_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
+        continue-on-error: true
         with:
           name: mobile-ios-launch
+          path: ${{ runner.temp }}/ox-ios-launch
+      - name: Retry iOS simulator diagnostics upload
+        if: ${{ always() && !cancelled() && steps.ios_launch_artifact.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mobile-ios-launch-retry
           path: ${{ runner.temp }}/ox-ios-launch
 
   android:
@@ -181,6 +192,53 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  sign-android:
+    name: Sign the Android arm64 release APK
+    needs: android
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.OX_ANDROID_SIGN_RELEASE == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: android-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: desktop/ox-mobile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mobile-android-arm64-unsigned
+          path: ${{ runner.temp }}/ox-android-unsigned
+      - name: Sign the APK and verify the certificate
+        env:
+          OX_ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.OX_ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          OX_ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.OX_ANDROID_SIGNING_STORE_PASSWORD }}
+          OX_ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.OX_ANDROID_SIGNING_KEY_PASSWORD }}
+          OX_ANDROID_SIGNING_ALIAS: ${{ vars.OX_ANDROID_SIGNING_ALIAS }}
+          OX_ANDROID_SIGNING_CERT_SHA256: ${{ vars.OX_ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${OX_ANDROID_SIGNING_KEYSTORE_BASE64:?Missing Android release keystore}"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/ox-android-key.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          export OX_ANDROID_SIGNING_KEYSTORE="$work/keystore"
+          printf '%s' "$OX_ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$OX_ANDROID_SIGNING_KEYSTORE"
+          unset OX_ANDROID_SIGNING_KEYSTORE_BASE64
+          mkdir -p "$RUNNER_TEMP/ox-android-signed"
+          desktop/ox-mobile/sign-android-apk.sh \
+            "$RUNNER_TEMP/ox-android-unsigned/OXMobile-unsigned.apk" \
+            "$RUNNER_TEMP/ox-android-signed/OXMobile.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mobile-android-arm64-signed
+          path: ${{ runner.temp }}/ox-android-signed/OXMobile.apk
+          if-no-files-found: error
+          compression-level: 0
+
   upload:
     name: Sign and upload to TestFlight
     needs: [build, launch]
@@ -233,4 +291,14 @@ jobs:
           if ! grep -Fq 'UPLOAD SUCCEEDED' "$upload_log"; then
             echo '::error::App Store Connect did not report a successful upload.'
             exit 1
+          fi
+          if ! processing_status="$(python3 desktop/ox-mobile/check-testflight-processing.py \
+            "$RUNNER_TEMP/OXMobile.ipa" "$API_PRIVATE_KEYS_DIR/AuthKey_${APPLE_API_KEY_ID}.p8" \
+            "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID")"; then
+            echo '::warning::See the App Store Connect processing report below.'
+          fi
+          printf '%s\n' "$processing_status"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            printf '%s\n' "$processing_status" >> "$GITHUB_STEP_SUMMARY" ||
+              echo '::warning::Could not write the App Store Connect processing summary.'
           fi

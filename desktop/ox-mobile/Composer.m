@@ -28,6 +28,7 @@ enum {
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
            enterSends:(BOOL)enterSends
+          attachments:(BOOL)attachments
                  text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
 @end
@@ -59,6 +60,7 @@ static __weak OXComposer *composer;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
     BOOL _enterSends;
+    BOOL _hasAttachments;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
@@ -222,7 +224,8 @@ static __weak OXComposer *composer;
 - (void)updateActions {
     _placeholder.hidden = _editor.text.length != 0;
     _send.enabled = _canSubmit && _pendingSubmit == 0 && _editor.markedTextRange == nil &&
-        [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0;
+        (_hasAttachments ||
+         [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0);
     [self updateSuggestions];
 }
 
@@ -353,6 +356,7 @@ static __weak OXComposer *composer;
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
            enterSends:(BOOL)enterSends
+          attachments:(BOOL)attachments
                  text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
     if (_epoch != epoch) {
@@ -382,6 +386,7 @@ static __weak OXComposer *composer;
     self.hidden = !visible;
     _canSubmit = canSubmit;
     _enterSends = enterSends;
+    _hasAttachments = attachments;
     _stop.hidden = !running;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
@@ -488,7 +493,7 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool can_submit, bool running, bool enter_sends, bool attachments,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
@@ -516,7 +521,7 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
-                      canSubmit:can_submit running:running enterSends:enter_sends
+                      canSubmit:can_submit running:running enterSends:enter_sends attachments:attachments
                             text:value ?: @"" suggestions:rows];
     });
 }
