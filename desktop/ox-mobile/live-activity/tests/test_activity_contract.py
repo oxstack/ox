@@ -113,6 +113,24 @@ class ActivityContractTests(unittest.TestCase):
         for forbidden in ("Button(", "Link(", "widgetURL", ".onOpenURL", "openURL"):
             self.assertNotIn(forbidden, source)
 
+    def test_bridge_marks_live_content_stale_after_two_minutes(self):
+        source = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityBridge.swift")
+        self.assertIn("private static let staleAfter: TimeInterval = 120", source)
+        self.assertIn(
+            "staleDate: Date().addingTimeInterval(Self.staleAfter)",
+            source,
+        )
+        self.assertIn(
+            "ActivityContent(state: OXSessionActivitySnapshot.ended(), staleDate: nil)",
+            source,
+        )
+
+    def test_widget_shows_a_neutral_stale_state(self):
+        source = read("Sources/OXLiveActivityWidget/OXLiveActivityWidget.swift")
+        self.assertIn("context.isStale", source)
+        self.assertIn('"Status unavailable"', source)
+        self.assertIn('"clock"', source)
+
     def test_app_plist_enables_live_activities(self):
         with (ROOT / "Support/OXLiveActivityPrototype-Info.plist").open("rb") as file:
             plist = plistlib.load(file)
