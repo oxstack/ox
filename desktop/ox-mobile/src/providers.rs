@@ -717,7 +717,7 @@ impl Providers {
             )
             .when(self.model_removal_request(editor).is_some(), |form| {
                 form.child(
-                    button("review-remove-static-model", "Remove static model…")
+                    button("review-remove-static-model", "Remove model…")
                         .disabled(fields_disabled)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.review_model_removal(window, cx);
@@ -1138,11 +1138,11 @@ fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {
 }
 
 fn column() -> gpui::Div {
-    div().flex().flex_col().min_h_0().gap_2()
+    div().flex().flex_col().flex_shrink_0().gap_2()
 }
 
 fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    column().id(id).flex_1().overflow_y_scroll()
+    column().id(id).flex_1().min_h_0().overflow_y_scroll()
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
