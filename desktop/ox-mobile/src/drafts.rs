@@ -36,6 +36,15 @@ const SUFFIX: &str = ".json";
 /// written as 32 lowercase hexadecimal digits.
 const PAIRING_ID_LEN: usize = 32;
 
+/// The registry may reuse a pairing reference for a new credential at the same
+/// origin. The in-memory cache has the same credential boundary as disk.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DraftKey {
+    pub(crate) pairing: String,
+    pub(crate) credential: String,
+    pub(crate) scope: Scope,
+}
+
 pub(crate) struct DraftStorage {
     identity: String,
     path: PathBuf,
@@ -266,6 +275,24 @@ mod tests {
         storage
             .replace_scope(scope, [(None, text.to_owned())], [])
             .unwrap();
+    }
+
+    #[test]
+    fn a_reused_pairing_reference_does_not_restore_the_old_credential_cache() {
+        let old = DraftKey {
+            pairing: A.to_owned(),
+            credential: "previous-credential".into(),
+            scope: scope("/work"),
+        };
+        let mut re_paired = old.clone();
+        re_paired.credential = "replacement-credential".into();
+        let mut other_host = old.clone();
+        other_host.pairing = B.to_owned();
+        let mut cache = std::collections::HashMap::from([(old, "unsent draft")]);
+
+        assert_eq!(cache.remove(&re_paired), None);
+        assert_eq!(cache.remove(&other_host), None);
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

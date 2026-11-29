@@ -52,7 +52,11 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, drafts::DraftStorage, file_change};
+use crate::{
+    devices,
+    drafts::{DraftKey, DraftStorage},
+    file_change,
+};
 
 #[cfg(target_os = "ios")]
 use crate::{
@@ -324,7 +328,7 @@ pub(crate) struct Mobile {
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
     linked_workers_owner: Option<(Scope, String)>,
-    drafts: HashMap<(Option<String>, Scope), ReplicaDrafts>,
+    drafts: HashMap<DraftKey, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
@@ -1447,6 +1451,8 @@ impl Mobile {
         self.abandon_host(window, cx);
         // One app-private file per local pairing, still gated by the
         // per-credential identity envelope inside it.
+        self.drafts
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
         self.pairing = Some(pairing);
         #[cfg(target_os = "ios")]
@@ -1467,7 +1473,15 @@ impl Mobile {
         self.bind_android_alerts(window, cx);
     }
 
-    /// Put the current host's local drafts aside under its pairing reference
+    fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
+        Some(DraftKey {
+            pairing: self.pairing.clone()?,
+            credential: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope,
+        })
+    }
+
+    /// Put the current host's local drafts aside under its pairing and credential
     /// and reset everything scoped to it. The drafts stay in memory so
     /// switching back to the same pairing and scope restores them.
     ///
@@ -1485,10 +1499,9 @@ impl Mobile {
         self.catalog.stop();
         self.stop_live_activity();
         self.clear_mention_search();
-        if let Some(previous_scope) = self.scope.clone()
+        if let Some(key) = self.scope.clone().and_then(|scope| self.draft_key(scope))
             && let Some(drafts) = self.store_mut().and_then(Store::take_replica_drafts)
         {
-            let key = (self.pairing.clone(), previous_scope);
             self.drafts.insert(key, drafts);
         }
         self.events = None;
@@ -1868,14 +1881,15 @@ impl Mobile {
                     }
                 } else {
                     app.flush_drafts();
-                    if let Some(previous_scope) = app.scope.clone()
+                    if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
-                        let key = (app.pairing.clone(), previous_scope);
                         app.drafts.insert(key, drafts);
                     }
-                    let key = (app.pairing.clone(), resolved.clone());
-                    if let Some(drafts) = app.drafts.remove(&key) {
+                    let cached = app
+                        .draft_key(resolved.clone())
+                        .and_then(|key| app.drafts.remove(&key));
+                    if let Some(drafts) = cached {
                         session.store.restore_replica_drafts(drafts);
                     } else {
                         app.restore_persisted_drafts(&resolved, &mut session.store);
@@ -2840,8 +2854,7 @@ impl Mobile {
                     Ok((next, warning)) => {
                         app.abandon_host(window, cx);
                         // Only this host's drafts go; the other hosts keep theirs.
-                        app.drafts
-                            .retain(|(host, _), _| host.as_deref() != Some(removed.as_str()));
+                        app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
