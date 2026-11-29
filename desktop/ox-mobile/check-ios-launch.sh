@@ -43,32 +43,42 @@ device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
 "${simctl[@]}" boot "$device"
 "${simctl[@]}" bootstatus "$device" -b
 "${simctl[@]}" install "$device" "$app"
-stdout="$artifacts/stdout.log"
-stderr="$artifacts/stderr.log"
-touch "$stdout" "$stderr"
-launch="$("${simctl[@]}" launch --stdout="$stdout" --stderr="$stderr" "$device" "$bundle")"
-printf '%s\n' "$launch"
-pid="${launch##* }"
-if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+launch_ready() {
+  local mode="$1" marker="$2" stderr="$3"
+  grep -Fq "$marker" "$stderr" &&
+    { [[ "$mode" != launch ]] || grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"; }
+}
+
+check_launch() {
+  local mode="$1" marker="$2"
+  shift 2
+  local stdout="$artifacts/$mode-stdout.log" stderr="$artifacts/$mode-stderr.log"
+  local launch pid
+  touch "$stdout" "$stderr"
+  launch="$("${simctl[@]}" launch --terminate-running-process --stdout="$stdout" \
+    --stderr="$stderr" "$device" "$bundle" "$@")"
+  printf '%s\n' "$launch"
+  pid="${launch##* }"
+  if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
     echo 'The simulator did not return an app process ID.' >&2
     exit 1
-fi
+  fi
 
-launch_ready() {
-    grep -Fq 'OX Mobile scene active' "$stderr" &&
-        grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"
-}
-for _attempt in {1..30}; do
-    if ! kill -0 "$pid" 2>/dev/null || launch_ready; then
-        break
+  for _attempt in {1..30}; do
+    if ! kill -0 "$pid" 2>/dev/null || launch_ready "$mode" "$marker" "$stderr"; then
+      break
     fi
     sleep 1
-done
-sleep 3
-"${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/launch.png"
-if ! kill -0 "$pid" 2>/dev/null || ! launch_ready; then
+  done
+  sleep 3
+  "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png"
+  if ! kill -0 "$pid" 2>/dev/null || ! launch_ready "$mode" "$marker" "$stderr"; then
     cat "$stderr" >&2
-    echo 'OX Mobile did not reach an active scene with a working Keychain lookup.' >&2
+    echo "OX Mobile did not complete the $mode launch check." >&2
     exit 1
-fi
-echo 'OX Mobile reached an active scene and checked for the paired host in Keychain.'
+  fi
+}
+
+check_launch launch 'OX Mobile scene active'
+check_launch input-test 'OX Mobile native input test laid out' --input-test
+echo 'OX Mobile reached the pairing screen, checked Keychain, and laid out the native editor.'
