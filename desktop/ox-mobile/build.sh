@@ -88,6 +88,7 @@ qr_object="$out/QRScanner.o"
   -c QRScanner.m -o "$qr_object"
 objects+=("$qr_object")
 native_libraries+=(-framework AVFoundation)
+native_libraries+=(-framework LocalAuthentication)
 
 key_prompt_object="$out/ProviderKeyPrompt.o"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \

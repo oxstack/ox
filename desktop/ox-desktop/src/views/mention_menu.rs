@@ -65,11 +65,7 @@ fn image_size_label(img: &ImageInput) -> String {
 
 pub fn format_file_mention_tag(project: &Path, path: &Path) -> String {
     let display = path.strip_prefix(project).unwrap_or(path).to_string_lossy();
-    if display.chars().any(char::is_whitespace) {
-        format!("@{}", serde_json::json!(display.as_ref()))
-    } else {
-        format!("@{display}")
-    }
+    ox_desk_core::mentions::tag(&display)
 }
 
 fn mention_spans_in_text(text: &str) -> Vec<(std::ops::Range<usize>, String)> {

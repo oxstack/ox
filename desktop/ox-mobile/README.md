@@ -57,10 +57,14 @@ again** after reconnecting if an update could not reach the host.
    installation `install.sh` did not create shows its status and guidance with
    no controls.
 6. Open **Settings → Running processes** to see the host's live sessions.
-   **End** ends an idle session and its idle workers. Transcript history is
-   kept. The host refuses a session that started work, and the screen then
-   shows the host's own list. A running turn, the warm draft process, an
-   OpenCode route and a Codex process serving several sessions offer no end.
+   **End** ends one idle session and its idle workers; **End N idle sessions**
+   ends every idle session the list offered in one tap, with the count on the
+   control. Transcript history is kept. A tap freezes the sessions shown, asks
+   the host for a fresh list, and ends only those still idle, so a session that
+   started work is left alone and the host still decides every end. The screen
+   then shows the host's own list, and says so when only some ended or the link
+   broke. A running turn, the warm draft process, an OpenCode route and a Codex
+   process serving several sessions offer no end.
 
 OX Mobile upgrades its saved pairing on launch. Returning to an older build
 requires pairing again. If the saved record is unreadable, **Reset pairing
@@ -78,8 +82,22 @@ in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+**Appearance** on the pairing screen and in Host settings offers System, Light
+and Dark. The choice applies at once to the GPUI screens, the system bars and
+the iPhone composer, and is stored on this phone. System follows the phone's
+own setting: a change made while OX Mobile is on screen is picked up at once,
+and one made while it was in the background when OX Mobile becomes active
+again. The iPhone composer keeps the system text size rather than OX Mobile's
+text size.
+
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+Type `@` to list files the host found in the open project and tap one to
+insert its path. On iPhone the list follows the UIKit caret through the
+whole draft, so a mention in the middle of a message works the same as on
+Android; the token is replaced in place and the text after it is kept. A tap
+only changes the draft; it never sends, reads the file or acts on another
+conversation.
 
 ## Sign in to ChatGPT from the phone
 
@@ -127,6 +145,12 @@ Adding a provider keeps model discovery off, so OX uses only the static model
 listed. Editing, removing, presets, connection testing and discovery remain in
 the browser settings page.
 
+## Session permissions
+
+**Permissions** changes the open session’s mode or sets the next conversation’s
+mode when the host offers it. The picker uses the modes the host offers for the
+session and respects inherited worker limits and the host’s starting policy.
+
 ## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
@@ -154,8 +178,11 @@ Provider and Brave Search keys are entered in a native password field. iOS uses
 a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
-selected host in a signed settings request. **Cancel** clears the field. The
-phone does not keep saved keys or ask the host to return them.
+selected host in a signed settings request. **Cancel** clears the field. A row
+with a saved key has **Remove saved key** for the displayed name and scope.
+The signed request checks the key revision. Any environment key for that
+destination stays on the host.
+The phone does not keep saved keys or ask the host to return them.
 On iPhone, the masked prompt stays open while you switch to a password manager.
 
 ## Run on Android
@@ -325,13 +352,19 @@ bounded timeout or Activity destruction, so no worker waits on a prompt that
 may never answer. The prompt runs in a small pilot-only transparent Activity
 because the shared GPUI host does not forward `onRequestPermissionsResult`.
 
-An explicit launch intent with action `dev.ox.mobile.action.APPROVAL` and a
-String extra `dev.ox.mobile.extra.APPROVAL_REF` is captured at app start.
-Only the canonical 43-character base64url spelling of a 32-byte SHA-256 value
-is accepted, matching the host lookup; the pilot keeps a deduplicated 16-entry
-store. Other extras, notification bodies and malformed refs are ignored.
-Nothing acts on an approval, displays a notification or opens host settings,
-and the static checks use synthetic configuration only.
+A cold notification tap whose FCM message sets
+`android.notification.click_action` to `dev.ox.mobile.action.APPROVAL` starts
+the existing exported GPUI activity. The pilot's debug manifest adds only an
+overlay intent filter for that exact action with the `DEFAULT` category; the
+base manifest keeps its launcher filter, the normal no-config APK never sees
+the overlay, and no new exported component is added. The typed
+`android.data.approval_ref` extra is captured at app start. Only a String
+value and the canonical 43-character base64url spelling of a 32-byte SHA-256
+value are accepted, matching the host lookup; the pilot keeps a deduplicated
+16-entry store. Other extras, notification bodies and malformed refs are
+ignored. A launch is an untrusted hint: nothing acts on an approval, displays
+a notification, opens host settings or contacts the host, and the static
+checks use synthetic configuration only.
 
 The pilot's debug manifest disables automatic Messaging registration, so
 launching it does not register with Firebase. A later change must call
@@ -470,6 +503,11 @@ conversation. Review the command and project, then tap **Run**. Enter or
 The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`. The
 terminal shows the host's 24×80 screen and wraps long lines on the phone.
+
+On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
+iOS verifies the device owner before each open or reconnect and before
+changing the setting. The host still checks the phone's terminal grant and
+shows its command review. Set up a device passcode in iOS Settings first.
 
 ## Parity and retirement
 

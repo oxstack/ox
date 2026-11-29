@@ -11,10 +11,16 @@ pub mod android_fcm;
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "ios", test))]
+mod composer_caret;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
+#[cfg(target_os = "ios")]
+mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -46,6 +52,8 @@ mod remote;
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_usage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -69,6 +77,9 @@ pub(crate) mod live_activity;
 
 pub mod push;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_details;
 
@@ -79,6 +90,9 @@ use gpui::{
 };
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod turn_review;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
