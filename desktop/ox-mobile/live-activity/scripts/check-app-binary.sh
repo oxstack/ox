@@ -18,9 +18,10 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
 fi
 
 nm_bin="${NM:-nm}"
+opt_in_symbols="$("$nm_bin" -g "$1")"
 
 defined_symbol() {
-  "$nm_bin" -g "$1" 2>/dev/null | awk -v symbol="$2" '
+  printf '%s\n' "$1" | awk -v symbol="$2" '
     {
       name = $NF
       sub(/^_/, "", name)
@@ -35,15 +36,16 @@ defined_symbol() {
 symbols="ox_live_activity_start ox_live_activity_update ox_live_activity_end"
 
 for symbol in $symbols; do
-  if ! defined_symbol "$1" "$symbol"; then
+  if ! defined_symbol "$opt_in_symbols" "$symbol"; then
     echo "missing defined symbol $symbol in $1" >&2
     exit 1
   fi
 done
 
 if [ "$#" -eq 2 ]; then
+  standard_symbols="$("$nm_bin" -g "$2")"
   for symbol in $symbols; do
-    if defined_symbol "$2" "$symbol"; then
+    if defined_symbol "$standard_symbols" "$symbol"; then
       echo "standard app unexpectedly defines $symbol: $2" >&2
       exit 1
     fi
