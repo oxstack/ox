@@ -73,6 +73,8 @@ pub(crate) enum Notice {
     Offline,
     /// The named scope could not be subscribed to.
     Unreachable,
+    /// The alert could not be bound to the currently open paired host.
+    ChoosePairedHost,
 }
 
 impl Notice {
@@ -81,6 +83,9 @@ impl Notice {
             Self::Gone => "That approval is no longer waiting on the host.",
             Self::Offline => "That approval could not be checked. The host may be offline.",
             Self::Unreachable => "That approval could not be opened. Check the host connection.",
+            Self::ChoosePairedHost => {
+                "Open the alert’s host in Paired hosts to review pending approvals."
+            }
         }
     }
 }
@@ -581,7 +586,12 @@ mod tests {
 
     #[test]
     fn notices_are_calm_lines_without_a_reference() {
-        for notice in [Notice::Gone, Notice::Offline, Notice::Unreachable] {
+        for notice in [
+            Notice::Gone,
+            Notice::Offline,
+            Notice::Unreachable,
+            Notice::ChoosePairedHost,
+        ] {
             let text = notice.text();
             assert!(!text.is_empty());
             assert!(!text.contains("ref-"));

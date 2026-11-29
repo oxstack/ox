@@ -14,6 +14,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Notifications {
+    routing_generation: u64,
     intent: Option<Intent>,
     host: Option<HostStatus>,
     authorization: Option<AuthorizationStatus>,
@@ -76,6 +77,10 @@ impl Notifications {
 }
 
 impl Mobile {
+    pub(super) fn approval_alerts_enabled(&self) -> bool {
+        self.notifications.on()
+    }
+
     pub(super) fn notification_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alerts = &self.notifications;
         let toggle = if alerts.can_disable() {
@@ -154,6 +159,12 @@ impl Mobile {
             return;
         }
         self.notifications.intent = Some(intent);
+        if intent == Intent::Off {
+            self.interrupt_tap();
+        }
+        self.notifications.routing_generation =
+            self.notifications.routing_generation.wrapping_add(1);
+        self.save_alert_routing_hint(None);
         self.notifications.error = None;
         self.notifications.token = None;
         self.notifications.registering = false;
@@ -309,16 +320,19 @@ impl Mobile {
             return;
         };
         let binding = client.local_pairing_id().to_owned();
+        let epoch = self.pairing_epoch;
+        let routing_generation = self.notifications.routing_generation;
         let disabling = matches!(command, EnrollmentCommand::Disable);
         self.notifications.busy = true;
         let task = cx.background_spawn(async move { command.run(&client) });
         self.notifications.task = Some(cx.spawn_in(window, async move |this, cx| {
             let status = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                if app
-                    .client
-                    .as_ref()
-                    .is_none_or(|client| client.local_pairing_id() != binding)
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
                 {
                     return;
                 }
@@ -327,7 +341,14 @@ impl Mobile {
                     app.refresh_alert_permission();
                 }
                 match status {
-                    Ok(status) => {
+                    Ok((status, hint)) => {
+                        if app.notifications.routing_generation == routing_generation
+                            && status != HostStatus::Pending
+                        {
+                            app.save_alert_routing_hint(
+                                hint.filter(|_| app.approval_alerts_enabled()),
+                            );
+                        }
                         app.notifications.host = Some(status);
                         app.notifications.error = None;
                         if !disabling || app.notifications.disable_requested {
@@ -337,7 +358,12 @@ impl Mobile {
                             app.poll_pending_alerts(window, cx);
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if app.notifications.routing_generation == routing_generation
+                            && error.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            app.save_alert_routing_hint(None);
+                        }
                         app.notifications.error =
                             Some("Could not reach this host's approval alert settings.");
                         if app.notifications.disable_requested {
