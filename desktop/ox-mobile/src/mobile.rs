@@ -1932,16 +1932,16 @@ impl Mobile {
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .unwrap_or("Worker");
+            let title = match worker.name.trim() {
+                "" => title.to_owned(),
+                host => format!("{title} on {host}"),
+            };
             let meta = format!("{} · {}", worker.status_label(), worker.route.label());
             column()
                 .p_2()
                 .rounded_md()
                 .bg(cx.theme().secondary)
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title.to_owned()),
-                )
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                 .child(
                     div()
                         .text_sm()
