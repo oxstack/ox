@@ -2,8 +2,7 @@
 
 use ox_desk_core::transcript::{ItemKey, Row, Transcript, item::Item};
 
-pub(crate) const MAX_RESULTS: usize = 100;
-pub(crate) const MAX_QUERY_CHARS: usize = 128;
+pub(crate) const RESULTS_PER_PAGE: usize = 100;
 const PREVIEW_CHARS: usize = 120;
 
 pub(crate) struct Match<'a> {
@@ -14,11 +13,7 @@ pub(crate) struct Match<'a> {
 }
 
 pub(crate) fn query(text: &str) -> String {
-    text.trim()
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .flat_map(char::to_lowercase)
-        .collect()
+    text.trim().chars().flat_map(char::to_lowercase).collect()
 }
 
 pub(crate) fn matches<'a>(
@@ -144,7 +139,9 @@ mod tests {
         })));
         let transcript = store.transcript("thread").unwrap();
         let needle = query("NEEDLE");
-        let results: Vec<_> = matches(transcript, &needle).take(MAX_RESULTS).collect();
+        let results: Vec<_> = matches(transcript, &needle)
+            .take(RESULTS_PER_PAGE)
+            .collect();
         assert_eq!(
             results
                 .iter()
@@ -157,6 +154,14 @@ mod tests {
         assert!(
             matches!(transcript.row(results[0].index), Some(Row::Message(key)) if key == results[0].key)
         );
+    }
+
+    #[test]
+    fn a_pasted_excerpt_matches_only_when_its_full_text_is_present() {
+        let excerpt = format!("{} Final sentence", "A longer sentence. ".repeat(20));
+        let needle = query(&excerpt);
+        assert!(preview(&excerpt, &needle).is_some());
+        assert!(preview(excerpt.strip_suffix(" sentence").unwrap(), &needle).is_none());
     }
 
     #[test]

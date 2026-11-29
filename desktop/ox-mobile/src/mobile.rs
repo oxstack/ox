@@ -289,6 +289,7 @@ pub(crate) struct Mobile {
     list_prepended: usize,
     find_input: Entity<InputState>,
     find_owner: Option<crate::session_usage::Binding>,
+    find_limit: usize,
 
     busy: bool,
     error: Option<String>,
@@ -361,17 +362,13 @@ impl Mobile {
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
-        let find_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search loaded messages")
-                .validate(|value, _| {
-                    value.chars().count() <= crate::transcript_find::MAX_QUERY_CHARS
-                })
-        });
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded messages"));
         let mut subscriptions = vec![
-            cx.subscribe_in(&find_input, window, |_, _, event, _, cx| {
+            cx.subscribe_in(&find_input, window, |app, _, event, _, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
+                    app.find_limit = crate::transcript_find::RESULTS_PER_PAGE;
                     cx.notify();
                 }
             }),
@@ -551,6 +548,7 @@ impl Mobile {
             list_prepended: 0,
             find_input,
             find_owner: None,
+            find_limit: crate::transcript_find::RESULTS_PER_PAGE,
             busy: false,
             error: None,
             unreadable_storage: false,
@@ -4432,7 +4430,7 @@ impl Mobile {
     }
 
     fn find_transcript_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::transcript_find::{MAX_RESULTS, matches, query};
+        use crate::transcript_find::{RESULTS_PER_PAGE, matches, query};
 
         let view = column().flex_1();
         let mut rows = scroll("transcript-results");
@@ -4457,13 +4455,11 @@ impl Mobile {
         if needle.is_empty() {
             return view;
         }
-        let mut results = matches(transcript, &needle)
-            .take(MAX_RESULTS + 1)
-            .peekable();
+        let mut results = matches(transcript, &needle).peekable();
         if results.peek().is_none() {
             return view.child("No matches in loaded messages.");
         }
-        for found in results.by_ref().take(MAX_RESULTS) {
+        for found in results.by_ref().take(self.find_limit) {
             let key = found.key.clone();
             let binding = binding.clone();
             let text = format!("{} · {}", found.label, found.preview);
@@ -4506,7 +4502,14 @@ impl Mobile {
         }
         if results.next().is_some() {
             rows = rows.child(
-                "Showing the most recent 100 matches. Refine your search for older matches.",
+                button("more-transcript-results", "Show older matches").on_click(cx.listener(
+                    |app, _, _, cx| {
+                        if app.screen == Screen::FindTranscript {
+                            app.find_limit = app.find_limit.saturating_add(RESULTS_PER_PAGE);
+                            cx.notify();
+                        }
+                    },
+                )),
             );
         }
         view.child(rows)
