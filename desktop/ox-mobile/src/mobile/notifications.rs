@@ -1,13 +1,17 @@
 //! Setup for approval alerts from the currently paired host.
 
-use super::{Mobile, button, column};
-use crate::push::{
-    self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent, RegistrationOutcome,
-    settings::{EnrollmentCommand, HostStatus, Intent},
+use super::{Mobile, button};
+use crate::{
+    arcade::{self, Palette, Tone},
+    push::{
+        self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent,
+        RegistrationOutcome,
+        settings::{EnrollmentCommand, HostStatus, Intent},
+    },
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder,
+    prelude::FluentBuilder, rgb,
 };
 use gpui_component::Disableable as _;
 use std::time::Duration;
@@ -92,50 +96,111 @@ impl Mobile {
     }
 
     pub(super) fn notification_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let alerts = &self.notifications;
+        let (pill_tone, pill_label) = if alerts.error.is_some() {
+            (Tone::Danger, "ERROR")
+        } else if alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied) {
+            (Tone::Warning, "DENIED")
+        } else if alerts.busy || alerts.registering {
+            (Tone::Accent, "CHECKING")
+        } else {
+            match alerts.host {
+                Some(HostStatus::Enabled)
+                    if alerts.on()
+                        && alerts
+                            .authorization
+                            .is_some_and(AuthorizationStatus::is_authorized) =>
+                {
+                    (Tone::Success, "ON")
+                }
+                Some(HostStatus::Pending) => (Tone::Warning, "PENDING"),
+                Some(HostStatus::Enabled) => (Tone::Warning, "CHECK PHONE"),
+                Some(HostStatus::NotConfigured) => (Tone::Muted, "UNCONFIGURED"),
+                _ => (Tone::Muted, "OFF"),
+            }
+        };
         let toggle = if alerts.can_disable() {
             button("turn-off-approval-alerts", "Turn off")
                 .on_click(cx.listener(|app, _, window, cx| app.set_alerts(Intent::Off, window, cx)))
         } else {
-            button("turn-on-approval-alerts", "Turn on")
+            arcade::primary_keycap(button("turn-on-approval-alerts", "Turn on"), p)
                 .disabled(!alerts.configured() || alerts.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.set_alerts(Intent::On, window, cx)))
         };
-        column()
-            .gap_1()
+        let status_text = alerts.status();
+        let needs_banner = alerts.error.is_some()
+            || (alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied));
+        arcade::card(p)
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Approval alerts"),
-            )
-            .child("Get a notification when this host needs your approval.")
-            .child(div().text_sm().child(alerts.status()))
-            .child(toggle)
-            .when(
-                alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied),
-                |view| {
-                    view.child(
-                        button("open-ios-notification-settings", "Open iOS Settings")
-                            .on_click(cx.listener(|_, _, _, _| push::open_settings())),
-                    )
-                },
-            )
-            .when(
-                alerts.on() && alerts.authorization == Some(AuthorizationStatus::NotDetermined),
-                |view| {
-                    view.child(
-                        button("request-alert-permission", "Allow notifications").on_click(
-                            cx.listener(|app, _, window, cx| {
-                                app.set_alerts(Intent::On, window, cx)
-                            }),
-                        ),
-                    )
-                },
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(p, Tone::Accent, "APPROVAL ALERTS", cx))
+                    .child(arcade::status_pill(p, pill_tone, pill_label, cx)),
             )
             .child(
-                button("check-approval-alert-status", "Check again")
-                    .disabled(alerts.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.check_alerts(window, cx))),
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child("Get a notification when this host needs your approval."),
+            )
+            .when(needs_banner, |card| {
+                card.child(arcade::banner(
+                    p,
+                    pill_tone,
+                    if alerts.error.is_some() {
+                        "ALERT ERROR"
+                    } else {
+                        "IOS PERMISSION"
+                    },
+                    status_text,
+                    cx,
+                ))
+            })
+            .when(!needs_banner, |card| {
+                card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(toggle)
+                    .when(
+                        alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied),
+                        |row| {
+                            row.child(
+                                button("open-ios-notification-settings", "Open iOS Settings")
+                                    .on_click(cx.listener(|_, _, _, _| push::open_settings())),
+                            )
+                        },
+                    )
+                    .when(
+                        alerts.on()
+                            && alerts.authorization == Some(AuthorizationStatus::NotDetermined),
+                        |row| {
+                            row.child(
+                                arcade::primary_keycap(
+                                    button("request-alert-permission", "Allow notifications"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |app, _, window, cx| app.set_alerts(Intent::On, window, cx),
+                                )),
+                            )
+                        },
+                    )
+                    .child(
+                        button("check-approval-alert-status", "Check again")
+                            .disabled(alerts.busy)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.check_alerts(window, cx)),
+                            ),
+                    ),
             )
     }
 

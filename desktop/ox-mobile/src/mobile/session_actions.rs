@@ -5,13 +5,16 @@
 //! would accept it. The host applies every change and publishes it back; the
 //! phone never writes a title, a catalog entry or a draft on its own.
 use super::{Mobile, Screen, button, keyboard};
-use crate::keyboard_on_tap;
+use crate::{
+    arcade::{self, Palette, Tone},
+    keyboard_on_tap,
+};
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _, Hsla,
-    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div,
+    AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _,
+    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    Disableable as _,
     button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
 };
@@ -292,19 +295,18 @@ impl Mobile {
         let availability = Availability::of(store, &thread);
         let step = self.session_actions.step().unwrap_or(Step::Menu);
         let waiting = self.session_actions.has_pending();
-        let muted = cx.theme().muted_foreground;
-        let mut card = super::column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(match step {
-                        Step::Menu => "Session actions",
-                        Step::Rename => "Rename session",
-                    }),
-            );
+        let p = Palette::get(cx);
+        let mut card =
+            arcade::card(p)
+                .border_color(rgb(p.line_strong))
+                .child(arcade::section_rule(
+                    p,
+                    match step {
+                        Step::Menu => "SESSION ACTIONS",
+                        Step::Rename => "RENAME SESSION",
+                    },
+                    cx,
+                ));
         match step {
             Step::Menu => {
                 card = card
@@ -314,7 +316,7 @@ impl Mobile {
                         availability.rename,
                         waiting,
                         false,
-                        muted,
+                        p,
                         cx.listener(|app, _, window, cx| app.begin_rename(window, cx)),
                     ))
                     .child(action_row(
@@ -323,7 +325,7 @@ impl Mobile {
                         availability.fork,
                         waiting,
                         false,
-                        muted,
+                        p,
                         cx.listener(|app, _, window, cx| app.fork_session(window, cx)),
                     ))
                     .child(action_row(
@@ -332,14 +334,15 @@ impl Mobile {
                         availability.archive,
                         waiting,
                         true,
-                        muted,
+                        p,
                         cx.listener(|app, _, window, cx| app.archive_session(window, cx)),
                     ));
                 if let Some((pairing, scope, thread)) = self.session_terminal_target() {
                     let (pairing, scope, thread) =
                         (pairing.to_owned(), scope.clone(), thread.to_owned());
-                    card = card.child(
+                    card = card.child(arcade::section_rule(p, "TERMINAL", cx)).child(
                         button("session-terminal", "Open session terminal")
+                            .w_full()
                             .disabled(waiting)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if app.session_terminal_target()
@@ -361,10 +364,18 @@ impl Mobile {
                 if waiting {
                     // A user-controlled way out of a request whose answer never
                     // came, without leaving the conversation.
-                    card = card.child(
-                        button("session-actions-stop-waiting", "Stop waiting")
-                            .on_click(cx.listener(|app, _, _, cx| app.cancel_wait(cx))),
-                    );
+                    card = card
+                        .child(arcade::banner(
+                            p,
+                            Tone::Accent,
+                            "WAITING",
+                            "Waiting for the host to confirm this action.",
+                            cx,
+                        ))
+                        .child(
+                            button("session-actions-stop-waiting", "Stop waiting")
+                                .on_click(cx.listener(|app, _, _, cx| app.cancel_wait(cx))),
+                        );
                 }
             }
             Step::Rename => {
@@ -379,14 +390,19 @@ impl Mobile {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
-                                    button("session-rename-save", "Save name")
-                                        .primary()
-                                        .disabled(empty || !ready)
-                                        .on_click(cx.listener(|app, _, window, cx| {
+                                    arcade::primary_keycap(
+                                        button("session-rename-save", "Save name"),
+                                        p,
+                                    )
+                                    .disabled(empty || !ready)
+                                    .on_click(
+                                        cx.listener(|app, _, window, cx| {
                                             app.save_rename(window, cx)
-                                        })),
+                                        }),
+                                    ),
                                 )
                                 .child(
                                     button("session-rename-cancel", "Cancel").on_click(
@@ -395,28 +411,31 @@ impl Mobile {
                                 ),
                         );
                     if !availability.rename.enabled {
-                        card = card.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(availability.rename.reason),
-                        );
+                        card = card.child(arcade::banner(
+                            p,
+                            Tone::Warning,
+                            "UNAVAILABLE",
+                            availability.rename.reason,
+                            cx,
+                        ));
                     } else if waiting {
-                        card = card.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Waiting for the host to apply the last change."),
-                        );
+                        card = card.child(arcade::banner(
+                            p,
+                            Tone::Accent,
+                            "WAITING",
+                            "Waiting for the host to apply the last change.",
+                            cx,
+                        ));
                     }
                 }
                 if let Some(problem) = self.session_actions.problem() {
-                    card = card.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(problem.to_owned()),
-                    );
+                    card = card.child(arcade::banner(
+                        p,
+                        Tone::Danger,
+                        "RENAME ERROR",
+                        problem.to_owned(),
+                        cx,
+                    ));
                 }
             }
         }
@@ -571,22 +590,25 @@ fn action_row(
     state: ActionState,
     waiting: bool,
     danger: bool,
-    muted: Hsla,
+    p: Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Div {
     let enabled = state.enabled && !waiting;
-    let mut control = button(id, label).on_click(on_click).disabled(!enabled);
+    let mut control = button(id, label)
+        .w_full()
+        .on_click(on_click)
+        .disabled(!enabled);
     if danger {
         control = control.danger();
     }
-    let mut row = super::column().child(control);
+    let mut row = super::column().gap_1().child(control);
     if !enabled {
         let reason = if waiting || state.reason.is_empty() {
             "Waiting for the host to apply the last change."
         } else {
             state.reason
         };
-        row = row.child(div().text_xs().text_color(muted).child(reason));
+        row = row.child(div().text_xs().text_color(rgb(p.muted)).child(reason));
     }
     row
 }

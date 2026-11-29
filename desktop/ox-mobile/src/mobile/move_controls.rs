@@ -1,7 +1,11 @@
-use super::{Mobile, Screen, button, column};
-use crate::{move_destinations, move_status, session_usage::Binding};
+use super::{Mobile, Screen, button};
+use crate::{
+    arcade::{self, Palette, Tone},
+    move_destinations, move_status,
+    session_usage::Binding,
+};
 use gpui::{Context, IntoElement, ParentElement as _, Styled as _, div};
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui_component::{Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::{links::LinkEvent, store::Connection};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -120,41 +124,63 @@ impl Mobile {
 
     pub(super) fn move_control_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (target, actions) = self.move_controls_info()?;
+        let p = Palette::get(cx);
         let pending = self
             .move_control
             .as_ref()
             .is_some_and(|state| state.pending.is_some());
-        let mut view = column().children(actions.iter().enumerate().map(|(index, control)| {
-            let target = target.clone();
-            let control = *control;
-            let title = match control {
-                move_status::Control::Cancel => "Cancel move",
-                move_status::Control::Check => "Check move status",
-                move_status::Control::Retry => "Try move again",
-            };
-            button(("move-control", index), title)
-                .disabled(pending)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.request_move_control(&target, control, cx);
-                }))
-        }));
+        let mut view = arcade::card(p)
+            .child(arcade::section_rule(p, "MOVE CONTROLS", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(actions.iter().enumerate().map(|(index, control)| {
+                        let target = target.clone();
+                        let control = *control;
+                        let title = match control {
+                            move_status::Control::Cancel => "Cancel move",
+                            move_status::Control::Check => "Check move status",
+                            move_status::Control::Retry => "Try move again",
+                        };
+                        let control_button = match control {
+                            move_status::Control::Cancel => {
+                                button(("move-control", index), title).danger()
+                            }
+                            move_status::Control::Retry => {
+                                arcade::primary_keycap(button(("move-control", index), title), p)
+                            }
+                            move_status::Control::Check => button(("move-control", index), title),
+                        };
+                        control_button.disabled(pending).on_click(cx.listener(
+                            move |app, _, _, cx| {
+                                app.request_move_control(&target, control, cx);
+                            },
+                        ))
+                    })),
+            );
         if let Some(state) = self
             .move_control
             .as_ref()
             .filter(|state| state.target == target)
         {
-            let message = if state.pending.is_some() {
-                Some("Waiting for the host to confirm…")
-            } else {
-                state.feedback.as_deref()
-            };
-            if let Some(message) = message {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(message.to_owned()),
-                );
+            if state.pending.is_some() {
+                view = view.child(arcade::banner(
+                    p,
+                    Tone::Accent,
+                    "WAITING",
+                    "Waiting for the host to confirm…",
+                    cx,
+                ));
+            } else if let Some(message) = state.feedback.as_deref() {
+                view = view.child(arcade::banner(
+                    p,
+                    Tone::Muted,
+                    "MOVE STATUS",
+                    message.to_owned(),
+                    cx,
+                ));
             }
         }
         Some(view)
