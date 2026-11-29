@@ -71,7 +71,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Project and session terminal surfaces and a masked password field remain open. |
+| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Input is masked when the host terminal disables echo. Project and session terminal surfaces remain open. |
 | P22 | Grant or revoke terminal access for one paired device. `ox host terminal <device> on / off`; browser shows the grant in Remote access. | native · 4 | `absent`; `host-only` fallback exists in the CLI (`desktop/ox-host/src/main.rs` usage). |
 
 ### 4. Host care
