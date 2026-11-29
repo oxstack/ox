@@ -19,6 +19,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"
 
+# The project memory projection is a pure unit under `cfg(test)` on the host
+# platform, where the mobile-only dependencies above are absent.
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 # The UIKit platform provides input and clipboard access. The optional packages
 # also link protected frameworks such as CoreBluetooth, which OX Mobile never uses.

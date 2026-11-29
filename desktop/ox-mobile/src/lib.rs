@@ -10,6 +10,8 @@ mod ios_composer;
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
