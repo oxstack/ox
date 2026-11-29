@@ -676,6 +676,12 @@ impl super::Workspace {
         matches.sort_by(|a, b| (&a.name, &a.id, &a.project).cmp(&(&b.name, &b.id, &b.project)));
         matches
     }
+    /// The inventory entry of the host `link` points at, as a handoff result names it.
+    pub(crate) fn registration(&self, link: &HostLink) -> Option<EntityId> {
+        self.inventory
+            .get(&link.remote().map(|h| h.id.clone()))
+            .map(|e| e.entity_id())
+    }
     pub(crate) fn handoff_still_visible(
         &self,
         source: &Option<String>,

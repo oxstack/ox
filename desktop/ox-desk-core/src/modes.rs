@@ -260,10 +260,74 @@ pub fn resolve_operator(
     }
 }
 
+/// Resolve an operator's handoff. A named mode is the operator's choice, as in
+/// [`resolve_operator`]. With no mode named, the target starts the way any new
+/// session of its runtime starts for this user: in the saved start mode
+/// (`saved`, already a level of the target runtime) when there is one. Without
+/// a saved start mode it inherits the source's level.
+pub fn resolve_handoff(
+    source: Option<Level>,
+    request: ModeRequest,
+    saved: Option<Level>,
+    target: Runtime,
+) -> Result<Resolved, String> {
+    match (request, saved) {
+        (ModeRequest::Inherit, Some(level)) => {
+            resolve_operator(source, ModeRequest::Level(level), target)
+        }
+        _ => resolve_operator(source, request, target),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Runtime::{Claude, Codex};
+
+    #[test]
+    fn an_unnamed_handoff_mode_starts_in_the_saved_start_mode() {
+        use Runtime::Antigravity;
+        // Antigravity Default reads with prompts. Without a saved start mode the
+        // Codex target inherits that and opens read-only.
+        let source = Level::of(Antigravity, Access::Default);
+        let inherited = resolve_handoff(source, ModeRequest::Inherit, None, Codex).unwrap();
+        assert_eq!(
+            (inherited.access, inherited.decision),
+            (Access::ReadOnly, Decision::Inherited)
+        );
+        // "Always YOLO" for Codex is the operator's standing choice for new Codex sessions.
+        let saved =
+            resolve_handoff(source, ModeRequest::Inherit, Some(Level::Yolo), Codex).unwrap();
+        assert_eq!(
+            (saved.access, saved.decision),
+            (Access::Yolo, Decision::Operator)
+        );
+        // It also starts a target whose source could not be verified.
+        let unverified = resolve_handoff(None, ModeRequest::Inherit, Some(Level::Write), Codex);
+        assert_eq!(unverified.unwrap().access, Access::Workspace);
+        assert!(resolve_handoff(None, ModeRequest::Inherit, None, Codex).is_err());
+        // A mode named for this handoff wins over the saved one.
+        let named = resolve_handoff(
+            source,
+            ModeRequest::Level(Level::Read),
+            Some(Level::Yolo),
+            Codex,
+        )
+        .unwrap();
+        assert_eq!(named.access, Access::ReadOnly);
+        // A saved mode equal to the source's level is still an inheritance.
+        let same = resolve_handoff(
+            Some(Level::Write),
+            ModeRequest::Inherit,
+            Some(Level::Write),
+            Claude,
+        )
+        .unwrap();
+        assert_eq!(
+            (same.access, same.decision),
+            (Access::AcceptEdits, Decision::Inherited)
+        );
+    }
 
     #[test]
     fn the_mode_table_maps_both_ways_without_widening() {

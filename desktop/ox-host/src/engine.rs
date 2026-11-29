@@ -388,6 +388,9 @@ pub(crate) struct Engine {
     forward: forwarding::State,
     host_queries: HashMap<PathBuf, Vec<HostQuery>>,
     in_flows: bool,
+    /// The operator's saved start mode for new sessions of a runtime, from the
+    /// shared Desktop preferences. Tests replace it.
+    saved_start: fn(ox_desk_core::runtime::Runtime) -> Option<ox_desk_core::runtime::Access>,
     draining: Option<Instant>,
     state_dir: PathBuf,
     idle: Duration,
@@ -488,6 +491,11 @@ impl Engine {
             forward: Default::default(),
             host_queries: Default::default(),
             in_flows: false,
+            saved_start: if cfg!(test) {
+                |_| None
+            } else {
+                ox_desk_core::desktop_behavior::start_mode
+            },
             draining: None,
             state_dir: dir.to_owned(),
             idle: idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref()),
@@ -7230,6 +7238,80 @@ mod tests {
             );
             assert!(engine.preparing.is_empty());
             assert!(engine.ledger.data.handoffs.is_empty(), "nothing started");
+        }
+
+        #[test]
+        fn an_unnamed_handoff_mode_starts_in_the_saved_start_mode_of_the_target_runtime() {
+            let root = tempfile::tempdir().unwrap();
+            let source = claude_source(root.path());
+            let (_, target) = scopes(root.path());
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let handoff = |mode| {
+                Action::StartHandoff(HandoffStart {
+                    host: None,
+                    source: "s".into(),
+                    runtime: Runtime::Codex,
+                    model: Some("fixture".into()),
+                    mode,
+                    request: "carry on".into(),
+                    yolo_confirmed: false,
+                })
+            };
+            let started = |engine: &mut Engine, key: &str, mode| {
+                // Claude Default reads with prompts, so an inherited Codex target is read-only.
+                engine.running.insert(
+                    source.clone(),
+                    live_with(
+                        &source,
+                        vec![view(&source, "s", "idle", "default")],
+                        vec![("s", timeline(&[("u1", "user", "hi")], false))],
+                        vec![],
+                    )
+                    .0,
+                );
+                engine
+                    .running
+                    .insert(target.clone(), live(&target, vec![], &[], vec![]).0);
+                engine.act(1, key, &source, handoff(mode), None).unwrap();
+                engine.process(&source, vec![], true).unwrap();
+                settle(engine, &target);
+                let origin = &engine.running[&target]
+                    .launching
+                    .as_ref()
+                    .expect("target opening")
+                    .origin;
+                (origin.started, origin.decided, origin.yolo.clone())
+            };
+            assert_eq!(
+                started(&mut engine, "inherit", Default::default()),
+                (
+                    Some(Access::ReadOnly),
+                    Some(ox_desk_core::modes::Decision::Inherited),
+                    None
+                )
+            );
+            // "Always YOLO" for new Codex sessions is the operator's standing choice.
+            // It starts the target without another confirmation.
+            engine.saved_start = |runtime| (runtime == Runtime::Codex).then_some(Access::Yolo);
+            let (access, decided, yolo) = started(&mut engine, "saved", Default::default());
+            assert_eq!(
+                (access, decided),
+                (
+                    Some(Access::Yolo),
+                    Some(ox_desk_core::modes::Decision::Operator)
+                )
+            );
+            assert!(
+                matches!(yolo, Some(YoloAllowance::Operator { .. })),
+                "{yolo:?}"
+            );
+            // A mode named for this handoff still wins.
+            let read = ox_desk_core::modes::ModeRequest::Level(Level::Read);
+            assert_eq!(
+                started(&mut engine, "named", read).0,
+                Some(Access::ReadOnly)
+            );
         }
 
         #[test]

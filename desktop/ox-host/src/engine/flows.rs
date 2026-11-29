@@ -442,6 +442,17 @@ impl Engine {
         })
     }
 
+    /// The level a handoff that names no mode starts at: the operator's saved
+    /// start mode for the target runtime on this host. It is their standing
+    /// choice for new sessions of that runtime, YOLO included, so it needs no
+    /// second confirmation. `None` when the handoff names a mode or none is saved.
+    pub(super) fn saved_start_level(&self, start: &HandoffStart) -> Option<modes::Level> {
+        if start.mode != modes::ModeRequest::Inherit {
+            return None;
+        }
+        (self.saved_start)(start.runtime).and_then(|access| modes::Level::of(start.runtime, access))
+    }
+
     /// Why a session cannot be handed off right now, naming what is pending.
     fn handoff_blocker(&self, scope: &Scope, source: &str) -> Option<String> {
         if scope.route.runtime == ox_desk_core::runtime::Runtime::OpenCode {
@@ -530,11 +541,13 @@ impl Engine {
             let current = self.running[scope].store.applied_ceiling(Some(source));
             let stamp = self.workers.get(scope, source).map(|e| &e.origin);
             let verified = crate::workers::source_level(current, stamp);
-            let resolved = modes::resolve_operator(verified, start.mode, start.runtime)
+            let saved = self.saved_start_level(&start);
+            let resolved = modes::resolve_handoff(verified, start.mode, saved, start.runtime)
                 .map_err(io::Error::other)?;
             if resolved.level.needs_person()
                 && policy == HostPolicy::FollowInterface
                 && !start.yolo_confirmed
+                && saved != Some(resolved.level)
                 && self.yolo_grant(scope, source).is_none()
             {
                 return Err(io::Error::other(
@@ -730,6 +743,7 @@ impl Engine {
             Ok(policy) => policy,
             Err(error) => fail!(format!("Could not read the host mode policy: {error}")),
         };
+        let saved = self.saved_start_level(&start);
         let resolved = if let Some(fixed) = policy.starting_level() {
             let ceiling = src_origin
                 .as_ref()
@@ -742,7 +756,7 @@ impl Engine {
             .min(ceiling);
             modes::Resolved::new(start_level, start.runtime, Decision::HostPolicy)
         } else {
-            match modes::resolve_operator(level, start.mode, start.runtime) {
+            match modes::resolve_handoff(level, start.mode, saved, start.runtime) {
                 Ok(r) => r,
                 Err(e) => fail!(e),
             }
@@ -760,9 +774,11 @@ impl Engine {
         } else if resolved.level.needs_person() {
             match self.yolo_grant(&src, &start.source) {
                 Some(grant) => Some(grant),
-                None if start.yolo_confirmed => Some(YoloAllowance::Operator {
-                    device: device.clone(),
-                }),
+                None if start.yolo_confirmed || saved == Some(resolved.level) => {
+                    Some(YoloAllowance::Operator {
+                        device: device.clone(),
+                    })
+                }
                 None => fail!(
                     "Confirm YOLO for the new session first. It would run without permission prompts."
                         .into()
