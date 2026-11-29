@@ -6,7 +6,7 @@ use crate::{
     catalog, host_details, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
-    updates,
+    running, updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -47,6 +47,7 @@ enum Screen {
     Settings,
     HostDetails,
     Updates,
+    Running,
     InputTest,
 }
 
@@ -89,6 +90,7 @@ pub(crate) struct Mobile {
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
+    pub(crate) running: running::Running,
     pub(crate) details: host_details::Details,
     directory: Directory,
     folders: Option<Folders>,
@@ -208,6 +210,7 @@ impl Mobile {
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
+            running: running::Running::default(),
             details,
             directory: Directory {
                 projects: vec![],
@@ -432,6 +435,11 @@ impl Mobile {
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        // The process list is a snapshot too. A reply for the screen that was
+        // left must not land on the one now showing.
+        if self.screen == Screen::Running && screen != Screen::Running {
+            self.running.cancel();
+        }
         if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
             self.details.cancel();
         }
@@ -545,6 +553,7 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.updates.reset();
+        self.running.reset();
         self.details.reset(window, cx);
         self.folders = None;
         self.browsing_unavailable = false;
@@ -1032,6 +1041,7 @@ impl Mobile {
                         app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
+                        app.running.reset();
                         app.details.reset(window, cx);
                         app.session = None;
                         app.events = None;
@@ -1092,6 +1102,7 @@ impl Render for Mobile {
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
+            Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1127,6 +1138,7 @@ impl Render for Mobile {
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -1496,6 +1508,14 @@ impl Mobile {
                     updates::refresh(app, window, cx);
                 },
             )))
+            .child(
+                button("host-running", "Running processes").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Running, window, cx);
+                        running::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
