@@ -10,7 +10,8 @@
 
 use ox_desk_core::{
     handoff::HandoffStart,
-    host_protocol::Scope,
+    host_protocol::{Scope, Server},
+    links::LinkEvent,
     modes::ModeRequest,
     runtime::{Billing, Route, Runtime},
 };
@@ -93,11 +94,40 @@ fn model_of(route: &Route) -> Option<String> {
     }
 }
 
-/// The replica store reports a completed handoff with this exact notice and
-/// any other reply is the host's error text. `Store` does not expose the
-/// request id, so this is the only established signal the phone has.
-pub(crate) fn is_success_notice(notice: &str) -> bool {
-    notice.starts_with("Continued in ")
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Reply {
+    Started(String),
+    Refused(String),
+    Unknown,
+}
+
+/// Read a reply only for this operation on the same signed subscription.
+/// An acknowledgment confirms receipt, while a matching WorkerReply carries
+/// the handoff result.
+pub(crate) fn reply(request: &str, event: &LinkEvent) -> Option<Reply> {
+    match event {
+        LinkEvent::Host(frame) => match frame.as_ref() {
+            Server::WorkerReply { id, result, error } if id == request => {
+                if let Some(error) = error {
+                    return Some(Reply::Refused(error.clone()));
+                }
+                let target = result.as_ref().and_then(|result| {
+                    if result["relation"] != "handoff" || result["session"].as_str()?.is_empty() {
+                        return None;
+                    }
+                    serde_json::from_value::<Scope>(result["scope"].clone()).ok()
+                });
+                Some(target.map_or(Reply::Unknown, |scope| Reply::Started(scope.route.label())))
+            }
+            Server::Error {
+                id: Some(id),
+                message,
+            } if id == request => Some(Reply::Refused(message.clone())),
+            _ => None,
+        },
+        LinkEvent::Closed { .. } => Some(Reply::Unknown),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -230,8 +260,51 @@ mod tests {
     }
 
     #[test]
-    fn only_the_stores_handoff_notice_counts_as_success() {
-        assert!(is_success_notice("Continued in Claude subscription."));
-        assert!(!is_success_notice("The source session is running a turn."));
+    fn a_handoff_matches_only_its_request_and_waits_past_the_ack() {
+        let target = scope(Runtime::Claude, None);
+        let result =
+            serde_json::json!({"relation": "handoff", "session": "child", "scope": target});
+        let frame = |id: &str| {
+            LinkEvent::Host(Box::new(Server::WorkerReply {
+                id: id.into(),
+                error: None,
+                result: Some(result.clone()),
+            }))
+        };
+        assert_eq!(reply("this", &frame("other")), None);
+        assert_eq!(
+            reply(
+                "this",
+                &LinkEvent::Host(Box::new(Server::Ack { id: "this".into() }))
+            ),
+            None,
+        );
+        assert_eq!(
+            reply("this", &frame("this")),
+            Some(Reply::Started(target.route.label()))
+        );
+    }
+
+    #[test]
+    fn a_matching_error_and_a_disconnect_report_different_results() {
+        let error = LinkEvent::Host(Box::new(Server::Error {
+            id: Some("this".into()),
+            message: "The source is running a turn.".into(),
+        }));
+        assert_eq!(reply("other", &error), None);
+        assert_eq!(
+            reply("this", &error),
+            Some(Reply::Refused("The source is running a turn.".into())),
+        );
+        assert_eq!(
+            reply(
+                "this",
+                &LinkEvent::Closed {
+                    reason: "offline".into(),
+                    stderr_tail: vec![]
+                }
+            ),
+            Some(Reply::Unknown),
+        );
     }
 }

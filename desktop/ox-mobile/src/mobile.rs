@@ -64,14 +64,10 @@ struct ReviewedAsk {
 struct HandoffForm {
     binding: handoff::Binding,
     route: Option<Route>,
-    pending: bool,
-    /// The store's notice when this form sent its request. A different notice
-    /// is the host's reply to it.
-    notice_before: Option<String>,
-    /// The host's reply, verbatim.
+    request_id: Option<String>,
     status: Option<String>,
     error: Option<String>,
-    /// The store reported a completed handoff, so the form cannot send again.
+    /// This attempt finished or its delivery could not be confirmed.
     done: bool,
 }
 
@@ -605,18 +601,25 @@ impl Mobile {
                     while let Ok(first) = incoming.recv_async().await {
                         let events = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
-                            .collect();
+                            .collect::<Vec<_>>();
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
+                                let handoff_reply = app
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|form| form.request_id.as_deref())
+                                    .and_then(|id| {
+                                        events.iter().find_map(|event| handoff::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
                                 }
-                                // A handoff reply is a signed host frame applied
-                                // above; record the store's notice as the status.
-                                app.observe_handoff_reply(window, cx);
+                                if let Some(reply) = handoff_reply {
+                                    app.finish_handoff(reply, window, cx);
+                                }
                                 if app.creating
                                     && was_opening
                                     && app.store().and_then(Store::selected)
@@ -860,8 +863,7 @@ impl Mobile {
                 thread,
                 origin: self.origin.clone(),
             },
-            pending: false,
-            notice_before: None,
+            request_id: None,
             status: None,
             error: None,
             done: false,
@@ -876,7 +878,7 @@ impl Mobile {
         let Some(form) = self.handoff.as_ref() else {
             return;
         };
-        if form.pending || form.done {
+        if form.request_id.is_some() || form.done {
             return;
         }
         let binding = form.binding.clone();
@@ -906,54 +908,57 @@ impl Mobile {
                 return;
             }
         };
-        // Clear an earlier notice first, so a reply with the same wording as the
-        // last handoff is still a change this form can see.
-        if let Some(store) = self.store_mut() {
-            store.dismiss_notice();
-        }
-        // Snapshot before dispatch: the reply is applied by the event task, and
-        // the store's notice changing is the established signed answer.
-        let notice_before = self.store().and_then(Store::notice).map(str::to_owned);
-        if !self.action(Action::StartHandoff(start), window, cx) {
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("Reconnect to the host before starting a handoff.".into());
+            }
+            cx.notify();
             return;
-        }
+        };
+        let result = store.start_replica_handoff(start);
         if let Some(form) = self.handoff.as_mut() {
-            form.pending = true;
-            form.notice_before = notice_before;
-            form.status = None;
-            form.error = None;
+            match result {
+                Ok(id) => {
+                    form.request_id = Some(id);
+                    form.status = None;
+                    form.error = None;
+                    window.blur(cx);
+                }
+                Err(error) => form.error = Some(error.to_string()),
+            }
         }
         cx.notify();
     }
 
-    /// Record the host's reply to the form's request once the store applies it.
-    fn observe_handoff_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.handoff.as_ref() else {
+    fn finish_handoff(
+        &mut self,
+        reply: handoff::Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.handoff.as_mut() else {
             return;
         };
-        if !form.pending {
-            return;
+        form.request_id = None;
+        match reply {
+            handoff::Reply::Started(route) => {
+                form.status = Some(format!("Continued in {route}."));
+                form.done = true;
+                self.handoff_request
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            handoff::Reply::Refused(message) => form.error = Some(message),
+            handoff::Reply::Unknown => {
+                form.error = Some(
+                    "The host did not confirm this handoff. Check the session list before trying again."
+                        .into(),
+                );
+                form.done = true;
+            }
         }
-        let Some(notice) = self
-            .store()
-            .and_then(Store::notice)
-            .map(str::to_owned)
-            .filter(|notice| Some(notice) != form.notice_before.as_ref())
-        else {
-            return;
-        };
-        let done = handoff::is_success_notice(&notice);
-        if let Some(form) = self.handoff.as_mut() {
-            form.pending = false;
-            form.status = Some(notice);
-            form.error = None;
-            form.done = done;
-        }
-        if done {
-            self.handoff_request
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        cx.notify();
     }
 
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1421,7 +1426,10 @@ impl Mobile {
             .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
         let request = self.handoff_request.read(cx).value().trim().to_owned();
         let can_start = current
-            && !form.pending
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && form.request_id.is_none()
             && !form.done
             && form.route.is_some()
             && !routes.is_empty()
@@ -1445,10 +1453,10 @@ impl Mobile {
                 let route = route.clone();
                 button(("handoff-route", index), route.label())
                     .selected(chosen)
-                    .disabled(form.pending || form.done)
+                    .disabled(form.request_id.is_some() || form.done)
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if let Some(form) = app.handoff.as_mut() {
-                            if form.pending || form.done {
+                            if form.request_id.is_some() || form.done {
                                 return;
                             }
                             if form.route.as_ref() != Some(&route) {
@@ -1475,7 +1483,7 @@ impl Mobile {
                     .child("Permission mode: inherited from this session."),
             )
             .child(keyboard_on_tap(
-                Input::new(&self.handoff_request).disabled(form.pending || form.done),
+                Input::new(&self.handoff_request).disabled(form.request_id.is_some() || form.done),
                 self.handoff_request.read(cx).focus_handle(cx),
             ));
         if !current && !form.done {
@@ -1489,7 +1497,7 @@ impl Mobile {
         if let Some(error) = form.error.clone() {
             view = view.child(div().text_sm().text_color(cx.theme().danger).child(error));
         }
-        if form.pending {
+        if form.request_id.is_some() {
             view = view.child(
                 div()
                     .text_sm()
@@ -1498,12 +1506,16 @@ impl Mobile {
             );
         }
         if let Some(status) = form.status.clone() {
-            view = view.child(div().text_sm().child(format!("Host reply: {status}")));
+            view = view.child(div().text_sm().child(status));
         }
         view.child(
             button(
                 "start-handoff",
-                if form.pending { "Starting…" } else { "Start" },
+                if form.request_id.is_some() {
+                    "Starting…"
+                } else {
+                    "Start"
+                },
             )
             .primary()
             .disabled(!can_start)
