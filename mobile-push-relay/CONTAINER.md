@@ -249,12 +249,15 @@ public service discovery point.
    docker compose up -d
    ```
 
-There is one schema version (`1`). The store refuses a file whose
-`PRAGMA user_version` is not the version the image expects, with
-`ox-push-relay: startup failed (store:schema)`; it does not migrate
-automatically. Read the release notes for a schema change, keep the backup,
-and do not run the old and new images against the same file. There is no
-rolling upgrade: one long-lived relay per state file.
+This image uses SQLite schema version 2. On first startup, it creates a new
+version-2 database or migrates a version-1 database in one transaction. A
+database with an unsupported version causes
+`ox-push-relay: startup failed (store:schema)`.
+
+To roll back to an image that only accepts version 1, stop the new image and
+restore the pre-upgrade backup using the steps below before starting the old
+image. Keep one relay process per state directory during upgrades and
+rollbacks.
 
 ### Backup and restore
 
