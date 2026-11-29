@@ -73,9 +73,10 @@ keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
 the selected ABI is packaged.
 
-The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
-Gradle 8.14.3 (downloaded once and checked against its published SHA-256),
-Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
+The pilot is an isolated Gradle project in `android/fcm-pilot`. It uses an
+installed Gradle that can configure the APK build and otherwise downloads
+Gradle 8.14.3 and checks its published SHA-256. The project pins Android
+Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
 `FirebaseMessaging.register()`/`unregister()` and
 `FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0

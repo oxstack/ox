@@ -203,6 +203,19 @@ done
 
 gradle_version=8.14.3
 gradle_sha256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531
+gradle_args=(
+    --no-daemon --console=plain
+    --project-dir "$PWD/android/fcm-pilot"
+    :app:assembleDebug
+    -Pox.abi="$abi"
+    -Pox.jniLibsDir="$staging/jniLibs"
+    -Pox.assetsDir="$staging/assets"
+    -Pox.gpuiJavaDir="$staging/java"
+    -Pox.googleServicesJson="$config_abs"
+    -Pox.keystore="$keystore"
+    -Pox.keystorePassword=android
+    -Pox.keyAlias=androiddebugkey
+)
 
 verify_sha256() {
     local expected=$1 file=$2 actual
@@ -217,10 +230,11 @@ verify_sha256() {
 }
 
 gradle_bin=""
-if command -v gradle >/dev/null 2>&1; then
-    installed="$(gradle --version 2>/dev/null | awk '$1 == "Gradle" { print $2; exit }' || true)"
-    if [[ "$installed" == "$gradle_version" ]]; then
-        gradle_bin="$(command -v gradle)"
+if installed_gradle="$(command -v gradle)"; then
+    if "$installed_gradle" "${gradle_args[@]}" --dry-run > "$staging/gradle-probe.log" 2>&1; then
+        gradle_bin="$installed_gradle"
+    else
+        printf 'Installed Gradle could not configure the pilot. See %s\n' "$staging/gradle-probe.log" >&2
     fi
 fi
 if [[ -z "$gradle_bin" ]]; then
@@ -242,17 +256,7 @@ if [[ -z "$gradle_bin" ]]; then
     fi
 fi
 
-"$gradle_bin" --no-daemon --console=plain \
-    --project-dir "$PWD/android/fcm-pilot" \
-    :app:assembleDebug \
-    -Pox.abi="$abi" \
-    -Pox.jniLibsDir="$staging/jniLibs" \
-    -Pox.assetsDir="$staging/assets" \
-    -Pox.gpuiJavaDir="$staging/java" \
-    -Pox.googleServicesJson="$config_abs" \
-    -Pox.keystore="$keystore" \
-    -Pox.keystorePassword=android \
-    -Pox.keyAlias=androiddebugkey
+"$gradle_bin" "${gradle_args[@]}"
 
 built="$PWD/android/fcm-pilot/app/build/outputs/apk/debug/app-debug.apk"
 [[ -f "$built" ]] || die "Gradle did not produce $built"
