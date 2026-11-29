@@ -896,6 +896,8 @@ impl Store {
         }
         if let Some(access) = bits(&data["access"]) {
             r.access.insert(id.clone(), access);
+        } else if data.get("access").is_some_and(Value::is_null) {
+            r.access.remove(&id);
         }
         if let Some(access) = bits(&data["resume_access"]) {
             r.resume_access.insert(id.clone(), access);
@@ -1340,9 +1342,21 @@ mod local_command_tests {
     fn a_host_session_projects_its_planned_resume_mode_and_session_choices() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         let mut sessions = page(0, 1);
+        sessions[0].detail["access"] = serde_json::json!("yolo");
+        store.apply_host(snapshot(1, sessions.clone())).unwrap();
+        assert_eq!(
+            store.applied_access(Some("t00000")),
+            Some(crate::runtime::Access::Yolo)
+        );
+
         sessions[0].detail["access"] = serde_json::Value::Null;
         sessions[0].detail["resume_access"] = serde_json::json!("plan");
-        store.apply_host(snapshot(1, sessions)).unwrap();
+        store
+            .apply_change(Change::Session {
+                session: sessions.remove(0),
+            })
+            .unwrap();
+        assert_eq!(store.applied_access(Some("t00000")), None);
         assert_eq!(
             store.claude_resume_access("t00000"),
             Some(crate::runtime::Access::Plan)
