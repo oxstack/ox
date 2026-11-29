@@ -501,6 +501,45 @@ fn static_model_request(revision: &str, provider: &str, model: RowEdit) -> proto
     }
 }
 
+pub(crate) struct ProviderRemoval {
+    pub id: String,
+    pub revision: String,
+}
+
+impl ProviderRemoval {
+    pub(crate) fn current<'a>(
+        &self,
+        providers: &'a [ProviderView],
+        revision: &str,
+    ) -> Option<&'a ProviderView> {
+        if self.revision.is_empty() || self.revision != revision || self.id.is_empty() {
+            return None;
+        }
+        providers.iter().find(|provider| provider.id == self.id)
+    }
+
+    pub(crate) fn request(
+        &self,
+        providers: &[ProviderView],
+        revision: &str,
+    ) -> Option<protocol::Request> {
+        self.current(providers, revision)?;
+        Some(protocol::Request::Edit {
+            revision: self.revision.clone(),
+            edit: Edit::Providers {
+                changes: vec![ProviderEdit {
+                    row: RowEdit {
+                        original: Some(self.id.clone()),
+                        id: None,
+                        fields: Changes::new(),
+                    },
+                    models: Vec::new(),
+                }],
+            },
+        })
+    }
+}
+
 fn context_window(text: &str) -> Result<Option<i64>, String> {
     if text.trim().is_empty() {
         return Ok(None);
@@ -938,6 +977,37 @@ mod tests {
         );
         rows[0].models.push(model.clone());
         assert!(remove_static_model(revision, revision, &rows, "fixture", &model).is_none());
+    }
+
+    #[test]
+    fn provider_removal_sends_only_the_exact_reviewed_registry_row() {
+        let snapshot = registry(json!([
+            {"id":"saved", "fields":{"base_url":{"type":"private"}},
+             "models":[{"id":{"type":"text", "value":"orchard"}}]},
+            {"id":"other", "fields":{}, "models":[]}
+        ]));
+        let rows = providers(&snapshot);
+        let revision = &snapshot.revisions.registry;
+        let mut target = ProviderRemoval {
+            id: "saved".into(),
+            revision: revision.clone(),
+        };
+        assert_eq!(target.current(&rows, revision).unwrap().models.len(), 1);
+        assert_eq!(
+            serde_json::to_value(target.request(&rows, revision).unwrap()).unwrap(),
+            json!({
+                "action": "edit",
+                "revision": "revision-1",
+                "edit": {"section": "providers", "changes": [{
+                    "row": {"original": "saved", "id": null, "fields": {}},
+                    "models": []
+                }]}
+            })
+        );
+        assert!(target.request(&rows, "changed").is_none());
+        assert!(target.request(&[], revision).is_none());
+        target.id = "Saved".into();
+        assert!(target.request(&rows, revision).is_none());
     }
 
     fn input_types_snapshot(input_types: Option<Cell>, lossless: bool) -> Snapshot {

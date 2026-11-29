@@ -32,6 +32,7 @@ use std::io;
 
 mod edit;
 mod legacy;
+mod removal;
 
 pub(crate) struct Providers {
     client: PairedClient,
@@ -81,6 +82,7 @@ enum SaveKind {
     ProviderName,
     Model,
     Legacy,
+    RemoveProvider,
 }
 
 struct Message {
@@ -498,6 +500,7 @@ impl Providers {
                                 window.blur(cx);
                                 this.legacy_editor = None;
                             }
+                            SaveKind::RemoveProvider => {}
                         }
                         this.load(window, cx);
                     }
@@ -505,9 +508,9 @@ impl Providers {
                         match kind {
                             SaveKind::ProviderName => this.provider_editor = None,
                             SaveKind::Model => this.model_editor = None,
-                            SaveKind::Add | SaveKind::Legacy => {}
+                            SaveKind::Add | SaveKind::Legacy | SaveKind::RemoveProvider => {}
                         }
-                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model) {
+                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model | SaveKind::RemoveProvider) {
                             this.loaded = false;
                             this.registry_readable = false;
                             window.blur(cx);
@@ -1039,6 +1042,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             )
         },
     )
+    .child(view.remove_provider_action(provider, cx))
 }
 
 struct ConnectionTest {
