@@ -97,6 +97,7 @@ use memory_view::ProjectMemoryState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Usage,
+    SessionDetails,
     Model,
     Pair,
     Appearance,
@@ -421,6 +422,7 @@ pub(crate) struct Mobile {
     /// reads the live store; this identity keeps a selection change, route
     /// change or unpair from showing another conversation's numbers.
     usage_open: Option<usage::Binding>,
+    session_details_open: Option<crate::session_usage::Binding>,
     model_open: Option<model_picker::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
@@ -810,6 +812,7 @@ impl Mobile {
             folders: None,
             details,
             usage_open: None,
+            session_details_open: None,
             model_open: None,
             browsing_unavailable: false,
             project: None,
@@ -1683,8 +1686,13 @@ impl Mobile {
         if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
             self.key_transfer.cancel();
         }
-        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
-            && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(
+            self.screen,
+            Screen::Handoff | Screen::TurnReview | Screen::SessionDetails
+        ) && screen == Screen::Conversation;
+        if screen != Screen::SessionDetails {
+            self.session_details_open = None;
+        }
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
@@ -2021,6 +2029,7 @@ impl Mobile {
         self.host_terminal = None;
         self.turn_review = None;
         self.usage_open = None;
+        self.session_details_open = None;
         self.model_open = None;
         self.find_owner = None;
         self.find_input
@@ -2680,7 +2689,10 @@ impl Mobile {
                                 if archived_open
                                     && matches!(
                                         app.screen,
-                                        Screen::Conversation | Screen::Usage | Screen::Model
+                                        Screen::Conversation
+                                            | Screen::Usage
+                                            | Screen::SessionDetails
+                                            | Screen::Model
                                     )
                                 {
                                     let requested = app.session_actions.archive_requested();
@@ -4189,6 +4201,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
+            Screen::SessionDetails => ("Session details", Some(Screen::Conversation)),
             Screen::Model => ("Conversation model", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", self.pair_back),
             Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
@@ -4309,6 +4322,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
+            Screen::SessionDetails => session_details::screen(self, cx).into_any_element(),
             Screen::Model => model_picker::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
@@ -4321,7 +4335,7 @@ impl Render for Mobile {
             Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
-            Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Conversation => self.conversation(window, cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::StarredModels => self
                 .starred_models
@@ -6262,7 +6276,7 @@ impl Mobile {
         }))
     }
 
-    fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -6308,6 +6322,13 @@ impl Mobile {
             );
             (!labels.is_empty()).then_some(labels)
         });
+        let compact_session_info = window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let session_info = [
+            usage::entry(self, compact_session_info, cx),
+            model_picker::entry(self, cx),
+            session_details::entry(self, cx),
+        ];
 
         column()
             .flex_1()
@@ -6392,20 +6413,18 @@ impl Mobile {
                         })),
                 )
             })
-            .children(
-                usage::entry(self, cx)
-                    .into_iter()
-                    .chain(model_picker::entry(self, cx))
-                    .reduce(|usage, model| {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(usage)
-                            .child(model)
-                            .into_any_element()
-                    }),
-            )
+            .when(session_info.iter().any(Option::is_some), |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(compact_session_info, |row| row.gap(px(6.)))
+                        .children(session_info.into_iter().flatten().map(|button| {
+                            button.when(compact_session_info, |button| button.px(px(6.)))
+                        })),
+                )
+            })
             .child(self.connection(cx))
             .when(self.scope.is_some() && owner.is_some(), |view| {
                 view.child(button("project-memory", "OX Memory").on_click(
@@ -7479,6 +7498,7 @@ fn excerpt(text: &str) -> String {
 mod access_picker;
 mod model_picker;
 mod session_actions;
+mod session_details;
 mod usage;
 
 mod move_controls;
