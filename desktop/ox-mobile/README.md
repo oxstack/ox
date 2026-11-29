@@ -46,22 +46,11 @@ again** after reconnecting if an update could not reach the host.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Tap **Host terminal** on the Sessions screen, or type `/terminal` in a
-   conversation, to open the host shell for the selected project. The host
-   still shows its command review first; tap **Run** to start it. Type a
-   command and press the keyboard's Enter key or **Send**, and use
-   **Interrupt** for Ctrl-C. **Back** or **Disconnect** drops the operator
-   socket, so the host reaps the shell; **Reconnect** opens a new one.
-6. Open **Settings → Host updates**. The card shows the installed version and
+5. Open **Settings → Host updates**. The card shows the installed version and
    the host's own state message. Change the update mode and release channel,
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
-
-The native terminal needs terminal access enabled for this device on the
-host (`ox host terminal <device> on`, or an invitation paired with
-`ox host pair --terminal`). It shows the host's default 24×80 screen,
-soft-wrapped to the phone, and does not resize the PTY to the viewport yet.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
@@ -221,8 +210,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Push, background approvals, native-session handoff and the rest of the phone
-web app settings are outside this build.
+Terminal access, push, background approvals, and the rest of the phone web
+app settings are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
@@ -263,6 +252,17 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Open the host terminal
+
+Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
+conversation. Review the command and project, then tap **Run**. Enter or
+**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
+**Disconnect** closes the shell. **Reconnect** opens a new one.
+
+The paired device needs terminal access. Enable it with
+`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
+terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
 ## Parity and retirement
 
