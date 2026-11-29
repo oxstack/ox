@@ -85,6 +85,8 @@ mod signin_policy;
 
 #[cfg(target_os = "android")]
 mod android_ime;
+#[cfg(target_os = "android")]
+mod android_text_scale;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod destination_review;
