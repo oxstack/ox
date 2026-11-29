@@ -2,7 +2,7 @@ use super::{Mobile, Screen, Submission, WorkerForm, button, column, modes};
 use crate::{keyboard_on_tap, remote, worker_launch};
 use gpui::{
     AppContext as _, Context, Focusable as _, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div,
+    Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
@@ -60,7 +60,7 @@ impl Mobile {
             .is_some_and(|session| session.caps.iter().any(|cap| cap == "worker_placement"))
     }
 
-    fn editable_worker_form(&mut self) -> Option<&mut WorkerForm> {
+    pub(super) fn editable_worker_form(&mut self) -> Option<&mut WorkerForm> {
         let binding = self.worker_binding()?;
         self.worker_form.as_mut().filter(|form| {
             self.screen == Screen::WorkerLaunch
@@ -70,7 +70,7 @@ impl Mobile {
     }
 
     pub(super) fn load_linked_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.supports_linked_placement() || !self.can_start_worker() {
+        if !self.supports_linked_placement() || self.ready_worker_parent().is_none() {
             return;
         }
         let Some((client, scope)) = self.client.clone().zip(self.scope.clone()) else {
@@ -126,6 +126,27 @@ impl Mobile {
         cx.notify();
     }
 
+    fn return_to_local_worker_form(&mut self, cx: &mut Context<Self>) {
+        let preferred = self
+            .worker_form
+            .as_ref()
+            .and_then(|form| form.local_route.as_ref())
+            .or_else(|| self.scope.as_ref().map(|scope| &scope.route));
+        let Some(route) = worker_launch::local_route(&self.directory.routes, preferred).cloned()
+        else {
+            return;
+        };
+        if let Some(form) = self.editable_worker_form() {
+            if form.local_route.as_ref() != Some(&route) {
+                form.local_route = Some(route);
+                form.mode = WorkerMode::Session;
+            }
+            form.linked = None;
+            form.error = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_placement_workers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen != Screen::WorkerLaunch {
             return;
@@ -154,16 +175,17 @@ impl Mobile {
     ) -> impl IntoElement {
         let mut view = column()
             .child("Run on a linked host")
-            .child(
-                button("choose-parent-worker-host", "Run on this host instead").on_click(
-                    cx.listener(|app, _, _, cx| {
-                        if let Some(form) = app.editable_worker_form() {
-                            form.linked = None;
-                            form.error = None;
-                            cx.notify();
-                        }
-                    }),
-                ),
+            .when(
+                worker_launch::routes(&self.directory.routes)
+                    .next()
+                    .is_some(),
+                |view| {
+                    view.child(
+                        button("choose-parent-worker-host", "Run on this host instead").on_click(
+                            cx.listener(|app, _, _, cx| app.return_to_local_worker_form(cx)),
+                        ),
+                    )
+                },
             )
             .child(keyboard_on_tap(
                 Textarea::new(&form.task),
@@ -174,7 +196,7 @@ impl Mobile {
         }
         view = view.child(
             button("refresh-linked-worker-hosts", "Check linked hosts")
-                .disabled(!self.supports_linked_placement() || !self.can_start_worker())
+                .disabled(!self.supports_linked_placement() || self.ready_worker_parent().is_none())
                 .on_click(cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx))),
         );
         if let Some(Err(error)) = &linked.review.result {
@@ -291,7 +313,7 @@ impl Mobile {
                     .accessibility_label(format!("Start worker on {}", host.name))
                     .disabled(
                         !self.supports_linked_placement()
-                            || !self.can_start_worker()
+                            || self.ready_worker_parent().is_none()
                             || form.task.read(cx).value().trim().is_empty(),
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
