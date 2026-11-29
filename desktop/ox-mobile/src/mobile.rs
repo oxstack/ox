@@ -1,7 +1,7 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 use crate::{
-    catalog, keyboard_on_tap,
+    catalog, key_transfer, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     updates,
@@ -28,7 +28,7 @@ use ox_desk_core::{
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
-use ox_host_web::client::PairedClient;
+use ox_host_web::client::{self, PairedClient};
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
@@ -43,6 +43,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    KeyTransfer,
     Updates,
     InputTest,
 }
@@ -59,6 +60,40 @@ enum ComposerOwner {
 struct ReviewedAsk {
     id: RequestId,
     token: String,
+}
+
+/// Read-only key transfer review state.
+///
+/// One request is outstanding at a time. `generation` is bumped whenever the
+/// screen, the selected destination or the paired host changes, so a reply
+/// that describes anything else is dropped instead of shown.
+#[derive(Default)]
+struct KeyTransferState {
+    destinations: Option<Vec<key_transfer::Destination>>,
+    destinations_error: Option<String>,
+    selected: Option<key_transfer::Destination>,
+    review: Option<key_transfer::Review>,
+    review_error: Option<String>,
+    busy: bool,
+    generation: u64,
+    request: Option<Task<()>>,
+}
+
+impl KeyTransferState {
+    fn cancel(&mut self) {
+        self.request = None;
+        self.busy = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.cancel();
+        self.destinations = None;
+        self.destinations_error = None;
+        self.selected = None;
+        self.review = None;
+        self.review_error = None;
+    }
 }
 
 pub(crate) struct Mobile {
@@ -86,6 +121,10 @@ pub(crate) struct Mobile {
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
+    key_transfer: KeyTransferState,
+    /// Bumped for every paired connection, so a reply for an earlier client
+    /// cannot be mistaken for one from the client now on screen.
+    pairing_epoch: u64,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -184,6 +223,8 @@ impl Mobile {
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
+            key_transfer: KeyTransferState::default(),
+            pairing_epoch: 0,
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -403,6 +444,11 @@ impl Mobile {
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        // A key transfer reply belongs to the selected destination and the
+        // screen that selected it. Leaving drops the wait and the selection.
+        if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
+            self.key_transfer.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -461,7 +507,9 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.updates.reset();
+        self.key_transfer.reset();
         self.folders = None;
         self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
@@ -948,6 +996,7 @@ impl Mobile {
                         app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
+                        app.key_transfer.reset();
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -991,6 +1040,65 @@ pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
+fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
+    div()
+        .mt_2()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title.to_owned())
+}
+
+fn key_transfer_row(row: &key_transfer::Row, cx: &mut Context<Mobile>) -> gpui::Div {
+    let mut card = column()
+        .p_2()
+        .rounded_md()
+        .bg(cx.theme().secondary)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(row.label()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.key.scope.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(row.status.clone()),
+        );
+    if !row.available {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child("Unavailable on this destination"),
+        );
+    }
+    card
+}
+
+async fn fetch_destinations(client: PairedClient) -> io::Result<Vec<key_transfer::Destination>> {
+    let request =
+        serde_json::to_value(key_transfer::Request::KeyDestinations).map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    let reply: key_transfer::Destinations =
+        serde_json::from_value(reply).map_err(io::Error::other)?;
+    Ok(reply.hosts)
+}
+
+async fn fetch_review(client: PairedClient, host: String) -> io::Result<key_transfer::Review> {
+    let request = serde_json::to_value(key_transfer::Request::ReviewKeyTransfer { host })
+        .map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
@@ -1005,6 +1113,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::KeyTransfer => ("Key transfer", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -1039,6 +1148,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::KeyTransfer => self.key_transfer_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
@@ -1357,6 +1467,10 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("key-transfer", "Key transfer")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
@@ -1373,6 +1487,260 @@ impl Mobile {
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
             )
+    }
+
+    fn open_key_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::KeyTransfer, window, cx);
+        self.key_transfer.reset();
+        self.refresh_key_destinations(window, cx);
+    }
+
+    /// Ask this exact paired client for its destination list. The list is
+    /// metadata only; the host filters out this host itself.
+    fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.busy) else {
+            return;
+        };
+        // A fresh list invalidates the destination chosen from the old one.
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        self.key_transfer.selected = None;
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.busy = true;
+        self.key_transfer.destinations_error = None;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_destinations(client)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // The host, the pairing or the screen changed while the
+                // request was out: this answer describes something else.
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(hosts) => {
+                        app.key_transfer.destinations = Some(hosts);
+                        app.key_transfer.destinations_error = None;
+                    }
+                    Err(error) => app.key_transfer.destinations_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Read the metadata-only review for one destination chosen from the
+    /// current list. Nothing is selected for sending and nothing is sent.
+    fn select_key_destination(
+        &mut self,
+        destination: key_transfer::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        let selected_id = destination.id.clone();
+        self.key_transfer.selected = Some(destination);
+        self.key_transfer.review = None;
+        self.key_transfer.review_error = None;
+        self.key_transfer.busy = true;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let host = selected_id.clone();
+        let task =
+            cx.background_spawn(
+                async move { client::runtime()?.block_on(fetch_review(client, host)) },
+            );
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                    || app.key_transfer.selected.as_ref().map(|d| d.id.as_str())
+                        != Some(selected_id.as_str())
+                {
+                    return;
+                }
+                app.key_transfer.busy = false;
+                match result {
+                    Ok(review) => {
+                        app.key_transfer.review = Some(review);
+                        app.key_transfer.review_error = None;
+                    }
+                    Err(error) => {
+                        app.key_transfer.review = None;
+                        app.key_transfer.review_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_key_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        self.select_key_destination(destination, window, cx);
+    }
+
+    fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.key_transfer.busy;
+        let mut view = scroll("key-transfer").child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Sending keys from this phone is unavailable in this build. You can review the destinations and the keys this host would offer."),
+        );
+        let refresh = button(
+            "refresh-key-destinations",
+            if busy {
+                "Refreshing…"
+            } else {
+                "Refresh destinations"
+            },
+        )
+        .disabled(busy)
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.refresh_key_destinations(window, cx);
+        }));
+        view = view.child(refresh);
+
+        match (
+            &self.key_transfer.destinations,
+            &self.key_transfer.destinations_error,
+        ) {
+            (Some(hosts), _) if hosts.is_empty() => {
+                view = view.child(
+                    div().text_sm().child(
+                        "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
+                    ),
+                );
+            }
+            (Some(hosts), error) => {
+                view = view.child(key_transfer_section("Destinations", cx));
+                for (index, destination) in hosts.iter().enumerate() {
+                    let selected = self
+                        .key_transfer
+                        .selected
+                        .as_ref()
+                        .is_some_and(|current| current.id == destination.id);
+                    let destination = destination.clone();
+                    view = view.child(
+                        button(("key-destination", index), destination.name.clone())
+                            .selected(selected)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select_key_destination(destination.clone(), window, cx);
+                            })),
+                    );
+                }
+                if let Some(error) = error {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.clone()),
+                    );
+                }
+            }
+            (None, Some(error)) => {
+                view = view
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(error.clone()),
+                    )
+                    .child(
+                        button("retry-key-destinations", "Try again")
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.refresh_key_destinations(window, cx);
+                            })),
+                    );
+            }
+            (None, None) if busy => {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Reading destinations…"),
+                );
+            }
+            (None, None) => {}
+        }
+
+        if let Some(selected) = &self.key_transfer.selected {
+            view = view.child(key_transfer_section(&selected.name, cx));
+            if let Some(error) = &self.key_transfer.review_error {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+            if let Some(review) = &self.key_transfer.review {
+                if review.rows.is_empty() {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .child("This host has no configured API keys to copy."),
+                    );
+                } else {
+                    view = view
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("These are the keys this host would offer to the destination. Nothing is sent from this screen."),
+                        )
+                        .children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
+                }
+            } else if busy && self.key_transfer.review_error.is_none() {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Reading the destination review…"),
+                );
+            }
+            view = view.child(
+                button(
+                    "refresh-key-review",
+                    if busy {
+                        "Refreshing…"
+                    } else {
+                        "Refresh review"
+                    },
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.refresh_key_review(window, cx);
+                })),
+            );
+        }
+        view
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
