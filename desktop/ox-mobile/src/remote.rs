@@ -78,15 +78,31 @@ pub(crate) struct Directory {
     pub routes: Vec<Route>,
 }
 
-/// What the host says about its ChatGPT sign-in and this device's terminal grant.
+/// What the host says about its saved agent accounts and this device's
+/// terminal grant.
 pub(crate) struct SignInStatus {
     /// The host's saved Codex account, from the settings `ReadRows` snapshot.
     pub account: Option<String>,
+    /// Whether the host has a saved Claude account.
+    pub claude: bool,
     /// Why the snapshot could not be read, once the device facts were known.
     pub account_error: Option<String>,
     pub terminal: bool,
     /// This device's ID, as the host names it in `ox host devices`.
     pub device: Option<String>,
+}
+
+/// The saved agent accounts from one settings `ReadRows` snapshot.
+pub(crate) struct Accounts {
+    pub chatgpt: Option<String>,
+    pub claude: bool,
+}
+
+fn accounts(rows: &serde_json::Value) -> Accounts {
+    Accounts {
+        chatgpt: rows["chatgpt_account"].as_str().map(str::to_owned),
+        claude: rows["claude_account"].as_bool().unwrap_or(false),
+    }
 }
 
 pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
@@ -103,12 +119,19 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
         });
         // The grant decides whether the sign-in can start, so an unreadable
         // account snapshot is reported without discarding it.
-        let (account, account_error) = match client.settings(json!({"action":"read_rows"})).await {
-            Ok(rows) => (rows["chatgpt_account"].as_str().map(str::to_owned), None),
-            Err(error) => (None, Some(error.to_string())),
+        let (saved, account_error) = match client.settings(json!({"action":"read_rows"})).await {
+            Ok(rows) => (accounts(&rows), None),
+            Err(error) => (
+                Accounts {
+                    chatgpt: None,
+                    claude: false,
+                },
+                Some(error.to_string()),
+            ),
         };
         Ok(SignInStatus {
-            account,
+            account: saved.chatgpt,
+            claude: saved.claude,
             account_error,
             terminal,
             device,
@@ -116,15 +139,15 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
     })
 }
 
-pub(crate) fn chatgpt_account(client: PairedClient) -> io::Result<Option<String>> {
+pub(crate) fn saved_accounts(client: PairedClient) -> io::Result<Accounts> {
     let runtime = client::runtime()?;
     let rows = runtime.block_on(client.settings(json!({"action":"read_rows"})))?;
-    Ok(rows["chatgpt_account"].as_str().map(str::to_owned))
+    Ok(accounts(&rows))
 }
 
-pub(crate) fn codex_login(client: PairedClient) -> io::Result<Operator> {
+pub(crate) fn login(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
     let runtime = client::runtime()?;
-    runtime.block_on(client.operator(OpenTerminal::CodexLogin))
+    runtime.block_on(client.operator(request))
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
