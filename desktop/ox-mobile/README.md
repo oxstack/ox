@@ -80,6 +80,25 @@ Remote access**, or on a headless host run `ox host devices` and then
 the ChatGPT account's security settings or workspace permissions. Claude,
 Antigravity and a general terminal are later changes.
 
+## Providers on the host
+
+**Host settings → Providers** reads the host's provider registry through the
+same signed, allowlisted settings request as OX Desktop and the web settings
+page. It lists each provider's safe projected name, endpoint, protocol, key
+environment variable and static models; a value the host marks private stays on
+the host and is not shown.
+
+The form adds one custom endpoint and one static model through the typed,
+revision-checked `Edit` request. Required fields are the provider ID, API
+endpoint and upstream model ID. The endpoint must be HTTPS, or HTTP on a
+loopback host. The key environment variable is a name such as
+`OPENROUTER_API_KEY`, never the key value: the phone does not accept, store or
+show a key value. A duplicate provider ID, a validation error from the host and
+a registry that changed on the host are reported before the list is reloaded.
+Adding a provider keeps model discovery off, so OX uses only the static model
+listed. Editing, removing, presets, connection testing and discovery remain in
+the browser settings page.
+
 ## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
