@@ -4,6 +4,10 @@ This is a narrow, app-local iPhone Live Activity for one running OX session.
 It is an opt-in prototype: nothing here is built by `desktop/ox-mobile/build.sh`,
 `build-testflight.sh`, the mobile workflow or production signing.
 
+In the opt-in simulator build, an open conversation has one explicit **Show
+lock-screen status** control. It tracks only that conversation, is never saved,
+and starts nothing by itself. See [App preview control](#app-preview-control).
+
 The lock-screen and Dynamic Island views show only:
 
 - `running`
@@ -106,11 +110,44 @@ That gives a simple ordering contract:
 
 The opt-in `OX_LIVE_ACTIVITY=1` simulator build does that: it compiles
 `OXSessionActivity`, `OXSessionLiveActivity` and the C shim into static
-libraries, then links them into `OXGPUIProbe` with the Swift driver. The
-widget reuses the same `OXSessionActivity` module. The standard Linux and Apple
-builds link none of them, and no Objective-C source includes the header or
-calls the shim yet. This slice adds the code and its symbols, not a runtime
-call site.
+libraries, then links them into `OXGPUIProbe` with the Swift driver. The same
+build passes the Rust `live-activity` Cargo feature, so
+`src/live_activity.rs` is the one runtime call site. It starts, updates and
+ends the activity from the replica's authoritative active turn and matching
+pending ask, and passes only a phase name and a locally computed start time.
+The widget reuses the same `OXSessionActivity` module. The standard Linux and
+Apple builds compile neither the feature nor a call to the shim; the default
+simulator archive contains no reference to those symbols.
+
+## App preview control
+
+`desktop/ox-mobile/src/mobile.rs` shows one control in an open conversation
+when the build enables `live-activity`. Tapping **Show lock-screen status**
+creates one in-memory track for that host, project, route and thread. Tapping
+it again, leaving the conversation, pairing another host or changing the scope
+ends the activity and clears the opt-in. The choice is never persisted and no
+path enables it automatically.
+
+The phase comes only from the replica:
+
+- `needs_approval` when a pending ask belongs to the open thread;
+- `running` while that thread's transcript has an authoritative active turn;
+- ended when the replica confirms neither and the transcript is loaded.
+
+A local send, a local draft or a "sending" flag never starts the activity. The
+C bridge receives only `running`/`needs_approval` and a start timestamp; the
+host, project, route, thread, turn and request identifiers stay in the Rust
+process.
+
+Fresh host updates can renew a confirmed phase once per minute. After two
+minutes without renewal, the widget shows `Status unavailable`. Reconnecting
+resumes updates when a host frame confirms the phase. Leaving the conversation,
+switching host or scope, or a confirmed idle thread ends the activity.
+
+Turning Live Activities off for OX Mobile in iOS Settings adds nothing and
+shows no error. This slice does not read ActivityKit availability, so the
+control describes only what it tracks and does not promise that the system
+will show it.
 
 ## Opt-in fixture
 
@@ -133,14 +170,18 @@ without a host. The in-app buttons exercise the same bridge.
 desktop/ox-mobile/live-activity/scripts/check.sh
 ```
 
-These 28 tests check the generic payload fixture, the stored properties of the
-model, the empty attributes, the app-local bridge policy, the two-minute stale
-date, the widget's `ActivityConfiguration` and stale presentation, both plists,
-the xtool extension wiring, the C header, the shim's ordering and coalescing
-contract and the generated extension plist. Six of them check the opt-in
-linkage and its symbol checker: four inspect the `build.sh` wiring, and two run
-the checker on tiny C binaries. They are contract checks, not a Swift compile
-or a device test. The dispatcher's runtime ordering is covered by
+These platform-neutral tests check the generic payload fixture, the stored
+properties of the model, the empty attributes, the app-local bridge policy, the
+two-minute stale date, the widget's `ActivityConfiguration` and stale
+presentation, both plists, the xtool extension wiring, the C header, the shim's
+ordering and coalescing contract and the generated extension plist. They also
+check that the Rust call site is behind the opt-in Cargo feature, that the
+build enables it only in the `OX_LIVE_ACTIVITY=1` branch, that only a phase and
+a start time cross the C boundary, and that the preview reads the replica's
+active turn and matching ask rather than a local send. They are contract
+checks, not a Swift compile or a device test. The Rust preview's pure state
+machine has unit tests in `desktop/ox-mobile/src/live_activity.rs`, run by
+`cargo test`; the dispatcher's runtime ordering is covered by
 `Tests/OXSessionLiveActivityTests`, which needs a Swift toolchain.
 
 ## iPhone build checks
@@ -165,15 +206,19 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
    provisioning profile, signed with the same identity as the app. TestFlight
    and App Store profiles must include it. Do not change production signing
    until the extension builds and runs on a device.
-4. **Real app state.** Map the existing OX session state to
-   `OXSessionActivityPhase`, compute `startedAt` locally, then call `start`,
-   `update` or `end` only when the generic state changes. Do not pass prompts,
-   titles, host data, commands or tokens across this boundary.
+4. **Real app state.** The opt-in simulator build maps the replica's active
+   turn and matching pending ask to `OXSessionActivityPhase` in
+   `src/live_activity.rs` and calls start, update or end only when the absolute
+   state changes. A production build still needs the Swift/Xcode or xtool step
+   above. Do not pass prompts, titles, host data, commands, tokens or any
+   identifier across this boundary.
 5. **Device verification.** Check the lock screen and expanded, compact and
    minimal Dynamic Island presentations; activities disabled in Settings; a
    restart that adopts the existing activity; multiple activities; the ended
    dismissal; dark mode and large text. A simulator or TestFlight run is still
-   needed after the code compiles.
+   needed after the code compiles. The Rust preview has been type-checked for
+   the iOS target but the opt-in simulator link and the on-device behavior have
+   not been run from this Linux host.
 
 ## Known limits
 
@@ -222,5 +267,8 @@ desktop/ox-mobile/live-activity/scripts/check-app-binary.sh \
   desktop/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app/OXGPUIProbe
 ```
 
-The fixture remains the way to start an activity and exercise its transitions;
-the app binary links the bridge but no host code calls it yet.
+In this build, open a conversation and tap **Show lock-screen status** to start
+the app-side preview. The standalone fixture still runs the full
+`running -> needs_approval -> ended` cycle without a host. The app binary's
+only runtime path into the shim is the preview control; the standard binary
+links neither the shim nor the Rust feature and has no control.
