@@ -39,6 +39,7 @@ use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 use crate::file_change;
+use crate::turn_review;
 
 #[cfg(target_os = "ios")]
 mod notifications;
@@ -53,6 +54,7 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    TurnReview,
     Handoff,
     Settings,
     ChatGpt,
@@ -129,6 +131,9 @@ pub(crate) struct Mobile {
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    /// The turn-level review the person opened, bound to the exact host,
+    /// scope, thread and turn it was opened for.
+    turn_review: Option<turn_review::State>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -284,6 +289,7 @@ impl Mobile {
             session: None,
             drafts: HashMap::new(),
             file_patch: None,
+            turn_review: None,
             creating: false,
             list,
             list_owner: None,
@@ -505,8 +511,10 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        let returning_to_conversation =
-            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(
+            (self.screen, screen),
+            (Screen::Handoff, Screen::Conversation) | (Screen::TurnReview, Screen::Conversation)
+        );
         window.blur(cx);
         if screen != Screen::ChatGpt {
             // Leaving the sign-in screen closes its operator socket, so the
@@ -639,6 +647,7 @@ impl Mobile {
         self.browsing_unavailable = false;
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
+        self.turn_review = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
@@ -797,6 +806,7 @@ impl Mobile {
                     }
                     app.question_fields = None;
                     app.question_subscriptions.clear();
+                    app.turn_review = None;
                 }
                 app.events = None;
                 app.session = Some(session);
@@ -1075,6 +1085,7 @@ impl Mobile {
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
+            self.turn_review = None;
             self.navigate(Screen::Conversation, window, cx);
             self.refresh_conversation(window, cx);
         }
@@ -1278,6 +1289,7 @@ impl Mobile {
                         app.events = None;
                         app.scope = None;
                         app.handoff = None;
+                        app.turn_review = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
@@ -1335,6 +1347,7 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
@@ -1375,6 +1388,7 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
@@ -2420,6 +2434,34 @@ impl Mobile {
             );
         }
 
+        if let Some(binding) =
+            self.scope
+                .clone()
+                .zip(self.owner().map(str::to_owned))
+                .map(|(scope, thread)| turn_review::Binding {
+                    scope,
+                    thread,
+                    origin: self.origin.clone(),
+                    turn: key.turn.clone(),
+                })
+        {
+            card = card.child(
+                button(
+                    SharedString::from(format!("review-turn-{}", key.item)),
+                    "Review this turn",
+                )
+                .w_full()
+                .accessibility_label("Review changed files in this turn")
+                .on_click(window.listener_for(
+                    entity,
+                    move |app, _, window, cx| {
+                        app.turn_review = Some(turn_review::State::new(binding.clone()));
+                        app.navigate(Screen::TurnReview, window, cx);
+                    },
+                )),
+            );
+        }
+
         for (file_index, change) in changes.iter().enumerate() {
             let use_turn_patch = !file_change::has_text(change.diff.as_ref());
             let patches: Vec<&FileChange> = if use_turn_patch {
@@ -2501,32 +2543,7 @@ impl Mobile {
                             .child("From this turn's transcript patch."),
                     );
                 }
-                let mut block = column()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_sm();
-                let page = file_change::page(
-                    patches.iter().map(|patch| patch.diff.as_ref()),
-                    shown,
-                    file_change::PAGE_LINES,
-                );
-                block = block.children(page.lines.into_iter().map(|line| {
-                    let color = match line.kind {
-                        file_change::Kind::Added => Some(cx.theme().success),
-                        file_change::Kind::Removed => Some(cx.theme().danger),
-                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                        file_change::Kind::Other => None,
-                    };
-                    let row = div().w_full().child(line.text);
-                    if let Some(color) = color {
-                        row.text_color(color)
-                    } else {
-                        row
-                    }
-                }));
+                let (mut block, more) = self.patch_block(&patches, shown, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -2535,8 +2552,7 @@ impl Mobile {
                         ),
                         (
                             "Next",
-                            page.more
-                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                            more.then_some(shown.saturating_add(file_change::PAGE_LINES)),
                         ),
                     ]
                     .into_iter()
@@ -2570,6 +2586,189 @@ impl Mobile {
             card = card.child(file);
         }
         card.into_any_element()
+    }
+
+    /// One bounded page of exact patch text, shared by the inline preview and
+    /// the turn review. Only display rows are capped; the text is unchanged.
+    fn patch_block(&self, patches: &[&FileChange], offset: usize, cx: &App) -> (gpui::Div, bool) {
+        let page = file_change::page(
+            patches.iter().map(|patch| patch.diff.as_ref()),
+            offset,
+            file_change::PAGE_LINES,
+        );
+        let more = page.more;
+        let block = column()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .children(page.lines.into_iter().map(|line| {
+                let color = match line.kind {
+                    file_change::Kind::Added => Some(cx.theme().success),
+                    file_change::Kind::Removed => Some(cx.theme().danger),
+                    file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                    file_change::Kind::Other => None,
+                };
+                let row = div().w_full().child(line.text);
+                if let Some(color) = color {
+                    row.text_color(color)
+                } else {
+                    row
+                }
+            }));
+        (block, more)
+    }
+
+    /// A read-only view of the changed files already projected for the turn the
+    /// person opened. It never reads a path, runs a command, copies or persists.
+    fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("turn-review");
+        let Some(state) = self.turn_review.as_ref() else {
+            return view.child("Open a turn review from a file edit in the conversation.");
+        };
+        if !state
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+        {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This review belongs to a conversation that is no longer selected. Go back and open Review this turn again."),
+            );
+        }
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return view.child("The transcript is not available yet. Go back and try again.");
+        };
+        let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
+        else {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files reported for this turn yet. This page updates when the host sends the patch."),
+            );
+        };
+        if files.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No changed files in this turn."),
+            );
+        }
+
+        let count = match files.len() {
+            1 => "1 changed file".to_owned(),
+            count => format!("{count} changed files"),
+        };
+        let mut view = view
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(count),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Read-only. Tap a file to open one bounded patch."),
+            );
+
+        for (index, (path, patches)) in files.into_iter().enumerate() {
+            let path = if path.is_empty() {
+                "Patch".to_owned()
+            } else {
+                path.to_owned()
+            };
+            let shown = state.shown(&path);
+            if !patches
+                .iter()
+                .any(|patch| file_change::has_text(patch.diff.as_ref()))
+            {
+                view = view.child(
+                    column().py_1().child(div().text_sm().child(path)).child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No patch text in this transcript."),
+                    ),
+                );
+                continue;
+            }
+
+            let open = shown.is_some();
+            let toggle_path = path.clone();
+            view = view.child(
+                button(
+                    SharedString::from(format!("review-file-{index}")),
+                    format!("{} {path}", if open { "▾" } else { "▸" }),
+                )
+                .w_full()
+                .accessibility_label(format!(
+                    "{} patch for {path}",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(state) = app.turn_review.as_mut() {
+                        state.toggle(&toggle_path);
+                    }
+                    cx.notify();
+                })),
+            );
+
+            let Some(offset) = shown else {
+                continue;
+            };
+            let patches: Vec<&FileChange> = patches
+                .into_iter()
+                .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                .collect();
+            let (mut block, more) = self.patch_block(&patches, offset, cx);
+            let controls = div()
+                .flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
+                )
+                .children(
+                    [
+                        (
+                            "Earlier lines",
+                            (offset > 0).then_some(offset.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "More lines",
+                            more.then_some(offset.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, next)| next.map(|next| (label, next)))
+                    .map(|(label, next)| {
+                        let key = path.clone();
+                        button(
+                            SharedString::from(format!("review-page-{index}-{next}")),
+                            label,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.set_offset(&key, next);
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                );
+            block = block.child(controls);
+            view = view.child(block);
+        }
+        view
     }
 }
 
