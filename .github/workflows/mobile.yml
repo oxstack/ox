@@ -80,6 +80,8 @@ jobs:
     name: Build and launch on Android
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      unsigned_release_artifact_id: ${{ steps.unsigned_release_artifact.outputs.artifact-id }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
     steps:
@@ -165,6 +167,9 @@ jobs:
         if: >-
           github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          OX_ANDROID_RELEASE_VARIANT: ${{ vars.OX_ANDROID_RELEASE_VARIANT }}
+          OX_ANDROID_FCM_CLIENT_CONFIG_JSON: ${{ vars.OX_ANDROID_FCM_CLIENT_CONFIG_JSON }}
         run: |
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_21_X64"
@@ -176,19 +181,40 @@ jobs:
           fi
           export OX_ANDROID_VERSION_CODE=$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))
           export OX_ANDROID_VERSION_NAME=0.1.0
-          desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+          apk_dir="$CARGO_TARGET_DIR/aarch64-linux-android"
+          case "${OX_ANDROID_RELEASE_VARIANT:-standard}" in
+            standard)
+              desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+              apk="$apk_dir/OXMobile-unsigned.apk"
+              ;;
+            fcm)
+              : "${OX_ANDROID_FCM_CLIENT_CONFIG_JSON:?Set the Android Firebase client configuration for the FCM release}"
+              config="$(mktemp "$RUNNER_TEMP/ox-firebase-app.XXXXXX")"
+              trap 'rm -f -- "$config"' EXIT
+              printf '%s\n' "$OX_ANDROID_FCM_CLIENT_CONFIG_JSON" > "$config"
+              unset OX_ANDROID_FCM_CLIENT_CONFIG_JSON
+              OX_FIREBASE_GOOGLE_SERVICES_JSON="$config" \
+                desktop/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
+              apk="$apk_dir/OXMobile-fcm-unsigned.apk"
+              ;;
+            *)
+              echo '::error::OX_ANDROID_RELEASE_VARIANT must be standard or fcm.'
+              exit 1
+              ;;
+          esac
           tools="$ANDROID_HOME/build-tools/36.0.0"
-          apk="$CARGO_TARGET_DIR/aarch64-linux-android/OXMobile-unsigned.apk"
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/aapt2" dump badging "$apk" | grep -Fx "native-code: 'arm64-v8a'"
+          install -Dm644 "$apk" "$RUNNER_TEMP/ox-android-release/OXMobile-unsigned.apk"
       - name: Upload unsigned Android arm64 release
+        id: unsigned_release_artifact
         if: >-
           github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mobile-android-arm64-unsigned
-          path: ${{ runner.temp }}/ox-android-target/aarch64-linux-android/OXMobile-unsigned.apk
+          path: ${{ runner.temp }}/ox-android-release/OXMobile-unsigned.apk
           if-no-files-found: error
           compression-level: 0
 
@@ -203,14 +229,33 @@ jobs:
     timeout-minutes: 20
     environment: android-release
     steps:
+      - name: Require the unsigned Android release artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.android.outputs.unsigned_release_artifact_id }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Expected one artifact ID from the Android release build.'
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: desktop/ox-mobile
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: mobile-android-arm64-unsigned
+          artifact-ids: ${{ needs.android.outputs.unsigned_release_artifact_id }}
           path: ${{ runner.temp }}/ox-android-unsigned
+          digest-mismatch: error
+      - name: Require the downloaded unsigned APK
+        run: |
+          shopt -s dotglob nullglob
+          directory="$RUNNER_TEMP/ox-android-unsigned"
+          files=("$directory"/*)
+          apk="$directory/OXMobile-unsigned.apk"
+          if [[ ${#files[@]} -ne 1 || ! -f "$apk" || -L "$apk" ]]; then
+            echo '::error::Expected one unsigned Android APK at the release path.'
+            exit 1
+          fi
       - name: Sign the APK and verify the certificate
         env:
           OX_ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.OX_ANDROID_SIGNING_KEYSTORE_BASE64 }}
