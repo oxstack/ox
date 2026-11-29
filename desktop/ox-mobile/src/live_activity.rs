@@ -10,11 +10,9 @@
 //! The phase comes from the replica's authoritative active turn and its
 //! matching pending approval, never from a local "sending" guess.
 //!
-//! Calls are de-duplicated by absolute phase. A confirmed phase is refreshed
-//! about once a minute because the Swift bridge marks content stale two minutes
-//! after it was last written. If the link is lost the preview sends nothing, so
-//! the same stale window turns the widget into its neutral "Status
-//! unavailable" presentation instead of claiming an old phase.
+//! Calls are de-duplicated by absolute phase. Fresh host updates can renew a
+//! confirmed phase once per minute. After two minutes without a renewed phase,
+//! the widget shows its neutral "Status unavailable" presentation.
 
 /// How long a confirmed phase may go without a refresh before the next sync
 /// rewrites it. The Swift bridge marks content stale after 120 seconds, so a

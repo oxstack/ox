@@ -416,6 +416,8 @@ class SessionPreviewWiringTests(unittest.TestCase):
         self.assertIn('"Show lock-screen status"', self.mobile)
         self.assertIn('"Stop lock-screen status"', self.mobile)
         self.assertIn("Not saved", self.mobile)
+        self.assertIn("ox_desk_core::links::LinkEvent::Host(_)", self.mobile)
+        self.assertNotIn("live_activity_tick", self.mobile)
 
 
 class SymbolCheckTests(unittest.TestCase):

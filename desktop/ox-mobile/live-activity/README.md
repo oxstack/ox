@@ -139,13 +139,10 @@ C bridge receives only `running`/`needs_approval` and a start timestamp; the
 host, project, route, thread, turn and request identifiers stay in the Rust
 process.
 
-The Rust side rewrites a confirmed phase once a minute: the Swift bridge marks
-content stale after two minutes, so the widget keeps the confirmed phase while
-the link is healthy. If the link, the transcript or a read is unavailable, the
-Rust side sends nothing and the widget falls back to its neutral `Status
-unavailable` presentation. Reconnecting resumes the confirmed phase. Leaving
-the conversation, switching host or scope, or a confirmed idle thread ends the
-activity; an unconfirmed link never does.
+Fresh host updates can renew a confirmed phase once per minute. After two
+minutes without renewal, the widget shows `Status unavailable`. Reconnecting
+resumes updates when a host frame confirms the phase. Leaving the conversation,
+switching host or scope, or a confirmed idle thread ends the activity.
 
 Turning Live Activities off for OX Mobile in iOS Settings adds nothing and
 shows no error. This slice does not read ActivityKit availability, so the

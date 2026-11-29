@@ -106,8 +106,6 @@ pub(crate) struct Mobile {
     events: Option<Task<()>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
-    #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    _live_activity_tick: Task<()>,
 }
 
 impl Mobile {
@@ -155,28 +153,6 @@ impl Mobile {
                 }
             }),
         ];
-        // A confirmed Live Activity phase is rewritten once a minute so the
-        // Swift bridge's two-minute stale window does not turn a healthy run
-        // into the neutral stale presentation. The tick also notices an
-        // authoritative idle or a closed link without waiting for an event.
-        #[cfg(all(target_os = "ios", feature = "live-activity"))]
-        let live_activity_tick = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(30))
-                    .await;
-                if this
-                    .update_in(cx, |app, _, cx| {
-                        if app.sync_live_activity() {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let mut app = Self {
@@ -223,8 +199,6 @@ impl Mobile {
             events: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
-            #[cfg(all(target_os = "ios", feature = "live-activity"))]
-            _live_activity_tick: live_activity_tick,
         };
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
@@ -316,14 +290,13 @@ impl Mobile {
 
     /// Apply the current authoritative state to the one tracked conversation.
     ///
-    /// The tracker de-duplicates absolute phases and refreshes a confirmed one
-    /// once a minute. It ends the activity when the user left the conversation,
-    /// changed host or scope, or the replica confirmed an idle thread; an
-    /// unreachable link only makes the widget stale.
+    /// The tracker refreshes a confirmed phase after a new host update.
+    /// Leaving the conversation, changing host or scope, and confirmed idle
+    /// each end the activity. A quiet link lets the last phase expire.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn sync_live_activity(&mut self) -> bool {
+    fn sync_live_activity(&mut self) {
         let Some(preview) = self.preview.as_ref() else {
-            return false;
+            return;
         };
         let tracked = self.screen == Screen::Conversation
             && self.owner() == Some(preview.thread())
@@ -331,33 +304,27 @@ impl Mobile {
                 .preview_key()
                 .is_some_and(|key| preview.scope() == &key);
         if !tracked {
-            return self.stop_live_activity();
+            self.stop_live_activity();
+            return;
         }
         let observation = self.live_activity_observation();
         let command = self
             .preview
             .as_mut()
             .and_then(|preview| preview.observe(observation, epoch_seconds()));
-        match command {
-            Some(command) => {
-                crate::live_activity::issue(command);
-                true
-            }
-            None => false,
+        if let Some(command) = command {
+            crate::live_activity::issue(command);
         }
     }
 
     /// End the shown activity (if any) and forget the in-memory opt-in.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn stop_live_activity(&mut self) -> bool {
-        let Some(mut preview) = self.preview.take() else {
-            return false;
-        };
-        let Some(command) = preview.end() else {
-            return false;
-        };
-        crate::live_activity::issue(command);
-        true
+    fn stop_live_activity(&mut self) {
+        if let Some(mut preview) = self.preview.take()
+            && let Some(command) = preview.end()
+        {
+            crate::live_activity::issue(command);
+        }
     }
 
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -423,14 +390,7 @@ impl Mobile {
     }
 
     #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
-    fn sync_live_activity(&mut self) -> bool {
-        false
-    }
-
-    #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
-    fn stop_live_activity(&mut self) -> bool {
-        false
-    }
+    fn stop_live_activity(&mut self) {}
 
     #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
     fn live_activity_control(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -742,9 +702,13 @@ impl Mobile {
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
                     while let Ok(first) = incoming.recv_async().await {
-                        let events = std::iter::once(first)
+                        let events: Vec<_> = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
                             .collect();
+                        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                        let host_update = events
+                            .iter()
+                            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
@@ -763,6 +727,10 @@ impl Mobile {
                                     app.continue_new_conversation();
                                 }
                                 app.refresh_conversation(window, cx);
+                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                                if host_update {
+                                    app.sync_live_activity();
+                                }
                                 cx.notify();
                             })
                             .is_err()
@@ -828,7 +796,6 @@ impl Mobile {
             }
             self.refresh_questions(window, cx);
         }
-        self.sync_live_activity();
     }
 
     fn refresh_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
