@@ -1,6 +1,5 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
-use crate::drafts::DraftStorage;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -46,14 +45,9 @@ use ox_desk_core::{
     },
 };
 use ox_host_web::client::PairedClient;
-use std::{
-    collections::HashMap,
-    io,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
-use crate::{devices, file_change};
+use crate::{devices, drafts::DraftStorage, file_change};
 
 #[cfg(target_os = "ios")]
 use crate::{
@@ -634,7 +628,7 @@ impl Mobile {
         let epoch = self.draft_epoch;
         self.draft_save = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(250))
+                .timer(std::time::Duration::from_millis(250))
                 .await;
             let _ = this.update_in(cx, |app, _, _| {
                 if app.draft_epoch == epoch {
