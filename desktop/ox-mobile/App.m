@@ -166,6 +166,7 @@
 @end
 
 static NSString *const OXTerminalAuthRequired = @"OXTerminalAuthRequired";
+static NSString *const OXKeyTransferAuthRequired = @"OXKeyTransferAuthRequired";
 
 bool ox_terminal_auth_required(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:OXTerminalAuthRequired];
@@ -173,6 +174,16 @@ bool ox_terminal_auth_required(void) {
 
 void ox_terminal_auth_set_required(bool required) {
     [NSUserDefaults.standardUserDefaults setBool:required forKey:OXTerminalAuthRequired];
+}
+
+bool ox_key_transfer_auth_required(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    return [defaults objectForKey:OXKeyTransferAuthRequired] == nil
+        || [defaults boolForKey:OXKeyTransferAuthRequired];
+}
+
+void ox_key_transfer_auth_set_required(bool required) {
+    [NSUserDefaults.standardUserDefaults setBool:required forKey:OXKeyTransferAuthRequired];
 }
 
 void ox_device_authenticate(int32_t reason, void *context,
@@ -184,9 +195,14 @@ void ox_device_authenticate(int32_t reason, void *context,
             reply(context, 2);
             return;
         }
-        NSString *message = reason == 0
-            ? @"Unlock the OX host terminal."
-            : @"Change terminal protection in OX Mobile.";
+        NSString *message;
+        switch (reason) {
+            case 0: message = @"Unlock the OX host terminal."; break;
+            case 1: message = @"Change terminal protection in OX Mobile."; break;
+            case 2: message = @"Send the selected keys to the reviewed host."; break;
+            case 3: message = @"Change key transfer protection in OX Mobile."; break;
+            default: reply(context, 3); return;
+        }
         [auth evaluatePolicy:policy localizedReason:message reply:^(BOOL success, NSError *error) {
             BOOL cancelled = error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel
                 || error.code == LAErrorAppCancel;
