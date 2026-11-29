@@ -1537,6 +1537,16 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
 
         column()
             .flex_1()
@@ -1559,6 +1569,30 @@ impl Mobile {
                             }
                         }),
                     ),
+                )
+            })
+            .when_some(memory_activity, |view, labels| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Recent memory activity"),
+                        )
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned())
+                        })),
                 )
             })
             .child(self.connection(cx))
