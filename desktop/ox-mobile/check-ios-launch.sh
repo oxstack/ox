@@ -43,6 +43,12 @@ device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
 "${simctl[@]}" boot "$device"
 "${simctl[@]}" bootstatus "$device" -b
 "${simctl[@]}" install "$device" "$app"
+launch_ready() {
+  local mode="$1" marker="$2" stderr="$3"
+  grep -Fq "$marker" "$stderr" &&
+    { [[ "$mode" != launch ]] || grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"; }
+}
+
 check_launch() {
   local mode="$1" marker="$2"
   shift 2
@@ -59,14 +65,14 @@ check_launch() {
   fi
 
   for _attempt in {1..30}; do
-    if ! kill -0 "$pid" 2>/dev/null || grep -Fq "$marker" "$stderr"; then
+    if ! kill -0 "$pid" 2>/dev/null || launch_ready "$mode" "$marker" "$stderr"; then
       break
     fi
     sleep 1
   done
   sleep 3
   "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png"
-  if ! kill -0 "$pid" 2>/dev/null || ! grep -Fq "$marker" "$stderr"; then
+  if ! kill -0 "$pid" 2>/dev/null || ! launch_ready "$mode" "$marker" "$stderr"; then
     cat "$stderr" >&2
     echo "OX Mobile did not complete the $mode launch check." >&2
     exit 1
@@ -75,4 +81,4 @@ check_launch() {
 
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
-echo 'OX Mobile reached the pairing screen and laid out the native editor.'
+echo 'OX Mobile reached the pairing screen, checked Keychain, and laid out the native editor.'

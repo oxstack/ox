@@ -1,0 +1,392 @@
+//! A typed session on the signed operator WebSocket.
+//!
+//! The host still owns the terminal grant, the signed review, expiration and
+//! revocation. This wrapper adds the client half of that protocol: it keeps the
+//! review before the first start, sends the single `run` answer the host waits
+//! for, and refuses input frames the host would answer by closing the socket.
+use crate::terminal_protocol::{Event, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
+use std::{io, sync::Mutex};
+
+/// One connection to `/api/operator`, opened with a signed terminal proof.
+///
+/// Nothing starts on its own: the host sends its preview, and only
+/// [`Operator::run`] answers it. Dropping this value closes the terminal and
+/// lets the host reap the process, as with any other operator disconnect.
+pub struct Operator {
+    input: flume::Sender<Input>,
+    events: flume::Receiver<Event>,
+    gate: Mutex<Gate>,
+}
+
+/// How far the host's review/start exchange has come on this connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    AwaitingReview,
+    Reviewed,
+    Starting,
+    Running,
+    Closed,
+}
+
+struct Gate {
+    phase: Phase,
+}
+
+impl Operator {
+    pub(crate) fn new(input: flume::Sender<Input>, events: flume::Receiver<Event>) -> Self {
+        Self {
+            input,
+            events,
+            gate: Mutex::new(Gate {
+                phase: Phase::AwaitingReview,
+            }),
+        }
+    }
+
+    /// The host's next frame, or `None` when the review, revocation, exit or
+    /// the socket itself has ended it.
+    pub async fn next(&self) -> Option<Event> {
+        let Ok(event) = self.events.recv_async().await else {
+            self.gate.lock().unwrap().close();
+            return None;
+        };
+        self.gate.lock().unwrap().observe(&event);
+        Some(event)
+    }
+
+    /// Receive without awaiting, for a caller that already drives its runtime.
+    pub fn try_next(&self) -> Result<Event, flume::TryRecvError> {
+        match self.events.try_recv() {
+            Ok(event) => {
+                self.gate.lock().unwrap().observe(&event);
+                Ok(event)
+            }
+            Err(error) => {
+                if matches!(error, flume::TryRecvError::Disconnected) {
+                    self.gate.lock().unwrap().close();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Answer the preview the host is showing. This is the only frame that
+    /// starts the process, so it is accepted once and only after a review.
+    pub fn run(&self) -> io::Result<()> {
+        let mut gate = self.gate.lock().unwrap();
+        gate.can_run()?;
+        self.input.try_send(Input::Run).map_err(queue_error)?;
+        gate.phase = Phase::Starting;
+        Ok(())
+    }
+
+    /// Keys for the running process. The host closes the socket on a frame
+    /// over 8 KiB of text or over the socket's 32 KiB frame, so an oversized
+    /// paste is refused here instead.
+    pub fn keys(&self, text: &str) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if text.len() > MAX_KEY_BYTES {
+            return Err(refused(format!(
+                "Terminal input is limited to {MAX_KEY_BYTES} bytes per frame."
+            )));
+        }
+        let frame = Input::Keys { text: text.into() };
+        // Escaped control bytes can make the JSON larger than the text; the
+        // host's WebSocket would drop such a frame and the terminal with it.
+        if serde_json::to_string(&frame)
+            .map_err(io::Error::other)?
+            .len()
+            > MAX_FRAME_BYTES
+        {
+            return Err(refused(format!(
+                "Terminal input needs more than the {MAX_FRAME_BYTES}-byte operator frame."
+            )));
+        }
+        self.input.try_send(frame).map_err(queue_error)
+    }
+
+    /// Give the running process its viewport. The host closes the socket on a
+    /// size outside 8–60 rows by 20–180 columns, so it is refused here.
+    pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !size_allowed(rows, cols) {
+            return Err(refused(format!(
+                "Terminal size must be 8–60 rows by 20–180 columns, not {rows} by {cols}."
+            )));
+        }
+        self.input
+            .try_send(Input::Resize { rows, cols })
+            .map_err(queue_error)
+    }
+}
+
+impl Gate {
+    fn close(&mut self) {
+        self.phase = Phase::Closed;
+    }
+
+    fn observe(&mut self, event: &Event) {
+        self.phase = match (self.phase, event) {
+            (Phase::Closed, _) => Phase::Closed,
+            (_, Event::Exit { .. } | Event::Error { .. }) => Phase::Closed,
+            (Phase::AwaitingReview, Event::Review { .. }) => Phase::Reviewed,
+            (Phase::Starting, Event::Running { running: true }) => Phase::Running,
+            _ => self.phase,
+        };
+    }
+
+    fn can_run(&self) -> io::Result<()> {
+        match self.phase {
+            Phase::Reviewed => Ok(()),
+            Phase::AwaitingReview => Err(refused(
+                "The host has not shown this terminal's review yet.",
+            )),
+            Phase::Starting | Phase::Running => Err(refused("This terminal was already started.")),
+            Phase::Closed => Err(refused("This terminal has ended.")),
+        }
+    }
+
+    fn started(&self) -> io::Result<()> {
+        match self.phase {
+            Phase::Running => Ok(()),
+            Phase::AwaitingReview | Phase::Reviewed => {
+                Err(refused("Run the reviewed terminal before typing into it."))
+            }
+            Phase::Starting => Err(refused("The host is still starting this terminal.")),
+            Phase::Closed => Err(refused("This terminal has ended.")),
+        }
+    }
+}
+
+fn refused(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn queue_error(error: flume::TrySendError<Input>) -> io::Error {
+    match error {
+        flume::TrySendError::Full(_) => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "The terminal input queue is full.",
+        ),
+        flume::TrySendError::Disconnected(_) => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "This terminal has ended.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_protocol::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS};
+
+    fn fixture() -> (Operator, flume::Sender<Event>, flume::Receiver<Input>) {
+        let (input, frames) = flume::bounded(64);
+        let (events, updates) = flume::bounded(8);
+        (Operator::new(input, updates), events, frames)
+    }
+
+    #[test]
+    fn the_session_can_share_one_task_with_a_mobile_view() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Operator>();
+    }
+
+    fn review() -> Event {
+        Event::Review {
+            review: "ox login claude".into(),
+            cwd: "/work/ox".into(),
+        }
+    }
+
+    fn running(operator: &Operator, host: &flume::Sender<Event>, frames: &flume::Receiver<Input>) {
+        host.send(review()).unwrap();
+        assert!(matches!(operator.try_next().unwrap(), Event::Review { .. }));
+        operator.run().unwrap();
+        assert!(matches!(frames.try_recv().unwrap(), Input::Run));
+        host.send(Event::Running { running: true }).unwrap();
+        assert!(matches!(
+            operator.try_next().unwrap(),
+            Event::Running { running: true }
+        ));
+    }
+
+    #[test]
+    fn nothing_starts_before_the_hosts_preview() {
+        let (operator, host, frames) = fixture();
+        assert_eq!(
+            operator.run().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            operator.keys("ls\r").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            operator.resize(24, 80).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(frames.try_recv().is_err(), "no frame may start the host");
+        // A frame the host sends before its review neither starts anything nor
+        // unlocks input.
+        host.send(Event::Unknown(serde::de::IgnoredAny)).unwrap();
+        assert!(matches!(operator.try_next().unwrap(), Event::Unknown(_)));
+        assert!(operator.run().is_err());
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_preview_is_answered_exactly_once() {
+        let (operator, host, frames) = fixture();
+        host.send(review()).unwrap();
+        assert!(matches!(operator.try_next().unwrap(), Event::Review { .. }));
+        operator.run().unwrap();
+        assert!(matches!(frames.try_recv().unwrap(), Input::Run));
+        assert_eq!(
+            operator.run().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(frames.try_recv().is_err(), "a second run must not be sent");
+        // Input is still held until the host reports the process.
+        assert!(operator.keys("x").is_err());
+        host.send(Event::Running { running: true }).unwrap();
+        operator.try_next().unwrap();
+        operator.keys("x").unwrap();
+        assert!(matches!(frames.try_recv().unwrap(), Input::Keys { .. }));
+    }
+
+    #[test]
+    fn keys_and_resize_stay_inside_the_hosts_frame_limits() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+
+        let longest = "x".repeat(MAX_KEY_BYTES);
+        operator.keys(&longest).unwrap();
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            Input::Keys { text } if text.len() == MAX_KEY_BYTES
+        ));
+        assert_eq!(
+            operator
+                .keys(&"x".repeat(MAX_KEY_BYTES + 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(
+            frames.try_recv().is_err(),
+            "oversized keys must not be sent"
+        );
+        // Control bytes escape to six JSON bytes each, so a paste inside the
+        // text bound can still exceed the operator's frame ceiling.
+        let escaped = "\u{3}".repeat(MAX_KEY_BYTES);
+        assert!(
+            serde_json::to_string(&Input::Keys {
+                text: escaped.clone()
+            })
+            .unwrap()
+            .len()
+                > MAX_FRAME_BYTES
+        );
+        assert_eq!(
+            operator.keys(&escaped).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(frames.try_recv().is_err());
+
+        for (rows, cols) in [(MIN_ROWS, MIN_COLS), (24, 80), (MAX_ROWS, MAX_COLS)] {
+            operator.resize(rows, cols).unwrap();
+            assert!(matches!(
+                frames.try_recv().unwrap(),
+                Input::Resize { rows: r, cols: c } if (r, c) == (rows, cols)
+            ));
+        }
+        for (rows, cols) in [
+            (MIN_ROWS - 1, MIN_COLS),
+            (MAX_ROWS + 1, MAX_COLS),
+            (MIN_ROWS, MIN_COLS - 1),
+            (MAX_ROWS, MAX_COLS + 1),
+        ] {
+            assert_eq!(
+                operator.resize(rows, cols).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(
+                frames.try_recv().is_err(),
+                "out-of-range size {rows}x{cols}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ended_terminal_refuses_every_frame() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        host.send(Event::Exit { exit: Some(0) }).unwrap();
+        assert!(matches!(
+            operator.try_next().unwrap(),
+            Event::Exit { exit: Some(0) }
+        ));
+        for result in [operator.keys("x"), operator.resize(24, 80), operator.run()] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_closed_event_stream_ends_the_typed_session() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        drop(host);
+        assert!(matches!(
+            operator.try_next(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+        assert_eq!(
+            operator.keys("x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[tokio::test]
+    async fn awaiting_the_next_frame_keeps_the_same_review_boundary() {
+        let (operator, host, frames) = fixture();
+        assert_eq!(
+            operator.run().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        host.send(review()).unwrap();
+        assert!(matches!(operator.next().await, Some(Event::Review { .. })));
+        operator.run().unwrap();
+        assert!(matches!(frames.try_recv().unwrap(), Input::Run));
+        host.send(Event::Running { running: true }).unwrap();
+        assert!(matches!(
+            operator.next().await,
+            Some(Event::Running { running: true })
+        ));
+        operator.keys("x").unwrap();
+        drop(host);
+        assert!(operator.next().await.is_none());
+        assert_eq!(
+            operator.keys("x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn a_full_or_closed_queue_is_reported_instead_of_blocking() {
+        let (input, frames) = flume::bounded(1);
+        let (host, updates) = flume::bounded(8);
+        let operator = Operator::new(input, updates);
+        running(&operator, &host, &frames);
+        operator.keys("a").unwrap();
+        assert_eq!(
+            operator.keys("b").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(frames);
+        assert_eq!(
+            operator.keys("c").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}

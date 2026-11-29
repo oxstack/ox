@@ -54,6 +54,8 @@ grep -Fq 'pidof dev.ox.mobile' .github/workflows/mobile.yml || die "the Android 
 grep -Fq 'check-android-fcm.sh' .github/workflows/mobile.yml || die "the Firebase static check is not in Android CI"
 grep -Fq '"$tools/zipalign" -f -P 16 4' "$mobile/build-android.sh" || die "the normal APK lost 16 KiB zip alignment"
 grep -Fq -- '--min-sdk-version 28' "$mobile/build-android.sh" || die "the normal APK lost minSdk 28"
+grep -Fq -- '--target-sdk-version 36' "$mobile/build-android.sh" || die "the normal APK lost targetSdk 36"
+grep -Eq '^[[:space:]]*targetSdk = 36$' "$pilot/app/build.gradle.kts" || die "the pilot and normal APK must target the same Android SDK"
 grep -Fq '"$tools/aapt2" link' "$mobile/build-android.sh" || die "the normal APK lost its aapt2 link step"
 grep -Fq '"$tools/d8"' "$mobile/build-android.sh" || die "the normal APK lost its d8 step"
 
