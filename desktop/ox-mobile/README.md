@@ -237,6 +237,16 @@ The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
 
+For CI signing, configure an `android-release` environment restricted to
+`main`. Set its `OX_ANDROID_SIGNING_KEYSTORE_BASE64` and
+`OX_ANDROID_SIGNING_STORE_PASSWORD` secrets, and add the optional
+`OX_ANDROID_SIGNING_KEY_PASSWORD` secret if the key uses a separate password.
+Set `OX_ANDROID_SIGNING_ALIAS` and `OX_ANDROID_SIGNING_CERT_SHA256` as
+environment variables. Then set the repository variable
+`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the unsigned APK
+from the same run and publishes `mobile-android-arm64-signed` after checking
+the release certificate and alignment. Keep the signing key for future updates.
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
