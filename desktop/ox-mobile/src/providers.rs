@@ -40,7 +40,6 @@ pub(crate) struct Providers {
     presets: Vec<ProviderPreset>,
     model_editor: Option<ModelEditor>,
     provider_editor: Option<edit::Editor>,
-    provider_removal: Option<provider_setup::ProviderRemoval>,
     legacy: Option<(Legacy, String)>,
     legacy_editor: Option<legacy::Editor>,
     revision: String,
@@ -143,7 +142,6 @@ impl Providers {
             presets: Vec::new(),
             model_editor: None,
             provider_editor: None,
-            provider_removal: None,
             legacy: None,
             legacy_editor: None,
             revision: String::new(),
@@ -174,7 +172,6 @@ impl Providers {
         if let Some(editor) = &mut self.model_editor {
             editor.reviewing_removal = false;
         }
-        self.provider_removal = None;
         self.busy = true;
         let client = self.client.clone();
         let task = cx.background_spawn(async move {
@@ -936,9 +933,6 @@ impl Render for Providers {
         if let Some(editor) = &self.provider_editor {
             return view.child(self.provider_name_form(editor, cx));
         }
-        if let Some(provider) = self.reviewed_provider_removal() {
-            return view.child(self.provider_removal_form(provider, cx));
-        }
         if self.legacy.is_some() && self.model_editor.is_none() {
             view = view.child(
                 button("edit-legacy-codex", "Legacy Codex settings")
@@ -1092,7 +1086,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             )
         },
     )
-    .child(view.remove_provider_button(provider, cx))
+    .child(view.remove_provider_action(provider, cx))
 }
 
 struct ConnectionTest {
