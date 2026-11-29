@@ -54,17 +54,21 @@ if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 
+launch_ready() {
+    grep -Fq 'OX Mobile scene active' "$stderr" &&
+        grep -Fq 'OX Mobile Keychain lookup succeeded' "$stderr"
+}
 for _attempt in {1..30}; do
-    if ! kill -0 "$pid" 2>/dev/null || grep -Fq 'OX Mobile scene active' "$stderr"; then
+    if ! kill -0 "$pid" 2>/dev/null || launch_ready; then
         break
     fi
     sleep 1
 done
 sleep 3
 "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/launch.png"
-if ! kill -0 "$pid" 2>/dev/null || ! grep -Fq 'OX Mobile scene active' "$stderr"; then
+if ! kill -0 "$pid" 2>/dev/null || ! launch_ready; then
     cat "$stderr" >&2
-    echo 'OX Mobile did not reach and remain in an active scene.' >&2
+    echo 'OX Mobile did not reach an active scene with a working Keychain lookup.' >&2
     exit 1
 fi
-echo 'OX Mobile reached an active scene and stayed running.'
+echo 'OX Mobile reached an active scene and checked for the paired host in Keychain.'

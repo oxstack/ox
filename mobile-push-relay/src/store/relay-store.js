@@ -43,6 +43,7 @@ export const EnqueueStatus = Object.freeze({
   RATE_LIMITED: 'rate_limited',
   NOT_REGISTERED: 'not_registered',
   REVOKED: 'revoked',
+  STALE_REGISTRATION: 'stale_registration',
 });
 
 /**
@@ -165,11 +166,14 @@ export class RelayStore {
    * Duplicates and rejected events do not. A delivery whose event has already
    * expired is rejected with `expired`.
    *
-   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number }} request
+   * `registrationVersion`, when supplied, must identify the active ordered
+   * registration. Matching uses the host's confirmed operation version.
+   *
+   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, registrationVersion?: number }} request
    * @returns {Promise<
    *   | { status: 'queued', delivery: Delivery }
    *   | { status: 'duplicate', delivery: Delivery }
-   *   | { status: 'expired'|'not_registered'|'revoked' }
+   *   | { status: 'expired'|'not_registered'|'revoked'|'stale_registration' }
    *   | { status: 'rate_limited', retryAfterMs: number }
    * >}
    */
