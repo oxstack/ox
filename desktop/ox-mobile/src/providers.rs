@@ -22,15 +22,19 @@ use gpui_component::{
 };
 use ox_desk_core::settings_protocol::{
     self as protocol,
-    model::{Outcome, Snapshot},
+    model::{Legacy, Outcome, Snapshot},
 };
 use ox_host_web::client::{self, PairedClient};
 use std::io;
+
+mod legacy;
 
 pub(crate) struct Providers {
     client: PairedClient,
     rows: Vec<ProviderView>,
     model_editor: Option<ModelEditor>,
+    legacy: Option<(Legacy, String)>,
+    legacy_editor: Option<legacy::Editor>,
     revision: String,
     registry_readable: bool,
     /// True after the first successful snapshot. The add form stays hidden
@@ -63,6 +67,12 @@ struct ModelEditor {
     name: Entity<InputState>,
     context: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+enum SaveKind {
+    Add,
+    Model,
+    Legacy,
 }
 
 struct Message {
@@ -119,6 +129,8 @@ impl Providers {
             client,
             rows: Vec::new(),
             model_editor: None,
+            legacy: None,
+            legacy_editor: None,
             revision: String::new(),
             registry_readable: true,
             loaded: false,
@@ -164,6 +176,9 @@ impl Providers {
                         this.revision.clone_from(&snapshot.revisions.registry);
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
+                        this.legacy = snapshot
+                            .legacy
+                            .map(|value| (value, snapshot.revisions.legacy));
                         this.loaded = true;
                         if !snapshot.issues.is_empty() {
                             this.message = Some(Message::error(snapshot.issues.join(" ")));
@@ -200,7 +215,7 @@ impl Providers {
             }
         };
         let notice = format!("Added provider {} on the host.", add.id.trim());
-        self.save_request(request, notice, false, window, cx);
+        self.save_request(request, notice, SaveKind::Add, window, cx);
     }
 
     fn begin_model(
@@ -213,6 +228,7 @@ impl Providers {
     ) {
         if self.busy
             || self.model_editor.is_some()
+            || self.legacy_editor.is_some()
             || !self.registry_readable
             || revision.is_empty()
             || self.revision != revision
@@ -326,14 +342,14 @@ impl Providers {
                 return;
             }
         };
-        self.save_request(request, notice, true, window, cx);
+        self.save_request(request, notice, SaveKind::Model, window, cx);
     }
 
     fn save_request(
         &mut self,
         request: protocol::Request,
         notice: String,
-        editing_model: bool,
+        kind: SaveKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -355,20 +371,26 @@ impl Providers {
                 match result {
                     Ok(Outcome::Applied) => {
                         this.message = Some(Message::success(notice));
-                        if editing_model {
-                            window.blur(cx);
-                            this.model_editor = None;
-                        } else {
-                            this.clear_form(window, cx);
+                        match kind {
+                            SaveKind::Add => this.clear_form(window, cx),
+                            SaveKind::Model => {
+                                window.blur(cx);
+                                this.model_editor = None;
+                            }
+                            SaveKind::Legacy => {
+                                window.blur(cx);
+                                this.legacy_editor = None;
+                            }
                         }
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
-                        if this.model_editor.take().is_some() {
+                        if matches!(kind, SaveKind::Model) {
+                            this.model_editor = None;
                             window.blur(cx);
+                            this.loaded = false;
+                            this.registry_readable = false;
                         }
-                        this.loaded = false;
-                        this.registry_readable = false;
                         this.message = Some(Message::error(
                             "Settings changed on the host. Review the refreshed list before saving again.",
                         ));
@@ -635,6 +657,18 @@ impl Render for Providers {
             );
         if !self.loaded {
             return view;
+        }
+        if let Some(editor) = &self.legacy_editor {
+            return view.child(self.legacy_form(editor, cx));
+        }
+        if self.legacy.is_some() && self.model_editor.is_none() {
+            view = view.child(
+                button("edit-legacy-codex", "Legacy Codex settings")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.begin_edit_legacy(window, cx)),
+                    ),
+            );
         }
         if !self.registry_readable {
             return view.child(
