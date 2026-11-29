@@ -409,6 +409,8 @@ impl Mobile {
         if screen != Screen::LinkedWorkers {
             self.linked_workers_owner = None;
         }
+        let returning_to_conversation =
+            self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
@@ -417,6 +419,9 @@ impl Mobile {
         }
         self.screen = screen;
         self.error = None;
+        if returning_to_conversation {
+            self.refresh_conversation(window, cx);
+        }
         cx.notify();
     }
 
@@ -767,6 +772,7 @@ impl Mobile {
         // rather than keep showing another thread's workers.
         if self.screen == Screen::LinkedWorkers && !self.linked_workers_current() {
             self.navigate(Screen::Conversation, window, cx);
+            return;
         }
         let (len, prepended) = owner
             .as_deref()
