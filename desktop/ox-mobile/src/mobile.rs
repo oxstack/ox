@@ -503,6 +503,8 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
+    conversation_tools_open: bool,
+    copied_ask_id: Option<String>,
 }
 
 #[path = "signin.rs"]
@@ -891,6 +893,8 @@ impl Mobile {
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
+            conversation_tools_open: false,
+            copied_ask_id: None,
         };
         #[cfg(target_os = "android")]
         {
@@ -1662,6 +1666,8 @@ impl Mobile {
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
+        self.conversation_tools_open = false;
+        self.copied_ask_id = None;
         let returning_from_find =
             self.screen == Screen::FindTranscript && screen == Screen::Conversation;
         if self.screen == Screen::FindTranscript && screen != Screen::FindTranscript {
@@ -4404,6 +4410,12 @@ impl Render for Mobile {
                             .child(scene.label()),
                     )
             });
+        let bottom_bar = self.bottom_nav_bar(palette, insets, cx);
+        let body_bottom = if bottom_bar.is_some() {
+            padding
+        } else {
+            insets.bottom + padding
+        };
         div()
             .flex()
             .flex_col()
@@ -4419,7 +4431,7 @@ impl Render for Mobile {
                     .min_h_0()
                     .pt(padding)
                     .pr(insets.right + padding)
-                    .pb(insets.bottom + padding)
+                    .pb(body_bottom)
                     .pl(insets.left + padding)
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
@@ -4456,10 +4468,140 @@ impl Render for Mobile {
                     })
                     .child(body),
             )
+            .when_some(bottom_bar, |root, bar| root.child(bar))
     }
 }
 
 impl Mobile {
+    /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.
+    fn bottom_nav_bar(
+        &self,
+        palette: Palette,
+        insets: gpui::Edges<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if self.client.is_none()
+            || !matches!(
+                self.screen,
+                Screen::Projects | Screen::Catalog | Screen::Settings
+            )
+        {
+            return None;
+        }
+        let approvals = self
+            .catalog
+            .approval_count()
+            .max(self.store().map_or(0, |store| store.asks().len()));
+        let locked = self.navigation_locked;
+        let mono = cx.theme().mono_font_family.clone();
+        let tab = |id: &'static str,
+                   label: &'static str,
+                   active: bool,
+                   badge: Option<usize>|
+         -> gpui::Stateful<gpui::Div> {
+            let fg = if active {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(50.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .pb(px(6.))
+                .border_t(px(2.))
+                .border_color(if active {
+                    rgb(palette.accent)
+                } else {
+                    rgb(palette.nav)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(fg))
+                                .child(label),
+                        )
+                        .when_some(badge.filter(|count| *count > 0), |row, count| {
+                            row.child(arcade::status_pill(
+                                palette,
+                                Tone::Warning,
+                                count.to_string(),
+                                cx,
+                            ))
+                        }),
+                )
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .bg(rgb(palette.nav))
+                .border_t_1()
+                .border_color(rgb(palette.line))
+                .pl(insets.left)
+                .pr(insets.right)
+                .pb(insets.bottom)
+                .child(
+                    tab(
+                        "tab-projects",
+                        "PROJECTS",
+                        self.screen == Screen::Projects,
+                        None,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked && app.screen != Screen::Projects {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.navigate(Screen::Projects, window, cx);
+                        }
+                    })),
+                )
+                .child(
+                    tab(
+                        "tab-live",
+                        "LIVE",
+                        self.screen == Screen::Catalog,
+                        Some(approvals),
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked && app.screen != Screen::Catalog {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_catalog(window, cx);
+                        }
+                    })),
+                )
+                .child(
+                    tab(
+                        "tab-settings",
+                        "SETTINGS",
+                        self.screen == Screen::Settings,
+                        None,
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if !locked && app.screen != Screen::Settings {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.navigate(Screen::Settings, window, cx);
+                            app.refresh_sign_in_status(window, cx);
+                        }
+                    })),
+                ),
+        )
+    }
     #[cfg(target_os = "ios")]
     fn handle_edge_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_locked {
@@ -4475,6 +4617,12 @@ impl Mobile {
             }
             if self.access_picker.belongs_to(self.owner()) {
                 self.access_picker.close();
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+            if self.conversation_tools_open {
+                self.conversation_tools_open = false;
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 cx.notify();
                 return;
@@ -5333,12 +5481,22 @@ impl Mobile {
                 store.is_some_and(|store| store.threads().is_empty()),
                 |view| {
                     view.child(
-                        arcade::card(palette).child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(palette.muted))
-                                .child("No conversations on this route yet."),
-                        ),
+                        arcade::card(palette)
+                            .items_center()
+                            .py(px(20.))
+                            .child(arcade::ox(palette, 0, 2.))
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                "READY · PRESS START",
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("No conversations on this route yet."),
+                            ),
                     )
                 },
             )
@@ -6526,8 +6684,21 @@ impl Mobile {
             .as_ref()
             .map(|scope| arcade::cartridge_for_route(&scope.route))
             .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        let session_actions_btn = self.session_actions_button(cx);
+        let usage_btn = usage::entry(self, cx);
+        let model_btn = model_picker::entry(self, cx);
+        let has_tools = session_actions_btn.is_some()
+            || usage_btn.is_some()
+            || live_activity.is_some()
+            || memory_activity.is_some()
+            || (owner.is_some() && !self.creating)
+            || (self.scope.is_some() && owner.is_some())
+            || self.can_start_worker();
+        let tools_open = self.conversation_tools_open && has_tools;
+        let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
         let header_card = arcade::card(palette)
             .flex_shrink_0()
+            .p(px(10.))
             .child(
                 div()
                     .flex()
@@ -6541,7 +6712,24 @@ impl Mobile {
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
-                    ),
+                    )
+                    .when(has_tools, |row| {
+                        row.child(
+                            button(
+                                "conversation-tools",
+                                if tools_open { "Close" } else { "Tools" },
+                            )
+                            .selected(tools_open)
+                            .on_click(cx.listener(
+                                |app, _, window, cx| {
+                                    window.blur(cx);
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.conversation_tools_open = !app.conversation_tools_open;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -6549,109 +6737,104 @@ impl Mobile {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .when_some(self.session_actions_button(cx), |row, actions| {
-                        row.child(actions)
-                    })
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
-                    .when(owner.is_some() && !self.creating, |row| {
-                        row.when(self.can_review_move_destinations(), |actions| {
-                            actions.child(
-                                button("review-move-destinations", "Review destinations").on_click(
-                                    cx.listener(|app, _, window, cx| {
-                                        app.open_move_destinations(window, cx)
-                                    }),
+                    .when_some(model_btn, |row, model| row.child(model))
+                    .when(worker_count > 0, |row| {
+                        row.child(
+                            button("linked-workers", format!("Workers ({worker_count})")).on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    if let Some(binding) = app.worker_binding()
+                                        && (!app.linked_workers().is_empty()
+                                            || app.local_workers().next().is_some())
+                                    {
+                                        app.linked_workers_owner = Some(binding);
+                                        app.navigate(Screen::LinkedWorkers, window, cx);
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .when(has_transcript, |row| {
+                        row.child(button("find-transcript", "Find").on_click(
+                            cx.listener(|app, _, window, cx| app.open_find_transcript(window, cx)),
+                        ))
+                    }),
+            );
+        let tools_drawer = tools_open.then(|| {
+            arcade::card(palette)
+                .flex_shrink_0()
+                .border_color(rgb(palette.line_strong))
+                .child(arcade::section_rule(palette, "CONVERSATION TOOLS", cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when_some(session_actions_btn, |row, actions| row.child(actions))
+                        .when_some(usage_btn, |row, usage| row.child(usage))
+                        .when(self.scope.is_some() && owner.is_some(), |row| {
+                            row.child(button("project-memory", "OX Memory").on_click(cx.listener(
+                                |app, _, window, cx| app.open_project_memory(window, cx),
+                            )))
+                        })
+                        .when(self.can_start_worker(), |row| {
+                            row.child(button("open-worker-launch", "Start worker").on_click(
+                                cx.listener(|app, _, window, cx| app.open_worker_form(window, cx)),
+                            ))
+                        })
+                        .when(owner.is_some() && !self.creating, |row| {
+                            row.when(self.can_review_move_destinations(), |actions| {
+                                actions.child(
+                                    button("review-move-destinations", "Review destinations")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.open_move_destinations(window, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                button("continue-in", "Continue in…").on_click(
+                                    cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
                                 ),
                             )
                         })
-                        .child(
-                            button("continue-in", "Continue in…").on_click(
-                                cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
-                            ),
-                        )
-                    }),
-            );
+                        .when_some(live_activity, |row, control| row.child(control)),
+                )
+                .when_some(memory_activity, |card, labels| {
+                    card.child(arcade::section_rule(palette, "RECENT MEMORY", cx))
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(label.to_owned())
+                        }))
+                })
+        });
 
         column()
             .flex_1()
             .min_h_0()
             .child(header_card)
-            .when_some(live_activity, |view, control| view.child(control))
-            .when(worker_count > 0, |view| {
-                view.child(
-                    button("linked-workers", format!("Workers ({worker_count})")).on_click(
-                        cx.listener(|app, _, window, cx| {
-                            if let Some(binding) = app.worker_binding()
-                                && (!app.linked_workers().is_empty()
-                                    || app.local_workers().next().is_some())
-                            {
-                                app.linked_workers_owner = Some(binding);
-                                app.navigate(Screen::LinkedWorkers, window, cx);
-                            }
-                        }),
-                    ),
-                )
-            })
-            .when_some(memory_activity, |view, labels| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Recent memory activity"),
-                        )
-                        .children(labels.into_iter().map(|label| {
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(label.to_owned())
-                        })),
-                )
-            })
-            .children(
-                usage::entry(self, cx)
-                    .into_iter()
-                    .chain(model_picker::entry(self, cx))
-                    .reduce(|usage, model| {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(usage)
-                            .child(model)
-                            .into_any_element()
-                    }),
-            )
+            .when_some(tools_drawer, |view, drawer| view.child(drawer))
             .child(self.connection(cx))
-            .when(self.scope.is_some() && owner.is_some(), |view| {
-                view.child(button("project-memory", "OX Memory").on_click(
-                    cx.listener(|app, _, window, cx| app.open_project_memory(window, cx)),
-                ))
-            })
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
-                    column()
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
+                    arcade::card(palette)
+                        .flex_shrink_0()
+                        .border_color(rgb(palette.accent))
+                        .child(arcade::eyebrow(palette, Tone::Accent, "MOVE PROGRESS", cx))
                         .child(
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
                                 .child(move_progress.title),
                         )
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(rgb(palette.muted))
                                 .child(move_progress.detail),
                         )
                         .when_some(self.move_control_buttons(cx), |card, buttons| {
@@ -6666,21 +6849,22 @@ impl Mobile {
                             |progress, name| {
                                 let generation = self.move_offer_generation;
                                 progress.child(
-                                    button("open-moved-conversation", format!("Open on {name}"))
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                    arcade::primary_keycap(
+                                        button(
+                                            "open-moved-conversation",
+                                            format!("Open on {name}"),
+                                        ),
+                                        palette,
+                                    )
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(
+                                        move |app, _, window, cx| {
                                             app.open_moved(generation, window, cx)
-                                        })),
+                                        },
+                                    )),
                                 )
                             },
                         ),
-                )
-            })
-            .when(self.can_start_worker(), |view| {
-                view.child(
-                    button("open-worker-launch", "Start worker").on_click(
-                        cx.listener(|app, _, window, cx| app.open_worker_form(window, cx)),
-                    ),
                 )
             })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
@@ -6690,29 +6874,23 @@ impl Mobile {
                 view.child(sheet)
             })
             .when_some(store.and_then(Store::notice), |view, notice| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice.to_owned()),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "HOST NOTICE",
+                    notice.to_owned(),
+                    cx,
+                ))
             })
             .when_some(
                 transcript.and_then(|transcript| transcript.error()),
                 |view, error| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error.to_owned()),
-                    )
-                },
-            )
-            .when(
-                transcript.is_some_and(|transcript| !transcript.is_empty()),
-                |view| {
-                    view.child(button("find-transcript", "Find in conversation").on_click(
-                        cx.listener(|app, _, window, cx| app.open_find_transcript(window, cx)),
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "TRANSCRIPT ERROR",
+                        error.to_owned(),
+                        cx,
                     ))
                 },
             )
@@ -6855,7 +7033,31 @@ impl Mobile {
                 )
             });
         if let Some(command) = &ask.command {
-            content = content.child(arcade::mono_well(palette, cx).child(command.command.clone()));
+            let cmd_text = command.command.clone();
+            let ask_id = ask.id.clone();
+            let copied = self.copied_ask_id.as_deref() == Some(ask.id.as_str());
+            content = content
+                .child(arcade::mono_well(palette, cx).child(command.command.clone()))
+                .child(
+                    div().flex().justify_end().child(
+                        button(
+                            SharedString::from(format!("copy-ask-command-{}", ask.id)),
+                            if copied { "Copied" } else { "Copy command" },
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let ok = turn_review::write_clipboard(&cmd_text);
+                            #[cfg(target_os = "android")]
+                            if ok {
+                                cx.write_to_clipboard(ClipboardItem::new_string(cmd_text.clone()));
+                            }
+                            if ok {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.copied_ask_id = Some(ask_id.clone());
+                                cx.notify();
+                            }
+                        })),
+                    ),
+                );
         }
         content = content.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
             let review = review.clone();

@@ -113,6 +113,14 @@ impl Catalog {
                 .is_some_and(|sessions| sessions.contains_key(id))
     }
 
+    /// Number of non-archived live sessions currently waiting for operator approval.
+    pub(crate) fn approval_count(&self) -> usize {
+        self.waiting
+            .iter()
+            .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
+            .sum()
+    }
+
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
