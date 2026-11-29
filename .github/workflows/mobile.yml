@@ -192,10 +192,6 @@ jobs:
         with:
           name: mobile-android-arm64-unsigned
           path: ${{ runner.temp }}/ox-android-unsigned
-      - name: Ensure the APK signing tools are installed
-        run: |
-          export JAVA_HOME="$JAVA_HOME_21_X64"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
       - name: Sign the APK and verify the certificate
         env:
           OX_ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.OX_ANDROID_SIGNING_KEYSTORE_BASE64 }}
