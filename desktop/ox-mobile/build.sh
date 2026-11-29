@@ -68,6 +68,7 @@ qr_object="$out/QRScanner.o"
   -c QRScanner.m -o "$qr_object"
 objects+=("$qr_object")
 native_libraries+=(-framework AVFoundation)
+native_libraries+=(-framework LocalAuthentication)
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated
@@ -92,12 +93,12 @@ fi
 if [[ "$(uname)" == Darwin ]]; then
   "$compiler" -target "$triple" -isysroot "$SDKROOT" \
     "${objects[@]}" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
-    -framework LocalAuthentication ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
+    ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
     -syslibroot "$SDKROOT" "${objects[@]}" -force_load "$archive" -dead_strip "${native_libraries[@]}" \
-    -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications -framework LocalAuthentication -no_adhoc_codesign -o "$binary"
+    -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications -no_adhoc_codesign -o "$binary"
 fi
 cp Info.plist "$app/Info.plist"
 if [[ "$live_activity" == 1 ]]; then
