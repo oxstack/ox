@@ -1,8 +1,8 @@
-//! Provider API keys for a paired OX Mobile host.
+//! Provider and Brave Search API keys for a paired OX Mobile host.
 //!
 //! This uses the same allowlisted `ReadRows` snapshot and signed `EditKey`
-//! request as OX Desktop. The host reports only whether a provider has a key;
-//! a saved value never comes back to the phone.
+//! request as OX Desktop. The host reports key status and destinations. A
+//! saved value never comes back to the phone.
 use crate::provider_key_prompt;
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -125,7 +125,7 @@ impl ProviderKeys {
                 match result {
                     Ok(snapshot) => {
                         this.revision.clone_from(&snapshot.revisions.keys);
-                        this.rows = direct(&snapshot);
+                        this.rows = credentials(&snapshot);
                         let issues = snapshot.issues.join(" ");
                         if !issues.is_empty() {
                             this.message = Some(Message::error(issues));
@@ -250,23 +250,36 @@ impl ProviderKeys {
     }
 }
 
-/// The API providers in the host's registry, in file order. Search settings and
-/// subscription accounts are not direct providers.
-fn direct(snapshot: &Snapshot) -> Vec<Row> {
+const BRAVE_SCOPE: &str = "https://api.search.brave.com/";
+const DEFAULT_BRAVE_KEY: &str = "BRAVE_SEARCH_API_KEY";
+
+fn credentials(snapshot: &Snapshot) -> Vec<Row> {
     let names = direct_names(snapshot);
+    let brave_key = snapshot.registry.as_ref().and_then(|registry| {
+        (registry.search.get(&Key::Enabled) == Some(&Cell::Bool(true))).then(|| {
+            text(&registry.search, Key::CredentialEnv)
+                .map(str::trim)
+                .unwrap_or(DEFAULT_BRAVE_KEY)
+        })
+    });
     snapshot
         .credentials
         .iter()
         .filter_map(|credential| {
-            let mut matches = names.iter().filter(|(_, name)| *name == credential.name);
-            let (provider, _) = matches.next()?;
-            // One environment name may serve more than one endpoint. Show each
-            // canonical host destination once and use its name when ambiguous.
-            let label = if matches.next().is_some() || !credential.configured {
-                credential.name.clone()
-            } else {
-                provider.clone()
-            };
+            let label =
+                if credential.scope == BRAVE_SCOPE && brave_key == Some(credential.name.as_str()) {
+                    "Brave Search".to_owned()
+                } else {
+                    let mut matches = names.iter().filter(|(_, name)| *name == credential.name);
+                    let (provider, _) = matches.next()?;
+                    // One environment name may serve several endpoints. Show each
+                    // canonical host destination once and use its name when ambiguous.
+                    if matches.next().is_some() || !credential.configured {
+                        credential.name.clone()
+                    } else {
+                        provider.clone()
+                    }
+                };
             Some(Row {
                 label,
                 detail: format!("{} · {}", credential.name, display_scope(&credential.scope)),
@@ -362,7 +375,11 @@ impl Render for ProviderKeys {
             )
             .when(
                 !self.busy && self.rows.is_empty() && self.message.is_none(),
-                |view| view.child("Configure a direct provider on the host to add its API key."),
+                |view| {
+                    view.child(
+                        "Configure a provider or Brave Search on the host to add its API key.",
+                    )
+                },
             )
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 let mut card = column()
