@@ -911,7 +911,12 @@ impl Mobile {
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 #[cfg(target_os = "android")]
-                app.sync_android_text_size(cx);
+                {
+                    app.sync_android_text_size(cx);
+                    if arcade::refresh_android_motion(cx) {
+                        app.arcade_runner.update(cx, Runner::motion_changed);
+                    }
+                }
                 app.sync_platform_appearance(cx);
             }
         });
