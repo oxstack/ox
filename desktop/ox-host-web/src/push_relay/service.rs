@@ -145,6 +145,14 @@ pub(crate) struct Service {
     notify: Notify,
 }
 
+/// One durable, active enrollment a native alert may target.
+#[derive(Clone)]
+pub(crate) struct ActiveDelivery {
+    pub(crate) device: String,
+    pub(crate) installation_id: InstallationId,
+    pub(crate) generation: u64,
+}
+
 impl Service {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
@@ -239,6 +247,19 @@ impl Service {
         .flatten()
     }
 
+    /// An open notification feed may outlive the relay file it started with.
+    /// Check the current configuration before using that feed's client.
+    pub(crate) async fn still_configured_for(&self, client: &Client) -> bool {
+        let dir = self.dir.clone();
+        let client = client.clone();
+        tokio::task::spawn_blocking(move || {
+            host_config::load(&dir)
+                .is_ok_and(|config| config.is_some_and(|config| client.matches_config(&config)))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Every device with a durable record, in a token-free form.
     pub(crate) async fn devices(&self) -> Vec<String> {
         self.file(move |store| {
@@ -252,6 +273,49 @@ impl Service {
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// The devices delivery may target right now: a durable record with a
+    /// confirmed, current registration. The pairing registry still decides
+    /// whether each device is a live phone; this only reads enrollment state
+    /// and holds no lock across a network request.
+    pub(crate) async fn active_deliveries(&self) -> Vec<ActiveDelivery> {
+        self.file(move |store| {
+            // A replacement whose directory sync is still uncertain cannot
+            // deliver. Settling first makes a durable record visible.
+            store.settle()?;
+            Ok(store
+                .devices()
+                .into_iter()
+                .filter_map(|device| {
+                    let delivery = store.delivery(&device)?;
+                    Some(ActiveDelivery {
+                        device: device.as_str().to_owned(),
+                        installation_id: delivery.installation_id().clone(),
+                        generation: delivery.generation(),
+                    })
+                })
+                .collect())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The current active installation and generation for one device, read
+    /// again just before a send. `None` while a registration or revocation is
+    /// pending, while the record is revoked, or while the state is not known
+    /// to be durable.
+    pub(crate) async fn current_delivery(&self, device: &str) -> Option<(InstallationId, u64)> {
+        let device = device_id(device)?;
+        self.file(move |store| {
+            store.settle()?;
+            Ok(store
+                .delivery(&device)
+                .map(|delivery| (delivery.installation_id().clone(), delivery.generation())))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Reconcile one device once.
