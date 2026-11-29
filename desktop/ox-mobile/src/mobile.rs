@@ -38,6 +38,8 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 use crate::file_change;
 
+#[cfg(target_os = "ios")]
+mod notifications;
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +142,10 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
 }
 
 impl Mobile {
@@ -213,6 +219,20 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -269,6 +289,10 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -592,6 +616,8 @@ impl Mobile {
         self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(target_os = "ios")]
+        self.bind_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1228,6 +1254,10 @@ impl Mobile {
                         app.question_fields = None;
                         app.question_subscriptions.clear();
                         app.origin.clear();
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                        }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
@@ -1672,6 +1702,10 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-updates", "Host updates").on_click(cx.listener(
@@ -1680,6 +1714,7 @@ impl Mobile {
                     updates::refresh(app, window, cx);
                 },
             )))
+            .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(
                     |app, _, window, cx| {
