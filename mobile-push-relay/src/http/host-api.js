@@ -32,6 +32,7 @@ const REVOCATION_FIELDS = new Set([
   'operationExpiresAt',
 ]);
 const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
+const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
 /**
  * The host-facing HTTP contract for the approval relay.
@@ -71,6 +72,11 @@ const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 
  * @param {import('../store/relay-store.js').RelayStore} options.store
  * @param {Array<{hostId: string, credentials: string[]}>} options.hosts At
  *   least one entry; each host may list several credentials for rotation.
+ * @param {ReadonlyArray<'apns'|'fcm'>} [options.providers] The providers this
+ *   deployment can deliver. Defaults to both, which keeps a standalone handler
+ *   compatible with a configuration that has both adapters. A registration
+ *   for any other provider is refused with `422 provider_unavailable` before
+ *   the store is touched.
  * @param {number} [options.maxBodyBytes]
  * @param {number} [options.maxNotificationLifetimeMs]
  * @param {() => number} [options.now]
@@ -79,6 +85,7 @@ const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 
 export function createHostApi({
   store,
   hosts,
+  providers = DEFAULT_PROVIDERS,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   maxNotificationLifetimeMs = DEFAULT_MAX_NOTIFICATION_LIFETIME_MS,
   now = Date.now,
@@ -90,6 +97,7 @@ export function createHostApi({
     maxNotificationLifetimeMs,
     'maxNotificationLifetimeMs',
   );
+  const supportedProviders = readProviders(providers);
   const authenticator = createHostAuthenticator(hosts);
 
   return async function handleRequest(request, response) {
@@ -156,6 +164,7 @@ export function createHostApi({
           input,
           now,
           lifetimeLimit,
+          providers: supportedProviders,
         });
       } catch (error) {
         if (error instanceof InvalidInputError) {
@@ -201,21 +210,36 @@ export function createHostApi({
   };
 }
 
-async function dispatch({ store, hostId, method, path, input, now, lifetimeLimit }) {
+async function dispatch({
+  store,
+  hostId,
+  method,
+  path,
+  input,
+  now,
+  lifetimeLimit,
+  providers,
+}) {
   if (path === '/v1/registrations') {
     return method === 'PUT'
-      ? register(store, hostId, input)
+      ? register(store, hostId, input, providers)
       : revoke(store, hostId, input);
   }
   return notify(store, hostId, input, now, lifetimeLimit);
 }
 
-async function register(store, hostId, input) {
+async function register(store, hostId, input, providers) {
   rejectUnknown(input, REGISTRATION_FIELDS);
   const installationId = readString(input.installationId);
   const provider = readString(input.provider);
   if (provider !== Provider.APNS && provider !== Provider.FCM) {
     throw new InvalidInputError('provider');
+  }
+  // The service builds adapters only for the configured providers. Answer
+  // before the store sees the request, so no registration exists for a
+  // delivery this deployment has no way to send.
+  if (!providers.has(provider)) {
+    return { status: 422, body: { error: 'provider_unavailable' } };
   }
   const routingToken = readString(input.routingToken);
   const envelope = readVersionEnvelope(input);
@@ -549,6 +573,20 @@ function readBodyLimit(value) {
   const limit = readPositiveInteger(value, 'maxBodyBytes');
   if (limit > MAX_BODY_BYTES_CEILING) throw new InvalidInputError('maxBodyBytes');
   return limit;
+}
+
+function readProviders(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new InvalidInputError('providers');
+  }
+  const providers = new Set();
+  for (const provider of value) {
+    if (provider !== Provider.APNS && provider !== Provider.FCM) {
+      throw new InvalidInputError('providers');
+    }
+    providers.add(provider);
+  }
+  return providers;
 }
 
 function readPositiveInteger(value, field) {

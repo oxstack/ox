@@ -1,5 +1,7 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 // Rust entry point defined by the probe.
 void gpui_ios_register_app(void);
@@ -13,3 +15,9 @@ void gpui_ios_layout_view(void *window);
 bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
+
+// The native iPhone composer exchanges UTF-8 text with the shared draft store.
+void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len);
+void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
+                              const uint8_t *text, size_t text_len);

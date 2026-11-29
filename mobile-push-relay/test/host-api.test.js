@@ -323,6 +323,36 @@ test('PUT is idempotent and accepts a rotated provider token', async (t) => {
   assert.equal(queued.status, 202);
 });
 
+test('accepts both providers by default and narrows to an explicit provider set', async (t) => {
+  const ws = workspace(t);
+
+  // A standalone handler has no adapter list of its own. Its default keeps
+  // both providers accepted, exactly as before the option existed.
+  const standalone = await ws.start();
+  const both = await register(
+    { call: standalone.call },
+    ws.credentials.a,
+    registerBody({ provider: Provider.FCM }),
+  );
+  assert.equal(both.status, 200);
+  assert.deepEqual(both.json, { status: 'registered' });
+
+  const apnsOnly = await ws.start({ providers: ['apns'] });
+  const refused = await register(
+    { call: apnsOnly.call },
+    ws.credentials.a,
+    registerBody({ installationId: 'install-bravo', provider: Provider.FCM }),
+  );
+  assert.equal(refused.status, 422);
+  assert.deepEqual(refused.json, { error: 'provider_unavailable' });
+
+  // The configured provider still registers through the same handler.
+  assert.equal(
+    (await register({ call: apnsOnly.call }, ws.credentials.a)).status,
+    200,
+  );
+});
+
 test('rejects an expired event and an expiry past the configured bound', async (t) => {
   const ws = workspace(t);
   const { call } = await ws.start();
@@ -917,6 +947,12 @@ test('validates handler configuration before serving', () => {
     () => createHostApi({ store, hosts, now: 1 }),
     { name: 'InvalidInputError' },
   );
+  for (const providers of [null, 'apns', [], ['apns', 'gcm']]) {
+    assert.throws(
+      () => createHostApi({ store, hosts, providers }),
+      { name: 'InvalidInputError' },
+    );
+  }
   assert.throws(
     () => createHostApi({ store, hosts: [] }),
     { name: 'InvalidInputError' },
