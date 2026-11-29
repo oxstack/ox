@@ -21,15 +21,15 @@ pub(crate) const MAX_LABEL_CHARS: usize = 24;
 /// the open view describes something else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Binding {
-    origin: String,
+    pairing_id: String,
     scope: Scope,
     thread: String,
 }
 
 impl Binding {
-    pub(crate) fn new(origin: String, scope: Scope, thread: String) -> Self {
+    pub(crate) fn new(pairing_id: String, scope: Scope, thread: String) -> Self {
         Self {
-            origin,
+            pairing_id,
             scope,
             thread,
         }
@@ -39,11 +39,13 @@ impl Binding {
     }
     pub(crate) fn matches(
         &self,
-        origin: &str,
+        pairing_id: &str,
         scope: Option<&Scope>,
         thread: Option<&str>,
     ) -> bool {
-        self.origin == origin && scope == Some(&self.scope) && thread == Some(self.thread.as_str())
+        self.pairing_id == pairing_id
+            && scope == Some(&self.scope)
+            && thread == Some(self.thread.as_str())
     }
 }
 
@@ -108,15 +110,13 @@ pub(crate) fn read(
         total: usage.total.total_tokens.max(0),
         input: usage.total.input_tokens.max(0),
         output: usage.total.output_tokens.max(0),
-        context: usage
-            .model_context_window
-            .filter(|window| *window > 0)
-            .map(|window| Context {
-                percent: (100. * usage.last.total_tokens.max(0) as f64 / window as f64)
-                    .clamp(0., 100.),
+        context: usage.model_context_window.zip(usage.context_percent()).map(
+            |(window, percent)| Context {
+                percent: percent.clamp(0., 100.),
                 used: usage.last.total_tokens.max(0),
                 window,
-            }),
+            },
+        ),
     });
     let limits = if route == &Route::CODEX_SUBSCRIPTION {
         known_limits(limits, now)

@@ -26,8 +26,9 @@ fn epoch_seconds() -> i64 {
 /// opened from.
 fn bound(app: &Mobile) -> Option<&Binding> {
     let binding = app.usage_open.as_ref()?;
+    let pairing_id = app.client.as_ref()?.local_pairing_id();
     binding
-        .matches(&app.origin, app.scope.as_ref(), app.owner())
+        .matches(pairing_id, app.scope.as_ref(), app.owner())
         .then_some(binding)
 }
 
@@ -84,10 +85,12 @@ pub(crate) fn open(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobil
     let (Some(scope), Some(thread)) = (app.scope.clone(), app.owner().map(str::to_owned)) else {
         return;
     };
-    if app.origin.is_empty() {
-        return;
-    }
-    app.usage_open = Some(Binding::new(app.origin.clone(), scope, thread));
+    let Some(client) = &app.client else { return };
+    app.usage_open = Some(Binding::new(
+        client.local_pairing_id().to_owned(),
+        scope,
+        thread,
+    ));
     app.navigate(Screen::Usage, window, cx);
 }
 
