@@ -6,6 +6,8 @@ mod credentials;
 mod devices;
 #[cfg(target_os = "ios")]
 mod ios_composer;
+#[cfg(target_os = "ios")]
+mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
