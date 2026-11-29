@@ -1,7 +1,9 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
+#[cfg(target_os = "ios")]
+use crate::ios_qr as qr;
 use crate::{
-    keyboard_on_tap,
+    catalog, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     updates,
@@ -44,17 +46,30 @@ use ox_host_web::{
     client::{self as host_client, ApprovalLookup},
 };
 
+const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
     Projects,
     Folders,
     Routes,
+    Catalog,
     Sessions,
     Conversation,
     Settings,
     Updates,
     InputTest,
+}
+
+enum SessionOpen {
+    Normal,
+    Catalog(catalog::PendingOpen),
+    #[cfg(target_os = "ios")]
+    Tap {
+        generation: u64,
+        thread: Option<String>,
+    },
 }
 
 #[cfg(target_os = "ios")]
@@ -83,6 +98,7 @@ pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
+    pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
     #[cfg(target_os = "android")]
@@ -127,6 +143,10 @@ pub(crate) struct Mobile {
     tap: Taps<TappedApproval>,
     #[cfg(target_os = "ios")]
     tap_task: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    qr_scanning: bool,
+    #[cfg(target_os = "ios")]
+    _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
     /// resizes for the keyboard. See `crate::android_ime`.
@@ -197,10 +217,26 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(target_os = "ios")]
+        let qr_events = {
+            let events = qr::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| app.scanned(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let catalog = catalog::Catalog::new(window, cx);
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
+            catalog,
             address,
             code,
             #[cfg(target_os = "android")]
@@ -248,6 +284,10 @@ impl Mobile {
             tap: Taps::new(),
             #[cfg(target_os = "ios")]
             tap_task: None,
+            #[cfg(target_os = "ios")]
+            qr_scanning: false,
+            #[cfg(target_os = "ios")]
+            _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
@@ -441,6 +481,13 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Catalog && screen != Screen::Catalog {
+            if self.catalog.pending().is_some() {
+                self.request = None;
+                self.busy = false;
+            }
+            self.catalog.stop();
+        }
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
@@ -486,11 +533,74 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
                     }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        app.error = Some(
+                            "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
+                                .into(),
+                        );
+                        cx.notify();
+                    }
                     Err(error) => app.failure(error, cx),
                 }
             });
         }));
         cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.qr_scanning {
+            return;
+        }
+        self.qr_scanning = true;
+        self.error = None;
+        window.blur(cx);
+        qr::start();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
+        self.qr_scanning = false;
+        if self.screen != Screen::Pair {
+            cx.notify();
+            return;
+        }
+        match event {
+            qr::Event::Cancelled => cx.notify(),
+            qr::Event::Denied => {
+                self.error = Some(
+                    "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link."
+                        .into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Unavailable => {
+                self.error = Some(
+                    "This device cannot open the pairing camera. Paste the pairing link.".into(),
+                );
+                cx.notify();
+            }
+            qr::Event::Failed(message) => {
+                self.error = Some(message);
+                cx.notify();
+            }
+            qr::Event::Code(code) => {
+                if self.busy {
+                    return;
+                }
+                self.address
+                    .update(cx, |input, cx| input.set_value(code, window, cx));
+                self.code
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.start_pair(window, cx);
+            }
+        }
     }
 
     fn connected(
@@ -599,7 +709,7 @@ impl Mobile {
     }
 
     fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect(scope, None, window, cx);
+        self.connect(scope, SessionOpen::Normal, window, cx);
     }
 
     /// Open one ordinary subscription.
@@ -612,23 +722,42 @@ impl Mobile {
     fn connect(
         &mut self,
         scope: Scope,
-        tap: Option<(u64, Option<String>)>,
+        intent: SessionOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
-        #[cfg(not(target_os = "ios"))]
-        let _ = &tap;
         let binding = client.local_pairing_id().to_owned();
         self.busy = true;
         self.error = None;
+        let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let subscribing = scope.clone();
         let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                let opened = match &intent {
+                    SessionOpen::Catalog(opened) => Some(opened),
+                    _ => None,
+                };
+                #[cfg(target_os = "ios")]
+                let tap = match &intent {
+                    SessionOpen::Tap { generation, thread } => Some((generation, thread)),
+                    _ => None,
+                };
+                #[cfg(target_os = "ios")]
+                let from_tap = tap.is_some();
+                #[cfg(not(target_os = "ios"))]
+                let from_tap = false;
+                if let Some(opened) = opened
+                    && (app.screen != Screen::Catalog
+                        || opened.origin != app.origin
+                        || app.catalog.pending() != Some(opened))
+                {
+                    return;
+                }
                 app.busy = false;
                 // The pairing can be removed while the subscription opens. A
                 // session from the old host must not replace the pairing
@@ -644,10 +773,13 @@ impl Mobile {
                 let (mut session, incoming) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
+                        if from_catalog {
+                            app.catalog.clear_pending();
+                        }
                         // A tapped approval that cannot be opened says so
                         // calmly; it is not a red host error the user caused.
                         #[cfg(target_os = "ios")]
-                        if let Some((generation, _)) = &tap {
+                        if let Some((generation, _)) = tap {
                             app.tap.settle(*generation, tap::Notice::Unreachable);
                             app.pump_tap(window, cx);
                             cx.notify();
@@ -663,12 +795,15 @@ impl Mobile {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if from_catalog {
+                    app.catalog.clear_pending();
+                }
                 // The first frame `remote::subscribe` read is queued, not
                 // applied. For a tap, apply this exact scope's snapshot to the
                 // provisional store and compare the live ask before anything
                 // in the app changes.
                 #[cfg(target_os = "ios")]
-                if let Some((generation, thread)) = &tap {
+                if let Some((generation, thread)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
                         cx.notify();
@@ -719,20 +854,16 @@ impl Mobile {
                 }
                 app.events = None;
                 app.session = Some(session);
-                app.scope = Some(resolved.clone());
-                #[cfg(target_os = "ios")]
-                let tapped = tap.as_ref().map(|(_, thread)| thread.clone());
-                #[cfg(target_os = "ios")]
-                if let Some(thread) = tapped {
-                    app.show_tapped(thread, window, cx);
-                } else if !reconnecting {
+                app.scope = Some(resolved);
+                if from_catalog {
+                    app.creating = false;
+                } else if !reconnecting && !from_tap {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
                 }
-                #[cfg(not(target_os = "ios"))]
-                if !reconnecting {
-                    app.creating = false;
-                    app.navigate(Screen::Sessions, window, cx);
+                #[cfg(target_os = "ios")]
+                if let Some((_, thread)) = tap {
+                    app.show_tapped(thread.clone(), window, cx);
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
                     while let Ok(first) = incoming.recv_async().await {
@@ -757,6 +888,9 @@ impl Mobile {
                                     app.continue_new_conversation();
                                 }
                                 app.refresh_conversation(window, cx);
+                                if from_catalog {
+                                    app.advance_catalog_open(window, cx);
+                                }
                                 #[cfg(target_os = "ios")]
                                 app.pump_tap(window, cx);
                                 cx.notify();
@@ -774,6 +908,86 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.navigate(Screen::Catalog, window, cx);
+        self.catalog.start(client, window, cx);
+    }
+
+    /// Retry reads the catalog again on a fresh link; nothing is polled.
+    pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.busy && self.catalog.pending().is_none())
+        else {
+            return;
+        };
+        self.catalog.start(client, window, cx);
+    }
+
+    pub(crate) fn open_catalog_row(
+        &mut self,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        // Confirm the row is still live in this catalog before subscribing.
+        if !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
+        self.catalog
+            .begin_open(scope.clone(), id, self.origin.clone());
+        if let Some(opened) = self.catalog.pending().cloned() {
+            self.interrupt_tap();
+            self.connect(scope, SessionOpen::Catalog(opened), window, cx);
+        }
+    }
+
+    /// Select the opened thread once the shared subscription reports it, and
+    /// only while this catalog screen is still the one in front.
+    fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.catalog.pending().cloned() else {
+            return;
+        };
+        if self.screen != Screen::Catalog || self.scope.as_ref() != Some(&pending.scope) {
+            return;
+        }
+        let Some(store) = self.store() else {
+            return;
+        };
+        let retry = "Could not open this session. Refresh the live list and try again.";
+        let opened = match store.state() {
+            Connection::Connecting => return,
+            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
+            Connection::Closed(_) => Err(retry),
+            Connection::Ready => {
+                // Both subscriptions must still describe the same live thread.
+                let exists = store
+                    .threads()
+                    .iter()
+                    .any(|thread| thread.id == pending.thread)
+                    && self.catalog.row_exists(&pending.scope, &pending.thread);
+                exists.then_some(()).ok_or(retry)
+            }
+        };
+        self.catalog.clear_pending();
+        match opened {
+            Ok(()) => self.open_thread(pending.thread, window, cx),
+            Err(message) => self.failure(io::Error::other(message), cx),
+        }
     }
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -975,6 +1189,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
                         #[cfg(target_os = "ios")]
@@ -1145,7 +1360,15 @@ impl Mobile {
     ) {
         if self.tap.advance(generation, TapPhase::Subscribing) {
             let scope = target.scope;
-            self.connect(scope, Some((generation, target.thread)), window, cx);
+            self.connect(
+                scope,
+                SessionOpen::Tap {
+                    generation,
+                    thread: target.thread,
+                },
+                window,
+                cx,
+            );
         }
     }
 
@@ -1204,7 +1427,7 @@ fn store_in_view_ref(store: &Store, thread: Option<&str>) -> Option<String> {
     approval_ref::ask_ref(store.command_review_token(&ask.id)?)
 }
 
-fn keyboard(event: &InputEvent) {
+pub(crate) fn keyboard(event: &InputEvent) {
     match event {
         InputEvent::Focus => gpui_mobile::show_keyboard(),
         InputEvent::Blur => gpui_mobile::hide_keyboard(),
@@ -1234,6 +1457,7 @@ impl Render for Mobile {
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
@@ -1273,6 +1497,7 @@ impl Render for Mobile {
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
@@ -1346,22 +1571,62 @@ impl Mobile {
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("pair-form")
-            .child("Enable Remote access on the OX host and connect this phone to the same tailnet.")
-            .child(keyboard_on_tap(
-                Input::new(&self.address).disabled(self.busy),
-                self.address.read(cx).focus_handle(cx),
-            ))
-            .child(keyboard_on_tap(
-                Input::new(&self.code).disabled(self.busy),
-                self.code.read(cx).focus_handle(cx),
-            ))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("Paste a pairing link, enter an address and code, or enter the address of a host with an open pairing window."))
-            .child(button("pair", if self.busy { "Connecting…" } else { "Pair with host" })
-                .primary().disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))))
-            .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))))
+        let form = scroll("pair-form").child(
+            "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
+        );
+        #[cfg(target_os = "ios")]
+        let form = form
+            .child(
+                button(
+                    "pair-scan",
+                    if self.qr_scanning {
+                        "Opening camera…"
+                    } else {
+                        "Scan pairing QR code"
+                    },
+                )
+                .primary()
+                .disabled(self.busy || self.qr_scanning)
+                .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Or pair manually"),
+            );
+        let pair = button(
+            "pair",
+            if self.busy {
+                "Connecting…"
+            } else {
+                "Pair with host"
+            },
+        )
+        .disabled(self.busy)
+        .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
+        #[cfg(target_os = "android")]
+        let pair = pair.primary();
+        form.child(keyboard_on_tap(
+            Input::new(&self.address).disabled(self.busy),
+            self.address.read(cx).focus_handle(cx),
+        ))
+        .child(keyboard_on_tap(
+            Input::new(&self.code).disabled(self.busy),
+            self.code.read(cx).focus_handle(cx),
+        ))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
+        )
+        .child(pair)
+        .child(
+            button("pair-input-test", "Input test")
+                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+        )
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1382,6 +1647,11 @@ impl Mobile {
                 button("browse-folders", "Browse host folders")
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
+            )
+            .child(
+                button("live-sessions", "Live sessions")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
             )
             .when(self.browsing_unavailable, |view| {
                 view.child(
@@ -1629,9 +1899,7 @@ impl Mobile {
             Some(Connection::Connecting) => {
                 return div().text_sm().child("Connecting…").into_any_element();
             }
-            Some(Connection::SignInRequired) => div()
-                .text_sm()
-                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
                 .text_color(cx.theme().danger)
