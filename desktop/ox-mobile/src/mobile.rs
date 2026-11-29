@@ -507,6 +507,11 @@ impl Mobile {
             // host reaps the process and no terminal output outlives the view.
             self.login = None;
         }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
+        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -516,11 +521,6 @@ impl Mobile {
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
-        }
-        // The connection status follows a live link. Leaving the screen closes
-        // it, so no later sample lands on another screen.
-        if self.screen == Screen::Connection && screen != Screen::Connection {
-            self.host_connection.reset();
         }
         self.screen = screen;
         self.error = None;
