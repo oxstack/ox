@@ -341,8 +341,8 @@ impl Credential {
     }
 
     /// An opaque, non-secret identifier for this pairing. It scopes private
-    /// local state, such as a phone's alert opt-in, so a new pairing never
-    /// reads what the previous one left on the device.
+    /// local state, including composer drafts, so a new pairing never reads
+    /// what the previous one left on the phone.
     pub fn identity(&self) -> String {
         let digest = Sha256::digest(self.token.as_bytes());
         digest[..16].iter().fold(String::new(), |mut text, byte| {
@@ -603,7 +603,6 @@ impl PairedClient {
     pub fn local_pairing_id(&self) -> &str {
         &self.local_pairing_id
     }
-
     pub(crate) async fn post(
         &self,
         path: &str,

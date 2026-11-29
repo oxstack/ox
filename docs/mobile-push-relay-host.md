@@ -59,3 +59,69 @@ at a time per installation.
 
 The file contains provider routing tokens. Protect the state directory and its
 backups as credentials. Diagnostics never include a token or the file path.
+
+## Approval and question alerts
+
+While `mobile-push-relay.json` is present, the host's notification watcher runs
+even when the browser has no push subscription. Each new live approval or
+question ask is turned into one alert per durable, active enrollment whose
+device is still a live paired phone. The alert carries only the relay
+installation id, an opaque reference derived from the exact ask token and a
+short expiry (two minutes, or the relay client's shorter bound). A title,
+prompt, path, thread name, bearer credential or provider routing token never
+reaches the enqueue request.
+
+The host reads the enrollment again immediately before each enqueue, so a
+rotation, local revocation or removed pairing in between stops that send. The
+reference is deterministic, so a repeated `(installation, reference)` is the
+relay's existing delivery rather than a second alert. There are no retries: an
+error, a full bounded queue or an answered ask drops that alert. A reconnect
+cancels the asks it can no longer trust and does not replay a snapshot.
+
+When the relay file is removed or its origin or credential changes, an open
+notification feed stops enqueueing with its previous configuration. Restart
+the host after changing the relay file. When moving to a different relay,
+disable enrollment while the old relay is available, then opt in again after
+the restart so the new relay can register the phone.
+
+The host sends the optional `registrationVersion` with the durable generation
+it read immediately before the enqueue. A relay that understands it checks the
+ordered host generation atomically and refuses an alert for a rotated or
+revoked binding; an older relay ignores the extra field. The relay still
+checks the registration generation and the event expiry at dispatch, and a
+revocation invalidates that registration's queued deliveries. The remaining
+window is a local revocation committed after the host's final read but before
+the relay receives its revocation: the short expiry bounds how long that one
+alert can be dispatched.
+
+## Paired-phone settings
+
+A paired phone uses the existing signed settings request to read or change its
+own native push enrollment. The caller is the authenticated paired device; the
+request carries no device id, and an expired, removed, desktop or worker-host
+pairing is refused. Every successful reply has exactly one field:
+
+```json
+{"status": "not_configured"}
+```
+
+| Request | Effect |
+| --- | --- |
+| `{"action":"native_push_status"}` | Read the current state. |
+| `{"action":"native_push_enable","provider":"apns","routing_token":"..."}` | Record this phone's opt-in. `provider` is `apns` or `fcm`; the token is the provider routing token. |
+| `{"action":"native_push_disable"}` | Make this phone ineligible at once and revoke it at the relay. |
+
+`status` is one of:
+
+- `not_configured` — no usable relay configuration, or the host cannot read
+  its enrollment state. The rest of the settings service is unaffected.
+- `disabled` — no enrollment, or a local revocation is still waiting for the
+  relay.
+- `pending` — a first registration or a rotation is waiting for the relay.
+- `enabled` — the relay confirmed the current provider and routing token.
+
+A reply never contains a routing token, an installation id, a generation or a
+diagnostic. Relay work happens in the background; a timeout is not success and
+only the relay's answer for the exact operation generation settles the record.
+A local revocation is written before the relay is told, so delivery stops even
+when the relay cannot be reached.

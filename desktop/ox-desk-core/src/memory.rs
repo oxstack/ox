@@ -62,6 +62,26 @@ pub fn project_activity(activity: &[Activity]) -> serde_json::Value {
     )
 }
 
+/// The newest activity labels from a projected `memory_activity` value, newest first.
+///
+/// Read-only surfaces show these next to the thread they belong to. The projection
+/// already holds only the turn, outcome and label, so this never reaches the memory
+/// store or exposes a note. Entries without a string label, and values that are not
+/// an array, are skipped so a malformed row cannot affect the rest of the thread.
+pub fn recent_activity_labels(activity: &serde_json::Value, limit: usize) -> Vec<&str> {
+    activity
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.get("label")?.as_str())
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Safe sensitivity ceiling for a resolved runtime/billing route.
 ///
 /// Defaults to `Private`. `OX_MEMORY_ALLOW_LOCAL_ONLY=1` allows `LocalOnly` on a
@@ -290,6 +310,30 @@ mod tests {
             first_turn_brief(&override_cfg, dir.path(), &Runtime::Antigravity.route(None)).unwrap();
         assert!(antigravity.contains("Use Claude subscription for private work."));
         assert!(!antigravity.contains("Custom brief."));
+    }
+
+    #[test]
+    fn recent_activity_labels_reads_the_projection_newest_first() {
+        let activity = serde_json::json!([
+            {"turn": "a", "outcome": {}, "label": "saved 1 memory"},
+            {"turn": "b", "outcome": {}, "label": "recalled 2 memories"},
+            {"turn": "c", "outcome": {}, "label": "skipped 1 memory"},
+            {"turn": "d", "outcome": {}}
+        ]);
+        assert_eq!(
+            recent_activity_labels(&activity, 3),
+            ["skipped 1 memory", "recalled 2 memories", "saved 1 memory"]
+        );
+    }
+
+    #[test]
+    fn recent_activity_labels_ignores_malformed_values() {
+        assert!(recent_activity_labels(&serde_json::json!(null), 3).is_empty());
+        assert!(
+            recent_activity_labels(&serde_json::json!({"label": "not an array"}), 3).is_empty()
+        );
+        let malformed = serde_json::json!([null, "text", {"label": 7}, {"label": "kept"}]);
+        assert_eq!(recent_activity_labels(&malformed, 3), ["kept"]);
     }
 
     #[test]

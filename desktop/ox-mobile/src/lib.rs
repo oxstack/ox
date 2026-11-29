@@ -10,6 +10,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod handoff;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -22,6 +24,8 @@ mod probe;
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod running;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 

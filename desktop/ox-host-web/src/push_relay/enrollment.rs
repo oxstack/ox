@@ -89,6 +89,12 @@ impl DeviceId {
             .then(|| Self(value.to_owned()))
             .ok_or(Error::InvalidDeviceId)
     }
+
+    /// The trusted paired-device id, for status and control-flow decisions.
+    /// Never put this value in a reply or a diagnostic.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for DeviceId {
@@ -217,6 +223,9 @@ pub(crate) struct Delivery {
     installation_id: InstallationId,
     provider: Provider,
     routing_token: RoutingToken,
+    /// The durable host generation the relay confirmed. A rotation keeps the
+    /// installation id and moves this forward.
+    generation: u64,
 }
 
 impl Delivery {
@@ -232,6 +241,11 @@ impl Delivery {
     pub(crate) fn routing_token(&self) -> &RoutingToken {
         &self.routing_token
     }
+
+    /// The confirmed operation generation for this binding.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl fmt::Debug for Delivery {
@@ -240,6 +254,7 @@ impl fmt::Debug for Delivery {
             .field("installation_id", &self.installation_id)
             .field("provider", &self.provider)
             .field("routing_token", &self.routing_token)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -571,6 +586,7 @@ impl Store {
             installation_id: record.installation_id.clone(),
             provider: record.provider,
             routing_token: record.routing_token.clone()?,
+            generation: record.generation,
         })
     }
 
@@ -583,6 +599,15 @@ impl Store {
             state: record.state(),
             generation: record.generation,
         })
+    }
+
+    /// Every device with a stored record, including active records and
+    /// revocations still waiting for the relay. The caller reconciles these
+    /// against the current pairing registry; a record whose device is gone is
+    /// revoked here and cleared once the relay confirms. The result is
+    /// token-free and bounded by [`MAX_ENROLLMENTS`].
+    pub(crate) fn devices(&self) -> Vec<DeviceId> {
+        self.records.keys().cloned().collect()
     }
 
     /// Write the candidate state, then make it current. A failure before the
@@ -618,7 +643,12 @@ impl Store {
     /// Re-persist a state that was published without its directory sync. A
     /// successful write makes delivery eligible again; a failure keeps it
     /// closed.
-    fn settle(&mut self) -> Result<(), Error> {
+    /// Re-persist a state that was published without its directory sync. A
+    /// successful write makes delivery eligible again; a failure keeps it
+    /// closed. The host lifecycle calls this before reading enrollment state
+    /// or contacting the relay, so an uncertain replacement is never treated
+    /// as durable.
+    pub(crate) fn settle(&mut self) -> Result<(), Error> {
         if self.unsettled {
             self.commit(self.records.clone())?;
         }
@@ -852,7 +882,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<Written, Error> {
     file.as_file().sync_all().map_err(|_| Error::Write)?;
     file.persist(path).map_err(|_| Error::Write)?;
     #[cfg(test)]
-    if UNSYNCED_ONCE.with(std::cell::Cell::take) {
+    if UNSYNCED_ONCE.with(std::cell::Cell::take) || unsynced_for(path) {
         return Ok(Written::Unsynced);
     }
     // Directory descriptors are synced with fsync itself; `File::sync_all` is
@@ -910,6 +940,34 @@ thread_local! {
 #[cfg(test)]
 fn fail_directory_sync_once() {
     UNSYNCED_ONCE.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+static UNSYNCED_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Make the next replacement of exactly `path` report its directory sync as
+/// failed. The service runs file work on a blocking worker, where the
+/// thread-local hook above cannot be set, so this variant names the file.
+#[cfg(test)]
+pub(crate) fn fail_directory_sync_for(path: &Path) {
+    UNSYNCED_PATHS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(path.to_path_buf());
+}
+
+#[cfg(test)]
+fn unsynced_for(path: &Path) -> bool {
+    let mut paths = UNSYNCED_PATHS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match paths.iter().position(|queued| queued == path) {
+        Some(index) => {
+            paths.remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]
