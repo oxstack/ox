@@ -83,8 +83,12 @@ data** clears it from this phone so you can pair again.
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
-dismiss the keyboard. In a conversation, Return inserts a line break and
+dismiss the keyboard. By default, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
+
+**Hardware Enter key** on the pairing screen and in Host settings can use
+Enter to send a conversation message. Tap **Send** when you use the onscreen
+keyboard. The setting is saved on this phone.
 
 **Settings → Paired devices** lists the devices paired with this host, marks
 this phone, revokes another device, and approves or declines a device waiting

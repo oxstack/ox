@@ -1,9 +1,4 @@
-//! Phone-local display preferences.
-//!
-//! These belong to this phone and never travel to the host. The browser client
-//! keeps the same choice in `localStorage` (`ox-phone-appearance`); the native
-//! client stores the two display choices it can apply today: text size and
-//! appearance.
+//! Display and input preferences stored on this phone.
 
 /// The app's own text size. The browser offers 12–24 px; the native setting
 /// keeps the existing 16 px default and two larger stops so the control stays
@@ -157,9 +152,53 @@ pub(crate) fn save_appearance(appearance: Appearance) -> std::io::Result<()> {
     store::save_appearance(appearance)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EnterKey {
+    #[default]
+    NewLine,
+    Send,
+}
+
+impl EnterKey {
+    pub(crate) const ALL: [Self; 2] = [Self::NewLine, Self::Send];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::NewLine => "Insert a new line",
+            Self::Send => "Send the message",
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::NewLine => "newline",
+            Self::Send => "send",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "newline" => Some(Self::NewLine),
+            "send" => Some(Self::Send),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn load_enter_key() -> EnterKey {
+    store::load_enter_key()
+        .ok()
+        .and_then(|value| EnterKey::parse(&value))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_enter_key(key: EnterKey) -> std::io::Result<()> {
+    store::save_enter_key(key)
+}
+
 #[cfg(target_os = "ios")]
 mod store {
-    use super::{Appearance, TextSize};
+    use super::{Appearance, EnterKey, TextSize};
     use std::{
         ffi::{CString, c_char},
         io,
@@ -167,6 +206,7 @@ mod store {
 
     const TEXT_SIZE_KEY: &str = "OXPhoneTextSize";
     const APPEARANCE_KEY: &str = "OXPhoneAppearance";
+    const ENTER_KEY: &str = "OXPhoneEnterKey";
 
     unsafe extern "C" {
         fn ox_ios_preference_read(key: *const c_char, value: *mut c_char, capacity: usize)
@@ -208,6 +248,14 @@ mod store {
     pub(super) fn save_appearance(appearance: Appearance) -> io::Result<()> {
         write(APPEARANCE_KEY, appearance.key())
     }
+
+    pub(super) fn load_enter_key() -> io::Result<String> {
+        read(ENTER_KEY)
+    }
+
+    pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
+        write(ENTER_KEY, key.key())
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -217,13 +265,14 @@ pub(crate) fn initialize_android_storage(directory: Option<std::path::PathBuf>) 
 
 #[cfg(target_os = "android")]
 mod store {
-    use super::{Appearance, TextSize};
+    use super::{Appearance, EnterKey, TextSize};
     use std::{fs, io, path::PathBuf, sync::OnceLock};
 
     /// The text size keeps the file name and JSON string it has always used,
     /// so a stored setting survives the arrival of the appearance choice.
     const TEXT_SIZE_FILE: &str = "phone-preferences.json";
     const APPEARANCE_FILE: &str = "phone-appearance.json";
+    const ENTER_KEY_FILE: &str = "phone-enter-key.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
     pub(super) fn initialize(directory: Option<PathBuf>) {
@@ -262,6 +311,14 @@ mod store {
     pub(super) fn save_appearance(appearance: Appearance) -> io::Result<()> {
         ox_desk_core::state_file::write_json(&path(APPEARANCE_FILE)?, &appearance.key())
     }
+
+    pub(super) fn load_enter_key() -> io::Result<String> {
+        read(ENTER_KEY_FILE)
+    }
+
+    pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(ENTER_KEY_FILE)?, &key.key())
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -285,11 +342,31 @@ mod store {
     pub(super) fn save_appearance(_: super::Appearance) -> io::Result<()> {
         Ok(())
     }
+
+    pub(super) fn load_enter_key() -> io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(super) fn save_enter_key(_: super::EnterKey) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, TextSize};
+    use super::{Appearance, EnterKey, TextSize};
+
+    #[test]
+    fn an_unset_or_unknown_enter_key_keeps_newlines() {
+        for key in EnterKey::ALL {
+            assert_eq!(EnterKey::parse(key.key()), Some(key));
+        }
+        assert_eq!(EnterKey::parse("").unwrap_or_default(), EnterKey::NewLine);
+        assert_eq!(
+            EnterKey::parse("future").unwrap_or_default(),
+            EnterKey::NewLine
+        );
+    }
 
     #[test]
     fn stored_values_round_trip() {

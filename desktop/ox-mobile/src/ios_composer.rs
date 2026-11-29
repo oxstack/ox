@@ -25,6 +25,7 @@ pub(crate) struct Controls {
     pub conversation: bool,
     pub can_submit: bool,
     pub running: bool,
+    pub enter_sends: bool,
 }
 
 struct Presentation {
@@ -78,6 +79,7 @@ unsafe extern "C" {
         conversation: bool,
         can_submit: bool,
         running: bool,
+        enter_sends: bool,
         text: *const u8,
         text_len: usize,
         suggestions: *const FfiSuggestion,
@@ -154,6 +156,7 @@ pub(crate) fn show(
                 controls.conversation,
                 controls.can_submit,
                 controls.running,
+                controls.enter_sends,
                 text.as_ptr(),
                 text.len(),
                 if wire.is_empty() {

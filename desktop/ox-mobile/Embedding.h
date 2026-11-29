@@ -35,7 +35,8 @@ typedef struct {
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
+                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
 // The editor's selection, reported after every text or selection change. The
 // bytes are the exact UTF-8 draft it shows and the range is UTF-16, as UIKit
