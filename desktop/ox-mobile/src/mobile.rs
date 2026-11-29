@@ -1113,7 +1113,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
-            Screen::KeyTransfer => ("Key transfer", Some(Screen::Settings)),
+            Screen::KeyTransfer => ("Review key transfer", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -1468,7 +1468,7 @@ impl Mobile {
         scroll("host-settings")
             .child(self.origin.clone())
             .child(
-                button("key-transfer", "Key transfer")
+                button("key-transfer", "Review key transfer")
                     .disabled(self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
             )
