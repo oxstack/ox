@@ -26,6 +26,15 @@ on the host without shipping the host service or PTY implementation.
 without a host. It is available on the pairing screen and in host settings.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+## Live Activity prototype (experimental, not built)
+
+[`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
+prototype for a generic lock-screen and Dynamic Island status view. It is not
+part of the current `build.sh`, TestFlight or signing path, and no CI lane
+builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+[README](live-activity/README.md) and
+[verification notes](live-activity/VERIFICATION.md).
+
 ## Run on Android
 
 Use Rust 1.100.0, JDK 21, Android platform and build tools 36, NDK
