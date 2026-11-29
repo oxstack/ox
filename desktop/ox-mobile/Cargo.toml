@@ -31,7 +31,8 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 log = "0.4"
 
-# The store model is compiled only for tests until platform storage uses it.
+# The store model also builds for the host-test target, where the platform
+# dependencies above are absent.
 [dev-dependencies]
 ox-host-web = { path = "../ox-host-web", features = ["client"] }
 serde = { version = "1", features = ["derive"] }
