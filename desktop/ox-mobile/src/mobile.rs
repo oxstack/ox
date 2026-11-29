@@ -4215,6 +4215,21 @@ impl Render for Mobile {
         // Pair already showcases the full-size OX marquee in its hero card;
         // show the compact cabinet marquee on the Projects root header.
         let show_marquee = self.screen == Screen::Projects;
+        // Give large titles their own row when navigation controls share a narrow header.
+        let separate_title = (show_marquee || back.is_some())
+            && window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let title = div()
+            .min_w_0()
+            .text_lg()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(title);
+        let (inline_title, below_controls) = if separate_title {
+            (None, Some(title))
+        } else {
+            (Some(title.flex_1().truncate()), None)
+        };
         let back_locked = self.navigation_locked;
         let header = div()
             .flex()
@@ -4240,16 +4255,7 @@ impl Render for Mobile {
             .when(show_marquee, |header| {
                 header.child(arcade::marquee(palette, false, true))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(title),
-            )
+            .children(inline_title)
             .when(self.screen == Screen::Projects, |header| {
                 header.child(button("settings", "Settings").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -4346,6 +4352,7 @@ impl Render for Mobile {
             .flex()
             .flex_col()
             .flex_shrink_0()
+            .gap_1()
             .bg(rgb(palette.nav))
             .border_b_1()
             .border_color(rgb(palette.line))
@@ -4353,7 +4360,8 @@ impl Render for Mobile {
             .pr(insets.right + padding)
             .pb(px(8.))
             .pl(insets.left + padding)
-            .child(header);
+            .child(header)
+            .children(below_controls);
         let activity_strip = activity
             .filter(|_| self.screen != Screen::Pair)
             .map(|(scene, _)| {
