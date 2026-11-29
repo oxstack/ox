@@ -111,8 +111,23 @@ export class RelayStore {
    * token or provider increments the generation and invalidates outstanding
    * queued and leased deliveries for that registration.
    *
-   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string }} request
-   * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration }>}
+   * A versioned request supplies both `version` (a positive safe integer) and
+   * `operationExpiresAt` (epoch milliseconds). It is applied only if it is
+   * newer than the fence for this binding, or an exact repeat of the recorded
+   * operation; the result carries `version` so the caller can echo it.
+   * `operationExpiresAt` must be strictly after the store clock inside the
+   * write transaction and no more than five minutes ahead.
+   *
+   * Throws `StaleOperationError` for an older version, a same-version request
+   * with a different operation, provider or token, an unversioned request on a
+   * binding that has ever been versioned, and a versioned register on a final
+   * revoked binding. Throws `FenceCapacityError` when the host's bounded fence
+   * set is full and no revoke fence is prunable; that error carries
+   * `retryAfterMs` only when a revoke fence will age out. Neither error
+   * carries an identifier or token.
+   *
+   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, version?: number, operationExpiresAt?: number }} request
+   * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration, version?: number }>}
    */
   async registerInstallation(_request) {
     throw new NotImplementedError('registerInstallation');
@@ -124,8 +139,17 @@ export class RelayStore {
    * the provider routing token from the logical registration row in the same
    * transaction.
    *
-   * @param {{ hostId: string, installationId: string }} request
-   * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration }>}
+   * A versioned revoke follows the same fence rules as a register. It is
+   * final: a versioned register on that binding is refused afterwards. A
+   * versioned revoke of a binding that does not exist records the tombstone
+   * first and reports the same `revoked` success, so a retry is identical and
+   * a delayed older register cannot create the binding. The result carries
+   * `version` when the request was versioned. An active register fence is
+   * never pruned; a revoke fence may be pruned after the operation lifetime,
+   * but the registration row keeps an `ordered` finality marker and no token.
+   *
+   * @param {{ hostId: string, installationId: string, version?: number, operationExpiresAt?: number }} request
+   * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration, version?: number }>}
    */
   async revokeInstallation(_request) {
     throw new NotImplementedError('revokeInstallation');
