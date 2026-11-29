@@ -4630,6 +4630,7 @@ impl Mobile {
                             && app.screen != Screen::ArcadeGallery
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.navigate(Screen::Projects, window, cx);
                         }
                     })),
@@ -4647,6 +4648,7 @@ impl Mobile {
                             && app.screen != Screen::ArcadeGallery
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.open_catalog(window, cx);
                         }
                     })),
@@ -4664,6 +4666,7 @@ impl Mobile {
                             && app.screen != Screen::ArcadeGallery
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.navigate(Screen::Settings, window, cx);
                             app.refresh_sign_in_status(window, cx);
                         }
