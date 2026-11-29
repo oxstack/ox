@@ -3,6 +3,8 @@
 pub mod access;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod admin;
+#[cfg(any(feature = "client", feature = "server"))]
+pub mod approval_ref;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod bridge;
 #[cfg(feature = "client")]
@@ -22,6 +24,8 @@ mod pairing;
 pub mod phone_link;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod push;
+#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
+pub mod push_relay;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod serve;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

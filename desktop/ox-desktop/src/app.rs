@@ -98,6 +98,8 @@ impl Workspace {
             ));
         }
         notifications::listen(w, cx);
+        cx.observe_window_activation(w, |_, _, cx| cx.notify())
+            .detach();
         let failure = cx.observe_global::<FailedView>(|s, cx| {
             s.local.take();
             s.hosts.clear();
@@ -295,6 +297,22 @@ impl Workspace {
             None => self.local.as_ref(),
         }
     }
+    /// Whether `Workspace` renders its own top bar above the active view and therefore owns
+    /// the window's top titlebar chrome (traffic lights, drag strip, Linux CSD controls).
+    pub(crate) fn owns_top_chrome(&self, cx: &App) -> bool {
+        let saved = &cx.global::<crate::preferences::HostDirectory>().0;
+        let active = self
+            .active
+            .as_ref()
+            .and_then(|id| self.hosts.get(id))
+            .or(self.local.as_ref());
+        !(saved.is_empty()
+            && self.settings.is_none()
+            && self.chooser.is_none()
+            && !self.searching
+            && self.page.is_none()
+            && active.is_some())
+    }
     pub(crate) fn session_host_name(&self, id: &Option<String>, cx: &App) -> Option<String> {
         (self.inventory.contains_key(id) && self.inventory.keys().any(Option::is_some))
             .then(|| self.host_name(id, cx))
@@ -403,38 +421,49 @@ impl Render for Workspace {
         crate::platform::layout_probe::begin_frame(window, "OX Desktop", || ());
         if !cx.has_global::<FailedView>() {
             let p = Palette::get(cx);
-            let saved = &cx.global::<crate::preferences::HostDirectory>().0;
             let active = self
                 .active
                 .as_ref()
                 .and_then(|id| self.hosts.get(id))
                 .or(self.local.as_ref());
-            if saved.is_empty()
-                && self.settings.is_none()
-                && self.chooser.is_none()
-                && !self.searching
-                && self.page.is_none()
-                && let Some(host) = active
-                && let Some(banner) = crate::updates::banner(p, cx)
-            {
-                return kit::col()
-                    .size_full()
-                    .child(banner)
-                    .child(div().relative().flex_1().min_h_0().child(host.clone()))
-                    .into_any_element();
-            }
-            if saved.is_empty()
-                && self.settings.is_none()
-                && self.chooser.is_none()
-                && !self.searching
-                && self.page.is_none()
+            if !self.owns_top_chrome(cx)
                 && let Some(host) = active
             {
+                if let Some(banner) = crate::updates::banner(p, cx) {
+                    return kit::col()
+                        .size_full()
+                        .child(div().relative().flex_1().min_h_0().child(host.clone()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(rgb(p.line))
+                                .child(banner),
+                        )
+                        .into_any_element();
+                }
                 return host.clone().into_any_element();
             }
-            let mut bar = kit::row().flex_wrap().gap_1().p_1();
+            let radii = gpui_component::window_corner_radii(window, cx);
+            let leading = crate::chrome::leading_controls(p, window, cx);
+            let trailing = crate::chrome::trailing_controls(p, window, cx);
+            let mut bar = crate::chrome::drag_strip("workspace-titlebar", window, cx)
+                .flex_shrink_0()
+                .min_h(px(crate::chrome::TITLEBAR_HEIGHT))
+                .w_full()
+                .bg(rgb(p.nav))
+                .border_b_1()
+                .border_color(rgb(crate::appearance::mix(p.nav, p.line, 60)))
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .px(px(crate::kit::SPACE_M))
+                .py(px(crate::kit::SPACE_XS))
+                .gap(px(crate::kit::SPACE_S))
+                .children(leading);
+            let saved = &cx.global::<crate::preferences::HostDirectory>().0;
+            let mut items = kit::row().flex_wrap().flex_1().min_w_0().gap_1();
             if self.local.is_some() {
-                bar = bar.child(kit::button(
+                items = items.child(kit::button(
                     p,
                     "choose-local",
                     "This computer",
@@ -450,7 +479,7 @@ impl Render for Workspace {
             }
             for host in saved {
                 let host = host.clone();
-                bar = bar.child(kit::button(
+                items = items.child(kit::button(
                     p,
                     format!("select-host-{}", host.id),
                     self.inventory
@@ -471,7 +500,7 @@ impl Render for Workspace {
                     (fleet::Page::Sessions, "All sessions".to_owned()),
                     (fleet::Page::Inbox, format!("Inbox ({waiting})")),
                 ] {
-                    bar = bar.child(kit::button(
+                    items = items.child(kit::button(
                         p,
                         label.clone(),
                         label,
@@ -497,7 +526,7 @@ impl Render for Workspace {
                     ));
                 }
             }
-            bar = bar.child(kit::button(
+            items = items.child(kit::button(
                 p,
                 "manage-hosts",
                 "Manage hosts",
@@ -516,11 +545,15 @@ impl Render for Workspace {
                     cx.notify()
                 }),
             ));
+            bar = bar.child(items).children(trailing);
             let mut view = kit::col()
                 .size_full()
                 .bg(rgb(p.bg))
                 .text_color(rgb(p.fg))
                 .child(bar);
+            if let Some(banner) = crate::updates::banner(p, cx) {
+                view = view.child(banner);
+            }
             if let Some(error) = &self.error {
                 view = view.child(kit::small(p, error.clone()));
             }
@@ -591,24 +624,36 @@ impl Render for Workspace {
         let p = Palette::get(cx);
         kit::col()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .child("OX Desktop closed the workspace after a display error.")
-            .child(kit::small(
+            .child(crate::chrome::secondary_titlebar(
                 p,
-                "Reopen the app to resume a saved conversation.",
+                "failed-workspace-titlebar",
+                "OX Desktop",
+                None,
+                window,
+                cx,
             ))
-            .child(kit::button(
-                p,
-                "close-failed-workspace",
-                "Close window",
-                true,
-                true,
-                |_, window, _| window.remove_window(),
-            ))
+            .child(
+                kit::col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child("OX Desktop closed the workspace after a display error.")
+                    .child(kit::small(
+                        p,
+                        "Reopen the app to resume a saved conversation.",
+                    ))
+                    .child(kit::button(
+                        p,
+                        "close-failed-workspace",
+                        "Close window",
+                        true,
+                        true,
+                        |_, window, _| window.remove_window(),
+                    )),
+            )
             .into_any_element()
     }
 }

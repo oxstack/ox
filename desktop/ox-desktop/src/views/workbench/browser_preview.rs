@@ -661,7 +661,7 @@ impl Workbench {
         self.review.open = false;
         let project = self.project.clone();
         let label = session_label(&self.route, &owner);
-        let screenshot_supported = self.route.runtime != Runtime::Antigravity;
+        let screenshot_supported = matches!(self.route.runtime, Runtime::Codex | Runtime::Claude);
         let evidence_paused = self.live_move_locked();
         let viewport = cx.new(|cx| {
             let address =
