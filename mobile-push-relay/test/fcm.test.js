@@ -18,8 +18,8 @@ const ACCESS_TOKEN = 'ya29.test-access-token-value';
 function adapter(transport, { accessTokenProvider = async () => ({
   accessToken: ACCESS_TOKEN,
   expiresAtMs: NOW + 3_600_000,
-}), now = () => NOW } = {}) {
-  return new FcmPushAdapter({ projectId: PROJECT, accessTokenProvider, transport, now });
+}), now = () => NOW, targetField } = {}) {
+  return new FcmPushAdapter({ projectId: PROJECT, accessTokenProvider, transport, now, targetField });
 }
 
 function errorBody(status, errorCode, message = '') {
@@ -47,6 +47,10 @@ test('requires a project id, an access token provider and a transport', () => {
   assert.throws(
     () => new FcmPushAdapter({ projectId: PROJECT, accessTokenProvider: provider }),
     (error) => error instanceof InvalidInputError && error.field === 'transport',
+  );
+  assert.throws(
+    () => adapter(transport, { targetField: 'topic' }),
+    (error) => error instanceof InvalidInputError && error.field === 'targetField',
   );
 });
 
@@ -77,6 +81,21 @@ test('sends fixed copy, the opaque reference and an expiry-bounded ttl', async (
       },
     },
   );
+});
+
+test('sends a Firebase installation ID as the only FCM destination', async () => {
+  const installationId = 'c123456789AbCDef_-mnoP';
+  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
+  const outcome = await adapter(transport, { targetField: 'fid' })
+    .send(approvalRequest({ routingToken: installationId }));
+
+  assert.equal(outcome.status, Status.DELIVERED);
+  assert.deepEqual(JSON.parse(transport.calls[0].body).message, {
+    fid: installationId,
+    notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
+    data: { approval_ref: APPROVAL_REF },
+    android: { priority: 'high', ttl: '600s' },
+  });
 });
 
 test('caps the ttl at the FCM maximum', async () => {

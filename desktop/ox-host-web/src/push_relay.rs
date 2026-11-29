@@ -218,7 +218,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// The push provider for an installation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Apns,
@@ -703,3 +703,11 @@ fn unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+// The server wiring that calls these lands separately.
+/// Durable local enrollment state. Wire sending and server wiring land
+/// separately, so nothing outside this module and its tests calls it yet.
+#[allow(dead_code)]
+pub(crate) mod enrollment;
+#[allow(dead_code)]
+pub(crate) mod host_config;
