@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 pub(crate) struct WorkerLinks {
     client: PairedClient,
     inventory: Option<Inventory>,
-    review: Option<MemoryEdit>,
+    pending: Option<MemoryEdit>,
     busy: bool,
     error: Option<&'static str>,
     notice: Option<&'static str>,
@@ -25,7 +25,7 @@ impl WorkerLinks {
         let mut view = Self {
             client,
             inventory: None,
-            review: None,
+            pending: None,
             busy: false,
             error: None,
             notice: None,
@@ -43,7 +43,6 @@ impl WorkerLinks {
         self.error = None;
         self.notice = None;
         self.inventory = None;
-        self.review = None;
         let client = self.client.clone();
         let task = cx.background_spawn(async move {
             let runtime = client::runtime().map_err(|_| LOAD_FAILED)?;
@@ -63,27 +62,20 @@ impl WorkerLinks {
         cx.notify();
     }
 
-    fn review(&mut self, edit: &MemoryEdit, cx: &mut Context<Self>) {
-        if self.busy || self.review.is_some() || !self.has_reviewed_grant(edit) {
-            return;
-        }
-        self.error = None;
-        self.notice = None;
-        self.review = Some(edit.clone());
-        cx.notify();
-    }
-
-    fn has_reviewed_grant(&self, edit: &MemoryEdit) -> bool {
+    fn has_grant(&self, edit: &MemoryEdit) -> bool {
         self.inventory
             .as_ref()
             .is_some_and(|inventory| inventory.matches(edit))
     }
 
     fn save_memory(&mut self, edit: &MemoryEdit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.review.as_ref() != Some(edit) || !self.has_reviewed_grant(edit) {
+        if self.busy || !self.has_grant(edit) {
             return;
         }
         self.busy = true;
+        self.error = None;
+        self.notice = None;
+        self.pending = Some(edit.clone());
         let client = self.client.clone();
         let request = edit.request();
         let reviewed = edit.clone();
@@ -97,7 +89,7 @@ impl WorkerLinks {
                     .await
                     .is_ok_and(|reply| reply["status"] == "applied");
                 // Reconcile every result, including a conflict or lost reply.
-                // Only a deliberate new review may send another mutation.
+                // Only a new user action may send another mutation.
                 (applied, read_inventory(&client).await)
             })
         });
@@ -105,11 +97,10 @@ impl WorkerLinks {
             let (applied, result) = task.await;
             let _ = view.update_in(cx, |view, _, cx| {
                 view.busy = false;
-                if view.review.as_ref() != Some(&reviewed) || !view.has_reviewed_grant(&reviewed) {
+                if view.pending.take().as_ref() != Some(&reviewed) || !view.has_grant(&reviewed) {
                     cx.notify();
                     return;
                 }
-                view.review = None;
                 view.inventory = None;
                 match result {
                     Ok(inventory) => {
@@ -191,23 +182,10 @@ fn incoming(
     let Some(edit) = link.memory_edit().filter(|edit| inventory.matches(edit)) else {
         return card;
     };
-    if view.review.as_ref() != Some(&edit) {
-        let action = if edit.enabled() {
-            "Review allowing memory sync"
-        } else {
-            "Review disabling memory sync"
-        };
-        return card.child(
-            button(("review-memory-sync", index), action)
-                .accessibility_label(format!("{action} for {}", link.label))
-                .disabled(view.busy || view.review.is_some())
-                .on_click(cx.listener(move |view, _, _, cx| view.review(&edit, cx))),
-        );
-    }
-    let (confirm, detail) = if edit.enabled() {
+    let (action, detail) = if edit.enabled() {
         (
             "Allow memory sync",
-            "This linked host can exchange public and private OX Memory entries with this host. Local-only entries stay on their own host.",
+            "Allow this linked host to exchange public and private OX Memory entries. Local-only entries stay on their own host.",
         )
     } else {
         (
@@ -215,29 +193,19 @@ fn incoming(
             "This link will stop authorizing new memory sync requests. Copies already exchanged stay on their hosts.",
         )
     };
-    let cancel = edit.clone();
-    card.child(div().text_sm().child(detail))
-        .child(
-            button(
-                ("confirm-memory-sync", index),
-                if view.busy { "Saving…" } else { confirm },
-            )
-            .primary()
-            .disabled(view.busy)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.save_memory(&edit, window, cx);
-            })),
+    let pending = view.pending.as_ref() == Some(&edit);
+    card.child(div().text_sm().child(detail)).child(
+        button(
+            ("save-memory-sync", index),
+            if pending { "Saving…" } else { action },
         )
-        .child(
-            button(("cancel-memory-sync", index), "Cancel")
-                .disabled(view.busy)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if !view.busy && view.review.as_ref() == Some(&cancel) {
-                        view.review = None;
-                        cx.notify();
-                    }
-                })),
-        )
+        .primary()
+        .accessibility_label(format!("{action} for {}", link.label))
+        .disabled(view.busy)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.save_memory(&edit, window, cx);
+        })),
+    )
 }
 
 impl Render for WorkerLinks {
