@@ -16,7 +16,6 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MOBILE = ROOT.parent
 EXTENSION_INFO = ROOT / "scripts/extension-info.py"
 ALLOWED_PHASES = {"running", "needs_approval", "ended"}
 BANNED_FRAGMENTS = (
