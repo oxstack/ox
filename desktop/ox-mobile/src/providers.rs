@@ -5,6 +5,7 @@
 //! custom endpoint with one static model through the signed typed `Edit`
 //! request. The host uses its saved configuration for explicit connection
 //! tests and validates changes. API key values stay on the host.
+use crate::provider_setup::ProviderPreset;
 use crate::{
     keyboard_on_tap,
     mobile::keyboard,
@@ -32,6 +33,7 @@ mod legacy;
 pub(crate) struct Providers {
     client: PairedClient,
     rows: Vec<ProviderView>,
+    presets: Vec<ProviderPreset>,
     model_editor: Option<ModelEditor>,
     legacy: Option<(Legacy, String)>,
     legacy_editor: Option<legacy::Editor>,
@@ -50,7 +52,7 @@ pub(crate) struct Providers {
     model_id: Entity<InputState>,
     model_name: Entity<InputState>,
     context_window: Entity<InputState>,
-    wire: &'static str,
+    wire: Option<&'static str>,
     connection_test: Option<ConnectionTest>,
     _subscriptions: Vec<Subscription>,
 }
@@ -128,6 +130,7 @@ impl Providers {
         let mut view = Self {
             client,
             rows: Vec::new(),
+            presets: Vec::new(),
             model_editor: None,
             legacy: None,
             legacy_editor: None,
@@ -144,7 +147,7 @@ impl Providers {
             model_id,
             model_name,
             context_window,
-            wire: "responses",
+            wire: None,
             connection_test: None,
             _subscriptions: subscriptions,
         };
@@ -174,6 +177,7 @@ impl Providers {
                 match result {
                     Ok(snapshot) => {
                         this.revision.clone_from(&snapshot.revisions.registry);
+                        this.presets = provider_setup::presets(&snapshot);
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
                         this.legacy = snapshot
@@ -192,20 +196,67 @@ impl Providers {
         cx.notify();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let add = NewProvider {
+    fn draft(&self, cx: &Context<Self>) -> NewProvider {
+        NewProvider {
             id: self.id.read(cx).value().to_string(),
             name: self.name.read(cx).value().to_string(),
             base_url: self.base_url.read(cx).value().to_string(),
-            wire_api: self.wire.to_owned(),
+            wire_api: self.wire.unwrap_or_default().to_owned(),
             env_key: self.env_key.read(cx).value().to_string(),
             model_id: self.model_id.read(cx).value().to_string(),
             model_name: self.model_name.read(cx).value().to_string(),
             context_window: self.context_window.read(cx).value().to_string(),
+        }
+    }
+
+    fn prefill(&mut self, preset: &ProviderPreset, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_use_presets() || !self.presets.contains(preset) || !self.draft(cx).is_empty() {
+            return;
+        }
+        let draft = &preset.draft;
+        let Some(wire) = WIRE_CHOICES
+            .into_iter()
+            .find(|wire| *wire == draft.wire_api)
+        else {
+            return;
         };
+        self.wire = Some(wire);
+        for (field, value) in [
+            (&self.id, &draft.id),
+            (&self.name, &draft.name),
+            (&self.base_url, &draft.base_url),
+            (&self.env_key, &draft.env_key),
+            (&self.model_id, &draft.model_id),
+        ] {
+            field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+        }
+        self.message = None;
+        cx.notify();
+    }
+
+    fn can_use_presets(&self) -> bool {
+        !self.busy
+            && self.registry_readable
+            && self.model_editor.is_none()
+            && self.legacy_editor.is_none()
+            && !self.presets.is_empty()
+    }
+
+    fn clear_preset_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_use_presets() || self.draft(cx).is_empty() {
+            return;
+        }
+        self.clear_form(window, cx);
+        self.message = None;
+        window.blur(cx);
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let add = self.draft(cx);
         let request = match provider_setup::add_provider(&self.revision, &self.rows, &add) {
             Ok(request) => request,
             Err(message) => {
@@ -475,7 +526,7 @@ impl Providers {
     }
 
     fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.wire = "responses";
+        self.wire = None;
         for field in [
             &self.id,
             &self.name,
@@ -550,15 +601,17 @@ impl Providers {
         let required = !self.id.read(cx).value().trim().is_empty()
             && !self.base_url.read(cx).value().trim().is_empty()
             && !self.model_id.read(cx).value().trim().is_empty();
+        let has_presets = !self.presets.is_empty();
+        let draft_empty = has_presets && self.draft(cx).is_empty();
         let mut protocols = div().flex().gap_2();
         for (index, wire) in WIRE_CHOICES.into_iter().enumerate() {
-            let selected = self.wire == wire;
+            let selected = self.wire.unwrap_or("responses") == wire;
             protocols = protocols.child(
                 button(("provider-wire", index), wire_label(wire))
                     .selected(selected)
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.wire = wire;
+                        this.wire = Some(wire);
                         cx.notify();
                     })),
             );
@@ -568,6 +621,19 @@ impl Providers {
             .rounded_md()
             .bg(cx.theme().secondary)
             .child(section("Add one provider and static model", cx))
+            .when(has_presets, |form| {
+                form.child(
+                    column()
+                        .child(section("Provider presets", cx))
+                        .children(self.presets.iter().cloned().enumerate().map(|(index, preset)| {
+                            button(("provider-preset", index), format!("Prefill {}", preset.label))
+                                .disabled(busy || !draft_empty)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.prefill(&preset, window, cx);
+                                }))
+                        })),
+                )
+            })
             .child(field("Provider ID (required)", &self.id, busy, cx))
             .child(field("Display name", &self.name, busy, cx))
             .child(field("API endpoint (required)", &self.base_url, busy, cx))
@@ -609,6 +675,15 @@ impl Providers {
                 .disabled(busy || !required)
                 .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
+            .when(has_presets && !draft_empty, |form| {
+                form.child(
+                    button("clear-provider-form", "Clear form")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_preset_draft(window, cx);
+                        })),
+                )
+            })
             .child(hint(
                 "The host validates this edit. Model discovery stays off, so OX uses only the static model above.",
                 cx,
