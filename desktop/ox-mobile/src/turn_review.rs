@@ -52,13 +52,19 @@ pub(crate) enum CopyKind {
     File,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CopyFeedback {
+    Copied(CopyKind),
+    Failed,
+}
+
 /// What the review screen is showing. Only one file patch is open at once.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct State {
     pub binding: Binding,
     instance: Uuid,
     open: Option<OpenFile>,
-    copied: Option<CopyKind>,
+    copy_feedback: Option<CopyFeedback>,
 }
 
 impl State {
@@ -67,7 +73,7 @@ impl State {
             binding,
             instance: Uuid::new_v4(),
             open: None,
-            copied: None,
+            copy_feedback: None,
         }
     }
 
@@ -83,11 +89,19 @@ impl State {
     }
 
     pub(crate) fn copied(&self, kind: CopyKind) -> bool {
-        self.copied == Some(kind)
+        self.copy_feedback == Some(CopyFeedback::Copied(kind))
     }
 
-    pub(crate) fn mark_copied(&mut self, kind: CopyKind) {
-        self.copied = Some(kind);
+    pub(crate) fn copy_failed(&self) -> bool {
+        self.copy_feedback == Some(CopyFeedback::Failed)
+    }
+
+    pub(crate) fn record_copy(&mut self, kind: CopyKind, succeeded: bool) {
+        self.copy_feedback = Some(if succeeded {
+            CopyFeedback::Copied(kind)
+        } else {
+            CopyFeedback::Failed
+        });
     }
 
     pub(crate) fn copy_target(
@@ -110,7 +124,7 @@ impl State {
     /// Open the file at its first page, or close it if it is already open.
     /// Opening another file closes the previous one.
     pub(crate) fn toggle(&mut self, path: &str) {
-        self.copied = None;
+        self.copy_feedback = None;
         if self.open.as_ref().is_some_and(|open| open.path == path) {
             self.open = None;
         } else {
@@ -125,7 +139,7 @@ impl State {
     pub(crate) fn set_offset(&mut self, path: &str, offset: usize) {
         if let Some(open) = self.open.as_mut().filter(|open| open.path == path) {
             open.offset = offset;
-            self.copied = None;
+            self.copy_feedback = None;
         }
     }
 }
@@ -170,6 +184,48 @@ pub(crate) const FILE_COPY_LIMIT: Option<usize> = if cfg!(target_os = "android")
 } else {
     None
 };
+
+#[cfg(target_os = "ios")]
+pub(crate) fn write_clipboard(text: &str) -> bool {
+    unsafe extern "C" {
+        fn ox_ios_copy_patch(text: *const u8, length: usize) -> bool;
+    }
+    // The bridge copies exactly this slice into an ARC-owned NSString before returning.
+    unsafe { ox_ios_copy_patch(text.as_ptr(), text.len()) }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn write_clipboard(text: &str) -> bool {
+    use gpui_mobile::android::jni as bridge;
+    use jni::objects::JValue;
+
+    if text.is_empty() || text.len() > ANDROID_FILE_COPY_BYTES {
+        return false;
+    }
+    // The packaged helper returns normally if ClipboardManager is absent.
+    // Check availability without reading the user's clipboard.
+    let available = bridge::with_env(|env| {
+        let activity = bridge::activity(env)?;
+        let name = env
+            .new_string("clipboard")
+            .map_err(|error| error.to_string())?;
+        let service = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[JValue::Object(&name)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+        Ok(!service.is_null())
+    })
+    .unwrap_or(false);
+    available && gpui_mobile::packages::clipboard::set_text(text).is_ok()
+}
 
 pub(crate) fn whole_file_patch<'a>(
     patches: &[&'a FileChange],
@@ -278,10 +334,10 @@ mod tests {
         let mut state = State::new(binding.clone());
         state.toggle("src/a.rs");
         assert!(state.matches_page(&binding, "src/a.rs", 0));
-        state.mark_copied(CopyKind::Page);
+        state.record_copy(CopyKind::Page, true);
         assert!(state.copied(CopyKind::Page));
         assert!(!state.copied(CopyKind::File));
-        state.mark_copied(CopyKind::File);
+        state.record_copy(CopyKind::File, true);
         assert!(state.copied(CopyKind::File));
         assert!(!state.copied(CopyKind::Page));
         state.set_offset("src/a.rs", 64);
@@ -294,10 +350,27 @@ mod tests {
             ..binding.clone()
         };
         assert!(!state.matches_page(&other_turn, "src/a.rs", 64));
-        state.mark_copied(CopyKind::File);
+        state.record_copy(CopyKind::File, true);
         state.toggle("src/b.rs");
         assert!(!state.matches_page(&binding, "src/a.rs", 64));
         assert!(!state.copied(CopyKind::File));
+    }
+
+    #[test]
+    fn a_failed_system_write_replaces_success_and_can_be_retried() {
+        let mut state = State::new(binding());
+        state.toggle("src/a.rs");
+        state.record_copy(CopyKind::Page, true);
+        state.record_copy(CopyKind::File, false);
+        assert!(state.copy_failed());
+        assert!(!state.copied(CopyKind::Page));
+        assert!(!state.copied(CopyKind::File));
+        state.record_copy(CopyKind::File, true);
+        assert!(!state.copy_failed());
+        assert!(state.copied(CopyKind::File));
+        state.record_copy(CopyKind::Page, false);
+        state.set_offset("src/a.rs", PAGE_LINES);
+        assert!(!state.copy_failed());
     }
 
     #[test]

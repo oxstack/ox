@@ -19,14 +19,14 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
-#[cfg(target_os = "android")]
-use gpui::EntityInputHandler as _;
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    list, prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
+    prelude::FluentBuilder, px, relative,
 };
+#[cfg(target_os = "android")]
+use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
@@ -6605,11 +6605,7 @@ impl Mobile {
                         patch_page(&patches, target.offset).plain()
                     });
                     if current.as_deref() == Some(text.as_str()) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        if let Some(state) = app.turn_review.as_mut() {
-                            state.mark_copied(turn_review::CopyKind::Page);
-                        }
-                        cx.notify();
+                        app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
                     }
                 }))
             });
@@ -6636,11 +6632,7 @@ impl Mobile {
                             turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT)
                                 .is_some_and(|current| current == &text)
                         }) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                            if let Some(state) = app.turn_review.as_mut() {
-                                state.mark_copied(turn_review::CopyKind::File);
-                            }
-                            cx.notify();
+                            app.copy_review_patch(&text, turn_review::CopyKind::File, cx);
                         }
                     }))
                 });
@@ -6687,10 +6679,37 @@ impl Mobile {
             let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
             let block = column()
                 .child(controls)
+                .when(state.copy_failed(), |block| {
+                    block.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().warning)
+                            .child("Could not copy the patch. Try again."),
+                    )
+                })
                 .child(Self::patch_block(scroll_id, page, cx));
             view = view.child(block);
         }
         view
+    }
+
+    fn copy_review_patch(
+        &mut self,
+        text: &str,
+        kind: turn_review::CopyKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.turn_review.as_mut() else {
+            return;
+        };
+        let succeeded = turn_review::write_clipboard(text);
+        // GPUI's Android editor reads its own clipboard store for in-app paste.
+        #[cfg(target_os = "android")]
+        if succeeded {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+        state.record_copy(kind, succeeded);
+        cx.notify();
     }
 
     fn current_review_patches(&self, target: &turn_review::CopyTarget) -> Option<Vec<&FileChange>> {
