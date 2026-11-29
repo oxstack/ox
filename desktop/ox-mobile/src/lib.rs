@@ -43,6 +43,8 @@ mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod terminal;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
 #[cfg(any(target_os = "ios", test))]

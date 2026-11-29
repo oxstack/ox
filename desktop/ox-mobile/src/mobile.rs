@@ -11,7 +11,9 @@ use crate::{
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
-    running, updates,
+    running,
+    terminal::Terminal,
+    updates,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -32,6 +34,7 @@ use ox_desk_core::{
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
     runtime::{RequestId, Route},
+    slash::{self, Suggestion},
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{
         Entry, ItemKey, Row, Transcript,
@@ -68,6 +71,7 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    Terminal,
     Handoff,
     Settings,
     Connection,
@@ -76,6 +80,7 @@ enum Screen {
     Updates,
     HostDetails,
     Running,
+    Claude,
     Providers,
     InputTest,
     ProviderKeys,
@@ -167,7 +172,7 @@ pub(crate) struct Mobile {
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
-    login: Option<ChatGptLogin>,
+    login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) devices: devices::Devices,
@@ -186,6 +191,8 @@ pub(crate) struct Mobile {
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    host_terminal: Option<Entity<Terminal>>,
+    host_terminal_back: Screen,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -218,7 +225,7 @@ pub(crate) struct Mobile {
 
 #[path = "signin.rs"]
 mod signin;
-use signin::{Account, ChatGptLogin, TerminalAccess};
+use signin::{Account, SubscriptionLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -359,6 +366,8 @@ impl Mobile {
             session: None,
             drafts: HashMap::new(),
             file_patch: None,
+            host_terminal: None,
+            host_terminal_back: Screen::Sessions,
             creating: false,
             list,
             list_owner: None,
@@ -668,6 +677,13 @@ impl Mobile {
             ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
             ComposerOwner::Hidden => (false, false, false, false, ""),
         };
+        // The phone editor runs below the GPUI view, so UIKit draws the
+        // command list above it. The input test has no conversation commands.
+        let suggestions = if conversation {
+            self.slash_suggestions()
+        } else {
+            Vec::new()
+        };
         ios_composer::show(
             self.composer_epoch,
             self.composer_revision,
@@ -678,6 +694,7 @@ impl Mobile {
                 running,
             },
             text,
+            &suggestions,
         );
     }
 
@@ -775,16 +792,21 @@ impl Mobile {
         }
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
+        if self.screen == Screen::Terminal && screen != Screen::Terminal {
+            // Back drops the operator socket; the host reaps the shell.
+            self.host_terminal = None;
+        }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
         // Leaving it drops the wait and the form.
         if self.screen == Screen::Providers && screen != Screen::Providers {
             self.providers = None;
         }
-        if screen != Screen::ChatGpt {
+        if !matches!(screen, Screen::ChatGpt | Screen::Claude) {
             // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output outlives the view.
-            self.login = None;
+            // host reaps the process and no terminal output or pasted code
+            // outlives the view.
+            self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
         // it, so no later sample lands on another screen.
@@ -1502,6 +1524,20 @@ impl Mobile {
         true
     }
 
+    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
+            self.failure(
+                io::Error::other("Choose a project and route before opening the host terminal."),
+                cx,
+            );
+            return;
+        };
+        let back = self.screen;
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
+        self.host_terminal_back = back;
+        self.navigate(Screen::Terminal, window, cx);
+    }
+
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
@@ -1516,6 +1552,45 @@ impl Mobile {
         self.store().is_some_and(|store| {
             store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
         })
+    }
+
+    /// Slash commands the phone can run from the conversation itself. The
+    /// Store decides what this particular thread supports; `/terminal` and
+    /// informational hints stay out because only the host can act on them.
+    fn slash_suggestions(&self) -> Vec<Suggestion> {
+        let owner = self.owner();
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        let caps = store.command_caps(owner);
+        slash::suggestions(store.draft(owner), &caps, |command| {
+            matches!(
+                store.parse_command(owner, command),
+                Some(action)
+                    if !matches!(action, slash::Action::Terminal | slash::Action::Hint(_))
+            )
+        })
+    }
+
+    /// A suggestion only fills the composer; the person still presses Send.
+    #[cfg(target_os = "android")]
+    fn insert_suggestion(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.edit(owner.as_deref(), command.clone());
+        }
+        // Commands are one line, so the caret belongs after the text a person
+        // may still extend. `set_value` emits no change event, so the draft was
+        // written above.
+        let end = gpui_component::input::Position {
+            line: 0,
+            character: command.chars().count() as u32,
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_value(command, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1542,10 +1617,11 @@ impl Mobile {
                 return;
             }
             Some(Command::Terminal) => {
-                self.failure(
-                    io::Error::other("Run this command on the host terminal."),
-                    cx,
-                );
+                if let Some(store) = self.store_mut() {
+                    store.edit(owner.as_deref(), String::new());
+                }
+                self.refresh_conversation(window, cx);
+                self.open_terminal(window, cx);
                 return;
             }
             Some(_) => Action::ExecuteCommand(owner),
@@ -1712,6 +1788,7 @@ impl Mobile {
                         app.running.reset();
                         app.session = None;
                         app.events = None;
+                        app.host_terminal = None;
                         app.scope = None;
                         app.handoff = None;
                         app.drafts.clear();
@@ -1989,6 +2066,7 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
@@ -1997,9 +2075,10 @@ impl Render for Mobile {
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
-            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
+            Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
         let header = div()
             .flex()
@@ -2038,6 +2117,10 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Terminal => self
+                .host_terminal
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
@@ -2046,6 +2129,7 @@ impl Render for Mobile {
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Providers => self
                 .providers
                 .clone()
@@ -2436,6 +2520,12 @@ impl Mobile {
                         app.refresh_conversation(window, cx);
                     })),
             )
+            .child(
+                button("host-terminal", "Host terminal")
+                    .disabled(self.busy)
+                    .accessibility_label("Open the reviewed host terminal for this project")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_terminal(window, cx))),
+            )
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
                 |view| view.child("No conversations on this route yet."),
@@ -2531,6 +2621,29 @@ impl Mobile {
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Claude Code"),
+                    )
+                    .child(div().text_sm().child(self.claude_status()))
+                    .child(
+                        button("claude-sign-in", "Sign in with Claude")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Claude, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-claude", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
@@ -2567,7 +2680,7 @@ impl Mobile {
             )
             .child(self.text_size_button(cx))
             .child(
-                button("provider-keys", "Provider API keys")
+                button("provider-keys", "API keys")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
@@ -2760,6 +2873,8 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let can_send =
             self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        #[cfg(target_os = "android")]
+        let suggestions = self.slash_suggestions();
         let older = owner
             .filter(|_| {
                 transcript
@@ -2899,9 +3014,15 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: [AnyElement; 0] = [];
+                let controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]
-                let controls = [
+                let mut controls: Vec<AnyElement> = Vec::new();
+                #[cfg(target_os = "android")]
+                if !suggestions.is_empty() {
+                    controls.push(self.suggestion_list(suggestions, cx).into_any_element());
+                }
+                #[cfg(target_os = "android")]
+                controls.extend([
                     keyboard_on_tap(
                         Textarea::new(&self.composer),
                         self.composer.read(cx).focus_handle(cx),
@@ -2925,9 +3046,54 @@ impl Mobile {
                                 .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
                         )
                         .into_any_element(),
-                ];
+                ]);
                 controls
             })
+    }
+
+    /// A bounded vertical list directly above the composer: rows are easier to
+    /// read at thumb width than wrapped chips, and the height stays fixed while
+    /// the list scrolls.
+    #[cfg(target_os = "android")]
+    fn suggestion_list(&self, rows: Vec<Suggestion>, cx: &mut Context<Self>) -> impl IntoElement {
+        const ROW: f32 = 44.;
+        const GAP: f32 = 6.;
+        const VISIBLE: f32 = 4.;
+        let mut list = column()
+            .id("slash-suggestions")
+            .gap_1()
+            .max_h(px(ROW * VISIBLE + GAP * (VISIBLE - 1.)))
+            .overflow_y_scroll();
+        for (index, row) in rows.into_iter().enumerate() {
+            let command = row.command.clone();
+            let accessible = format!("{}, {}", row.command, row.label);
+            list = list.child(
+                Button::new(("slash-suggestion", index))
+                    .w_full()
+                    .h(px(ROW))
+                    .accessibility_label(accessible)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.insert_suggestion(command.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .w_full()
+                            .min_w_0()
+                            .child(div().text_sm().child(row.command))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(row.label),
+                            ),
+                    ),
+            );
+        }
+        list
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
