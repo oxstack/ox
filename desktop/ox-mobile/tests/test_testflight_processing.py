@@ -124,6 +124,39 @@ class TestFlightProcessingTests(unittest.TestCase):
                 call(processing.BUILD_ROUTE, query, "build-token"),
             ])
 
+    def test_checks_a_previously_uploaded_build_without_an_ipa(self):
+        with (
+            patch.object(processing.sys, "argv", ["check", "--build", "1463.1", "key", "id", "issuer"]),
+            patch.object(processing, "build_number") as archive,
+            patch.object(processing, "token", side_effect=["app-token", "build-token"]),
+            patch.object(processing, "get", side_effect=[
+                [{"id": "fixture-app", "attributes": {"bundleId": processing.BUNDLE_ID}}],
+                [{"attributes": {"version": "1463.1", "processingState": "VALID"}}],
+            ]) as get,
+            redirect_stdout(StringIO()) as out,
+        ):
+            self.assertEqual(processing.main(), 0)
+            self.assertEqual(out.getvalue(), "App Store Connect processing for OX Mobile build 1463.1 is VALID.\n")
+            archive.assert_not_called()
+            self.assertEqual(get.call_args.args[1]["filter[version]"], "1463.1")
+
+    def test_rejects_invalid_manual_input_before_signing_or_requesting(self):
+        for number in ("", "1463", "1463.1.2", "1.2\n", "1.2&filter[app]=other", "9" * 200 + ".1"):
+            with (
+                self.subTest(number=number),
+                patch.object(processing.sys, "argv", ["check", "--build", number, "key", "id", "issuer"]),
+                patch.object(processing, "token") as token,
+                patch.object(processing, "get") as get,
+                redirect_stdout(StringIO()) as out,
+            ):
+                self.assertEqual(processing.main(), 1)
+                self.assertEqual(
+                    out.getvalue(),
+                    "App Store Connect processing status could not be verified while reading the build number.\n",
+                )
+                token.assert_not_called()
+                get.assert_not_called()
+
     def test_does_not_follow_a_redirect_with_the_bearer(self):
         with patch.object(processing.http.client, "HTTPSConnection") as connection:
             handle = connection.return_value
