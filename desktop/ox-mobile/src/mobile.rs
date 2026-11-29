@@ -75,15 +75,6 @@ struct ReviewedAsk {
     token: String,
 }
 
-/// The host and scope the lock-screen preview was opted in for. This identity
-/// stays in memory and never crosses the C bridge.
-#[cfg(all(target_os = "ios", feature = "live-activity"))]
-#[derive(Clone, PartialEq, Eq)]
-struct PreviewKey {
-    origin: String,
-    scope: Scope,
-}
-
 /// The open "Continue in…" form. Its source binding is fixed when it opens, so
 /// a selection or host change cannot make it act on another conversation.
 struct HandoffForm {
@@ -94,6 +85,15 @@ struct HandoffForm {
     error: Option<String>,
     /// This attempt finished or its delivery could not be confirmed.
     done: bool,
+}
+
+/// The host and scope the lock-screen preview was opted in for. This identity
+/// stays in memory and never crosses the C bridge.
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    origin: String,
+    scope: Scope,
 }
 
 pub(crate) struct Mobile {
@@ -671,11 +671,6 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        // The preview belongs to one open conversation. Leaving it ends the
-        // activity and clears the in-memory opt-in.
-        if screen != Screen::Conversation {
-            self.stop_live_activity();
-        }
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -707,6 +702,11 @@ impl Mobile {
             self.refresh_conversation(window, cx);
         }
         cx.notify();
+        // The preview belongs to one open conversation. Leaving it ends the
+        // activity and clears the in-memory opt-in.
+        if screen != Screen::Conversation {
+            self.stop_live_activity();
+        }
     }
 
     fn start_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -809,11 +809,11 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A new host is a new scope even when a project path repeats.
-        self.stop_live_activity();
         self.origin = origin;
         self.client = Some(client);
         self.updates.reset();
+        // A new host is a new scope even when a project path repeats.
+        self.stop_live_activity();
         self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
@@ -1030,11 +1030,11 @@ impl Mobile {
                                 if from_catalog {
                                     app.advance_catalog_open(window, cx);
                                 }
+                                cx.notify();
                                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                                 if host_update {
                                     app.sync_live_activity();
                                 }
-                                cx.notify();
                             })
                             .is_err()
                         {
