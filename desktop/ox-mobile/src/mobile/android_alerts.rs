@@ -209,7 +209,7 @@ impl Mobile {
         let p = Palette::get(cx);
         let alerts = &self.alerts;
         let (pill_tone, pill_label) = if alerts.error.is_some() {
-            (Tone::Danger, "ERROR")
+            (Tone::Error, "ERROR")
         } else if alerts.busy || alerts.registering || !alerts.host_checked {
             (Tone::Accent, "CHECKING")
         } else if alerts.on && alerts.permission == Some(NotificationPermission::Denied) {

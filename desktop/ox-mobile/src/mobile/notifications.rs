@@ -99,7 +99,7 @@ impl Mobile {
         let p = Palette::get(cx);
         let alerts = &self.notifications;
         let (pill_tone, pill_label) = if alerts.error.is_some() {
-            (Tone::Danger, "ERROR")
+            (Tone::Error, "ERROR")
         } else if alerts.on() && alerts.authorization == Some(AuthorizationStatus::Denied) {
             (Tone::Warning, "DENIED")
         } else if alerts.busy || alerts.registering {
