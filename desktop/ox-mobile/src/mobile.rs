@@ -4212,8 +4212,9 @@ impl Render for Mobile {
                     .update(cx, |runner, cx| runner.set_scene(scene, seed, cx));
             }
         }
-        let show_marquee = matches!(self.screen, Screen::Projects)
-            || (self.screen == Screen::Pair && back.is_none());
+        // Pair already showcases the full-size OX marquee in its hero card;
+        // show the compact cabinet marquee on the Projects root header.
+        let show_marquee = self.screen == Screen::Projects;
         let back_locked = self.navigation_locked;
         let header = div()
             .flex()
@@ -4353,35 +4354,37 @@ impl Render for Mobile {
             .pb(px(8.))
             .pl(insets.left + padding)
             .child(header);
-        let activity_strip = activity.filter(|_| self.screen != Screen::Pair).map(|(scene, _)| {
-            let tone = if scene == Scene::Waiting {
-                Tone::Warning
-            } else {
-                Tone::Accent
-            };
-            div()
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(10.))
-                .px(padding)
-                .py(px(6.))
-                .bg(rgb(palette.panel))
-                .border_b_1()
-                .border_color(rgb(palette.line))
-                .child(self.arcade_runner.clone())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(tone.color(palette)))
-                        .child(scene.label()),
-                )
-        });
+        let activity_strip = activity
+            .filter(|_| self.screen != Screen::Pair)
+            .map(|(scene, _)| {
+                let tone = if scene == Scene::Waiting {
+                    Tone::Warning
+                } else {
+                    Tone::Accent
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .px(padding)
+                    .py(px(6.))
+                    .bg(rgb(palette.panel))
+                    .border_b_1()
+                    .border_color(rgb(palette.line))
+                    .child(self.arcade_runner.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(tone.color(palette)))
+                            .child(scene.label()),
+                    )
+            });
         div()
             .flex()
             .flex_col()
@@ -4553,6 +4556,8 @@ impl Mobile {
                 )
                 .primary()
                 .h(px(arcade::PRIMARY_HEIGHT))
+                .border_b(px(arcade::KEYCAP_BEVEL))
+                .border_color(rgb(palette.accent_dim))
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             );

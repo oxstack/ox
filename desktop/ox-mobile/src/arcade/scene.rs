@@ -240,7 +240,10 @@ pub(crate) fn live_for_thread(store: &Store, id: &str) -> Option<(Scene, u64)> {
     let item = key
         .filter(|key| key.turn == active)
         .and_then(|key| transcript.entry(key));
-    Some((Scene::for_item(item.map(|entry| &entry.item)), seed(id, active)))
+    Some((
+        Scene::for_item(item.map(|entry| &entry.item)),
+        seed(id, active),
+    ))
 }
 
 /// The front-facing mini ox: seven wide, from two above `y` to four below.

@@ -383,8 +383,9 @@ mod gpui_impl {
     }
 
     /// Hand-lettered pixel OX cabinet marquee matching OX Desktop.
+    /// Uses exact integer pixel grids for both full (3px cells) and compact (2px cells)
+    /// sizes so strokes stay razor-sharp on retina displays.
     pub(crate) fn marquee(p: Palette, hot: bool, compact: bool) -> impl IntoElement {
-        let scale = if compact { 0.75 } else { 1.0 };
         const LETTERS: [&[u8]; 7] = [
             b".####..##...##",
             b"##..##.##...##",
@@ -394,22 +395,13 @@ mod gpui_impl {
             b"##..##.##...##",
             b".####..##...##",
         ];
+        let (width, height) = if compact { (44., 28.) } else { (64., 40.) };
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let mut block = |x: f32, y: f32, w: f32, h: f32, color: u32| {
-                    let origin =
-                        bounds.origin + point(px((x * scale).round()), px((y * scale).round()));
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            origin,
-                            size(
-                                px((w * scale).round().max(1.)),
-                                px((h * scale).round().max(1.)),
-                            ),
-                        ),
-                        rgb(color),
-                    ));
+                    let origin = bounds.origin + point(px(x), px(y));
+                    window.paint_quad(fill(Bounds::new(origin, size(px(w), px(h))), rgb(color)));
                 };
                 let ink = if hot { p.warning } else { p.accent };
                 let edge = if hot {
@@ -417,16 +409,39 @@ mod gpui_impl {
                 } else {
                     mix(p.accent, p.fg, 50)
                 };
+                let (outer, inner, top_bar, bottom_bar, ox, oy, cell, shadow_offset) = if compact {
+                    (
+                        [(3., 1., 38., 26.), (1., 3., 42., 22.)],
+                        [(4., 2., 36., 24.), (2., 4., 40., 20.)],
+                        (5., 4., 9., 1.),
+                        (30., 23., 8., 1.),
+                        8.,
+                        6.,
+                        2.,
+                        1.,
+                    )
+                } else {
+                    (
+                        [(4., 1., 55., 37.), (1., 4., 61., 31.)],
+                        [(5., 3., 53., 33.), (3., 6., 57., 27.)],
+                        (7., 5., 13., 1.),
+                        (45., 33., 10., 1.),
+                        10.,
+                        8.,
+                        3.,
+                        2.,
+                    )
+                };
                 // Clipped corners follow an arcade cabinet marquee silhouette.
-                for (x, y, w, h) in [(4., 1., 55., 37.), (1., 4., 61., 31.)] {
+                for (x, y, w, h) in outer {
                     block(x, y, w, h, p.line_strong);
                 }
-                for (x, y, w, h) in [(5., 3., 53., 33.), (3., 6., 57., 27.)] {
+                for (x, y, w, h) in inner {
                     block(x, y, w, h, p.bg);
                 }
-                block(7., 5., 13., 1., edge);
-                block(45., 33., 10., 1., ink);
-                for (dx, dy, shadow) in [(2., 2., true), (0., 0., false)] {
+                block(top_bar.0, top_bar.1, top_bar.2, top_bar.3, edge);
+                block(bottom_bar.0, bottom_bar.1, bottom_bar.2, bottom_bar.3, ink);
+                for (dx, dy, shadow) in [(shadow_offset, shadow_offset, true), (0., 0., false)] {
                     for (y, row) in LETTERS.iter().enumerate() {
                         for (x, &bit) in row.iter().enumerate() {
                             if bit == b'#' {
@@ -438,10 +453,10 @@ mod gpui_impl {
                                     ink
                                 };
                                 block(
-                                    10. + x as f32 * 3. + dx,
-                                    8. + y as f32 * 3. + dy,
-                                    3.,
-                                    3.,
+                                    ox + x as f32 * cell + dx,
+                                    oy + y as f32 * cell + dy,
+                                    cell,
+                                    cell,
                                     color,
                                 );
                             }
@@ -450,8 +465,8 @@ mod gpui_impl {
                 }
             },
         )
-        .w(px(64. * scale))
-        .h(px(40. * scale))
+        .w(px(width))
+        .h(px(height))
         .flex_shrink_0()
     }
 
@@ -581,13 +596,7 @@ mod gpui_impl {
             .gap(px(8.))
             .pt(px(8.))
             .pb(px(2.))
-            .child(
-                div()
-                    .w(px(12.))
-                    .h(px(2.))
-                    .flex_shrink_0()
-                    .bg(rgb(p.accent)),
-            )
+            .child(div().w(px(12.)).h(px(2.)).flex_shrink_0().bg(rgb(p.accent)))
             .child(
                 div()
                     .flex_shrink_0()
@@ -667,12 +676,7 @@ mod gpui_impl {
                             .text_color(rgb(stripe))
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(p.fg))
-                            .child(message.into()),
-                    ),
+                    .child(div().text_sm().text_color(rgb(p.fg)).child(message.into())),
             )
     }
 
