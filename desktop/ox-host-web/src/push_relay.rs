@@ -126,6 +126,7 @@ pub enum Invalid {
     RoutingToken,
     EventRef,
     ExpiresAt,
+    RegistrationVersion,
 }
 
 impl fmt::Display for Invalid {
@@ -135,6 +136,7 @@ impl fmt::Display for Invalid {
             Self::RoutingToken => "the provider routing token is out of range",
             Self::EventRef => "the event reference is out of range",
             Self::ExpiresAt => "the expiry is not a positive safe integer",
+            Self::RegistrationVersion => "the registration version is not a positive safe integer",
         })
     }
 }
@@ -349,6 +351,7 @@ pub struct Notification {
     installation_id: InstallationId,
     event_ref: EventRef,
     expires_at: i64,
+    registration_version: Option<u64>,
 }
 
 impl Notification {
@@ -365,8 +368,41 @@ impl Notification {
                 installation_id,
                 event_ref,
                 expires_at,
+                registration_version: None,
             })
             .ok_or(Invalid::ExpiresAt)
+    }
+
+    /// Carry the confirmed host generation with the enqueue so a relay that
+    /// understands it can reject an alert for a rotated or revoked binding.
+    /// A relay without the optional field ignores it.
+    pub fn with_registration_version(mut self, version: u64) -> Result<Self, Invalid> {
+        if !(1..=MAX_SAFE_INTEGER as u64).contains(&version) {
+            return Err(Invalid::RegistrationVersion);
+        }
+        self.registration_version = Some(version);
+        Ok(self)
+    }
+
+    /// The installation this alert is addressed to. It is the opaque relay
+    /// identifier, never a provider routing token.
+    pub fn installation_id(&self) -> &InstallationId {
+        &self.installation_id
+    }
+
+    /// The opaque reference the phone uses to look up the live approval.
+    pub fn event_ref(&self) -> &EventRef {
+        &self.event_ref
+    }
+
+    /// The relay-clock epoch milliseconds after which this alert is stale.
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
+    /// The confirmed host generation, when the caller supplied one.
+    pub fn registration_version(&self) -> Option<u64> {
+        self.registration_version
     }
 }
 
@@ -376,6 +412,7 @@ impl fmt::Debug for Notification {
             .field("installation_id", &self.installation_id)
             .field("event_ref", &self.event_ref)
             .field("expires_at", &self.expires_at)
+            .field("registration_version", &self.registration_version)
             .finish()
     }
 }
@@ -434,6 +471,12 @@ impl Client {
             authorization,
             http,
         }
+    }
+
+    /// The furthest ahead a queued notification may expire. A caller that
+    /// wants a short alert lifetime still has to stay inside this bound.
+    pub fn max_notification_lifetime(&self) -> Duration {
+        self.max_notification_lifetime
     }
 
     /// `PUT /v1/registrations`.
@@ -558,11 +601,14 @@ impl Client {
             installation_id: &'a str,
             event_ref: &'a str,
             expires_at: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            registration_version: Option<u64>,
         }
         let body = serde_json::to_vec(&Body {
             installation_id: &notification.installation_id.0,
             event_ref: &notification.event_ref.0,
             expires_at: notification.expires_at,
+            registration_version: notification.registration_version,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         match self

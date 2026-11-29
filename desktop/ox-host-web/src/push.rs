@@ -1,4 +1,10 @@
-use crate::{bridge, server::App, state::now};
+use crate::{
+    admin::DeviceClass,
+    bridge,
+    push_relay::{self, EventRef, Notification, QueueStatus},
+    server::App,
+    state::now,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ox_desk_core::host_protocol::{Client, Cursor, NotificationKind, Scope, Server, VERSION};
 use p256::{
@@ -9,10 +15,12 @@ use p256::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::BufReader,
@@ -464,6 +472,136 @@ async fn deliveries(
     }
 }
 
+/// A native alert holds no session content: only the opaque reference the
+/// phone looks up after a tap.
+struct NativeAsk {
+    reference: String,
+    /// Closed when the ask is answered, replaced, or the feed reconnects.
+    done: watch::Receiver<()>,
+}
+
+/// A short lifetime keeps a queued alert from outliving the approval it points
+/// at. The relay client may enforce a shorter bound; this is the cap.
+const NATIVE_TTL: Duration = Duration::from_secs(120);
+/// Bounded per-connection native queue. A full queue drops the alert.
+const NATIVE_QUEUE: usize = 32;
+
+/// The one relay operation this sender needs. The real implementation is
+/// [`push_relay::Client`]; tests use a local fake with no network.
+trait QueueRelay: Send + Sync {
+    fn lifetime(&self) -> Duration;
+    fn queue<'a>(
+        &'a self,
+        notification: &'a Notification,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>>;
+}
+
+impl QueueRelay for push_relay::Client {
+    fn lifetime(&self) -> Duration {
+        self.max_notification_lifetime()
+    }
+
+    fn queue<'a>(
+        &'a self,
+        notification: &'a Notification,
+    ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
+        Box::pin(push_relay::Client::queue(self, notification))
+    }
+}
+
+/// `Ok(false)` is a live ask. A dropped sender means the ask was answered,
+/// replaced by a newer ask token, or the feed reconnected.
+fn ask_is_live(done: &watch::Receiver<()>) -> bool {
+    matches!(done.has_changed(), Ok(false))
+}
+
+fn live_phone(app: &App, device: &str) -> bool {
+    let state = app.state.lock().unwrap();
+    state.alive(device) && state.device_class(device) == Some(DeviceClass::Phone)
+}
+
+fn epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Whether the notification feed has anything to do: a browser subscription
+/// delivers Web Push, and a configured relay delivers native alerts even when
+/// there is no browser subscription at all.
+fn watch_needed(browser: bool, native: bool) -> bool {
+    browser || native
+}
+
+/// The absolute expiry for one alert, never further ahead than the relay
+/// client accepts and never shorter than one second.
+fn native_expiry(lifetime: Duration) -> Option<i64> {
+    let ttl = NATIVE_TTL.min(lifetime).max(Duration::from_secs(1));
+    let millis = i64::try_from(ttl.as_millis()).ok()?;
+    epoch_ms().checked_add(millis).filter(|at| *at > 0)
+}
+
+/// Queue one generic approval or question alert per durable, active, still
+/// paired phone.
+///
+/// The enqueue body carries only the relay installation id, the opaque ask
+/// reference and a short expiry. Titles, prompts, paths, threads, bearer
+/// credentials and provider routing tokens never reach it. Each phone gets at
+/// most one attempt per ask: the client does not retry, and a repeated
+/// `(installation, reference)` is a relay-side duplicate.
+async fn native_notifications(
+    app: App,
+    service: Arc<crate::push_relay::service::Service>,
+    relay: Arc<dyn QueueRelay>,
+    mut rx: mpsc::Receiver<NativeAsk>,
+) {
+    while let Some(ask) = rx.recv().await {
+        if !ask_is_live(&ask.done) {
+            continue;
+        }
+        let Ok(event_ref) = EventRef::new(&ask.reference) else {
+            continue;
+        };
+        // A snapshot of durable active enrollments, taken without any pairing
+        // lock. The pairing registry below decides which of these are phones.
+        let candidates = service.active_deliveries().await;
+        for target in candidates {
+            if !live_phone(&app, &target.device) {
+                continue;
+            }
+            // Re-read the enrollment immediately before the send. A rotation
+            // keeps the installation id but moves the durable generation, so
+            // both have to match.
+            let Some((current, generation)) = service.current_delivery(&target.device).await else {
+                continue;
+            };
+            if current != target.installation_id || generation != target.generation {
+                continue;
+            }
+            // Recheck the pairing right before the network request, and drop
+            // it if the ask was answered meanwhile.
+            if !live_phone(&app, &target.device) || !ask_is_live(&ask.done) {
+                continue;
+            }
+            let Some(expires_at) = native_expiry(relay.lifetime()) else {
+                continue;
+            };
+            let Ok(notification) = Notification::new(current, event_ref.clone(), expires_at)
+                .and_then(|notification| notification.with_registration_version(generation))
+            else {
+                continue;
+            };
+            let mut done = ask.done.clone();
+            tokio::select! {biased;
+                _ = done.changed() => break,
+                // One attempt. Any error is final for this ask and phone.
+                _ = relay.queue(&notification) => {}
+            }
+        }
+    }
+}
+
 pub(crate) async fn watch(app: App) {
     let mut wake = app.state.lock().unwrap().changed.subscribe();
     let (tx, rx) = mpsc::channel(32);
@@ -471,20 +609,44 @@ pub(crate) async fn watch(app: App) {
     let mut cursor = None;
     let mut asks = ActiveAsks::default();
     loop {
-        if app.state.lock().unwrap().subscriptions().is_empty() {
+        // Read the optional relay configuration once per connection attempt,
+        // never once per notification. A host without browser subscriptions
+        // still watches when the relay is configured, and a host with neither
+        // keeps its previous idle behaviour.
+        let service = app.push_relay.clone();
+        let relay = match &service {
+            Some(service) => service.relay().await,
+            None => None,
+        };
+        let subscribed = !app.state.lock().unwrap().subscriptions().is_empty();
+        if !watch_needed(subscribed, relay.is_some()) {
             cursor = None;
             asks.0.clear();
             let _ = wake.changed().await;
             continue;
         }
+        let has_native = relay.is_some();
+        let (native_tx, native_rx) = mpsc::channel(NATIVE_QUEUE);
+        let mut native = None;
+        if let (Some(relay), Some(service)) = (relay, service) {
+            tokio::spawn(native_notifications(
+                app.clone(),
+                service,
+                Arc::new(relay) as Arc<dyn QueueRelay>,
+                native_rx,
+            ));
+            native = Some(native_tx);
+        }
         {
-            let feed = notifications(&app, &mut cursor, &tx, &mut asks);
+            let feed = notifications(&app, &mut cursor, &tx, native.as_ref(), &mut asks);
             tokio::pin!(feed);
             loop {
                 tokio::select! {
                     _ = &mut feed => break,
                     _ = wake.changed() => {
-                        if app.state.lock().unwrap().subscriptions().is_empty() { break; }
+                        if app.state.lock().unwrap().subscriptions().is_empty() && !has_native {
+                            break;
+                        }
                     }
                 }
             }
@@ -496,6 +658,9 @@ pub(crate) async fn watch(app: App) {
                 *sender = watch::channel(()).0;
             }
         }
+        // The queued native alerts see the same cancellation and are skipped
+        // rather than retried.
+        drop(native);
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {},
             _ = wake.changed() => {},
@@ -506,6 +671,7 @@ async fn notifications(
     app: &App,
     cursor: &mut Option<Cursor>,
     tx: &mpsc::Sender<Notice>,
+    native: Option<&mpsc::Sender<NativeAsk>>,
     asks: &mut ActiveAsks,
 ) -> io::Result<()> {
     let host = bridge::connect(&app.host).await?;
@@ -513,12 +679,20 @@ async fn notifications(
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     bridge::write(&mut w, &Client::Hello { version: VERSION }).await?;
-    if !matches!(
-        serde_json::from_slice::<Server>(&bridge::line(&mut r, &mut buf).await?)?,
-        Server::Hello { version, .. } if ox_desk_core::host_protocol::supported(version)
-    ) {
-        return Err(io::Error::other("Host version mismatch"));
-    }
+    // Native alerts use the same reachability answer a phone subscription
+    // would get: advertised projects and routes, API-discovery scopes, and no
+    // OpenCode. The browser notice path is left exactly as it was.
+    let access = match serde_json::from_slice::<Server>(&bridge::line(&mut r, &mut buf).await?)? {
+        Server::Hello {
+            version,
+            projects,
+            routes,
+            ..
+        } if ox_desk_core::host_protocol::supported(version) => {
+            bridge::Access::for_phone(projects.into_iter().collect(), routes.into_iter().collect())
+        }
+        _ => return Err(io::Error::other("Host version mismatch")),
+    };
     bridge::write(
         &mut w,
         &Client::Subscribe {
@@ -530,7 +704,17 @@ async fn notifications(
     .await?;
     loop {
         let bytes = bridge::line(&mut r, &mut buf).await?;
-        match notices(&bytes, cursor.as_ref(), asks)? {
+        let (frame, native_asks) = notices_native(&bytes, cursor.as_ref(), asks, |scope| {
+            access.reachable(app, scope)
+        })?;
+        if let Some(native) = native {
+            // A bounded queue: a full channel drops this alert rather than
+            // stalling the cursor. Nothing is retried.
+            for ask in native_asks {
+                let _ = native.try_send(ask);
+            }
+        }
+        match frame {
             Notices::Skip => {}
             Notices::Snapshot(c) => *cursor = Some(c),
             Notices::Delta(c, payloads) => {
@@ -559,6 +743,10 @@ struct NewAsk {
     thread: String,
     kind: NotificationKind,
     digest: [u8; 32],
+    /// The opaque alert reference, derived only from the exact live ask token.
+    /// `None` for a draft or any token the host did not mint, which cannot be
+    /// addressed from a notification.
+    reference: Option<String>,
     done: watch::Receiver<()>,
 }
 
@@ -589,6 +777,7 @@ impl ActiveAsks {
                     thread,
                     kind,
                     digest: token,
+                    reference: crate::approval_ref::ask_ref(&ask.token),
                     done: rx,
                 });
                 tx
@@ -603,27 +792,46 @@ impl ActiveAsks {
 }
 /// Turn one host frame into Web Push payloads. Each payload holds only the scoped
 /// thread identifier, the session title and the event kind.
+#[cfg(test)]
 fn notices(bytes: &[u8], cursor: Option<&Cursor>, asks: &mut ActiveAsks) -> io::Result<Notices> {
+    notices_native(bytes, cursor, asks, |_| true).map(|(notices, _)| notices)
+}
+
+/// The same frame processing, plus the native alerts a delta introduced.
+///
+/// Native alerts are derived from newly added asks only: a snapshot describes
+/// current state rather than a new event, and after a cursor interruption a
+/// stale ask is cancelled through [`ActiveAsks`] instead of retried.
+fn notices_native<F>(
+    bytes: &[u8],
+    cursor: Option<&Cursor>,
+    asks: &mut ActiveAsks,
+    mut reachable: F,
+) -> io::Result<(Notices, Vec<NativeAsk>)>
+where
+    F: FnMut(&Scope) -> bool,
+{
     let frame: NoticeFrame = serde_json::from_slice(bytes)?;
     let Some(c) = frame.cursor else {
         if frame.kind == "error" {
             return Err(io::Error::other("Host subscription closed"));
         }
-        return Ok(Notices::Skip);
+        return Ok((Notices::Skip, Vec::new()));
     };
     if frame.kind == "snapshot" {
         asks.0.clear();
         for state in frame.scopes {
             asks.replace(&state.scope, state.asks);
         }
-        return Ok(Notices::Snapshot(c));
+        return Ok((Notices::Snapshot(c), Vec::new()));
     }
     if frame.kind != "delta" || cursor.is_some_and(|old| old.epoch == c.epoch && old.seq >= c.seq) {
-        return Ok(Notices::Skip);
+        return Ok((Notices::Skip, Vec::new()));
     }
     let Some(scope) = frame.scope else {
-        return Ok(Notices::Skip);
+        return Ok((Notices::Skip, Vec::new()));
     };
+    let reachable_scope = reachable(&scope);
     let mut changes = frame.changes;
     let mut new_asks = changes
         .iter_mut()
@@ -631,6 +839,25 @@ fn notices(bytes: &[u8], cursor: Option<&Cursor>, asks: &mut ActiveAsks) -> io::
         .find(|change| change.kind == "asks")
         .map(|change| asks.replace(&scope, std::mem::take(&mut change.asks)))
         .unwrap_or_default();
+    let native = if reachable_scope {
+        new_asks
+            .iter()
+            .filter(|ask| {
+                matches!(
+                    ask.kind,
+                    NotificationKind::Approval | NotificationKind::Question
+                )
+            })
+            .filter_map(|ask| {
+                Some(NativeAsk {
+                    reference: ask.reference.clone()?,
+                    done: ask.done.clone(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut notifications: Vec<_> = changes
         .into_iter()
         .filter(|change| change.kind == "notification")
@@ -689,7 +916,7 @@ fn notices(bytes: &[u8], cursor: Option<&Cursor>, asks: &mut ActiveAsks) -> io::
                 .transpose()?,
         });
     }
-    Ok(Notices::Delta(c, payloads))
+    Ok((Notices::Delta(c, payloads), native))
 }
 
 // Push never materializes transcript bodies or tool output from a global subscription.
@@ -1008,3 +1235,6 @@ mod tests {
 
 #[cfg(test)]
 mod retry_tests;
+
+#[cfg(test)]
+mod native_tests;
