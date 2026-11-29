@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the code on `main` at `240ba5d`. The gates
+The status column reflects the code on `main` at `c48a3df`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -41,7 +41,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link or a code (`mobile.rs` pair form, `remote.rs::pair`). There is no camera or QR scanner, and `Info.plist` has no `NSCameraUsageDescription`. |
+| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link or a code (`mobile.rs` pair form, `remote.rs::pair`). An unreachable host shows Tailscale and host-start guidance (#160). Camera scanning remains in review. |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - the invitation can be pasted into the native pair form, and `ox host pair --window` needs no code. Scanning the printed QR is not possible. The CLI remains the headless fallback for `pending` and `approve`. |
 | P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent`. Host sign-in is available in the browser and CLI. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `absent`. |
@@ -49,13 +49,13 @@ memory, 6 advanced configuration.
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
 | P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `present` - the Projects screen lists the projects the host reports and browses host folders through the signed `browse_folders` settings request, with parent navigation and paging (`mobile.rs` `projects_screen`, `folders_screen`; `remote.rs` `folders`). Choosing a folder opens it through `choose_project`, which makes the folder a reachable project after the host's directory and route checks and adds it to the phone's project list; the route screen then starts the subscription. There is no separate project-name form. |
 | P8 | Start a new conversation on a route. `index.html` `#create`. | native · 1 | `present` - New conversation in `sessions_screen`, then the shared composer. |
-| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial`. The signed iPhone build from the UIKit composer merge uploaded to TestFlight. Processing, internal tester access, and installation still need verification. See G1. |
+| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial`. Apple accepted the signed iPhone build containing Live Sessions. Processing, internal tester access, and installation still need verification. See G1. |
 
 ### 2. Daily sessions
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `absent` in the shipped app. #152 shares the catalog decoder with native clients. Mobile still opens threads in one selected project and route. |
+| P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `partial`. Live Sessions shows activity across projects, searches title or project, and opens the selected session on its exact route (#157). User-controlled sort and filters remain open. |
 | P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change shows its path list, not a diff or review pane. |
 | P12 | Send a prompt, steer a running turn, stop it. `app.js` composer and `#stop`. | native · 2 | `present` - Send/Steer and Stop dispatch through the shared `Store` (`conversation()`, `submit()`). |
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). There is no cross-session needs bar. |
@@ -64,7 +64,7 @@ memory, 6 advanced configuration.
 | P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
-| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial`. The iOS bridge reports permission and registration outcomes, token rotation, and taps carrying the approval reference. App enrollment, tap routing, and per-event preferences remain open. See N1–N2 and G6. |
+| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial`. The iOS bridge reports permission and registration outcomes, token rotation, and taps carrying the approval reference. The host accepts signed enrollment changes from paired phones (#141). App enrollment controls, tap routing, and per-event preferences remain open. See N1–N2 and G6. |
 | P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `absent` - the native client follows GPUI defaults and has no phone preference screen. |
 
 ### 3. Terminal
@@ -110,9 +110,9 @@ Issue #95 requires these native capabilities before PWA retirement.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
-| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The configured relay supplies APNs and FCM transport (#144), ordered registration protection (#135, #139), and the Android tap action (#153). The host stores enrollment records and signs ordered relay operations (#136, #137). The iOS bridge (#132) receives an opaque reference. The paired host checks that reference against a live request (#133). App enrollment, tap routing, and production delivery remain open. | G6, G1, G2 |
+| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The configured relay supplies APNs and FCM transport (#144), ordered registration protection (#135, #139), and the Android tap action (#153). The host stores enrollment records, signs ordered relay operations, and accepts enrollment changes from paired phones (#136, #137, #141). The relay ships as a non-root OCI container (#145). The iOS bridge (#132) receives an opaque reference. The paired host checks that reference against a live request (#133). App enrollment, tap routing, and production delivery remain open. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. #148 provides a synthetic Live Activity fixture, and #154 embeds the widget in an opt-in iPhone simulator build. Connecting it to live sessions and signed-device verification remain open. | G7 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. #148 provides a synthetic Live Activity fixture, and #154 embeds the widget in an opt-in iPhone simulator build, and #159 shows when its data is stale. Connecting it to live sessions and signed-device verification remain open. | G7 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
 
 ## Stays elsewhere, with the reason
@@ -132,12 +132,12 @@ need a real run before this document can call anything complete.
 
 | Gate | Why it is unverified |
 | --- | --- |
-| G1 TestFlight processing and tester access | [The first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) succeeded for OX Mobile 0.1.0 (661.1). Apple accepted the [signed UIKit composer build](https://github.com/oxstack/ox/actions/runs/46220135423/job/141221216702). Processing, internal tester availability, and installation on a device remain to be verified. |
+| G1 TestFlight processing and tester access | [The first signed upload](https://github.com/oxstack/ox/actions/runs/46200610122/job/141157286537) succeeded for OX Mobile 0.1.0 (661.1). Apple accepted the [signed build with Live Sessions](https://github.com/oxstack/ox/actions/runs/46226288873/job/141235287528). Processing, internal tester availability, and installation on a device remain to be verified. |
 | G2 A signed app that can receive push | The signing job can require `aps-environment=production` in the profile and signed app. The entitlement check and native registration on a physical iPhone remain open. |
 | G3 Camera QR scanning | The iPhone scanner (#101) linked with xtool on Linux. A staged Android camera build (#124) scanned a synthetic invitation in the Android 15 emulator and returned it to the pairing form. Camera permission, rotation, scanning, and a live pairing on physical phones remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. The iOS check now verifies Keychain access. [Simulator check for #113](https://github.com/oxstack/ox/actions/runs/46212337403/job/141188662187) |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds and launches the Android APK. The Android API 36 emulator exercised keyboard typing and dismissal, and a fixture-signed ARM64 release passed signature and 16 KiB alignment checks. Distribution and keyboard, camera, and notifications on a physical Android device remain open. |
-| G6 Approval push and tap-through | Verify the relay deployment, production APNs and FCM credentials, phone enrollment, delivery, and cold-start tap-through to a live approval. Include expired and resolved approvals and an offline host. |
+| G6 Approval push and tap-through | The [relay on main passed tests and the non-root OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582). Verify deployment, production APNs and FCM credentials, phone enrollment, delivery, and cold-start tap-through to a live approval. Include expired and resolved approvals and an offline host. |
 | G7 Live Activity and biometric gate | The synthetic Live Activity fixture and opt-in simulator widget are on `main`. Test live session status, signed extension packaging, and Face ID or passcode on a physical iPhone. |
 | G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks for #100. The Android API 36 emulator exercised the onscreen keyboard. VoiceOver, TalkBack, Dynamic Type, dictation, selection, and hardware keyboard behavior remain open. |
 | G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
