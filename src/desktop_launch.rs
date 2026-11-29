@@ -84,13 +84,39 @@ fn companion(program: &str) -> Result<PathBuf, RelayError> {
         })
 }
 
+const HOST_COMMANDS: &[&str] = &[
+    "install",
+    "status",
+    "doctor",
+    "pair",
+    "pending",
+    "approve",
+    "deny",
+    "devices",
+    "policy",
+    "name",
+    "labels",
+    "project",
+    "update",
+    "revoke",
+    "terminal",
+    "restart",
+    "stop",
+    "uninstall",
+];
+
 const HOST_USAGE: &str = "Usage: ox host COMMAND
   install                   start the session host at login
   status                    show whether the host and its login service run
   pair [--terminal] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            enable private Serve access and print a device invitation
+                            enable private Serve access and print a QR code, address and code
   pair --worker-host [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
                             invite another OX host to launch workers here
+  pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
+                            wait five minutes for any device on the tailnet to pair
+  pending                   list devices waiting to pair through a window
+  approve <request-id>      accept one of them, registering the device
+  deny <request-id>         refuse it
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or change this host’s display name
   project [list | add DIR | remove DIR]  manage registered checkouts
@@ -106,25 +132,8 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
                             Codex and Claude Code sessions and sign-ins are never touched.";
 
 pub(crate) fn host(args: &[OsString]) -> Result<u8, RelayError> {
-    const COMMANDS: &[&str] = &[
-        "install",
-        "status",
-        "doctor",
-        "pair",
-        "devices",
-        "policy",
-        "name",
-        "labels",
-        "project",
-        "update",
-        "revoke",
-        "terminal",
-        "restart",
-        "stop",
-        "uninstall",
-    ];
     match args.first().and_then(|a| a.to_str()) {
-        Some(command) if COMMANDS.contains(&command) => {
+        Some(command) if HOST_COMMANDS.contains(&command) => {
             Err(Command::new(companion("ox-host")?).args(args).exec().into())
         }
         None | Some("-h" | "--help" | "help") => {
@@ -132,5 +141,23 @@ pub(crate) fn host(args: &[OsString]) -> Result<u8, RelayError> {
             Ok(0)
         }
         _ => Err(HOST_USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_wrapper_delegates_the_pairing_commands_its_output_names() {
+        for command in [
+            "pair", "pending", "approve", "deny", "devices", "terminal", "revoke",
+        ] {
+            assert!(
+                HOST_COMMANDS.contains(&command),
+                "ox host {command} is not delegated to ox-host"
+            );
+            assert!(HOST_USAGE.contains(command), "ox host help omits {command}");
+        }
     }
 }

@@ -7,6 +7,7 @@ export { DispatchCode, DispatchStatus, PushDispatcher } from './dispatch.js';
 export { FcmPushAdapter } from './fcm/adapter.js';
 export { createFcmHttpTransport } from './fcm/transport.js';
 export { NOTIFICATION_BODY, NOTIFICATION_TITLE } from './copy.js';
-export { InvalidInputError, StoreError, TransportError } from './errors.js';
+export { InvalidInputError, ServiceError, StoreError, TransportError } from './errors.js';
+export { createRelayService } from './service.js';
 export { DeliveryState, EnqueueStatus, Provider, RelayStore } from './store/relay-store.js';
 export { SqliteRelayStore } from './store/sqlite-store.js';

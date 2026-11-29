@@ -41,6 +41,8 @@ pub(crate) struct App {
     pub moves: Option<crate::move_transport::Receiver>,
     pub discovered: Arc<Mutex<std::collections::HashSet<ox_desk_core::host_protocol::Scope>>>,
 }
+#[path = "approval_lookup.rs"]
+mod approval_lookup;
 #[path = "key_transfer.rs"]
 mod key_transfer;
 #[path = "operator.rs"]
