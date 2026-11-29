@@ -74,6 +74,9 @@ in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+Type `/` in the composer to see the commands available for the current
+conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+
 ## Sign in to ChatGPT from the phone
 
 **Settings → Sign in with ChatGPT** opens the host's stock

@@ -1,3 +1,4 @@
+use ox_desk_core::slash::Suggestion;
 use std::{cell::RefCell, slice};
 
 pub(crate) struct Event {
@@ -25,6 +26,7 @@ struct Presentation {
     revision: u64,
     controls: Controls,
     text: String,
+    suggestions: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -49,19 +51,50 @@ unsafe extern "C" {
         running: bool,
         text: *const u8,
         text_len: usize,
+        suggestions: *const FfiSuggestion,
+        suggestion_count: usize,
     );
 }
 
-pub(crate) fn show(epoch: u64, revision: u64, controls: Controls, text: &str) {
+/// One row handed to UIKit: the exact command a tap inserts, and its label.
+#[repr(C)]
+struct FfiSuggestion {
+    command: *const u8,
+    command_len: usize,
+    label: *const u8,
+    label_len: usize,
+}
+
+pub(crate) fn show(
+    epoch: u64,
+    revision: u64,
+    controls: Controls,
+    text: &str,
+    suggestions: &[Suggestion],
+) {
+    let rows: Vec<(String, String)> = suggestions
+        .iter()
+        .map(|row| (row.command.clone(), row.label.clone()))
+        .collect();
     PRESENTATION.with_borrow_mut(|previous| {
         if previous.as_ref().is_some_and(|view| {
             view.epoch == epoch
                 && view.revision == revision
                 && view.controls == controls
                 && view.text == text
+                && view.suggestions == rows
         }) {
             return;
         }
+        let wire: Vec<FfiSuggestion> = suggestions
+            .iter()
+            .map(|row| FfiSuggestion {
+                command: row.command.as_ptr(),
+                command_len: row.command.len(),
+                label: row.label.as_ptr(),
+                label_len: row.label.len(),
+            })
+            .collect();
         // UIKit copies the text during this call and applies it after GPUI has
         // left its render pass. Both views run on the UIKit main thread.
         unsafe {
@@ -74,6 +107,12 @@ pub(crate) fn show(epoch: u64, revision: u64, controls: Controls, text: &str) {
                 controls.running,
                 text.as_ptr(),
                 text.len(),
+                if wire.is_empty() {
+                    std::ptr::null()
+                } else {
+                    wire.as_ptr()
+                },
+                wire.len(),
             )
         };
         *previous = Some(Presentation {
@@ -81,6 +120,7 @@ pub(crate) fn show(epoch: u64, revision: u64, controls: Controls, text: &str) {
             revision,
             controls,
             text: text.to_owned(),
+            suggestions: rows,
         });
     });
 }
