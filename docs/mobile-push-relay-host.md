@@ -1,8 +1,8 @@
 # Approval relay host configuration
 
-The OX host reads one optional file, `mobile-push-relay.json`, from its
-existing state directory. With no file, approval relay push is disabled and
-the rest of the host works normally. `ox host status` prints the state
+Native enrollment uses an optional file, `mobile-push-relay.json`, in the
+existing OX host state directory. This document describes the file format.
+The enrollment and delivery paths are introduced separately. `ox host status` prints the state
 directory, usually `$XDG_STATE_HOME/ox/host` on Linux, falling back to
 `~/.local/state/ox/host` when `XDG_STATE_HOME` is unset. On macOS the fallback
 is `~/Library/Application Support/ox/host`.
@@ -31,6 +31,5 @@ chmod 600 "$STATE_DIR/mobile-push-relay.json"
 
 The host does not read either value from the environment. It does not follow a
 symlink, refuses a FIFO without blocking, and reads no more than 4096 bytes. A
-missing file disables push quietly; a malformed or unsafe file is reported
-with a sanitized diagnostic and disables only the approval relay path.
-Diagnostics never include the file's content.
+missing file produces no configuration. The loader returns a fixed diagnostic
+for a malformed or unsafe file and keeps the file contents private.
