@@ -4860,6 +4860,7 @@ impl Mobile {
     fn back_screen(&self, cx: &App) -> Option<Screen> {
         match self.screen {
             Screen::Usage
+            | Screen::SessionDetails
             | Screen::Model
             | Screen::FindTranscript
             | Screen::ProjectMemory
