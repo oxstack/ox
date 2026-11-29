@@ -472,9 +472,10 @@ async fn deliveries(
     }
 }
 
-/// A native alert holds no session content: only the opaque reference the
-/// phone looks up after a tap.
+/// A candidate carries its scope for a local reachability check. Only the
+/// opaque reference is sent to the relay.
 struct NativeAsk {
+    scope: Scope,
     reference: String,
     /// Closed when the ask is answered, replaced, or the feed reconnects.
     done: watch::Receiver<()>,
@@ -560,12 +561,15 @@ fn native_expiry(lifetime: Duration) -> Option<i64> {
 /// credentials and provider routing tokens never reach it. Each phone gets at
 /// most one attempt per ask: the client does not retry, and a repeated
 /// `(installation, reference)` is a relay-side duplicate.
-async fn native_notifications(
+async fn native_notifications<F>(
     app: App,
     service: Arc<crate::push_relay::service::Service>,
     relay: Arc<dyn QueueRelay>,
     mut rx: mpsc::Receiver<NativeAsk>,
-) {
+    reachable: impl Fn(App, Scope) -> F,
+) where
+    F: Future<Output = bool>,
+{
     while let Some(ask) = rx.recv().await {
         if !ask_is_live(&ask.done) {
             continue;
@@ -573,6 +577,16 @@ async fn native_notifications(
         let Ok(event_ref) = EventRef::new(&ask.reference) else {
             continue;
         };
+        // A project can appear after the cursor feed connects. Check a fresh
+        // host hello here so waiting on reachability does not stall that feed.
+        let mut done = ask.done.clone();
+        let reachable = tokio::select! { biased;
+            _ = done.changed() => false,
+            reachable = reachable(app.clone(), ask.scope) => reachable,
+        };
+        if !reachable {
+            continue;
+        }
         // A snapshot of durable active enrollments, taken without any pairing
         // lock. The pairing registry below decides which of these are phones.
         let candidates = service.active_deliveries().await;
@@ -647,6 +661,7 @@ pub(crate) async fn watch(app: App) {
                 service,
                 Arc::new(relay),
                 native_rx,
+                native_scope_reachable,
             ));
             native = Some(native_tx);
         }
@@ -692,20 +707,7 @@ async fn notifications(
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     bridge::write(&mut w, &Client::Hello { version: VERSION }).await?;
-    // Native alerts use the same reachability answer a phone subscription
-    // would get: advertised projects and routes, API-discovery scopes, and no
-    // OpenCode. The browser notice path is left exactly as it was.
-    let access = match serde_json::from_slice::<Server>(&bridge::line(&mut r, &mut buf).await?)? {
-        Server::Hello {
-            version,
-            projects,
-            routes,
-            ..
-        } if ox_desk_core::host_protocol::supported(version) => {
-            bridge::Access::for_phone(projects.into_iter().collect(), routes.into_iter().collect())
-        }
-        _ => return Err(io::Error::other("Host version mismatch")),
-    };
+    phone_access(&bridge::line(&mut r, &mut buf).await?)?;
     bridge::write(
         &mut w,
         &Client::Subscribe {
@@ -718,7 +720,7 @@ async fn notifications(
     loop {
         let bytes = bridge::line(&mut r, &mut buf).await?;
         let (frame, native_asks) = notices_native(&bytes, cursor.as_ref(), asks, |scope| {
-            access.reachable(app, scope)
+            native.is_some() && scope.route.runtime != ox_desk_core::runtime::Runtime::OpenCode
         })?;
         if let Some(native) = native {
             // A bounded queue: a full channel drops this alert rather than
@@ -741,6 +743,34 @@ async fn notifications(
         }
     }
 }
+fn phone_access(bytes: &[u8]) -> io::Result<bridge::Access> {
+    match serde_json::from_slice::<Server>(bytes)? {
+        Server::Hello {
+            version,
+            projects,
+            routes,
+            ..
+        } if ox_desk_core::host_protocol::supported(version) => Ok(bridge::Access::for_phone(
+            projects.into_iter().collect(),
+            routes.into_iter().collect(),
+        )),
+        _ => Err(io::Error::other("Host version mismatch")),
+    }
+}
+
+async fn native_scope_reachable(app: App, scope: Scope) -> bool {
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let host = bridge::connect(&app.host).await?;
+        let (reader, mut writer) = host.into_split();
+        let mut reader = BufReader::new(reader);
+        bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
+        let hello = bridge::line(&mut reader, &mut Vec::new()).await?;
+        Ok::<_, io::Error>(phone_access(&hello)?.reachable(&app, &scope))
+    })
+    .await;
+    matches!(result, Ok(Ok(true)))
+}
+
 enum Notices {
     Skip,
     Snapshot(Cursor),
@@ -862,6 +892,7 @@ where
             })
             .filter_map(|ask| {
                 Some(NativeAsk {
+                    scope: scope.clone(),
                     reference: ask.reference.clone()?,
                     done: ask.done.clone(),
                 })

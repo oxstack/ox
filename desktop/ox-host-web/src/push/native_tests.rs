@@ -158,6 +158,16 @@ async fn wait_for_calls(queue: &Queue, count: usize) -> Vec<Notification> {
     queue.calls()
 }
 
+fn fixture_scope() -> Scope {
+    Scope {
+        project: "/p".into(),
+        route: Route {
+            runtime: Runtime::Claude,
+            billing: Billing::Subscription,
+        },
+    }
+}
+
 fn reference() -> String {
     let token = "1a".repeat(16);
     crate::approval_ref::ask_ref(&token).unwrap()
@@ -238,6 +248,96 @@ fn native_alerts_follow_the_same_phone_scope_rule_as_a_tap_lookup() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_project_added_after_the_notification_feed_opens_remains_reachable() {
+    let dir = state_dir();
+    let state = State::load(dir.path()).unwrap();
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service);
+    let listener = tokio::net::UnixListener::bind(&*app.host).unwrap();
+    let added = Scope {
+        project: "/new-project".into(),
+        ..fixture_scope()
+    };
+    let host_scope = added.clone();
+    let host = tokio::spawn(async move {
+        let hello = |projects| Server::Hello {
+            version: VERSION,
+            capabilities: vec![],
+            projects,
+            routes: vec![host_scope.route.clone()],
+            host: None,
+        };
+        let (first, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = first.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        let request = bridge::line(&mut reader, &mut buf).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Client>(&request).unwrap(),
+            Client::Hello { .. }
+        ));
+        bridge::write(&mut writer, &hello(vec!["/p".into()]))
+            .await
+            .unwrap();
+        let request = bridge::line(&mut reader, &mut buf).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Client>(&request).unwrap(),
+            Client::Subscribe { scope: None, .. }
+        ));
+        bridge::write(
+            &mut writer,
+            &json!({
+                "type": "delta",
+                "cursor": {"epoch": "e", "seq": 1},
+                "scope": host_scope,
+                "changes": [
+                    {"kind": "asks", "asks": [{"thread": "t", "token": "0a".repeat(16)}]}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let (fresh, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = fresh.into_split();
+        let request = bridge::line(&mut BufReader::new(reader), &mut buf)
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Client>(&request).unwrap(),
+            Client::Hello { .. }
+        ));
+        bridge::write(
+            &mut writer,
+            &hello(vec!["/p".into(), host_scope.project.clone()]),
+        )
+        .await
+        .unwrap();
+    });
+    let (browser, _browser_rx) = mpsc::channel(1);
+    let (native, mut native_rx) = mpsc::channel(1);
+    let feed_app = app.clone();
+    let feed = tokio::spawn(async move {
+        notifications(
+            &feed_app,
+            &mut None,
+            &browser,
+            Some(&native),
+            &mut ActiveAsks::default(),
+        )
+        .await
+    });
+    let ask = tokio::time::timeout(Duration::from_secs(2), native_rx.recv())
+        .await
+        .expect("the old Hello must not drop a fresh approval")
+        .unwrap();
+    assert_eq!(ask.scope, added);
+    assert!(ask_is_live(&ask.done));
+    assert!(native_scope_reachable(app, ask.scope).await);
+    host.await.unwrap();
+    feed.abort();
 }
 
 #[test]
@@ -377,9 +477,11 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
         service,
         queue.clone() as Arc<dyn QueueRelay>,
         rx,
+        |_, _| std::future::ready(true),
     ));
     let reference = reference();
     tx.send(NativeAsk {
+        scope: fixture_scope(),
         reference: reference.clone(),
         done,
     })
@@ -476,8 +578,10 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
         service,
         queue.clone() as Arc<dyn QueueRelay>,
         rx,
+        |_, _| std::future::ready(true),
     ));
     tx.send(NativeAsk {
+        scope: fixture_scope(),
         reference: reference(),
         done,
     })
@@ -513,8 +617,10 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
         service.clone(),
         queue.clone() as Arc<dyn QueueRelay>,
         rx,
+        |_, _| std::future::ready(true),
     ));
     tx.send(NativeAsk {
+        scope: fixture_scope(),
         reference: reference(),
         done,
     })
@@ -534,8 +640,10 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
         service,
         queue.clone() as Arc<dyn QueueRelay>,
         rx,
+        |_, _| std::future::ready(true),
     ));
     tx.send(NativeAsk {
+        scope: fixture_scope(),
         reference: reference(),
         done,
     })
@@ -589,8 +697,10 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
         service,
         queue.clone() as Arc<dyn QueueRelay>,
         rx,
+        |_, _| std::future::ready(true),
     ));
     tx.send(NativeAsk {
+        scope: fixture_scope(),
         reference: reference(),
         done,
     })
