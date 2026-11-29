@@ -201,6 +201,11 @@ pub(crate) struct Mobile {
     composer_epoch: u64,
     #[cfg(target_os = "ios")]
     composer_revision: u64,
+    /// The exact draft UIKit last reported a selection in, with the collapsed
+    /// caret as a UTF-8 byte offset. The caret is used only while it still
+    /// belongs to the draft the editor shows.
+    #[cfg(target_os = "ios")]
+    composer_caret: Option<(String, usize)>,
     #[cfg(target_os = "ios")]
     probe_text: String,
     #[cfg(target_os = "ios")]
@@ -381,6 +386,8 @@ impl Mobile {
             composer_epoch: 0,
             #[cfg(target_os = "ios")]
             composer_revision: 0,
+            #[cfg(target_os = "ios")]
+            composer_caret: None,
             #[cfg(target_os = "ios")]
             probe_text: String::new(),
             #[cfg(target_os = "ios")]
@@ -712,6 +719,7 @@ impl Mobile {
         if owner != self.composer_owner {
             self.composer_epoch += 1;
             self.composer_revision = 0;
+            self.composer_caret = None;
             self.composer_owner = owner;
         }
         let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
@@ -729,7 +737,7 @@ impl Mobile {
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
         let suggestions = if conversation {
-            self.ios_suggestions(text)
+            self.ios_suggestions(text, self.caret_in(text))
         } else {
             Vec::new()
         };
@@ -767,19 +775,57 @@ impl Mobile {
                 if self.screen == Screen::InputTest {
                     self.probe_text = text;
                 } else {
-                    // The UIKit editor reports no caret, so the phone offers
-                    // files only for a token that ends the draft, which is
-                    // where the caret is while typing. A tap is refused if the
-                    // caret has moved.
-                    let cursor = text.len();
                     self.edit_conversation(text.clone());
-                    self.schedule_mention_search(text, cursor, cx);
+                    // UIKit reports the selection that goes with this text in
+                    // the same callback; until it arrives no file row is bound
+                    // to this draft. A report already for this exact text is
+                    // used directly.
+                    if let Some(caret) = self.caret_in(&text) {
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                }
+            }
+            NativeAction::Select { text, caret } => {
+                if self.screen != Screen::Conversation {
+                    return;
+                }
+                let owner = self.owner().map(str::to_owned);
+                let current = self
+                    .store()
+                    .map(|store| store.draft(owner.as_deref()).to_owned());
+                // A report from before a submit, a thread change or a restored
+                // draft names text the editor no longer shows.
+                if current.as_deref() != Some(text.as_str()) {
+                    return;
+                }
+                match caret {
+                    Some(caret) => {
+                        // UIKit can repeat a selection callback; an unchanged
+                        // caret must not restart the debounced search.
+                        if self
+                            .composer_caret
+                            .as_ref()
+                            .is_some_and(|(reported, at)| reported == &text && *at == caret)
+                        {
+                            return;
+                        }
+                        self.composer_caret = Some((text.clone(), caret));
+                        self.schedule_mention_search(text, caret, cx);
+                    }
+                    None => {
+                        if self.composer_caret.is_none() {
+                            return;
+                        }
+                        self.composer_caret = None;
+                        self.clear_mention_search();
+                    }
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
                 let has_text = !text.trim().is_empty();
                 self.edit_conversation(text);
                 self.clear_mention_search();
+                self.composer_caret = None;
                 if has_text && self.can_submit() {
                     self.submit(window, cx);
                 }
@@ -792,6 +838,16 @@ impl Mobile {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// The iPhone caret last reported for exactly `text`, as a UTF-8 byte
+    /// offset. A caret from another draft is never used for this one.
+    #[cfg(target_os = "ios")]
+    fn caret_in(&self, text: &str) -> Option<usize> {
+        self.composer_caret
+            .as_ref()
+            .filter(|(reported, _)| reported == text)
+            .map(|(_, caret)| *caret)
     }
 
     #[cfg(target_os = "ios")]
@@ -1700,25 +1756,40 @@ impl Mobile {
         }
     }
 
-    /// UIKit rows. A file row carries the exact draft to set, computed from the
-    /// same text UIKit displays; its `insert` is empty only for a slash row.
+    /// UIKit rows. A file row carries the exact draft to set and the UTF-16
+    /// carets it is bound to, computed from the same text UIKit displays; its
+    /// `insert` is empty only for a slash row. Slash commands read the whole
+    /// draft, so they stay available before UIKit has reported a caret, but a
+    /// file row needs the caret the tap must still match.
     #[cfg(target_os = "ios")]
-    fn ios_suggestions(&self, text: &str) -> Vec<ios_composer::Suggestion> {
-        self.suggestion_rows(text, text.len())
-            .into_iter()
+    fn ios_suggestions(&self, text: &str, caret: Option<usize>) -> Vec<ios_composer::Suggestion> {
+        let rows = match caret {
+            Some(caret) => self.suggestion_rows(text, caret),
+            None => self
+                .slash_suggestions()
+                .into_iter()
+                .map(SuggestionRow::Command)
+                .collect(),
+        };
+        rows.into_iter()
             .filter_map(|row| match row {
                 SuggestionRow::Command(command) => Some(ios_composer::Suggestion {
                     command: command.command,
                     label: command.label,
                     insert: String::new(),
+                    mention: None,
                 }),
                 SuggestionRow::File(file) => {
-                    let inserted =
-                        composer_mentions::insert(text, text.len(), &file.query, &file.path)?;
+                    let row =
+                        composer_mentions::mention_row(text, caret?, &file.query, &file.path)?;
                     Some(ios_composer::Suggestion {
                         command: file.path,
                         label: "File".into(),
-                        insert: inserted.text,
+                        insert: row.text,
+                        mention: Some(ios_composer::Mention {
+                            caret: row.caret,
+                            caret_after: row.caret_after,
+                        }),
                     })
                 }
             })

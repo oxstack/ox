@@ -77,6 +77,36 @@ pub(crate) fn insert(text: &str, cursor: usize, query: &str, path: &str) -> Opti
     Some(Inserted { text: next, caret })
 }
 
+/// One file row as the UIKit editor applies it: the whole draft with the bound
+/// token replaced, the UTF-16 caret the row was computed for, and the UTF-16
+/// caret that belongs after the inserted tag. UIKit compares its own selection
+/// with `caret` before it applies the row.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionRow {
+    pub(crate) text: String,
+    pub(crate) caret: usize,
+    pub(crate) caret_after: usize,
+}
+
+/// The row a tap in the middle of a draft would set. Both carets are UTF-16
+/// offsets because that is what `UITextView` reports and accepts; the token is
+/// still found with the UTF-8 byte `cursor` the rest of the store uses.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn mention_row(
+    text: &str,
+    cursor: usize,
+    query: &str,
+    path: &str,
+) -> Option<MentionRow> {
+    let inserted = insert(text, cursor, query, path)?;
+    Some(MentionRow {
+        caret: crate::composer_caret::utf16(text, cursor)?,
+        caret_after: crate::composer_caret::utf16(&inserted.text, inserted.caret)?,
+        text: inserted.text,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +141,60 @@ mod tests {
         let inserted = insert("see @my", 7, "my", "my docs/a b.txt").expect("insert");
         assert_eq!(inserted.text, "see @\"my docs/a b.txt\" ");
         assert_eq!(inserted.caret, 23);
+    }
+
+    #[test]
+    fn a_mid_draft_mention_keeps_the_suffix() {
+        let inserted = insert("look @src more", 7, "src", "src/lib.rs").expect("insert");
+        assert_eq!(inserted.text, "look @src/lib.rs  more");
+        assert_eq!(inserted.caret, 17);
+    }
+
+    #[test]
+    fn a_moved_caret_or_changed_token_rejects_the_row() {
+        // The same query in the draft is not enough: the caret must still be
+        // inside the token the row answered, not in another word.
+        assert_eq!(insert("look @src more", 11, "src", "src/lib.rs"), None);
+        assert_eq!(insert("look @src more", 5, "src", "src/lib.rs"), None);
+        assert_eq!(insert("look @sr more", 9, "src", "src/lib.rs"), None);
+    }
+
+    #[test]
+    fn a_mention_row_carries_utf16_carets_for_the_middle_of_a_draft() {
+        let row = mention_row("look @src more", 7, "src", "src/lib.rs").expect("row");
+        assert_eq!(row.text, "look @src/lib.rs  more");
+        assert_eq!(row.caret, 7);
+        assert_eq!(row.caret_after, 17);
+    }
+
+    #[test]
+    fn an_emoji_before_the_token_keeps_both_offset_systems_in_step() {
+        let text = "hi 🌱 @sr tail";
+        // The token ends at byte 11, which is UTF-16 unit 9.
+        let row = mention_row(text, 11, "sr", "src/lib.rs").expect("row");
+        assert_eq!(row.text, "hi 🌱 @src/lib.rs  tail");
+        assert_eq!(row.caret, 9);
+        // The prefix before the new caret is "hi 🌱 @src/lib.rs ": 18 units.
+        assert_eq!(row.caret_after, 18);
+        assert_eq!(
+            crate::composer_caret::caret(&row.text, row.caret_after, 0),
+            Some(row.text.len() - " tail".len())
+        );
+    }
+
+    #[test]
+    fn a_combining_mark_before_the_token_is_preserved() {
+        // "e" plus COMBINING ACUTE ACCENT, then the token.
+        let text = "e\u{301} @x";
+        let row = mention_row(text, 6, "x", "a.rs").expect("row");
+        assert_eq!(row.text, "e\u{301} @a.rs ");
+        assert_eq!(row.caret, 5);
+        assert_eq!(row.caret_after, 9);
+    }
+
+    #[test]
+    fn a_caret_in_plain_text_has_no_row() {
+        assert_eq!(mention_row("look @src more", 3, "src", "src/lib.rs"), None);
     }
 
     #[test]

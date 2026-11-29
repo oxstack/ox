@@ -9,6 +9,8 @@ mod provider_keys;
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "ios", test))]
+mod composer_caret;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android"))]

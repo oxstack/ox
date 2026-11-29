@@ -19,6 +19,9 @@ void gpui_ios_will_resign_active(void *app);
 // The native iPhone composer exchanges UTF-8 text with the shared draft store.
 // A row's `insert` is non-empty only for an @ file mention: tapping it sets the
 // whole draft to that exact text instead of replacing the draft with `command`.
+// A file row also carries the UTF-16 caret it was computed for and the UTF-16
+// caret after the inserted tag; the editor applies it only while its own
+// selection still matches `caret`.
 typedef struct {
     const uint8_t *command;
     size_t command_len;
@@ -26,11 +29,21 @@ typedef struct {
     size_t label_len;
     const uint8_t *insert;
     size_t insert_len;
+    bool has_caret;
+    size_t caret;
+    size_t caret_after;
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
                           bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
+// The editor's selection, reported after every text or selection change. The
+// bytes are the exact UTF-8 draft it shows and the range is UTF-16, as UIKit
+// keeps it. Rust maps a collapsed caret to the byte offset the draft store
+// uses and ignores a report that no longer matches the presented draft.
+void ox_mobile_composer_selection(uint64_t epoch, uint64_t revision,
+                                  const uint8_t *text, size_t text_len,
+                                  size_t location, size_t length);
 void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
                               const uint8_t *text, size_t text_len);
 
