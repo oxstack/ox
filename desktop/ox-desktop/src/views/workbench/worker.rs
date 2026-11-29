@@ -4,7 +4,7 @@
 use super::{OpenThread, Workbench};
 use crate::appearance::Palette;
 use crate::appearance::Step;
-use crate::views::host::ParentLink;
+use crate::views::host::{ParentLink, WorkerRow};
 use crate::views::worker_sheet::OpenWorkerHosts;
 use crate::{activity, col, kit::button, row};
 use gpui::{prelude::FluentBuilder, *};
@@ -213,31 +213,7 @@ impl Workbench {
                     .border_1()
                     .border_color(rgb(p.line));
                 for (position, worker) in workers.iter().enumerate() {
-                    let target = worker.target.clone();
-                    let title = target
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "Worker session".into());
-                    let mut meta = format!(
-                        "{} · {} · {} ceiling",
-                        worker.status, worker.billing, worker.access
-                    );
-                    if let Some(model) = &worker.model {
-                        meta.push_str(&format!(" · {model}"));
-                    }
-                    list = list.child(
-                        col()
-                            .gap_1()
-                            .child(row().child(button(
-                                p,
-                                ("worker-result", position),
-                                title,
-                                false,
-                                true,
-                                cx.listener(move |_, _, _, cx| cx.emit(OpenThread(target.clone()))),
-                            )))
-                            .child(crate::small(p, meta)),
-                    );
+                    list = list.child(Self::worker_result(worker, position, p, cx));
                 }
                 for worker in linked {
                     list = list.child(self.linked_worker_result(worker, p, cx));
@@ -310,11 +286,43 @@ impl Workbench {
         )
     }
 
-    fn linked_worker_result(
+    pub(super) fn worker_result(
+        worker: &WorkerRow,
+        position: usize,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let target = worker.target.clone();
+        let title = target
+            .title
+            .clone()
+            .unwrap_or_else(|| "Worker session".into());
+        let mut meta = format!(
+            "{} · {} · {} ceiling",
+            worker.status, worker.billing, worker.access
+        );
+        if let Some(model) = &worker.model {
+            meta.push_str(&format!(" · {model}"));
+        }
+        col()
+            .gap_1()
+            .child(row().child(button(
+                p,
+                ("worker-result", position),
+                title,
+                false,
+                true,
+                cx.listener(move |_, _, _, cx| cx.emit(OpenThread(target.clone()))),
+            )))
+            .child(crate::small(p, meta))
+            .into_any_element()
+    }
+
+    pub(super) fn linked_worker_result(
         &self,
         worker: LinkedWorkerSummary,
         p: Palette,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let workspace = self.workspace.clone();
         let destination = worker.target.as_ref().and_then(|target| {

@@ -40,7 +40,12 @@ pub(crate) struct App {
     pub jobs: Option<crate::linked_jobs::Dispatch>,
     pub moves: Option<crate::move_transport::Receiver>,
     pub discovered: Arc<Mutex<std::collections::HashSet<ox_desk_core::host_protocol::Scope>>>,
+    /// Native push enrollment under the host's existing state directory.
+    /// `None` in tests that do not exercise it; the server always sets it.
+    pub push_relay: Option<Arc<crate::push_relay::service::Service>>,
 }
+#[path = "approval_lookup.rs"]
+mod approval_lookup;
 #[path = "key_transfer.rs"]
 mod key_transfer;
 #[path = "operator.rs"]
@@ -111,6 +116,9 @@ async fn serve(
         slots: Arc::new(Semaphore::new(64)),
         inventory: Default::default(),
         discovered: Default::default(),
+        push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
+            dir.clone(),
+        ))),
     };
     let local = crate::admin::socket_path(&dir);
     state::private_dir(local.parent().expect("admin socket directory"))?;
@@ -133,6 +141,7 @@ async fn serve(
         listener = Some(active);
     }
     tokio::spawn(push::watch(app.clone()));
+    tokio::spawn(crate::push_relay::service::watch(app.clone()));
     let mut staged: Option<Staged> = None;
     let (released, mut ended) = tokio::sync::mpsc::unbounded_channel::<String>();
     loop {
@@ -1117,6 +1126,11 @@ mod tests {
             pub host_connected: tokio::sync::mpsc::UnboundedReceiver<()>,
             _listener: Listener,
         }
+        impl Live {
+            pub(super) fn state_dir(&self) -> &std::path::Path {
+                self._dir.path()
+            }
+        }
         fn sign(key: &SigningKey, message: &str) -> String {
             let sig: Signature = key.sign(message.as_bytes());
             B64.encode(sig.to_bytes())
@@ -1166,6 +1180,9 @@ mod tests {
                 slots: Arc::new(Semaphore::new(4)),
                 inventory: Default::default(),
                 discovered: Default::default(),
+                push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
+                    dir.path().to_path_buf(),
+                ))),
             };
             let tcp = bind(0).await.unwrap();
             let addr = tcp.local_addr().unwrap();
@@ -1204,6 +1221,77 @@ mod tests {
                     },
                 )
                 .unwrap()
+        }
+
+        /// Pair one more device of `class` under the same login and key, and
+        /// return its cookie and device id.
+        pub(super) fn pair_device(
+            live: &Live,
+            class: crate::admin::DeviceClass,
+        ) -> (String, String) {
+            let mut state = live.app.state.lock().unwrap();
+            let code = state
+                .invite(Some(LOGIN.into()), false)
+                .unwrap()
+                .url
+                .split_once("#pair=")
+                .unwrap()
+                .1
+                .to_owned();
+            let public = B64.encode(live.key.verifying_key().to_encoded_point(false).as_bytes());
+            let cookie = state
+                .pair(
+                    LOGIN,
+                    &code,
+                    &public,
+                    &sign(&live.key, &code),
+                    "Second device",
+                    class,
+                )
+                .unwrap();
+            let id = state.identity(LOGIN, &cookie).unwrap();
+            (cookie, id)
+        }
+
+        /// A signed settings envelope for `device` and one request text.
+        pub(super) fn settings_body(live: &Live, device: &str, request: &str) -> String {
+            use sha2::{Digest, Sha256};
+
+            let nonce = live
+                .app
+                .state
+                .lock()
+                .unwrap()
+                .challenge(device, Purpose::Settings)
+                .unwrap();
+            let digest = B64.encode(Sha256::digest(request.as_bytes()));
+            let signature = sign(&live.key, &format!("{nonce}.{digest}"));
+            json!({"request": request, "proof": {"nonce": nonce, "signature": signature}})
+                .to_string()
+        }
+
+        /// Write the optional relay configuration with the private mode the
+        /// loader requires.
+        pub(super) fn write_relay_config(live: &Live) {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let path = live.state_dir().join("mobile-push-relay.json");
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(
+                json!({
+                    "origin": "https://relay.example",
+                    "credential": B64.encode([7u8; 32]),
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
         }
 
         pub(super) fn signed_move(live: &Live, device: &str, request: &str) -> String {
@@ -1594,5 +1682,112 @@ mod tests {
             .expect("revocation did not close the live socket")
             .unwrap();
         assert!(n == 0 || first[0] & 0x0f == 0x8, "expected a close frame");
+    }
+
+    #[tokio::test]
+    async fn native_push_settings_are_signed_bound_and_carry_only_a_status() {
+        use live::{Req, pair_device, send, settings_body, start, write_relay_config};
+
+        const STATUS: &str = r#"{"action":"native_push_status"}"#;
+        const ENABLE: &str = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture"}"#;
+        const DISABLE: &str = r#"{"action":"native_push_disable"}"#;
+
+        let live = start().await;
+        fn post<'a>(cookie: &'a str, body: &'a str) -> Req<'a> {
+            Req {
+                method: "POST",
+                path: "/api/settings",
+                cookie: Some(cookie),
+                body,
+                ..Req::default()
+            }
+        }
+        async fn body_of(stream: tokio::net::TcpStream) -> serde_json::Value {
+            let mut stream = stream;
+            let mut body = String::new();
+            stream.read_to_string(&mut body).await.unwrap();
+            serde_json::from_str(&body).unwrap()
+        }
+
+        // A proof that was not issued for this request grants nothing.
+        let forged = json!({
+            "request": STATUS,
+            "proof": {"nonce": "not-a-challenge", "signature": "not-a-signature"},
+        })
+        .to_string();
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &forged), true).await.0,
+            403
+        );
+
+        // A desktop's valid signature is still not a phone enrollment.
+        let (desktop_cookie, desktop) = pair_device(&live, crate::admin::DeviceClass::Desktop);
+        let desktop_body = settings_body(&live, &desktop, STATUS);
+        assert_eq!(
+            send(live.addr, post(&desktop_cookie, &desktop_body), true)
+                .await
+                .0,
+            403
+        );
+
+        // Without relay configuration the answer is fixed and harmless.
+        let body = settings_body(&live, &live.id, STATUS);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
+
+        write_relay_config(&live);
+        let body = settings_body(&live, &live.id, STATUS);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+
+        // Enabling records a pending registration for this caller only, and
+        // the reply never carries the token or an installation id.
+        let body = settings_body(&live, &live.id, ENABLE);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        let reply = body_of(stream).await;
+        assert_eq!(reply, json!({"status": "pending"}));
+        assert_eq!(reply.as_object().unwrap().len(), 1);
+
+        let stored =
+            fs::read_to_string(live.state_dir().join("mobile-push-enrollment.json")).unwrap();
+        assert!(stored.contains("routing-token-fixture"));
+
+        let (other_cookie, other) = pair_device(&live, crate::admin::DeviceClass::Phone);
+        let body = settings_body(&live, &other, STATUS);
+        let (status, stream) = send(live.addr, post(&other_cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+
+        // The action shape has no device field; an extra id is refused.
+        let with_id = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture","id":"other"}"#;
+        let body = settings_body(&live, &live.id, with_id);
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &body), true).await.0,
+            400
+        );
+
+        // Disabling takes effect locally and leaves a token-free tombstone.
+        let body = settings_body(&live, &live.id, DISABLE);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+        let stored =
+            fs::read_to_string(live.state_dir().join("mobile-push-enrollment.json")).unwrap();
+        assert!(!stored.contains("routing-token-fixture"));
+
+        // The signed status still works normally afterwards, and carries no
+        // token, installation id or diagnostic text.
+        let body = settings_body(&live, &live.id, STATUS);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        let reply = body_of(stream).await;
+        assert_eq!(reply, json!({"status": "disabled"}));
+        let text = reply.to_string();
+        assert!(!text.contains("routing-token"));
+        assert!(!text.contains("installation"));
+        assert!(!text.contains("error"));
     }
 }

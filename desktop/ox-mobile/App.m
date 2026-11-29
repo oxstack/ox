@@ -2,6 +2,7 @@
 #include <stdio.h>
 #import "Embedding.h"
 #import "Composer.h"
+#import "PushBridge.h"
 
 @interface ProbeViewController : UIViewController
 - (void)startFrames;
@@ -93,9 +94,25 @@
 
 @implementation ProbeAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+    // Set the UserNotifications delegate before the first scene connects so a
+    // cold launch from an approval alert can be captured. This requests no
+    // authorization and no device token.
+    ox_ios_push_install();
     // Keep the single GPUI application alive if UIKit reconnects its scene.
     self.mobileController = [[ProbeViewController alloc] init];
     return YES;
+}
+
+- (void)application:(UIApplication *)application
+    didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken {
+    (void)application;
+    ox_ios_push_capture_device_token(deviceToken);
+}
+
+- (void)application:(UIApplication *)application
+    didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
+    (void)application;
+    ox_ios_push_capture_registration_error(error);
 }
 
 @end
@@ -106,6 +123,9 @@
     if (![scene isKindOfClass:UIWindowScene.class]) {
         return;
     }
+    // A cold launch from a notification tap can arrive here before the app has
+    // a running scene. Capture it before the Rust caller subscribes.
+    ox_ios_push_capture_scene_response(options.notificationResponse);
     ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = app.mobileController;
@@ -115,6 +135,7 @@
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     gpui_ios_did_become_active(NULL);
     [(ProbeViewController *)self.window.rootViewController startFrames];
+    ox_ios_push_bridge_activated();
     fputs("OX Mobile scene active\n", stderr);
 }
 

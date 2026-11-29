@@ -6,7 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, Scope, Server},
-    runtime::Route,
+    runtime::{Route, Runtime},
 };
 use serde::Serialize;
 use std::{
@@ -77,7 +77,7 @@ fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
         })
 }
 #[derive(Default)]
-struct Access {
+pub(crate) struct Access {
     class: crate::admin::DeviceClass,
     hello: Option<u32>,
     ready: bool,
@@ -87,6 +87,19 @@ struct Access {
     discovery: Option<String>,
 }
 impl Access {
+    /// A fresh, read-only phone surface for a lookup that is not a live session.
+    ///
+    /// Its reachability answer is the one a phone subscription would get; the
+    /// other fields stay at their defaults because no frame is forwarded.
+    pub(crate) fn for_phone(projects: HashSet<PathBuf>, routes: HashSet<Route>) -> Self {
+        Self {
+            class: crate::admin::DeviceClass::Phone,
+            ready: true,
+            projects,
+            routes,
+            ..Self::default()
+        }
+    }
     /// Track a host frame. Returns the frame the bridge itself must send the host next:
     /// the phone's surface, once a host hello lists that it negotiates one.
     fn host(&mut self, app: &App, bytes: &[u8]) -> io::Result<Option<Client>> {
@@ -147,11 +160,13 @@ impl Access {
         Ok(None)
     }
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
-    fn reachable(&self, app: &App, scope: &Scope) -> bool {
-        // Any catalog alias may run on either runtime, starred or not, and the Hello can
-        // predate model discovery (no routes at all), so a new scope for an API route needs
-        // no listed route: the host validates the provider and alias at launch. Subscription
-        // routes still have to be listed.
+    pub(crate) fn reachable(&self, app: &App, scope: &Scope) -> bool {
+        // OpenCode routes are available only to desktop on the execution host.
+        if scope.route.runtime == Runtime::OpenCode {
+            return false;
+        }
+        // The Hello can predate API model discovery. The host validates the provider and
+        // alias for a new API scope at launch. Subscription routes still have to be listed.
         (self.projects.contains(&scope.project)
             && (self.routes.contains(&scope.route) || scope.route.is_api()))
             || app.discovered.lock().unwrap().contains(scope)
@@ -473,6 +488,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let hello = |capabilities: Vec<String>| {
             serde_json::to_vec(&Server::Hello {
@@ -552,6 +568,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let mut a = Access::default();
         let route = Route::CODEX_SUBSCRIPTION;
@@ -561,6 +578,10 @@ mod tests {
         };
         let mut other = scope.clone();
         other.project = "/other".into();
+        let readiness = Client::LocalOpenCodeAvailable {
+            project: scope.project.clone(),
+        };
+        assert!(!a.permit(&app, &readiness));
         assert!(a.permit(&app, &Client::Hello { version: VERSION }));
         let hello = Server::Hello {
             version: VERSION,
@@ -570,6 +591,20 @@ mod tests {
             host: None,
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        assert!(!a.permit(&app, &readiness));
+        let opencode = Client::Subscribe {
+            scope: Some(Scope {
+                project: scope.project.clone(),
+                route: Route {
+                    runtime: Runtime::OpenCode,
+                    billing: ox_desk_core::runtime::Billing::Api("local/model".into()),
+                },
+            }),
+            after: None,
+            terminal: false,
+        };
+        assert!(!a.permit(&app, &opencode));
+        assert!(a.invalid(&app, &opencode).is_some());
         assert!(!a.permit(
             &app,
             &Client::Subscribe {
@@ -651,6 +686,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -767,6 +803,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -849,6 +886,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -913,6 +951,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -1003,6 +1042,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         (dir, app)
     }

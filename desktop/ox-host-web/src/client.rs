@@ -2,6 +2,7 @@
 use crate::terminal_protocol::{Event, Input, OpenTerminal};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
+use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::{Client, Response, header};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ use tokio_tungstenite::{
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const LIMIT: usize = 64 * 1024 * 1024;
+mod operator;
+pub use operator::Operator;
 
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -93,6 +96,7 @@ pub struct Credential {
 #[derive(Clone)]
 pub struct PairedClient {
     origin: String,
+    local_pairing_id: String,
     key: DeviceKey,
     cookie: header::HeaderValue,
     http: Client,
@@ -336,6 +340,18 @@ impl Credential {
         &self.origin
     }
 
+    /// An opaque, non-secret identifier for this pairing. It scopes private
+    /// local state, including composer drafts, so a new pairing never reads
+    /// what the previous one left on the phone.
+    pub fn identity(&self) -> String {
+        let digest = Sha256::digest(self.token.as_bytes());
+        digest[..16].iter().fold(String::new(), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
     pub fn discard_key(&self) -> io::Result<()> {
         match DeviceKey::load(&self.key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -352,6 +368,21 @@ pub struct OpenHost {
     pub name: String,
     pub tags: Vec<String>,
     pub expires_at: i64,
+}
+
+/// The address the host holds for one tapped approval.
+///
+/// A live ask is either on an existing thread, or a supported new-session
+/// draft whose address is its scope alone. The app compares this against the
+/// ask it is displaying before it opens anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalLookup {
+    Available {
+        scope: Scope,
+        thread: Option<String>,
+    },
+    /// Unknown, already resolved or no longer reachable on this host.
+    Unavailable,
 }
 
 /// Ask a host whether its pairing window is open. Only the window's state
@@ -482,6 +513,41 @@ async fn register_window_kind(
     })
 }
 impl PairedClient {
+    /// Resolve one opaque notification reference to the live ask's address.
+    ///
+    /// The request is a normal signed, cookie-authenticated settings request.
+    /// The reference is checked here too, but the host is authoritative.
+    pub async fn lookup_approval(&self, reference: &str) -> io::Result<ApprovalLookup> {
+        if !crate::approval_ref::is_ref(reference) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid approval reference",
+            ));
+        }
+        let response = self
+            .settings(json!({"action":"lookup_approval","reference":reference}))
+            .await?;
+        match response["status"].as_str() {
+            Some("available") => {
+                let scope: Scope = serde_json::from_value(response["scope"].clone())
+                    .map_err(|_| io::Error::other("Invalid approval address"))?;
+                let thread = match &response["thread"] {
+                    Value::Null => None,
+                    Value::String(thread)
+                        if !thread.is_empty()
+                            && thread.len() <= 256
+                            && !thread.chars().any(char::is_control) =>
+                    {
+                        Some(thread.clone())
+                    }
+                    _ => return Err(io::Error::other("Invalid approval address")),
+                };
+                Ok(ApprovalLookup::Available { scope, thread })
+            }
+            Some("unavailable") => Ok(ApprovalLookup::Unavailable),
+            _ => Err(io::Error::other("Unexpected approval lookup response")),
+        }
+    }
     pub async fn worker_request(&self, call: Value) -> io::Result<Value> {
         let request = call.to_string();
         let proof = self.proof("worker", Some(&request)).await?;
@@ -523,6 +589,7 @@ impl PairedClient {
         let http = http()?;
         Ok(Self {
             origin,
+            local_pairing_id: credential.identity(),
             key,
             cookie,
             http,
@@ -530,6 +597,11 @@ impl PairedClient {
             fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// A local storage key for this credential's per-pairing preferences.
+    pub fn local_pairing_id(&self) -> &str {
+        &self.local_pairing_id
     }
     pub(crate) async fn post(
         &self,
@@ -711,6 +783,17 @@ impl PairedClient {
             tokio::select! {_=send=>(),_=receive=>()}
         });
         Ok((keys, events))
+    }
+
+    /// The same signed operator channel, as a typed session.
+    ///
+    /// It uses this client's TLS, cookie, origin and terminal proof, so the
+    /// host's grant, review expiration and revocation are the ones
+    /// [`PairedClient::terminal`] already has. Nothing starts until the caller
+    /// answers the host's preview with [`Operator::run`].
+    pub async fn operator(&self, request: OpenTerminal) -> io::Result<Operator> {
+        let (input, events) = self.terminal(request).await?;
+        Ok(Operator::new(input, events))
     }
 
     /// Translate WebSocket message boundaries to the desktop reader's NDJSON stream.

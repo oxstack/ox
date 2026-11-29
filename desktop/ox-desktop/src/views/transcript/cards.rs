@@ -181,10 +181,41 @@ pub(in crate::views) fn summary(item: &Item) -> String {
     }
 }
 
+/// Only inspect one page of calls on the collapsed path. Mixed and larger
+/// groups retain the existing latest-tool summary.
+pub(super) fn file_activity<'a>(
+    count: usize,
+    items: impl Iterator<Item = &'a Item>,
+) -> Option<String> {
+    if !(2..=PAGE).contains(&count) {
+        return None;
+    }
+    let (mut edits, mut reads) = (0, 0);
+    for item in items.take(count + 1) {
+        match item {
+            Item::FileChange { .. } => edits += 1,
+            Item::ToolCall { tool, .. } if matches!(tool.as_str(), "Read" | "read_file") => {
+                reads += 1;
+            }
+            _ => return None,
+        }
+    }
+    if edits + reads != count {
+        return None;
+    }
+    let edit_label = if edits == 1 { "edit" } else { "edits" };
+    let read_label = if reads == 1 { "read" } else { "reads" };
+    Some(match (edits, reads) {
+        (0, _) => format!("{reads} {read_label}"),
+        (_, 0) => format!("{edits} {edit_label}"),
+        _ => format!("{edits} {edit_label}, {reads} {read_label}"),
+    })
+}
+
 pub(super) fn header(
     index: usize,
     latest: &Entry,
-    count: usize,
+    group_title: Option<String>,
     expanded: bool,
     p: Palette,
     mono: &SharedString,
@@ -198,17 +229,17 @@ pub(super) fn header(
     };
     let status = status(&latest.item);
     let status_label = failed_exit.map_or_else(|| compact(status), |n| format!("Exit {n}"));
-    let (title, detail) = if count == 1 {
-        (kind(&latest.item).to_owned(), summary(&latest.item))
-    } else {
+    let (title, detail) = if let Some(title) = group_title {
         (
-            format!("{count} tool calls"),
+            title,
             format!(
                 "Latest · {} · {}",
                 kind(&latest.item),
                 summary(&latest.item)
             ),
         )
+    } else {
+        (kind(&latest.item).to_owned(), summary(&latest.item))
     };
     let color = match status {
         _ if failed_exit.is_some() => p.error,
@@ -516,7 +547,8 @@ pub(super) fn more(
 #[cfg(test)]
 mod tests {
     use super::{
-        PREVIEW_BYTES, compact, diff_stats, preview_text, shell_summary, status, write_detail,
+        PAGE, PREVIEW_BYTES, compact, diff_stats, file_activity, preview_text, shell_summary,
+        status, write_detail,
     };
     use ox_desk_core::transcript::item::Item;
 
@@ -542,6 +574,28 @@ mod tests {
         assert!(compact(&"界".repeat(130)).chars().count() <= 97);
         assert_eq!(compact("git status\n"), "git status");
         assert_eq!(compact("git status\n\n  "), "git status");
+    }
+
+    #[test]
+    fn short_file_only_groups_summarize_reads_and_edits() {
+        let edit = Item::FileChange {
+            changes: Vec::new(),
+            status: "completed".into(),
+        };
+        let read = Item::ToolCall {
+            tool: "Read".into(),
+            status: "completed".into(),
+        };
+        let search = Item::WebSearch {
+            query: "fixture".into(),
+        };
+        assert_eq!(
+            file_activity(3, [&edit, &read, &read].into_iter()).as_deref(),
+            Some("1 edit, 2 reads")
+        );
+        assert_eq!(file_activity(2, [&edit, &search].into_iter()), None);
+        assert_eq!(file_activity(2, [&edit].into_iter()), None);
+        assert_eq!(file_activity(PAGE + 1, std::iter::repeat(&read)), None);
     }
 
     #[test]

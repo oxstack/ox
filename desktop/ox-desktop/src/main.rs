@@ -1,6 +1,7 @@
 mod activity;
 mod app;
 mod appearance;
+mod chrome;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/common/executable.rs"]
 mod executable;
@@ -77,6 +78,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
             cx.set_app_identity("dev.ox.desktop", "OX Desktop");
             app::notifications::init(cx);
             gpui_component::init(cx);
+            chrome::install_app_menus(cx);
             appearance::init(cx);
             sky::start(cx);
             cx.set_global(app::ClientOnly(client_only));
@@ -90,18 +92,15 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
             // Let AppKit finish its launch notification before creating the first NSWindow.
             cx.spawn(async move |cx| -> gpui::Result<()> {
                 cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("OX Desktop".into()),
-                            ..Default::default()
-                        }),
-                        window_min_size: Some(size(px(360.), px(480.))),
-                        app_id: Some("dev.ox.desktop".into()),
-                        ..Default::default()
-                    },
+                    chrome::window_options(
+                        "OX Desktop",
+                        bounds,
+                        Some(size(px(360.), px(480.))),
+                        Some("dev.ox.desktop"),
+                    ),
                     |window, cx| {
                         appearance::observe_window(window);
+                        chrome::observe_window(window);
                         let view = (!client_only).then(|| {
                             cx.new(|cx| {
                                 views::host::Host::new(

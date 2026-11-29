@@ -1,0 +1,55 @@
+name: Mobile push relay
+
+on:
+  pull_request:
+    paths:
+      - 'mobile-push-relay/**'
+      - '.github/workflows/mobile-push-relay.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'mobile-push-relay/**'
+      - '.github/workflows/mobile-push-relay.yml'
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the mobile push relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --prefix mobile-push-relay
+      - run: node --test mobile-push-relay/test/*.test.js
+
+  container:
+    name: Build the relay image and check its runtime user
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No secrets and no registry push. The image is built by the runner and
+      # discarded when the job ends.
+      - name: Build the image
+        run: docker build --tag ox-mobile-push-relay:ci mobile-push-relay
+      - name: Check the runtime user and Node version
+        run: |
+          docker run --rm --entrypoint node ox-mobile-push-relay:ci \
+            --input-type=module -e '
+              import process from "node:process";
+              const major = process.versions.node.split(".")[0];
+              if (process.getuid() === 0) throw new Error("the relay image runs as root");
+              if (major !== "22") throw new Error(`expected Node 22, got ${process.version}`);
+              console.log(`uid=${process.getuid()} node=${process.version}`);
+            '

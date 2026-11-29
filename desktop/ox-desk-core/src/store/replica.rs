@@ -190,7 +190,9 @@ impl Store {
             .remote()
             .ok_or_else(|| io::Error::other("No host connection"))?;
         let token = match &action {
-            Action::AnswerAsk(id, _) | Action::AnswerQuestions(id, _) => Some(
+            Action::AnswerAsk(id, _)
+            | Action::AnswerQuestions(id, _)
+            | Action::AnswerOpenCodeQuestions(id, _) => Some(
                 r.tokens
                     .get(id)
                     .cloned()
@@ -229,6 +231,13 @@ impl Store {
         Ok(id)
     }
     /// Send an action that has no approval token and return its request id.
+    /// Start a handoff on this replica's scoped connection and return the id
+    /// of the signed reply. Other notices on the connection are unrelated.
+    pub fn start_replica_handoff(&self, start: crate::handoff::HandoffStart) -> io::Result<String> {
+        start.validate().map_err(io::Error::other)?;
+        self.forward_id(Action::StartHandoff(start))
+    }
+
     fn forward_id(&self, action: Action) -> io::Result<String> {
         let r = self
             .remote()
@@ -915,7 +924,7 @@ impl Store {
         }
     }
 }
-fn apply_meta(t: &mut Transcript, d: Value) {
+pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.active_turn = bits(&d["active"]);
     t.last_finished = bits(&d["last_finished"]);
     t.interrupted = d["interrupted"] == true;
@@ -925,7 +934,7 @@ fn apply_meta(t: &mut Transcript, d: Value) {
     t.error = bits(&d["error"]);
     t.cursor = (d["older"] == true).then(String::new);
     t.access = bits(&d["access"]);
-    t.reviews = bits(&d["reviews"]).unwrap_or_default();
+    t.replace_reviews(bits(&d["reviews"]).unwrap_or_default());
     t.usage = bits(&d["usage"]);
     t.command_notice = bits(&d["command_notice"]);
     t.model = bits(&d["model"]);
@@ -933,7 +942,7 @@ fn apply_meta(t: &mut Transcript, d: Value) {
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
 }
-fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
+pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
     let item = match i.role.as_str() {
         "assistant" => Item::AgentMessage {
             text: i.text,
@@ -959,6 +968,36 @@ mod local_command_tests {
         asks::CommandApproval,
         host_protocol::{AskView, Change},
     };
+    #[test]
+    fn turn_review_updates_remeasure_only_file_rows_for_the_changed_turn() {
+        let mut transcript = Transcript::default();
+        for turn in ["first", "second"] {
+            transcript.observe_item(
+                turn.into(),
+                "file".into(),
+                Item::FileChange {
+                    status: "completed".into(),
+                    changes: Vec::new(),
+                },
+                true,
+                None,
+            );
+        }
+        transcript.take_remeasure();
+
+        let mut reviews = crate::transcript::review::Reviews::default();
+        reviews.turn("first", false).diff(
+            "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        );
+        let details = serde_json::json!({"reviews": reviews});
+        apply_meta(&mut transcript, details.clone());
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+        apply_meta(&mut transcript, details);
+        assert!(transcript.take_remeasure().is_empty());
+        apply_meta(&mut transcript, Value::Null);
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+    }
+
     #[test]
     fn worker_replies_name_handoffs_and_yolo_waits() {
         let route = crate::runtime::Runtime::Claude.route(None);

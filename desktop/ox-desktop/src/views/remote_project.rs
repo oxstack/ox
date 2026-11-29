@@ -17,22 +17,22 @@ pub(crate) fn open(
     cx: &mut App,
 ) -> Result<(), String> {
     let title = format!("Open project on {}", host.name);
+    let bounds = Bounds::centered(None, size(px(560.), px(480.)), cx);
     cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(560.), px(480.)),
-                cx,
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        crate::chrome::window_options(
+            title.clone(),
+            bounds,
+            Some(size(px(360.), px(320.))),
+            Some("dev.ox.desktop"),
+        ),
         move |w, cx| {
+            crate::appearance::observe_window(w);
+            crate::chrome::observe_window(w);
             let view = cx.new(|cx| {
+                cx.observe_window_activation(w, |_, _, cx| cx.notify())
+                    .detach();
                 let mut picker = Picker {
+                    title,
                     host,
                     route,
                     listing: None,
@@ -50,6 +50,7 @@ pub(crate) fn open(
     Ok(())
 }
 struct Picker {
+    title: String,
     host: SavedHost,
     route: Option<Route>,
     listing: Option<Folders>,
@@ -153,14 +154,13 @@ impl Picker {
     }
 }
 impl Render for Picker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
         let mut panel = col()
             .id("host-folder-list")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .bg(rgb(p.bg))
-            .text_color(rgb(p.fg))
             .p_4()
             .gap_2();
         if let Some(page) = &self.listing {
@@ -224,6 +224,18 @@ impl Render for Picker {
                 }),
             ));
         }
-        panel
+        col()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .child(crate::chrome::secondary_titlebar(
+                p,
+                "remote-project-titlebar",
+                self.title.clone(),
+                None,
+                w,
+                cx,
+            ))
+            .child(panel)
     }
 }

@@ -34,8 +34,8 @@ pub(super) async fn upgrade(
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     Ok(ws
-        .max_message_size(32768)
-        .max_frame_size(32768)
+        .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
             operator(app, id, socket).await;
@@ -64,7 +64,7 @@ enum Preset {
     AntigravityLogin,
     NativeSession,
 }
-use crate::terminal_protocol::Input;
+use crate::terminal_protocol::{Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     matches!(
         timeout(
@@ -321,8 +321,8 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
                 if !allowed(&app,&id,generation){break;}
                 match msg {
                     Message::Text(s)=>match serde_json::from_str::<Input>(&s){
-                        Ok(Input::Keys{text}) if text.len()<=8192=>{if !pty.send(text.into_bytes()){break;}},
-                        Ok(Input::Resize{rows,cols}) if (8..=60).contains(&rows)&&(20..=180).contains(&cols)=>pty.resize((rows,cols)),
+                        Ok(Input::Keys{text}) if text.len()<=MAX_KEY_BYTES=>{if !pty.send(text.into_bytes()){break;}},
+                        Ok(Input::Resize{rows,cols}) if size_allowed(rows,cols)=>pty.resize((rows,cols)),
                         _=>break
                     },
                     Message::Ping(_) | Message::Pong(_)=>(),

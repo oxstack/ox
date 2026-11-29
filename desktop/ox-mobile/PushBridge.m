@@ -1,0 +1,255 @@
+#import "PushBridge.h"
+
+#import <UIKit/UIKit.h>
+
+static NSString *const OXApprovalContainerKey = @"ox";
+static NSString *const OXApprovalRefKey = @"approval_ref";
+static const NSUInteger OXMaxSeenResponses = 16;
+
+@interface OXPushBridge : NSObject <UNUserNotificationCenterDelegate>
+- (void)captureResponse:(UNNotificationResponse *)response;
+- (void)setRequestSequence:(uint64_t)sequence;
+- (BOOL)isRequestCurrent:(uint64_t)sequence;
+- (BOOL)consumeRequest:(uint64_t)sequence;
+- (void)setReadSequence:(uint64_t)sequence;
+- (BOOL)consumeRead:(uint64_t)sequence;
+@end
+
+@implementation OXPushBridge {
+    uint64_t _requestSequence;
+    uint64_t _requestFloor;
+    uint64_t _readSequence;
+    NSMutableArray<NSString *> *_seenResponses;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _seenResponses = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)setRequestSequence:(uint64_t)sequence {
+    @synchronized (self) {
+        _requestSequence = sequence;
+        _requestFloor = sequence;
+    }
+}
+
+- (BOOL)isRequestCurrent:(uint64_t)sequence {
+    @synchronized (self) {
+        return _requestSequence == sequence;
+    }
+}
+
+- (BOOL)consumeRequest:(uint64_t)sequence {
+    @synchronized (self) {
+        if (_requestSequence != sequence) {
+            return NO;
+        }
+        _requestSequence = 0;
+        _requestFloor = MAX(_requestFloor, _readSequence);
+        _readSequence = 0;
+        return YES;
+    }
+}
+
+- (void)setReadSequence:(uint64_t)sequence {
+    @synchronized (self) {
+        _readSequence = sequence;
+    }
+}
+
+- (BOOL)consumeRead:(uint64_t)sequence {
+    @synchronized (self) {
+        if (_requestSequence != 0 || _readSequence != sequence || sequence <= _requestFloor) {
+            return NO;
+        }
+        _readSequence = 0;
+        return YES;
+    }
+}
+
+- (BOOL)rememberResponse:(NSString *)identifier {
+    if (identifier.length == 0) {
+        return NO;
+    }
+    @synchronized (self) {
+        if ([_seenResponses containsObject:identifier]) {
+            return YES;
+        }
+        [_seenResponses addObject:identifier];
+        if (_seenResponses.count > OXMaxSeenResponses) {
+            [_seenResponses removeObjectAtIndex:0];
+        }
+        return NO;
+    }
+}
+
+- (void)captureResponse:(UNNotificationResponse *)response {
+    // Only a tap that opens the app. Custom actions and a dismissal are not
+    // approval taps, and this bridge registers no custom actions.
+    if (![response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
+        return;
+    }
+
+    NSString *identifier = response.notification.request.identifier;
+    if ([self rememberResponse:identifier]) {
+        // A cold scene connection and the notification-center delegate can
+        // both report the same response.
+        return;
+    }
+
+    id container = response.notification.request.content.userInfo[OXApprovalContainerKey];
+    if (![container isKindOfClass:NSDictionary.class]) {
+        return;
+    }
+    id value = ((NSDictionary *)container)[OXApprovalRefKey];
+    if (![value isKindOfClass:NSString.class]) {
+        return;
+    }
+
+    // The relay payload is `{ "aps": ..., "ox": { "approval_ref": ... } }`.
+    // Nothing else in the payload is read, and the UTF-8 bytes are validated
+    // against the relay's EVENT_REF_PATTERN in Rust.
+    NSData *bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
+    if (bytes.length == 0 || bytes.length > 4096) {
+        return;
+    }
+    ox_ios_push_bridge_tap((const uint8_t *)bytes.bytes, (uintptr_t)bytes.length);
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center;
+    [self captureResponse:response];
+    completionHandler();
+}
+@end
+
+static OXPushBridge *OXSharedPushBridge(void) {
+    static OXPushBridge *bridge;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bridge = [[OXPushBridge alloc] init];
+        UNUserNotificationCenter.currentNotificationCenter.delegate = bridge;
+    });
+    return bridge;
+}
+
+void ox_ios_push_install(void) {
+    (void)OXSharedPushBridge();
+}
+
+void ox_ios_push_capture_scene_response(UNNotificationResponse *response) {
+    if (response == nil) {
+        return;
+    }
+    [OXSharedPushBridge() captureResponse:response];
+}
+
+void ox_ios_push_capture_device_token(NSData *deviceToken) {
+    if (deviceToken.length == 0 || deviceToken.length > 4096) {
+        return;
+    }
+    ox_ios_push_bridge_registration_token((const uint8_t *)deviceToken.bytes,
+                                          (uintptr_t)deviceToken.length);
+}
+
+void ox_ios_push_capture_registration_error(NSError *error) {
+    ox_ios_push_bridge_registration_failed((int64_t)error.code);
+}
+
+static UNAuthorizationOptions OXNotificationOptions(OXPushAuthorizationOptions options) {
+    UNAuthorizationOptions result = 0;
+    if (options & OXPushAuthorizationOptionBadge) {
+        result |= UNAuthorizationOptionBadge;
+    }
+    if (options & OXPushAuthorizationOptionSound) {
+        result |= UNAuthorizationOptionSound;
+    }
+    if (options & OXPushAuthorizationOptionAlert) {
+        result |= UNAuthorizationOptionAlert;
+    }
+    if (options & OXPushAuthorizationOptionProvisional) {
+        result |= UNAuthorizationOptionProvisional;
+    }
+    return result;
+}
+
+static BOOL OXStatusGrantsAlerts(UNNotificationSettings *settings) {
+    switch (settings.authorizationStatus) {
+        case UNAuthorizationStatusAuthorized:
+        case UNAuthorizationStatusProvisional:
+        case UNAuthorizationStatusEphemeral:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+void ox_ios_push_request_authorization(uint64_t sequence, OXPushAuthorizationOptions options) {
+    OXPushBridge *bridge = OXSharedPushBridge();
+    [bridge setRequestSequence:sequence];
+
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center requestAuthorizationWithOptions:OXNotificationOptions(options)
+                          completionHandler:^(BOOL granted, NSError *error) {
+        // A newer prompt supersedes this callback. Emitting a stale denial
+        // here could turn a newer grant into an opt-out.
+        if (![bridge isRequestCurrent:sequence]) {
+            return;
+        }
+        NSError *completionError = error;
+        [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            if (![bridge consumeRequest:sequence]) {
+                return;
+            }
+            int32_t status = (int32_t)settings.authorizationStatus;
+            int32_t hasError = completionError == nil ? 0 : 1;
+            int64_t errorCode = completionError == nil ? 0 : (int64_t)completionError.code;
+            ox_ios_push_bridge_authorization(sequence,
+                                             OXPushAuthorizationSourceRequested,
+                                             status,
+                                             granted ? 1 : 0,
+                                             hasError,
+                                             errorCode);
+        }];
+    }];
+}
+
+void ox_ios_push_read_authorization(uint64_t sequence) {
+    OXPushBridge *bridge = OXSharedPushBridge();
+    [bridge setReadSequence:sequence];
+
+    [UNUserNotificationCenter.currentNotificationCenter
+        getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            if (![bridge consumeRead:sequence]) {
+                return;
+            }
+            int32_t status = (int32_t)settings.authorizationStatus;
+            ox_ios_push_bridge_authorization(sequence,
+                                             OXPushAuthorizationSourceRead,
+                                             status,
+                                             OXStatusGrantsAlerts(settings) ? 1 : 0,
+                                             0,
+                                             0);
+        }];
+}
+
+void ox_ios_push_register_for_remote_notifications(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication registerForRemoteNotifications];
+    });
+}
+
+void ox_ios_push_open_settings(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *url = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+        if (url != nil) {
+            [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        }
+    });
+}
