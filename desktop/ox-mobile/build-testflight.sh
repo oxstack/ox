@@ -13,7 +13,11 @@ trap 'rm -rf "$work"' EXIT
 xcodebuild -version
 xcrun --sdk iphoneos --show-sdk-version
 "$probe_dir/build.sh" aarch64-apple-ios
-app="$CARGO_TARGET_DIR/aarch64-apple-ios/OXGPUIProbe.app"
+target="$CARGO_TARGET_DIR/aarch64-apple-ios"
+if [[ "${OX_LIVE_ACTIVITY:-0}" == 1 ]]; then
+    target="$target/live-activity"
+fi
+app="$target/OXGPUIProbe.app"
 binary="$app/OXGPUIProbe"
 
 linked_libraries="$(xcrun otool -L "$binary")"
@@ -89,5 +93,14 @@ metadata.update(
 plist.write_bytes(plistlib.dumps(metadata))
 PY
 
+if [[ "${OX_LIVE_ACTIVITY:-0}" == 1 ]]; then
+    # The app now has its distribution identifier and build version.
+    widget="$app/PlugIns/OXLiveActivityWidget.appex"
+    test -x "$widget/OXLiveActivityWidget"
+    python3 "$probe_dir/live-activity/scripts/extension-info.py" --platform device \
+        "$app/Info.plist" "$probe_dir/live-activity/Support/OXLiveActivityWidget-Info.plist" \
+        "$widget/Info.plist"
+    plutil -lint "$widget/Info.plist"
+fi
 plutil -lint "$app/Info.plist"
 ditto -c -k --keepParent "$app" "$output"
