@@ -74,6 +74,9 @@ in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+Type `/` in the composer to see the commands available for the current
+conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+
 ## Sign in to ChatGPT from the phone
 
 **Settings → Sign in with ChatGPT** opens the host's stock
@@ -87,8 +90,19 @@ the process exits, and then reads the host's saved account again.
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
 `ox host terminal <device> on`. Device-code sign-in also has to be enabled in
-the ChatGPT account's security settings or workspace permissions. Claude,
-Antigravity and a general terminal are later changes.
+the ChatGPT account's security settings or workspace permissions. Antigravity
+and a general terminal are later changes.
+
+**Settings → Sign in with Claude** does the same for the host's stock
+`ox login claude`: review the command, tap Run, then open only the official
+Claude sign-in page the terminal printed. The phone accepts the same page as
+the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
+`platform.claude.com` or `console.anthropic.com`, or the stock endpoint
+`https://claude.com/cai/oauth/authorize`. When Claude Code asks for a
+code, paste it into the masked field; it is cleared when sent, when you go
+back and when the sign-in restarts. The terminal output, sign-in page and
+pasted code stay in memory only while the process runs and are discarded when
+it exits.
 
 ## Providers on the host
 
@@ -125,10 +139,10 @@ standard app binary and Android build contain none of those symbols or control.
 See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
-## Provider API keys
+## API keys
 
-Provider keys are entered in a native password field. iOS uses a secure UIKit
-alert with an ASCII keyboard and disables autocorrection, spell checking, and
+Provider and Brave Search keys are entered in a native password field. iOS uses
+a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. The
@@ -393,6 +407,17 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Open the host terminal
+
+Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
+conversation. Review the command and project, then tap **Run**. Enter or
+**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
+**Disconnect** closes the shell. **Reconnect** opens a new one.
+
+The paired device needs terminal access. Enable it with
+`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
+terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
 ## Parity and retirement
 
