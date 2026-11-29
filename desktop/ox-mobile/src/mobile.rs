@@ -102,7 +102,7 @@ pub(crate) struct Mobile {
     drafts: HashMap<Scope, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
-    file_patches: HashMap<(String, String, usize), usize>,
+    file_patch: Option<((String, String, usize), usize)>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -223,7 +223,7 @@ impl Mobile {
             scope: None,
             session: None,
             drafts: HashMap::new(),
-            file_patches: HashMap::new(),
+            file_patch: None,
             creating: false,
             list,
             list_owner: None,
@@ -848,6 +848,7 @@ impl Mobile {
                 (transcript.len(), transcript.prepended())
             });
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+            self.file_patch = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -2028,7 +2029,11 @@ impl Mobile {
             }
 
             let patch_key = (key.turn.clone(), key.item.clone(), file_index);
-            let shown = self.file_patches.get(&patch_key).copied();
+            let shown = self
+                .file_patch
+                .as_ref()
+                .filter(|(key, _)| key == &patch_key)
+                .map(|(_, offset)| *offset);
             let open = shown.is_some();
             let toggle_key = patch_key.clone();
             let mut file = column().gap_1().child(
@@ -2042,11 +2047,16 @@ impl Mobile {
                     if open { "Hide" } else { "Show" }
                 ))
                 .on_click(window.listener_for(entity, move |app, _, _, cx| {
-                    if app.file_patches.remove(&toggle_key).is_none() {
-                        app.file_patches
-                            .insert(toggle_key.clone(), file_change::PAGE_LINES);
-                    }
-                    app.list.remeasure_items(index..index + 1);
+                    app.file_patch = if app
+                        .file_patch
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == toggle_key)
+                    {
+                        None
+                    } else {
+                        Some((toggle_key.clone(), 0))
+                    };
+                    app.list.remeasure_items(0..app.list_len);
                     cx.notify();
                 })),
             );
@@ -2067,69 +2077,63 @@ impl Mobile {
                     .bg(cx.theme().secondary)
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_sm();
-                let mut patch_lines = div().flex().flex_col();
-                let mut remaining = shown;
-                let mut more = false;
-                for patch in &patches {
-                    let page = file_change::page(patch.diff.as_ref(), remaining);
-                    let used = page.lines.len();
-                    for line in page.lines {
-                        let color = match line.kind {
-                            file_change::Kind::Added => Some(cx.theme().success),
-                            file_change::Kind::Removed => Some(cx.theme().danger),
-                            file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                            file_change::Kind::Other => None,
-                        };
-                        let mut row = div().w_full().child(line.text);
-                        if let Some(color) = color {
-                            row = row.text_color(color);
-                        }
-                        patch_lines = patch_lines.child(row);
+                let page = file_change::page(
+                    patches.iter().map(|patch| patch.diff.as_ref()),
+                    shown,
+                    file_change::PAGE_LINES,
+                );
+                block = block.children(page.lines.into_iter().map(|line| {
+                    let color = match line.kind {
+                        file_change::Kind::Added => Some(cx.theme().success),
+                        file_change::Kind::Removed => Some(cx.theme().danger),
+                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                        file_change::Kind::Other => None,
+                    };
+                    let row = div().w_full().child(line.text);
+                    if let Some(color) = color {
+                        row.text_color(color)
+                    } else {
+                        row
                     }
-                    remaining = remaining.saturating_sub(used);
-                    if page.more {
-                        more = true;
-                        break;
-                    }
-                }
-                block = block.child(patch_lines);
-                if more {
-                    let more_key = patch_key.clone();
-                    block = block.child(
+                }));
+                let controls = div().flex().gap_2().children(
+                    [
+                        (
+                            "Previous",
+                            (shown > 0).then_some(shown.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "Next",
+                            page.more
+                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, offset)| offset.map(|offset| (label, offset)))
+                    .map(|(label, offset)| {
+                        let key = patch_key.clone();
                         button(
                             SharedString::from(format!(
-                                "file-patch-more-{}-{file_index}",
-                                key.item
+                                "file-patch-{label}-{}-{file_index}",
+                                key.1
                             )),
-                            "Show more lines",
+                            label,
                         )
                         .on_click(window.listener_for(
                             entity,
                             move |app, _, _, cx| {
-                                if let Some(shown) = app.file_patches.get_mut(&more_key) {
-                                    *shown = shown.saturating_add(file_change::PAGE_LINES);
+                                if let Some((current, displayed)) = app.file_patch.as_mut()
+                                    && *current == key
+                                {
+                                    *displayed = offset;
+                                    app.list.remeasure_items(index..index + 1);
+                                    cx.notify();
                                 }
-                                app.list.remeasure_items(index..index + 1);
-                                cx.notify();
                             },
-                        )),
-                    );
-                }
-                let hide_key = patch_key.clone();
-                block = block.child(
-                    button(
-                        SharedString::from(format!("file-patch-hide-{}-{file_index}", key.item)),
-                        "Hide patch",
-                    )
-                    .on_click(window.listener_for(
-                        entity,
-                        move |app, _, _, cx| {
-                            app.file_patches.remove(&hide_key);
-                            app.list.remeasure_items(index..index + 1);
-                            cx.notify();
-                        },
-                    )),
+                        ))
+                    }),
                 );
+                block = block.child(controls);
                 file = file.child(block);
             }
             card = card.child(file);

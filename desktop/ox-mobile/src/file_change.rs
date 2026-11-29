@@ -41,46 +41,39 @@ pub(crate) fn has_text(diff: &str) -> bool {
     diff.bytes().any(|byte| !byte.is_ascii_whitespace())
 }
 
-/// The first `limit` display rows of `diff`, preserving patch text exactly.
-///
-/// `\n` ends a row and a preceding `\r` is the line terminator, not content.
-/// Classification ignores the `---` and `+++` file headers so they do not look
-/// like removals and additions.
-pub(crate) fn page(diff: &str, limit: usize) -> Page {
+/// At most `limit` display rows after `skip`, across the files' patches.
+/// Each raw line keeps its classification when split into display rows.
+pub(crate) fn page<'a>(
+    patches: impl IntoIterator<Item = &'a str>,
+    mut skip: usize,
+    limit: usize,
+) -> Page {
     let mut lines = Vec::new();
-    let mut more = false;
-
-    'rows: for raw in diff.split_inclusive('\n') {
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let kind = kind(line);
-        let mut offset = 0;
-        loop {
-            if lines.len() >= limit {
-                more = true;
-                break 'rows;
-            }
-            let rest = &line[offset..];
-            if rest.is_empty() {
-                lines.push(Line {
-                    text: String::new(),
-                    kind,
-                });
-                break;
-            }
-            let end = offset + rest.floor_char_boundary(rest.len().min(BYTES_PER_LINE));
-            lines.push(Line {
-                text: line[offset..end].to_owned(),
-                kind,
-            });
-            offset = end;
-            if offset == line.len() {
-                break;
+    for diff in patches {
+        for raw in diff.lines() {
+            let kind = kind(raw);
+            let mut rest = raw;
+            loop {
+                let end = rest.floor_char_boundary(rest.len().min(BYTES_PER_LINE));
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    if lines.len() == limit {
+                        return Page { lines, more: true };
+                    }
+                    lines.push(Line {
+                        text: rest[..end].to_owned(),
+                        kind,
+                    });
+                }
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    break;
+                }
             }
         }
     }
-
-    Page { lines, more }
+    Page { lines, more: false }
 }
 
 fn kind(line: &str) -> Kind {
@@ -105,13 +98,13 @@ mod tests {
         assert!(!has_text(""));
         assert!(!has_text(" \n\t\r\n"));
         assert!(has_text("@@ -0,0 +1 @@\n+hello\n"));
-        assert_eq!(page("", PAGE_LINES), Page::default());
+        assert_eq!(page([""], 0, PAGE_LINES), Page::default());
     }
 
     #[test]
     fn header_removal_addition_hunk_and_context_keep_their_kind() {
         let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n context\n";
-        let page = page(diff, PAGE_LINES);
+        let page = page([diff], 0, PAGE_LINES);
         assert_eq!(
             page.lines
                 .iter()
@@ -147,13 +140,13 @@ mod tests {
         let diff = (1..=100)
             .map(|line| format!("+line {line}\n"))
             .collect::<String>();
-        let first = page(&diff, PAGE_LINES);
+        let first = page([diff.as_str()], 0, PAGE_LINES);
         assert_eq!(first.lines.len(), PAGE_LINES);
         assert!(first.more);
         assert_eq!(first.lines[0].text, "+line 1");
         assert_eq!(first.lines[PAGE_LINES - 1].text, "+line 64");
 
-        let all = page(&diff, 1_000);
+        let all = page([diff.as_str()], 0, 1_000);
         assert_eq!(all.lines.len(), 100);
         assert!(!all.more);
         assert_eq!(all.lines[99].text, "+line 100");
@@ -161,7 +154,7 @@ mod tests {
 
     #[test]
     fn a_line_exactly_at_the_limit_is_not_more() {
-        let page = page("+one\n+two\n", 2);
+        let page = page(["+one\n+two\n"], 0, 2);
         assert_eq!(page.lines.len(), 2);
         assert!(!page.more);
     }
@@ -169,24 +162,26 @@ mod tests {
     #[test]
     fn a_later_page_continues_without_repeating_a_row() {
         let diff = "+a\n+b\n+c\n+d\n+e\n";
-        let first = page(diff, 3);
-        let all = page(diff, usize::MAX);
+        let first = page([diff], 0, 3);
+        let second = page([diff], 3, 3);
         assert!(first.more);
-        assert_eq!(first.lines, all.lines[..3]);
+        assert!(!second.more);
         assert_eq!(
-            all.lines
+            second
+                .lines
                 .iter()
                 .map(|line| line.text.as_str())
                 .collect::<Vec<_>>(),
-            ["+a", "+b", "+c", "+d", "+e"]
+            ["+d", "+e"]
         );
+        assert_eq!(page(["+a\n", "+b\n+c\n"], 1, 1).lines[0].text, "+b");
     }
 
     #[test]
     fn very_long_unicode_lines_split_on_character_boundaries() {
         let body = "🌍".repeat(4_000);
         let diff = format!("+{body}\n+tail\n");
-        let first = page(&diff, 1);
+        let first = page([diff.as_str()], 0, 1);
         assert_eq!(first.lines.len(), 1);
         assert!(first.more);
         assert!(first.lines[0].text.len() <= BYTES_PER_LINE);
@@ -197,7 +192,7 @@ mod tests {
                 .all(|character| character == '🌍')
         );
 
-        let all = page(&diff, usize::MAX);
+        let all = page([diff.as_str()], 0, usize::MAX);
         assert!(!all.more);
         assert!(
             all.lines
