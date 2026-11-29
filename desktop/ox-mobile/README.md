@@ -243,10 +243,44 @@ ignored. A launch is an untrusted hint: nothing acts on an approval, displays
 a notification, opens host settings or contacts the host, and the static
 checks use synthetic configuration only.
 
+### Opt-in approval alerts in Android Settings
+
+The pilot adds an **Approval alerts** card to Host settings. It reads the
+paired host's signed `native_push_status` action and enables **Turn on** only
+when the host reports `disabled`, `pending` or `enabled`; a host without the
+action or without `mobile-push-relay.json` never gets a working toggle. The
+card is compiled only with the `android-fcm` Cargo feature, so the normal APK
+has no such control and no Firebase class on its source path.
+
+Turning on is the only path that asks Android 13+ for
+`POST_NOTIFICATIONS`. Registration starts only after the opt-in and an allowed
+permission: `android_fcm::register()` reports a Firebase installation ID, and
+the phone sends it to its own paired host with `native_push_enable` and
+`provider: "fcm"`. The relay's FCM adapter targets Firebase installation IDs
+(`targetField: 'fid'`), so no legacy registration token is used. Turning off
+writes the local opt-out first, asks the host to revoke with
+`native_push_disable` and unregisters Firebase; the host stops delivery as soon
+as it records the revocation.
+
+The local preference is one bounded, owner-only record keyed by the exact
+credential identity plus a lifecycle generation. A record from another pairing
+is ignored, every asynchronous host reply and platform callback must match the
+current pairing and generation, and removing the pairing clears the record and
+invalidates pending work before the device is revoked. The record contains no
+routing token, notification text, thread, prompt or approval reference. The
+settings event pump drains only registration and permission events; a
+notification tap stays queued for its own handler and is never consumed as a
+side effect of refreshing enrollment.
+
+This slice is local and offline-tested only. It is not verified against a real
+Firebase project or a physical Android device, the host API it calls is the
+merged enrollment contract, and the relay must have an FCM adapter configured
+before `enabled` can be confirmed.
+
 The pilot's debug manifest disables automatic Messaging registration, so
-launching it does not register with Firebase. A later change must call
-`register()` explicitly. No Firebase network request runs during the build or
-the checks.
+launching it does not register with Firebase. The Settings opt-in above is the
+only caller of `register()`: it does so explicitly after the user allows
+notifications. No Firebase network request runs during the build or the checks.
 
 `desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
 rejects checked-in project JSON, service-account keys and signing keys, checks

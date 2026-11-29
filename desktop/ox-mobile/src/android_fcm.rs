@@ -230,6 +230,25 @@ impl Inbox {
         self.events.drain(..).collect()
     }
 
+    /// Remove only registration, permission and failure events, leaving
+    /// approval refs queued for their own consumer.
+    ///
+    /// The settings screen must never consume a tap as a side effect of
+    /// refreshing enrollment, so a tap stays pending until the tap path asks
+    /// for it.
+    pub(crate) fn drain_controls(&mut self) -> Vec<Event> {
+        let mut controls = Vec::new();
+        let mut refs = VecDeque::with_capacity(self.events.len());
+        for event in self.events.drain(..) {
+            match event {
+                Event::ApprovalRef(_) => refs.push_back(event),
+                other => controls.push(other),
+            }
+        }
+        self.events = refs;
+        controls
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.events.len()
@@ -365,6 +384,36 @@ impl Subscription {
             return Err(flume::TryRecvError::Disconnected);
         }
         Ok(state.inbox.pop_front())
+    }
+
+    /// Take every pending non-tap event, leaving approval refs queued.
+    ///
+    /// The enrollment screen uses this so a settings refresh cannot consume a
+    /// notification tap. A replaced subscription reports `Disconnected`.
+    pub fn drain_controls(&self) -> Result<Vec<Event>, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        Ok(state.inbox.drain_controls())
+    }
+
+    /// Wait until at least one non-tap event is pending, then take them all.
+    ///
+    /// Taps stay in the inbox and are not returned. The wake slot is the only
+    /// signal; a wake caused by a tap alone makes one empty pass and then
+    /// waits again, so a pending tap cannot spin the caller.
+    pub async fn recv_controls(&self) -> Result<Vec<Event>, flume::RecvError> {
+        loop {
+            match self.drain_controls() {
+                Ok(events) if !events.is_empty() => return Ok(events),
+                Ok(_) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            if self.wake.recv_async().await.is_err() {
+                return Err(flume::RecvError::Disconnected);
+            }
+        }
     }
 }
 
@@ -816,6 +865,50 @@ mod tests {
         let received: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
         assert_eq!(received.len(), MAX_PENDING_EVENTS);
         assert_eq!(received.last(), Some(&Event::ApprovalRef(tap)));
+    }
+
+    #[test]
+    fn drain_controls_leaves_approval_refs_pending_for_their_own_consumer() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let tap = reference(b'c');
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::ApprovalRef(tap.clone()));
+        hub.publish(Event::Registered(id.clone()));
+
+        assert_eq!(receiver.drain_controls(), Ok(vec![Event::Registered(id)]));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(Event::ApprovalRef(tap)),
+            "a settings refresh must not consume the pending tap"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn drain_controls_keeps_only_the_newest_refs_when_only_refs_are_pending() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let first = reference(b'd');
+        let second = reference(b'e');
+        hub.publish(Event::ApprovalRef(first.clone()));
+        hub.publish(Event::ApprovalRef(second.clone()));
+
+        assert_eq!(receiver.drain_controls(), Ok(Vec::new()));
+        assert_eq!(receiver.try_recv(), Ok(Event::ApprovalRef(first)));
+        assert_eq!(receiver.try_recv(), Ok(Event::ApprovalRef(second)));
+    }
+
+    #[test]
+    fn a_replaced_subscription_cannot_drain_controls() {
+        let mut hub = Hub::new();
+        let superseded = hub.subscribe();
+        let _replacement = hub.subscribe();
+        hub.publish(Event::Unregistered);
+        assert_eq!(
+            superseded.drain_controls(),
+            Err(flume::TryRecvError::Disconnected)
+        );
     }
 
     #[test]

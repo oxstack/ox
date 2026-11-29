@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -115,6 +117,10 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alerts: android_alerts::Alerts,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    _alert_events: Task<()>,
 }
 
 impl Mobile {
@@ -178,6 +184,25 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_events = {
+            let events = crate::android_fcm::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(events) = events.recv_controls().await {
+                    if events.is_empty() {
+                        continue;
+                    }
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.android_alert_events(events, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -228,6 +253,10 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            _alert_events: alert_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -536,6 +565,8 @@ impl Mobile {
         self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.bind_android_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1007,6 +1038,10 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        // Drop the alert opt-in and every in-flight enrollment before the
+        // pairing changes, so no completion can bind the removed device.
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.clear_android_alerts();
         self.busy = true;
         let task = cx.background_spawn(async move { remote::remove(client) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1032,7 +1067,14 @@ impl Mobile {
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        // The pairing is still usable. Reload the (now off)
+                        // alert preference instead of leaving the card stuck
+                        // in its unbound "checking" state.
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        app.bind_android_alerts(window, cx);
+                        app.failure(error, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1462,8 +1504,13 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let alert_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .children(alert_controls)
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);

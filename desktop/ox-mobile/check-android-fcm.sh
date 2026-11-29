@@ -116,6 +116,37 @@ grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo featu
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"
 
+# The Settings opt-in is a separate, feature-gated slice. It keeps the local
+# preference bound to one pairing and generation, asks the signed host API for
+# an fcm enrollment only after the user opts in, and leaves taps alone.
+grep -Fq 'mod android_alerts;' "$mobile/src/lib.rs" || die "the local alert opt-in is not feature gated"
+grep -Fq 'android_alerts::initialize' "$mobile/src/lib.rs" || die "the local alert opt-in has no app-private storage"
+alerts="$mobile/src/mobile/android_alerts.rs"
+[[ -f "$alerts" ]] || die "the Android alert settings screen is missing"
+grep -Fq 'native_push_status' "$alerts" || die "the alert screen does not read the signed host status"
+grep -Fq 'native_push_enable' "$alerts" || die "the alert screen cannot enroll this phone"
+grep -Fq 'native_push_disable' "$alerts" || die "the alert screen cannot revoke this phone"
+grep -Fq '"provider": "fcm"' "$alerts" || die "the alert screen does not enroll the FCM provider"
+grep -Fq 'local_pairing_id' "$alerts" || die "the alert opt-in is not bound to the exact pairing"
+grep -Fq 'generation' "$alerts" || die "the alert opt-in has no lifecycle generation"
+grep -Fq 'notification_permission()' "$alerts" || die "the alert screen cannot read the Android permission"
+grep -Fq 'request_notification_permission()' "$alerts" || die "the alert screen cannot request the Android permission"
+grep -Fq 'android_fcm::register()' "$alerts" || die "the alert screen never starts explicit registration"
+grep -Fq 'ApprovalRef(_) => {}' "$alerts" || die "the settings pump must not process approval taps"
+grep -Fq 'mod android_alerts;' "$mobile/src/mobile.rs" || die "the alert settings are not compiled into the pilot only"
+grep -Fq 'android_alerts_controls' "$mobile/src/mobile.rs" || die "the alert controls are not in host settings"
+if grep -Eq 'register\(\)' "$mobile/src/mobile.rs"; then
+    die "app start-up must not register for Firebase notifications"
+fi
+local_alerts="$mobile/src/android_alerts.rs"
+grep -Fq 'approval-alerts.record' "$local_alerts" || die "the local opt-in record is missing"
+grep -Fq 'MAX_RECORD_BYTES' "$local_alerts" || die "the local opt-in record is not bounded"
+grep -Fq 'next_generation' "$local_alerts" || die "the local opt-in generation is missing"
+grep -Fq 'valid_pairing' "$local_alerts" || die "the local opt-in does not validate its pairing id"
+if grep -Eq 'routing_token|approval_ref|prompt|thread' "$local_alerts"; then
+    die "the local opt-in record must carry no token, prompt, thread or approval data"
+fi
+
 # The typed Rust adapter owns bounded events, an exact 43-character ref and
 # redacted registration IDs. No legacy token API appears.
 grep -Fq 'APPROVAL_REF_LEN: usize = 43' "$mobile/src/android_fcm.rs" || die "the approval ref length is not 43"
