@@ -270,15 +270,22 @@ cp -a /srv/ox-push-relay/state/. "$backup"/
 docker compose start relay
 ```
 
-Copy `relay.sqlite`, `relay.sqlite-wal` and `relay.sqlite-shm` together; a
-plain copy while the relay is running can capture a torn WAL. To restore,
-stop the relay, put the backup's `relay.sqlite` in the state directory as a
-`0600` file owned by `10001`, remove any stale `-wal`/`-shm` beside it, keep
-owner `10001` and mode `0700` on the directory, and start the relay. A
-restored file must not resurrect a provider token that a later revocation
-removed; the delivery rules make the retention window the operator's choice.
-See the retention section of
-[README.md](README.md#retention) for the row and registration purge rules.
+Wait for the container to stop before copying anything. If shutdown timed
+out, committed writes can still be in `relay.sqlite-wal`. Keep that file
+with the database from the same backup. Copying while the process is running
+can capture mismatched files.
+
+To restore, stop the relay and stage a fresh directory owned by uid and gid
+`10001` with mode `0700`. Install the backup's `relay.sqlite` and, if it
+exists, the matching `relay.sqlite-wal` there with mode `0600` and ownership
+`10001:10001`. SQLite recreates `relay.sqlite-shm`. Move the old state
+directory aside, put the staged directory at the configured state path, then
+recreate the relay container so it mounts the restored directory.
+
+Before starting delivery, account for revocations made since the backup. If
+you cannot establish that revoked registrations are absent, start with an
+empty state directory and re-enroll devices. See the
+[retention rules](README.md#retention) for delivery and registration expiry.
 
 ### Health
 
