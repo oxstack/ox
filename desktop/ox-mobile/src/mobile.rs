@@ -5,7 +5,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, keyboard_on_tap,
+    catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -50,6 +50,7 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
+    ChatGpt,
     Updates,
     Running,
     InputTest,
@@ -105,6 +106,10 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    account: Account,
+    terminal: Option<TerminalAccess>,
+    login: Option<ChatGptLogin>,
+    status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
@@ -139,6 +144,10 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "ios")]
     _notification_events: Task<()>,
 }
+
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -248,6 +257,10 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
+            account: Account::default(),
+            terminal: None,
+            login: None,
+            status: None,
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
@@ -338,6 +351,18 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
     }
 
     #[cfg(target_os = "ios")]
@@ -474,6 +499,11 @@ impl Mobile {
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
+        if screen != Screen::ChatGpt {
+            // Leaving the sign-in screen closes its operator socket, so the
+            // host reaps the process and no terminal output outlives the view.
+            self.login = None;
+        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -1229,6 +1259,9 @@ impl Mobile {
                     Ok(warning) => {
                         app.catalog.stop();
                         app.client = None;
+                        app.account = Account::default();
+                        app.terminal = None;
+                        app.status = None;
                         app.updates.reset();
                         app.running.reset();
                         app.session = None;
@@ -1294,6 +1327,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -1316,9 +1350,12 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(
-                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
-                ))
+                header.child(button("settings", "Settings").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Settings, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    },
+                )))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -1330,6 +1367,7 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
@@ -1690,6 +1728,29 @@ impl Mobile {
         let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("ChatGPT"),
+                    )
+                    .child(div().text_sm().child(self.chatgpt_status()))
+                    .child(
+                        button("chatgpt-sign-in", "Sign in with ChatGPT")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::ChatGpt, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
@@ -1962,6 +2023,25 @@ impl Mobile {
                 )
             })
             .child(self.connection(cx))
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    column()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(move_progress.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(move_progress.detail),
+                        ),
+                )
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
