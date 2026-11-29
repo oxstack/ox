@@ -104,25 +104,13 @@ model, the empty attributes, the app-local bridge policy, the widget's
 `ActivityConfiguration`, both plists, the xtool extension wiring and the C
 header. They are contract checks, not a Swift compile or a device test.
 
-## What this host cannot build
+## iPhone build checks
 
-The Linux SDK used by the current unbundled build has `ActivityKit.framework`
-and `WidgetKit.framework`, but both are Swift modules:
-
-- `ActivityKit.framework/Headers/ActivityKit.h` is empty.
-- `WidgetKit.framework/Headers/WidgetKit.h` exposes only `WGWidgetDefines.h`;
-  `ActivityConfiguration`, `ActivityViewContext` and `DynamicIsland` are only
-  in the `.swiftinterface`.
-- `ActivityAttributes`, `Activity.request`, `ActivityContent` and
-  `ActivityAuthorizationInfo` are only in the ActivityKit `.swiftinterface`.
-- This host has `clang` 23.1.3 and xtool 1.24.0, but no `swift`, `swiftc`,
-  `xcrun` or `xcodebuild`. `clang -x swift` reports
-  `language not recognized: 'swift'`.
-
-`build.sh` still compiles the ObjC UIKit host and the Rust library with Clang
-and xtool's `ld64.lld`. That path cannot compile Swift or a WidgetKit
-extension. See [VERIFICATION.md](VERIFICATION.md) for the exact commands and
-the checks that did run.
+ActivityKit and WidgetKit expose their APIs as Swift modules. The main app's
+Linux build compiles UIKit and Rust with Clang and xtool's Darwin linker. The
+prototype needs a Swift toolchain and a Darwin Swift SDK for its widget.
+On Xcode 27, the Apple Swift compiler type-checked the app bridge and widget
+against the iPhone SDK. [Verification](VERIFICATION.md)
 
 ## What release integration needs
 
