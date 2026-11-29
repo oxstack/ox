@@ -5,6 +5,12 @@
 //! every asynchronous completion and platform callback is checked against
 //! both, so a late event cannot enroll this phone with another host.
 //!
+//! Permission, register and unregister requests also carry a monotonic
+//! operation id across the Java boundary, and the completion echoes it back.
+//! Pairing and generation alone cannot tell a late completion from a new
+//! request after the user toggled off and on again; the operation can. The
+//! SDK's untagged `onRegistered` callback is only a refresh hint.
+//!
 //! No Firebase registration, permission prompt or host request runs at
 //! import time. `Turn on` is the only path that asks Android for the
 //! notification permission, and registration follows only after that opt-in.
@@ -13,7 +19,7 @@
 
 use super::{Mobile, button, column};
 use crate::{
-    android_alerts::{self, Attempt, HostStatus, Intent},
+    android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
 };
 use gpui::{
@@ -23,7 +29,29 @@ use gpui::{
 use gpui_component::Disableable as _;
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+/// Process-wide owner for the one in-flight host enrollment request.
+///
+/// It outlives any single [`Alerts`] value, so a completion from a request
+/// that belonged to a replaced settings state cannot release the busy flag of
+/// a newer request.
+static NEXT_ENROLLMENT: AtomicU64 = AtomicU64::new(0);
+
+fn next_enrollment() -> u64 {
+    loop {
+        let enrollment = NEXT_ENROLLMENT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if enrollment != 0 {
+            return enrollment;
+        }
+    }
+}
 
 /// One signed native-push action. The routing token is never formatted or
 /// logged; it exists only inside the request body.
@@ -85,12 +113,18 @@ pub(super) struct Alerts {
     registering: bool,
     permission_attempt: Option<Attempt>,
     registration_attempt: Option<Attempt>,
-    disable_requested: bool,
+    /// The local unregistration still in flight, if any. A new registration
+    /// waits for it so a late unregister cannot delete the new installation.
+    unregistration_attempt: Option<Attempt>,
+    revocation: Revocation,
+    /// Owns the single in-flight host request and its busy flag.
+    enrollment: u64,
     busy: bool,
     error: Option<&'static str>,
     checks_remaining: u8,
     task: Option<Task<()>>,
     poll: Option<Task<()>>,
+    disable_retry: Option<Task<()>>,
 }
 
 impl Alerts {
@@ -217,6 +251,11 @@ impl Mobile {
                 alerts.error = Some("Could not read approval alert settings on this phone.");
             }
         }
+        if !alerts.on {
+            // A saved opt-out still owes the host a revocation, including
+            // one whose earlier retry budget expired in a prior session.
+            alerts.revocation.begin();
+        }
         self.alerts = alerts;
         if self.alerts.error.is_none() {
             self.check_android_alerts(window, cx);
@@ -237,8 +276,11 @@ impl Mobile {
     ) {
         for event in events {
             match event {
-                Event::NotificationPermission(permission) => {
-                    if !self.accept_permission_attempt() {
+                Event::NotificationPermission {
+                    operation,
+                    permission,
+                } => {
+                    if !self.accept_permission_attempt(operation) {
                         continue;
                     }
                     self.alerts.permission = Some(permission);
@@ -251,27 +293,52 @@ impl Mobile {
                         self.sync_android_alerts(window, cx);
                     }
                 }
-                Event::Registered(token) => {
-                    let accepted = self.accept_registration_attempt();
-                    self.alerts.registering = false;
-                    if !accepted || !self.alerts.on {
+                Event::Registered { operation, id } => {
+                    if !self.accept_registration_attempt(operation) || !self.alerts.on {
                         continue;
                     }
+                    self.alerts.registering = false;
                     self.alerts.registered = true;
-                    self.alerts.token = Some(token);
+                    self.alerts.token = Some(id);
+                    self.alerts.error = None;
                     self.sync_android_alerts(window, cx);
                 }
-                Event::RegistrationFailed(_) => {
-                    if self.alerts.registration_attempt.take().is_some() {
+                Event::RegistrationFailed { operation, .. } => {
+                    if self.accept_registration_attempt(operation) {
                         self.alerts.registering = false;
                         if self.alerts.on {
                             self.alerts.error =
                                 Some("This Android build could not register for approval alerts.");
                         }
+                    } else if self.accept_unregistration_attempt(operation) {
+                        // The local opt-out stands even when the Firebase
+                        // unregistration failed. It no longer blocks the
+                        // current intent, so continue it.
+                        self.sync_android_alerts(window, cx);
                     }
                 }
-                // An opt-out starts this; it never changes the new intent.
-                Event::Unregistered => {}
+                Event::Unregistered { operation } => {
+                    if !self.accept_unregistration_attempt(operation) {
+                        continue;
+                    }
+                    // The local unregistration finished. Continue whatever
+                    // the current intent is: register for a new opt-in, or
+                    // retry the host revocation for an opt-out.
+                    self.sync_android_alerts(window, cx);
+                }
+                // The SDK's untagged callback is a refresh hint only. It
+                // carries no operation, so it can never be accepted as an
+                // enrollment completion; it only asks for a status refresh
+                // when no explicit operation is already in flight.
+                Event::RegistrationHint => {
+                    if self.alerts.on
+                        && !self.alerts.busy
+                        && self.alerts.registration_attempt.is_none()
+                        && self.alerts.unregistration_attempt.is_none()
+                    {
+                        self.check_android_alerts(window, cx);
+                    }
+                }
                 // Taps never reach this pump, but ignoring one here keeps the
                 // settings path from acting on an approval.
                 Event::ApprovalRef(_) => {}
@@ -294,7 +361,7 @@ impl Mobile {
             cx.notify();
             return;
         }
-        self.alerts.binding = Some(pairing);
+        self.alerts.binding = Some(pairing.clone());
         self.alerts.generation = generation;
         self.alerts.on = on;
         self.alerts.error = None;
@@ -305,13 +372,22 @@ impl Mobile {
         self.alerts.registration_attempt = None;
         self.alerts.checks_remaining = 0;
         self.alerts.poll = None;
+        self.alerts.disable_retry = None;
         if on {
+            // The new opt-in replaces any host revocation that was still
+            // owed. An in-flight local unregistration is deliberately kept:
+            // registration waits for it below.
+            self.alerts.revocation.settled();
             self.prompt_or_sync_android(window, cx);
         } else {
-            self.alerts.disable_requested = true;
+            self.alerts.revocation.begin();
             // Stop the local Firebase registration as well as host delivery.
-            // A failure here is irrelevant to the new opt-out.
-            android_fcm::unregister();
+            // The completion is correlated with this operation; a failure
+            // here is irrelevant to the new opt-out.
+            let operation = android_fcm::next_operation();
+            self.alerts.unregistration_attempt =
+                Some(Attempt::new(pairing.clone(), generation, operation));
+            android_fcm::unregister(operation);
             self.sync_android_alerts(window, cx);
         }
         cx.notify();
@@ -334,9 +410,9 @@ impl Mobile {
     }
 
     fn refresh_android_permission(&mut self) {
-        // A check retries a registration whose callback never arrived. The
-        // next sync starts one after the status reply, and a late callback
-        // for the same pairing and generation is still accepted.
+        // A check abandons a registration whose callback never arrived. The
+        // next sync starts a new register call with a new operation id, so a
+        // late completion for the abandoned one can no longer match.
         self.alerts.registering = false;
         self.alerts.registration_attempt = None;
         if self.alerts.on {
@@ -372,49 +448,85 @@ impl Mobile {
         let Some(client) = self.client.as_ref() else {
             return;
         };
+        // One prompt is enough. A second request would replace the attempt
+        // the first prompt still has to complete, and Java would report only
+        // the second as Unknown.
+        if self.alerts.permission_attempt.is_some() {
+            return;
+        }
+        let operation = android_fcm::next_operation();
         self.alerts.permission_attempt = Some(Attempt::new(
             client.local_pairing_id().to_owned(),
             self.alerts.generation,
+            operation,
         ));
-        android_fcm::request_notification_permission();
+        android_fcm::request_notification_permission(operation);
         cx.notify();
     }
 
-    fn accept_permission_attempt(&mut self) -> bool {
-        let Some(attempt) = self.alerts.permission_attempt.take() else {
-            return false;
-        };
+    fn accept_permission_attempt(&mut self, operation: u64) -> bool {
         let Some(client) = self.client.as_ref() else {
             return false;
         };
-        attempt.matches(client.local_pairing_id(), self.alerts.generation)
+        let binding = client.local_pairing_id().to_owned();
+        let generation = self.alerts.generation;
+        match self.alerts.permission_attempt.as_ref() {
+            Some(attempt) if attempt.matches(&binding, generation, operation) => {
+                self.alerts.permission_attempt = None;
+                true
+            }
+            _ => false,
+        }
     }
 
-    fn accept_registration_attempt(&mut self) -> bool {
+    fn accept_registration_attempt(&mut self, operation: u64) -> bool {
         if !self.alerts.on {
             return false;
         }
         let Some(client) = self.client.as_ref() else {
             return false;
         };
-        if let Some(attempt) = self.alerts.registration_attempt.take() {
-            return attempt.matches(client.local_pairing_id(), self.alerts.generation);
+        let binding = client.local_pairing_id().to_owned();
+        let generation = self.alerts.generation;
+        match self.alerts.registration_attempt.as_ref() {
+            Some(attempt) if attempt.matches(&binding, generation, operation) => {
+                self.alerts.registration_attempt = None;
+                true
+            }
+            _ => false,
         }
-        // No register call is in flight. A later callback can only be a
-        // rotation for the handshake this pairing already completed.
-        self.alerts.registered
+    }
+
+    fn accept_unregistration_attempt(&mut self, operation: u64) -> bool {
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        match self.alerts.unregistration_attempt.as_ref() {
+            Some(attempt) if attempt.belongs_to(&binding, operation) => {
+                self.alerts.unregistration_attempt = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn sync_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.alerts.busy {
             return;
         }
-        if std::mem::take(&mut self.alerts.disable_requested) {
-            self.enroll_android(EnrollmentCommand::Disable, window, cx);
-            return;
-        }
         if !self.alerts.on {
-            if self.alerts.configured() && self.alerts.host != Some(HostStatus::Disabled) {
+            if matches!(
+                self.alerts.host,
+                Some(HostStatus::Disabled | HostStatus::NotConfigured)
+            ) {
+                // Nothing is enrolled on the host, so the local opt-out no
+                // longer owes it a revocation.
+                self.alerts.revocation.settled();
+            } else {
+                // Send the revocation even before the first status read: the
+                // local opt-out already stands, and an explicit turn-off must
+                // not wait for a status call that may be what failed.
                 self.enroll_android(EnrollmentCommand::Disable, window, cx);
             }
             return;
@@ -443,6 +555,7 @@ impl Mobile {
         } else if !self.alerts.registered
             && !self.alerts.registering
             && self.alerts.registration_attempt.is_none()
+            && self.alerts.unregistration_attempt.is_none()
         {
             let Some(binding) = self
                 .client
@@ -451,9 +564,11 @@ impl Mobile {
             else {
                 return;
             };
+            let operation = android_fcm::next_operation();
             self.alerts.registering = true;
-            self.alerts.registration_attempt = Some(Attempt::new(binding, self.alerts.generation));
-            android_fcm::register();
+            self.alerts.registration_attempt =
+                Some(Attempt::new(binding, self.alerts.generation, operation));
+            android_fcm::register(operation);
         }
     }
 
@@ -470,20 +585,38 @@ impl Mobile {
         let generation = self.alerts.generation;
         let enabling = command.is_enable();
         let disabling = command.is_disable();
+        let enrollment = next_enrollment();
+        self.alerts.enrollment = enrollment;
         self.alerts.busy = true;
         let task = cx.background_spawn(async move { command.run(client).await });
         self.alerts.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                // Only the request that owns the busy flag may release it.
+                // The settings state may have been replaced entirely while
+                // this request was in flight, and its replacement owns a
+                // different enrollment.
+                if app.alerts.enrollment != enrollment {
+                    return;
+                }
+                // The single in-flight request always releases the busy flag,
+                // even when the pairing or generation it belonged to has
+                // since been replaced. Otherwise a toggle during a slow host
+                // call would leave every later sync blocked behind a
+                // completion that no longer applies.
+                app.alerts.busy = false;
                 if app
                     .client
                     .as_ref()
                     .is_none_or(|client| client.local_pairing_id() != binding)
                     || app.alerts.generation != generation
                 {
+                    // The result belongs to an intent the user has already
+                    // replaced. Continue whatever the current intent is.
+                    app.sync_android_alerts(window, cx);
+                    cx.notify();
                     return;
                 }
-                app.alerts.busy = false;
                 match result {
                     Ok(status) => {
                         app.alerts.host = Some(status);
@@ -492,8 +625,8 @@ impl Mobile {
                         if enabling && app.alerts.on {
                             app.alerts.token = None;
                         }
-                        if disabling {
-                            app.alerts.disable_requested = false;
+                        if disabling && !app.alerts.on {
+                            app.alerts.revocation.settled();
                         }
                         if status == HostStatus::Pending && app.alerts.on {
                             app.poll_pending_android_alerts(window, cx);
@@ -504,8 +637,14 @@ impl Mobile {
                         app.alerts.host_checked = true;
                         app.alerts.error =
                             Some("Could not reach this host's approval alert settings.");
-                        if disabling && !app.alerts.on {
-                            app.alerts.disable_requested = true;
+                        if !app.alerts.on && app.alerts.revocation.is_pending() {
+                            // The local opt-out is already in effect. Retry
+                            // the host revocation independently instead of
+                            // leaving the host enabled until the next bind.
+                            // This also covers a failed status read: the
+                            // retry sync sends the revocation itself when
+                            // the first status call could not be reached.
+                            app.retry_android_disable(window, cx);
                         }
                     }
                 }
@@ -513,6 +652,25 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+
+    /// Schedule one bounded retry of a host revocation whose call failed.
+    fn retry_android_disable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.alerts.on || !self.alerts.revocation.is_pending() {
+            return;
+        }
+        if !self.alerts.revocation.failed() {
+            return;
+        }
+        let pause = cx.background_executor().timer(Duration::from_secs(2));
+        self.alerts.disable_retry = Some(cx.spawn_in(window, async move |this, cx| {
+            pause.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if !app.alerts.on && !app.alerts.busy && app.alerts.revocation.is_pending() {
+                    app.sync_android_alerts(window, cx);
+                }
+            });
+        }));
     }
 
     fn poll_pending_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {

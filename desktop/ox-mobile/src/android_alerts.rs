@@ -55,25 +55,84 @@ pub(crate) enum HostStatus {
     Enabled,
 }
 
-/// The pairing and lifecycle generation one asynchronous callback belongs to.
+/// The pairing, lifecycle generation and monotonic operation one asynchronous
+/// callback belongs to.
 ///
-/// A callback is accepted only while both still match the active state.
+/// The operation id is allocated when the request starts and echoed back by
+/// Java, so a completion is accepted only for the exact request that produced
+/// it. Pairing and generation alone cannot distinguish a late completion from
+/// an earlier request after the preference was toggled and back again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attempt {
     binding: String,
     generation: u64,
+    operation: u64,
 }
 
 impl Attempt {
-    pub(crate) fn new(binding: String, generation: u64) -> Self {
+    pub(crate) fn new(binding: String, generation: u64, operation: u64) -> Self {
         Self {
             binding,
             generation,
+            operation,
         }
     }
 
-    pub(crate) fn matches(&self, binding: &str, generation: u64) -> bool {
-        self.binding == binding && self.generation == generation
+    /// Match an enrollment-affecting completion: it must belong to this
+    /// pairing, this lifecycle generation and this exact operation.
+    pub(crate) fn matches(&self, binding: &str, generation: u64, operation: u64) -> bool {
+        self.binding == binding && self.generation == generation && self.operation == operation
+    }
+
+    /// Match a cleanup completion. An unregistration started before the
+    /// preference turned back on is still the operation that must finish
+    /// before a new registration may start, so the generation it began under
+    /// no longer matters. The operation id keeps it from matching another
+    /// request.
+    pub(crate) fn belongs_to(&self, binding: &str, operation: u64) -> bool {
+        self.binding == binding && self.operation == operation
+    }
+}
+
+/// How many times a host revocation is retried after the local opt-out.
+pub(crate) const REVOCATION_RETRIES: u8 = 4;
+
+/// The host revocation an opt-out still owes.
+///
+/// The local preference is written first, so the phone stops showing alerts
+/// even if the host call fails. A bounded number of retries are allowed; once
+/// they run out, the saved opt-out is still read on the next bind and the
+/// status check revokes again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Revocation {
+    pending: bool,
+    retries_left: u8,
+}
+
+impl Revocation {
+    /// Start owing a revocation.
+    pub(crate) fn begin(&mut self) {
+        self.pending = true;
+        self.retries_left = REVOCATION_RETRIES;
+    }
+
+    pub(crate) fn is_pending(self) -> bool {
+        self.pending
+    }
+
+    /// The host refused or could not be reached. Report whether another
+    /// attempt remains.
+    pub(crate) fn failed(&mut self) -> bool {
+        if !self.pending || self.retries_left == 0 {
+            return false;
+        }
+        self.retries_left -= 1;
+        true
+    }
+
+    /// The host confirmed the revocation, or the opt-in replaced it.
+    pub(crate) fn settled(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -400,17 +459,68 @@ mod tests {
     }
 
     #[test]
-    fn a_callback_matches_only_its_own_pairing_and_generation() {
-        let attempt = Attempt::new(PAIRING.to_owned(), 4);
-        assert!(attempt.matches(PAIRING, 4));
+    fn a_callback_matches_only_its_own_pairing_generation_and_operation() {
+        let attempt = Attempt::new(PAIRING.to_owned(), 4, 7);
+        assert!(attempt.matches(PAIRING, 4, 7));
         assert!(
-            !attempt.matches(OTHER, 4),
+            !attempt.matches(OTHER, 4, 7),
             "a callback for another pairing must not enroll this host"
         );
         assert!(
-            !attempt.matches(PAIRING, 5),
+            !attempt.matches(PAIRING, 5, 7),
             "a callback from an earlier opt-in generation is stale"
         );
+        assert!(
+            !attempt.matches(PAIRING, 4, 6),
+            "a completion from an earlier operation is stale"
+        );
+        assert!(
+            !attempt.matches(PAIRING, 4, 8),
+            "a completion from a later operation does not belong to this attempt"
+        );
+        assert!(
+            attempt.belongs_to(PAIRING, 7),
+            "a cleanup completion still belongs to the operation that started it"
+        );
+        assert!(!attempt.belongs_to(PAIRING, 8));
+        assert!(!attempt.belongs_to(OTHER, 7));
+    }
+
+    #[test]
+    fn a_cleanup_completion_is_matched_without_its_generation() {
+        let unregistration = Attempt::new(PAIRING.to_owned(), 3, 12);
+        // The user turned the preference back on, which advances the
+        // generation while the local unregistration is still in flight.
+        assert!(unregistration.belongs_to(PAIRING, 12));
+        assert!(!unregistration.matches(PAIRING, 4, 12));
+    }
+
+    #[test]
+    fn a_host_revocation_is_retried_a_bounded_number_of_times() {
+        let mut revocation = Revocation::default();
+        assert!(!revocation.is_pending());
+        assert!(!revocation.failed(), "a settled revocation has no retry");
+
+        revocation.begin();
+        assert!(revocation.is_pending());
+        for remaining in (0..REVOCATION_RETRIES).rev() {
+            assert!(
+                revocation.failed(),
+                "a retry should be scheduled with {remaining} left"
+            );
+        }
+        assert!(
+            !revocation.failed(),
+            "the retry budget is bounded and must run out"
+        );
+        assert!(
+            revocation.is_pending(),
+            "an exhausted retry budget still owes the host a revocation"
+        );
+
+        revocation.settled();
+        assert!(!revocation.is_pending());
+        assert!(!revocation.failed());
     }
 
     #[cfg(unix)]

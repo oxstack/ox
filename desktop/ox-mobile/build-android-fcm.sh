@@ -582,9 +582,12 @@ grep -Eq "name +: 'register'" <<<"$firebase_methods" || die "the packaged Fireba
 grep -Eq "name +: 'unregister'" <<<"$firebase_methods" || die "the packaged FirebaseMessaging has no unregister()"
 service_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Lcom\/google\/firebase\/messaging\/FirebaseMessagingService;/) } fb && /name *:/ { print }' "$dex_dump")"
 grep -Eq "name +: 'onRegistered'" <<<"$service_methods" || die "the packaged FirebaseMessagingService has no onRegistered(String)"
+installations_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Lcom\/google\/firebase\/installations\/FirebaseInstallations;/) } fb && /name *:/ { print }' "$dex_dump")"
+grep -Eq "name +: 'getId'" <<<"$installations_methods" || die "the packaged FirebaseInstallations has no getId()"
 adapter_methods="$(awk '/Class descriptor/ { fb = ($0 ~ /Ldev\/ox\/mobile\/OXCloudMessagingService;/) } fb && /name *:/ { print }' "$dex_dump")"
 grep -Eq "name +: 'onRegistered'" <<<"$adapter_methods" || die "the pilot service does not override onRegistered(String)"
 grep -Eq "name +: 'nativeOnRegistered'" <<<"$adapter_methods" || die "the pilot service has no Rust registration callback"
+grep -Eq "name +: 'nativeOnRegistrationHint'" <<<"$adapter_methods" || die "the pilot service has no untagged hint callback"
 
 ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
 llvm_readelf=""
@@ -605,6 +608,9 @@ llvm_nm="${llvm_readelf%llvm-readelf}llvm-nm"
 "$llvm_nm" -D --defined-only "$native_lib" |
     grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered" ||
     die "the pilot native library has no unregistration callback"
+"$llvm_nm" -D --defined-only "$native_lib" |
+    grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationHint" ||
+    die "the pilot native library has no untagged hint callback"
 
 printf 'Built %s\n' "$final"
 printf 'Firebase project: %s\n' "$project_id"

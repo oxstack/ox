@@ -130,8 +130,12 @@ grep -Fq '"provider": "fcm"' "$alerts" || die "the alert screen does not enroll 
 grep -Fq 'local_pairing_id' "$alerts" || die "the alert opt-in is not bound to the exact pairing"
 grep -Fq 'generation' "$alerts" || die "the alert opt-in has no lifecycle generation"
 grep -Fq 'notification_permission()' "$alerts" || die "the alert screen cannot read the Android permission"
-grep -Fq 'request_notification_permission()' "$alerts" || die "the alert screen cannot request the Android permission"
-grep -Fq 'android_fcm::register()' "$alerts" || die "the alert screen never starts explicit registration"
+grep -Fq 'request_notification_permission(operation)' "$alerts" || die "the alert screen cannot request the Android permission"
+grep -Fq 'android_fcm::register(operation)' "$alerts" || die "the alert screen never starts explicit registration"
+grep -Fq 'android_fcm::unregister(operation)' "$alerts" || die "the alert screen never starts explicit unregistration"
+grep -Fq 'next_operation' "$alerts" || die "the alert screen does not allocate operation ids"
+grep -Fq 'accept_unregistration_attempt' "$alerts" || die "the alert screen does not correlate unregistration completions"
+grep -Fq 'RegistrationHint' "$alerts" || die "the alert screen does not receive the untagged SDK hint"
 grep -Fq 'ApprovalRef(_) => {}' "$alerts" || die "the settings pump must not process approval taps"
 grep -Fq 'mod android_alerts;' "$mobile/src/mobile.rs" || die "the alert settings are not compiled into the pilot only"
 grep -Fq 'android_alerts_controls' "$mobile/src/mobile.rs" || die "the alert controls are not in host settings"
@@ -142,6 +146,8 @@ local_alerts="$mobile/src/android_alerts.rs"
 grep -Fq 'approval-alerts.record' "$local_alerts" || die "the local opt-in record is missing"
 grep -Fq 'MAX_RECORD_BYTES' "$local_alerts" || die "the local opt-in record is not bounded"
 grep -Fq 'next_generation' "$local_alerts" || die "the local opt-in generation is missing"
+grep -Fq 'belongs_to' "$local_alerts" || die "cleanup completions are not correlated by operation"
+grep -Fq 'REVOCATION_RETRIES' "$local_alerts" || die "the host revocation retry budget is missing"
 grep -Fq 'valid_pairing' "$local_alerts" || die "the local opt-in does not validate its pairing id"
 if grep -Eq 'routing_token|approval_ref|prompt|thread' "$local_alerts"; then
     die "the local opt-in record must carry no token, prompt, thread or approval data"
@@ -155,6 +161,9 @@ grep -Fq 'MAX_PENDING_EVENTS: usize = 64' "$mobile/src/android_fcm.rs" || die "t
 grep -Fq 'RegistrationId(<redacted>)' "$mobile/src/android_fcm.rs" || die "registration IDs are not redacted"
 grep -Fq 'ApprovalRef(<redacted>)' "$mobile/src/android_fcm.rs" || die "approval refs are not redacted"
 grep -Fq 'Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult' "$mobile/src/android_fcm.rs" || die "the permission result JNI callback is missing"
+grep -Fq 'pub fn next_operation()' "$mobile/src/android_fcm.rs" || die "the monotonic operation allocator is missing"
+grep -Fq 'RegistrationHint' "$mobile/src/android_fcm.rs" || die "the untagged SDK hint event is missing"
+grep -Fq 'operation: operation as u64' "$mobile/src/android_fcm.rs" || die "JNI completions do not carry their operation id"
 if grep -Eq 'getToken|onNewToken|deleteToken' "$mobile/src/android_fcm.rs"; then
     die "the Android adapter must use the installation ID API, not a legacy token"
 fi
@@ -180,7 +189,11 @@ if grep -Eq 'android\.util\.Log|System\.out|printStackTrace' "$fcm_java"/*.java;
 fi
 grep -Fq 'FirebaseMessaging.getInstance().register()' "$fcm_java/OXCloudMessaging.java" || die "register() is not called explicitly"
 grep -Fq 'FirebaseMessaging.getInstance().unregister()' "$fcm_java/OXCloudMessaging.java" || die "unregister() is not called explicitly"
+grep -Fq 'FirebaseInstallations.getInstance().getId()' "$fcm_java/OXCloudMessaging.java" || die "the explicit registration does not read FirebaseInstallations.getId()"
 grep -Fq 'void onRegistered(String installationId)' "$fcm_java/OXCloudMessagingService.java" || die "onRegistered(String) is not overridden"
+grep -Fq 'nativeOnRegistered(long operation, String installationId)' "$fcm_java/OXCloudMessagingService.java" || die "the registered callback does not carry the operation id"
+grep -Fq 'nativeOnRegistrationHint()' "$fcm_java/OXCloudMessagingService.java" || die "the untagged SDK callback is not a hint"
+grep -Fq 'nativeOnResult(long operation, int result)' "$fcm_java/OXNotificationPermission.java" || die "the permission result does not carry the operation id"
 if grep -Fq 'onMessageReceived' "$fcm_java"/*.java; then
     die "notification display and approval handling are a follow-up, not this slice"
 fi
