@@ -2,8 +2,7 @@ use crate::host_status::ConnectionOverview;
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
-        Client, HostInfo, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame,
-        write_frame,
+        Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -132,10 +131,7 @@ struct Link {
     caps: Vec<String>,
     version: u32,
     directory: Directory,
-    /// The host's own name and version from its hello. Kept only for the
-    /// connection screen's fallback when the host predates `WatchHost`.
-    hello_name: Option<String>,
-    hello_version: Option<String>,
+    overview: ConnectionOverview,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -189,18 +185,21 @@ impl Link {
                 routes,
                 host,
             } if ox_desk_core::host_protocol::supported(version) => {
-                let (hello_name, hello_version) = match host {
-                    Some(host) => (host.name, Some(host.version)),
-                    None => (None, None),
-                };
+                let overview = ConnectionOverview::new(
+                    host.as_ref().and_then(|host| host.name.as_deref()),
+                    host.as_ref().map(|host| host.version.as_str()),
+                    version,
+                    host.as_ref()
+                        .and_then(|host| host.resources.as_ref())
+                        .map(|resources| resources.running_workers),
+                );
                 Ok(Self {
                     socket,
                     input,
                     caps: capabilities,
                     version,
                     directory: Directory { projects, routes },
-                    hello_name,
-                    hello_version,
+                    overview,
                 })
             }
             Server::Error { message, .. } => Err(io::Error::other(message)),
@@ -374,125 +373,6 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
     })
 }
 
-pub(crate) enum ConnectionEvent {
-    /// The host's next status sample, already reduced to safe fields.
-    Status(ConnectionOverview),
-    /// The watch ended. Only the error kind crosses, never the host's text.
-    Disconnected(io::ErrorKind),
-}
-
-/// A read-only link that follows the host's own status samples.
-///
-/// Dropping it shuts the socket down, which wakes the reader thread even while
-/// it waits for the next sample. The reader also stops as soon as its bounded
-/// channel has no receiver.
-pub(crate) struct HostWatch {
-    socket: UnixStream,
-    events: Receiver<ConnectionEvent>,
-}
-
-impl HostWatch {
-    pub(crate) fn events(&self) -> Receiver<ConnectionEvent> {
-        self.events.clone()
-    }
-}
-
-impl Drop for HostWatch {
-    fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
-    }
-}
-
-/// Open the paired host's connection status.
-///
-/// A host that advertises `host_status` answers `Client::WatchHost` with its
-/// current sample and then one every resource interval. A host that predates
-/// the capability is still reachable: the hello's own name and version become
-/// a one-shot overview, and no watch is started.
-pub(crate) fn watch_host(
-    client: PairedClient,
-) -> io::Result<(ConnectionOverview, Option<HostWatch>)> {
-    let mut link = Link::open(&client)?;
-    let protocol = link.version;
-    if !link.caps.iter().any(|cap| cap == "host_status") {
-        let overview = ConnectionOverview::new(
-            link.hello_name.as_deref(),
-            link.hello_version.as_deref(),
-            protocol,
-            None,
-            false,
-        );
-        return Ok((overview, None));
-    }
-    write_frame(&mut link.socket, &Client::WatchHost)?;
-    let first = match read_frame(&mut link.input)? {
-        Server::HostStatus { host } => host,
-        Server::Error { message, .. } => return Err(io::Error::other(message)),
-        _ => {
-            return Err(io::Error::other(
-                "This host did not send its connection status.",
-            ));
-        }
-    };
-    let fallback = link.hello_name.clone();
-    let overview = reduce_overview(&first, protocol, fallback.as_deref());
-    // The watch answers only the sample above, then stays idle between samples.
-    link.socket.set_read_timeout(None)?;
-    let (sender, events) = flume::bounded::<ConnectionEvent>(8);
-    let mut input = link.input;
-    thread::Builder::new()
-        .name("ox-mobile-host".into())
-        .spawn(move || {
-            loop {
-                match read_frame(&mut input) {
-                    Ok(Server::HostStatus { host }) => {
-                        if sender
-                            .send(ConnectionEvent::Status(reduce_overview(
-                                &host,
-                                protocol,
-                                fallback.as_deref(),
-                            )))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Server::Error { .. }) => {
-                        let _ = sender.send(ConnectionEvent::Disconnected(io::ErrorKind::Other));
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let _ = sender.send(ConnectionEvent::Disconnected(error.kind()));
-                        break;
-                    }
-                }
-            }
-        })
-        .map_err(io::Error::other)?;
-    Ok((
-        overview,
-        Some(HostWatch {
-            socket: link.socket,
-            events,
-        }),
-    ))
-}
-
-/// Reduce the host's status to the fields the screen may show. Everything
-/// else in `HostInfo` (resources, usage, labels, ids) stays here.
-fn reduce_overview(
-    host: &HostInfo,
-    protocol: u32,
-    fallback_name: Option<&str>,
-) -> ConnectionOverview {
-    ConnectionOverview::new(
-        host.name.as_deref().or(fallback_name),
-        Some(host.version.as_str()),
-        protocol,
-        host.resources
-            .as_ref()
-            .map(|resources| resources.running_workers),
-        true,
-    )
+pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
+    Ok(Link::open(&client)?.overview)
 }

@@ -13,9 +13,6 @@ const MAX_LABEL_CHARS: usize = 64;
 
 pub(crate) const DOCTOR_HINT: &str = "For detailed checks, run `ox host doctor` on the host.";
 
-pub(crate) const NO_LIVE_STATUS: &str =
-    "This host does not send live status. Update OX on the host, then check again.";
-
 /// One presentation-safe view of the paired host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionOverview {
@@ -23,8 +20,6 @@ pub(crate) struct ConnectionOverview {
     version: Option<String>,
     protocol: u32,
     workers: Option<usize>,
-    /// True when the host answered `WatchHost`, so this is its live status.
-    live: bool,
 }
 
 impl ConnectionOverview {
@@ -33,14 +28,12 @@ impl ConnectionOverview {
         version: Option<&str>,
         protocol: u32,
         workers: Option<usize>,
-        live: bool,
     ) -> Self {
         Self {
             name: name.and_then(label),
             version: version.and_then(label),
             protocol,
             workers,
-            live,
         }
     }
 
@@ -63,10 +56,6 @@ impl ConnectionOverview {
             1 => "1 worker running".to_owned(),
             count => format!("{count} workers running"),
         })
-    }
-
-    pub(crate) fn live(&self) -> bool {
-        self.live
     }
 }
 
@@ -121,8 +110,8 @@ pub(crate) fn connection_error(kind: io::ErrorKind) -> &'static str {
         | io::ErrorKind::UnexpectedEof => {
             "Couldn’t reach the host. Check that OX is running and your phone is connected to Tailscale, then try again."
         }
-        io::ErrorKind::Unsupported => {
-            "This host does not offer a connection status. Update OX on the host, then try again."
+        io::ErrorKind::PermissionDenied => {
+            "The host refused this connection. Check whether this phone is still paired."
         }
         _ => {
             "The host did not answer. Try again, and run `ox host doctor` on the host if it keeps failing."
@@ -141,7 +130,6 @@ mod tests {
             Some("0.1.0\tbuild"),
             7,
             None,
-            true,
         );
         assert_eq!(overview.host(), "Studio Host");
         assert_eq!(overview.version(), Some("0.1.0 build"));
@@ -149,44 +137,40 @@ mod tests {
 
     #[test]
     fn empty_labels_are_not_shown() {
-        let overview = ConnectionOverview::new(Some(" \n "), Some("\u{200e}"), 7, None, false);
+        let overview = ConnectionOverview::new(Some(" \n "), Some("\u{200e}"), 7, None);
         assert_eq!(overview.host(), "This host");
         assert_eq!(overview.version(), None);
     }
 
     #[test]
     fn a_long_label_is_bounded() {
-        let overview = ConnectionOverview::new(Some(&"a".repeat(500)), None, 7, None, true);
+        let overview = ConnectionOverview::new(Some(&"a".repeat(500)), None, 7, None);
         assert_eq!(overview.host().chars().count(), MAX_LABEL_CHARS);
     }
 
     #[test]
     fn a_truncated_label_does_not_end_in_whitespace() {
         let long = format!("{}   {}", "a".repeat(MAX_LABEL_CHARS - 1), "tail");
-        let overview = ConnectionOverview::new(Some(&long), None, 7, None, true);
+        let overview = ConnectionOverview::new(Some(&long), None, 7, None);
         assert!(overview.host().chars().count() <= MAX_LABEL_CHARS);
         assert!(!overview.host().ends_with(' '));
     }
 
     #[test]
     fn worker_counts_are_described_in_plain_words() {
-        let described = |workers| ConnectionOverview::new(None, None, 7, Some(workers), true);
+        let described = |workers| ConnectionOverview::new(None, None, 7, Some(workers));
         assert_eq!(
             described(0).workers().as_deref(),
             Some("No workers running")
         );
         assert_eq!(described(1).workers().as_deref(), Some("1 worker running"));
         assert_eq!(described(4).workers().as_deref(), Some("4 workers running"));
-        assert_eq!(
-            ConnectionOverview::new(None, None, 7, None, true).workers(),
-            None
-        );
+        assert_eq!(ConnectionOverview::new(None, None, 7, None).workers(), None);
     }
 
     #[test]
-    fn an_older_host_without_live_status_is_marked_so() {
-        let overview = ConnectionOverview::new(Some("Studio"), Some("0.1.0"), 6, None, false);
-        assert!(!overview.live());
+    fn the_version_and_negotiated_protocol_are_distinct() {
+        let overview = ConnectionOverview::new(Some("Studio"), Some("0.1.0"), 6, None);
         assert_eq!(overview.host(), "Studio");
         assert_eq!(overview.version(), Some("0.1.0"));
         assert_eq!(overview.protocol(), 6);
@@ -219,6 +203,5 @@ mod tests {
     #[test]
     fn help_points_to_the_host_local_doctor() {
         assert!(DOCTOR_HINT.contains("ox host doctor"));
-        assert!(!NO_LIVE_STATUS.is_empty());
     }
 }

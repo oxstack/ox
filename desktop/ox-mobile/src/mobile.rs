@@ -441,7 +441,7 @@ impl Mobile {
         // The connection status follows a live link. Leaving the screen closes
         // it, so no later sample lands on another screen.
         if self.screen == Screen::Connection && screen != Screen::Connection {
-            self.host_connection.cancel();
+            self.host_connection.reset();
         }
         self.screen = screen;
         self.error = None;
