@@ -177,14 +177,7 @@ pub(crate) fn add_provider(
             Some(Cell::Text(add.model_name.trim().to_owned())),
         );
     }
-    if !add.context_window.trim().is_empty() {
-        let context_window = add
-            .context_window
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or("Enter a positive whole number for the context window.")?;
+    if let Some(context_window) = context_window(&add.context_window)? {
         model_fields.insert(Key::ContextWindow, Some(Cell::Integer(context_window)));
     }
 
@@ -206,6 +199,61 @@ pub(crate) fn add_provider(
         revision: revision.to_owned(),
         edit,
     })
+}
+
+/// Update only the chosen static model's visible name and context window.
+pub(crate) fn edit_static_model(
+    revision: &str,
+    provider: &str,
+    original: &ModelView,
+    name: &str,
+    context: &str,
+) -> Result<protocol::Request, String> {
+    let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
+        return Err("Select a model with a visible ID.".into());
+    };
+    let name = name.trim();
+    let name = (!name.is_empty()).then(|| name.to_owned());
+    let context = context_window(context)?;
+    let mut fields = Changes::new();
+    if name != original.name {
+        fields.insert(Key::Name, name.map(Cell::Text));
+    }
+    if context != original.context_window {
+        fields.insert(Key::ContextWindow, context.map(Cell::Integer));
+    }
+    if fields.is_empty() {
+        return Err("Change the model name or context window before saving.".into());
+    }
+    Ok(protocol::Request::Edit {
+        revision: revision.to_owned(),
+        edit: Edit::Providers {
+            changes: vec![ProviderEdit {
+                row: RowEdit {
+                    original: Some(provider.to_owned()),
+                    id: Some(provider.to_owned()),
+                    fields: Changes::new(),
+                },
+                models: vec![RowEdit {
+                    original: Some(id.clone()),
+                    id: Some(id.clone()),
+                    fields,
+                }],
+            }],
+        },
+    })
+}
+
+fn context_window(text: &str) -> Result<Option<i64>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .map(Some)
+        .ok_or_else(|| "Enter a positive whole number for the context window.".into())
 }
 
 /// The host's rule for a provider table key.
@@ -312,6 +360,39 @@ mod tests {
             "yolo_grant_projects": []
         }));
         assert!(providers(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_static_model_edit_targets_the_original_row_with_only_changed_fields() {
+        let original = ModelView {
+            id: Some("provider-model".into()),
+            name: Some("Before".into()),
+            context_window: Some(42000),
+        };
+        let request = edit_static_model("r1", "fixture", &original, "After", "42000").unwrap();
+        let protocol::Request::Edit {
+            revision,
+            edit: Edit::Providers { changes },
+        } = request
+        else {
+            panic!("expected a typed provider edit");
+        };
+        assert_eq!(revision, "r1");
+        let [provider] = changes.as_slice() else {
+            panic!("expected one provider")
+        };
+        assert_eq!(provider.row.original.as_deref(), Some("fixture"));
+        assert_eq!(provider.row.id, provider.row.original);
+        assert!(provider.row.fields.is_empty());
+        let [model] = provider.models.as_slice() else {
+            panic!("expected one model")
+        };
+        assert_eq!(model.original.as_deref(), Some("provider-model"));
+        assert_eq!(model.id, model.original);
+        assert_eq!(model.fields.len(), 1);
+        assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000").is_err());
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3").is_err());
     }
 
     #[test]
