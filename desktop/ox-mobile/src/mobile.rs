@@ -97,7 +97,7 @@ pub(crate) struct Mobile {
     /// The conversation whose linked-worker list is open. The list itself is
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
-    linked_workers_owner: Option<String>,
+    linked_workers_owner: Option<(Scope, String)>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     creating: bool,
     list: ListState,
@@ -406,7 +406,7 @@ impl Mobile {
         }
         // The linked-worker list belongs to the conversation in front. Leaving
         // either surface closes it; opening it again re-reads the active thread.
-        if !matches!(screen, Screen::Conversation | Screen::LinkedWorkers) {
+        if screen != Screen::LinkedWorkers {
             self.linked_workers_owner = None;
         }
         window.blur(cx);
@@ -765,11 +765,8 @@ impl Mobile {
         // The authoritative thread changed under the open list (a different
         // conversation was selected or the connection was replaced). Close it
         // rather than keep showing another thread's workers.
-        if self.linked_workers_owner.is_some() && self.linked_workers_owner != owner {
-            self.linked_workers_owner = None;
-            if self.screen == Screen::LinkedWorkers {
-                self.navigate(Screen::Conversation, window, cx);
-            }
+        if self.screen == Screen::LinkedWorkers && !self.linked_workers_current() {
+            self.navigate(Screen::Conversation, window, cx);
         }
         let (len, prepended) = owner
             .as_deref()
@@ -1431,6 +1428,14 @@ impl Mobile {
             .into_any_element()
     }
 
+    fn linked_workers_current(&self) -> bool {
+        self.linked_workers_owner
+            .as_ref()
+            .is_some_and(|(scope, thread)| {
+                self.scope.as_ref() == Some(scope) && self.owner() == Some(thread.as_str())
+            })
+    }
+
     /// The active conversation's linked-worker roster. It comes only from the
     /// signed `linked_workers` host mark of the thread selected in the store,
     /// and entries this build cannot decode are skipped.
@@ -1439,6 +1444,7 @@ impl Mobile {
             return Vec::new();
         };
         self.store()
+            .filter(|store| store.state() == &Connection::Ready)
             .and_then(|store| store.session_mark(owner, "linked_workers"))
             .map(linked_worker_roster)
             .unwrap_or_default()
@@ -1449,13 +1455,19 @@ impl Mobile {
     /// never exposes phone targets, target scopes, IDs or paths.
     fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = scroll("linked-workers");
-        if self.linked_workers_owner.as_deref() != self.owner() {
+        if !self.linked_workers_current() {
             return view.child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("This conversation changed. Open Linked workers again."),
             );
+        }
+        if !self
+            .store()
+            .is_some_and(|store| store.state() == &Connection::Ready)
+        {
+            return view.child("Reconnect to the host to see linked workers.");
         }
         let workers = self.linked_workers();
         if workers.is_empty() {
@@ -1466,17 +1478,7 @@ impl Mobile {
                     .child("This conversation has no linked workers."),
             );
         }
-        view.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!(
-                    "{} linked worker{}",
-                    workers.len(),
-                    if workers.len() == 1 { "" } else { "s" }
-                )),
-        )
-        .children(workers.iter().map(|worker| {
+        view.children(workers.iter().map(|worker| {
             let title = worker
                 .title
                 .as_deref()
@@ -1540,13 +1542,17 @@ impl Mobile {
             )
             .when(linked_count > 0, |view| {
                 view.child(
-                    button("linked-workers", format!("Linked workers ({linked_count})"))
-                        .accessibility_label("Linked workers")
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            let owner = app.owner().map(str::to_owned);
-                            app.linked_workers_owner = owner;
-                            app.navigate(Screen::LinkedWorkers, window, cx);
-                        })),
+                    button("linked-workers", format!("Linked workers ({linked_count})")).on_click(
+                        cx.listener(|app, _, window, cx| {
+                            if let Some((scope, owner)) =
+                                app.scope.clone().zip(app.owner().map(str::to_owned))
+                                && !app.linked_workers().is_empty()
+                            {
+                                app.linked_workers_owner = Some((scope, owner));
+                                app.navigate(Screen::LinkedWorkers, window, cx);
+                            }
+                        }),
+                    ),
                 )
             })
             .child(self.connection(cx))
