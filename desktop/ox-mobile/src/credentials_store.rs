@@ -389,25 +389,13 @@ pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value)
 /// envelope that cannot be decoded is left untouched, and a legacy record is
 /// removed only after a durable write.
 pub(crate) fn clear(storage: &mut impl Storage) -> io::Result<()> {
-    let Some(stored) = storage.envelope()? else {
-        // No envelope yet: only a legacy record could bring a host back, and
-        // reading it here is safe because no valid data can be blocked.
-        if storage.legacy()?.is_none() {
-            return Ok(());
-        }
-        let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
-        if storage.write(&bytes)? == Committed::Durable {
-            let _ = storage.delete_legacy();
-        }
-        return Ok(());
+    let mut envelope = match storage.envelope()? {
+        Some(stored) => Envelope::decode(&stored).map_err(unreadable)?,
+        None if storage.legacy()?.is_none() => return Ok(()),
+        None => Envelope::empty(),
     };
-    let mut envelope = Envelope::decode(&stored).map_err(unreadable)?;
     envelope.clear_hosts();
-    let bytes = envelope.encode().map_err(io::Error::other)?;
-    if storage.write(&bytes)? == Committed::Durable {
-        retry_legacy_delete(storage);
-    }
-    Ok(())
+    finish_removal(storage, &envelope)
 }
 
 /// Explicitly discard stored data this build cannot read.
@@ -415,19 +403,20 @@ pub(crate) fn clear(storage: &mut impl Storage) -> io::Result<()> {
 /// Callers hold the storage lock, so this revalidates the same bytes the
 /// failed load saw: a valid envelope is preserved and nothing is written, and
 /// a temporary access failure is reported rather than treated as corruption.
-/// Otherwise an empty authoritative envelope is written before the legacy
-/// record is deleted best-effort (and only after a durable write). This is
-/// never called automatically; the Pair screen offers it as an explicit
-/// action. Returns whether anything was reset.
+/// Otherwise an empty authoritative envelope becomes durable before removing
+/// the legacy record. The Pair screen calls this only on explicit request.
+/// Returns whether unreadable data was reset.
 pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
     match storage.envelope()? {
-        Some(bytes) if Envelope::decode(&bytes).is_ok() => Ok(false),
-        Some(_) => {
-            let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
-            if storage.write(&bytes)? == Committed::Durable {
-                let _ = storage.delete_legacy();
+        Some(bytes) => {
+            if let Ok(envelope) = Envelope::decode(&bytes) {
+                if envelope.active_pairing().is_none() {
+                    // Retry cleanup if an earlier reset left a valid empty
+                    // envelope with a legacy record still present.
+                    remove_legacy(storage)?;
+                }
+                return Ok(false);
             }
-            Ok(true)
         }
         None => {
             let Some(legacy) = storage.legacy()? else {
@@ -438,13 +427,26 @@ pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
             if migrate(Some(&legacy), RESET_PAIRING).is_ok() {
                 return Ok(false);
             }
-            let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
-            if storage.write(&bytes)? == Committed::Durable {
-                let _ = storage.delete_legacy();
-            }
-            Ok(true)
         }
     }
+    finish_removal(storage, &Envelope::empty())?;
+    Ok(true)
+}
+
+fn finish_removal(storage: &mut impl Storage, empty: &Envelope) -> io::Result<()> {
+    let bytes = empty.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? != Committed::Durable {
+        return Err(io::Error::other(
+            "Could not confirm the pairing removal on this phone. Try again.",
+        ));
+    }
+    remove_legacy(storage)
+}
+
+fn remove_legacy(storage: &mut impl Storage) -> io::Result<()> {
+    storage
+        .delete_legacy()
+        .map_err(|_| io::Error::other("Could not remove the previous pairing data. Try again."))
 }
 
 /// A syntactically valid pairing reference used only to revalidate a legacy
@@ -1038,7 +1040,7 @@ mod tests {
 
         let mut storage = Memory::new(None, legacy());
         storage.visible_write = true;
-        clear(&mut storage).unwrap();
+        assert!(clear(&mut storage).is_err());
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 0);
         assert!(storage.legacy.is_some());
@@ -1106,10 +1108,28 @@ mod tests {
     fn reset_keeps_the_legacy_record_when_the_empty_envelope_is_only_visible() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
         storage.visible_write = true;
-        assert!(reset(&mut storage).unwrap());
+        assert!(reset(&mut storage).is_err());
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 0);
         assert!(storage.legacy.is_some());
         assert_eq!(storage.order, ["write"]);
+
+        storage.visible_write = false;
+        assert!(!reset(&mut storage).unwrap());
+        assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn forget_reports_failed_legacy_cleanup_and_can_retry_it() {
+        let mut storage = Memory::new(None, legacy());
+        storage.fail_delete = true;
+        assert!(clear(&mut storage).is_err());
+        assert!(storage.legacy.is_some());
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(envelope.active_pairing().is_none());
+
+        storage.fail_delete = false;
+        clear(&mut storage).unwrap();
+        assert!(storage.legacy.is_none());
     }
 }

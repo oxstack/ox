@@ -254,8 +254,10 @@ pub(crate) mod android {
             // A prior launch may have seen the rename before its directory
             // reached durable storage. Sync it again before removing the
             // only copy that survived the previous write.
-            fs::File::open(directory()?)?.sync_all()?;
-            remove(&path(LEGACY)?)
+            let directory = fs::File::open(directory()?)?;
+            directory.sync_all()?;
+            remove(&path(LEGACY)?)?;
+            directory.sync_all()
         }
     }
 }
