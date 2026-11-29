@@ -67,8 +67,10 @@ enum DeviceAction {
     RevokeDevice {
         id: String,
     },
-    /// Fixed status for this caller's own paired phone.
-    NativePushStatus,
+    /// Status for this caller's own paired phone, with an opt-in hint version.
+    NativePushStatus {
+        routing_hint_version: Option<u8>,
+    },
     /// Opt in this caller's own paired phone. There is deliberately no device
     /// field: the authenticated paired id is the only one that can be bound.
     NativePushEnable {
@@ -91,7 +93,9 @@ enum BehaviorAction {
 
 /// The native push lifecycle requested by one authenticated paired phone.
 enum NativePush {
-    Status,
+    Status {
+        routing_hint_version: Option<u8>,
+    },
     Enable {
         provider: crate::push_relay::Provider,
         routing_token: String,
@@ -102,7 +106,11 @@ enum NativePush {
 impl NativePush {
     fn from_device_action(action: &DeviceAction) -> Option<Self> {
         match action {
-            DeviceAction::NativePushStatus => Some(Self::Status),
+            DeviceAction::NativePushStatus {
+                routing_hint_version,
+            } => Some(Self::Status {
+                routing_hint_version: *routing_hint_version,
+            }),
             DeviceAction::NativePushEnable {
                 provider,
                 routing_token,
@@ -323,7 +331,7 @@ pub(super) async fn settings(
                     Some(json!({"status":"applied"}))
                 }
                 // Handled after this lock is released.
-                DeviceAction::NativePushStatus
+                DeviceAction::NativePushStatus { .. }
                 | DeviceAction::NativePushEnable { .. }
                 | DeviceAction::NativePushDisable => unreachable!("native push after proof"),
             };
@@ -535,26 +543,41 @@ async fn apply_native_push(
     id: &str,
     action: NativePush,
 ) -> Result<Json<Value>, ErrCode> {
+    if matches!(
+        action,
+        NativePush::Status { routing_hint_version: Some(version) } if version != 1
+    ) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let Some(service) = app.push_relay.clone() else {
         return Ok(Json(json!({"status": "not_configured"})));
     };
-    let status = match action {
-        NativePush::Status => service.status(id).await,
+    let (status, hint) = match action {
+        NativePush::Status {
+            routing_hint_version: None,
+        } => (service.status(id).await, None),
+        NativePush::Status {
+            routing_hint_version: Some(_),
+        } => service.status_with_hint(id).await,
         NativePush::Enable {
             provider,
             routing_token,
         } => {
             let token = crate::push_relay::RoutingToken::new(&routing_token)
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
-            service
+            let status = service
                 .enable(id, provider, token)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (status, None)
         }
-        NativePush::Disable => service
-            .disable(id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        NativePush::Disable => {
+            let status = service
+                .disable(id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (status, None)
+        }
     };
     // The pairing may have expired or been removed while the file work or
     // status read ran. Do not confirm anything to a device that is no longer
@@ -565,7 +588,11 @@ async fn apply_native_push(
             return Err(DENY);
         }
     }
-    Ok(Json(json!({"status": status.as_str()})))
+    let reply = match hint {
+        Some(hint) => json!({"status": status.as_str(), "routing_hint": hint}),
+        None => json!({"status": status.as_str()}),
+    };
+    Ok(Json(reply))
 }
 
 #[cfg(test)]
