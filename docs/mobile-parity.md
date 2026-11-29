@@ -44,8 +44,8 @@ memory, 6 advanced configuration.
 | --- | --- | --- | --- |
 | P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link or a code (`mobile.rs` pair form, `remote.rs::pair`). There is no camera or QR scanner, and `Info.plist` has no `NSCameraUsageDescription`. |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - the invitation can be pasted into the native pair form, and `ox host pair --window` needs no code. Scanning the printed QR is not possible. The CLI remains the headless fallback for `pending` and `approve`. |
-| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent` - native host settings only show the origin, Remove paired host and Input test. |
-| P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `absent`. |
+| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent` - native host settings have no account sign-in screen. |
+| P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial` - **Host settings → Providers** lists the host's registry with safe, projected fields and adds one custom endpoint with one static model through the signed typed `Edit`. It accepts no key value, imports no raw document, never contacts an endpoint, and leaves discovery off. Editing, removing, presets, capability overrides beyond the model context window, connection testing and discovery stay in the browser. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `absent`. |
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
 | P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `partial` - projects and routes are listed (`mobile.rs` `projects_screen`, `routes_screen`). The phone cannot browse or add a project, and cannot start in a project the host has not registered. |
@@ -141,7 +141,7 @@ need a real run before this document can call anything complete.
 | G6 Approval push and tap-through | Verify production relay deployment and APNs/FCM credentials, native registration, delivery to physical devices, and cold-start tap-through. The iOS release pipeline can require and verify the production APNs entitlement, but an APNs-enabled pilot build still needs verification. |
 | G7 Live Activity and biometric gate | No code path. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
-| G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
+| G9 A phone-only setup | The native client has no sign-in, API-key or device-management screens, and its provider screen only adds one endpoint and one static model. A user with only a headless host and a phone cannot yet finish setup from the phone. |
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
 
 ## Retirement checklist

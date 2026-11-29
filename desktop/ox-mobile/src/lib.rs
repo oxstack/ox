@@ -17,6 +17,10 @@ mod mobile;
 mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod provider_setup;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]

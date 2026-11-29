@@ -1,0 +1,459 @@
+//! The provider setup checks, kept apart from the GPUI screen so they can be
+//! tested on the host.
+//!
+//! The screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
+//! the web settings page, and adds one custom endpoint with one static model
+//! through the signed typed `Edit` request. This module only builds values the
+//! protocol already defines: it accepts no key value, imports no raw document
+//! and contacts no endpoint.
+
+use ox_desk_core::settings_protocol::{
+    self as protocol,
+    model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
+};
+
+/// The wire protocols the host accepts for a provider, in the order the screen
+/// offers them.
+pub(crate) const WIRE_CHOICES: [&str; 3] = ["responses", "chat_completions", "anthropic_messages"];
+
+/// One provider from the host's registry, projected to values the phone may
+/// show. A private cell becomes `None`; its content never leaves the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderView {
+    pub id: String,
+    pub name: Option<String>,
+    pub base_url: Option<String>,
+    pub wire_api: Option<String>,
+    pub env_key: Option<String>,
+    pub models: Vec<ModelView>,
+    /// At least one value in this provider is retained on the host.
+    pub has_private: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModelView {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub context_window: Option<i64>,
+}
+
+/// The values typed into the compact add form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NewProvider {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// One of [`WIRE_CHOICES`]. Empty means the host's default, `responses`.
+    pub wire_api: String,
+    pub env_key: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub context_window: String,
+}
+
+/// Project the host's registry into safe rows, in file order.
+pub(crate) fn providers(snapshot: &Snapshot) -> Vec<ProviderView> {
+    snapshot
+        .registry
+        .as_ref()
+        .map(|registry| registry.providers.iter().map(view).collect())
+        .unwrap_or_default()
+}
+
+fn view(provider: &ProviderRow) -> ProviderView {
+    let mut has_private = provider
+        .fields
+        .values()
+        .any(|cell| matches!(cell, Cell::Private));
+    let models: Vec<_> = provider
+        .models
+        .iter()
+        .map(|fields| {
+            has_private |= fields.values().any(|cell| matches!(cell, Cell::Private));
+            ModelView {
+                id: text(fields, Key::Id),
+                name: text(fields, Key::Name),
+                context_window: match fields.get(&Key::ContextWindow) {
+                    Some(Cell::Integer(value)) => Some(*value),
+                    _ => None,
+                },
+            }
+        })
+        .collect();
+    ProviderView {
+        id: provider.id.clone(),
+        name: text(&provider.fields, Key::Name),
+        base_url: text(&provider.fields, Key::BaseUrl),
+        wire_api: text(&provider.fields, Key::WireApi),
+        env_key: text(&provider.fields, Key::CredentialEnv),
+        models,
+        has_private,
+    }
+}
+
+fn text(fields: &Values, key: Key) -> Option<String> {
+    match fields.get(&key)? {
+        Cell::Text(value) => Some(value.clone()),
+        // Private, integer, bool and list cells are not shown in this slice.
+        _ => None,
+    }
+}
+
+/// Build the revision-checked typed request that adds one provider and one
+/// static model. The host remains the authority for every rule; the checks
+/// here only turn an obvious mistake into a clear message before a request.
+pub(crate) fn add_provider(
+    revision: &str,
+    existing: &[ProviderView],
+    add: &NewProvider,
+) -> Result<protocol::Request, String> {
+    let id = add.id.trim();
+    if id.is_empty() {
+        return Err("Enter a provider ID.".into());
+    }
+    if !valid_provider_id(id) {
+        return Err(
+            "Use lowercase letters, digits, `_` or `-` for the provider ID, and do not start with `-` or `_`."
+                .into(),
+        );
+    }
+    if existing.iter().any(|provider| provider.id == id) {
+        return Err("A provider with that ID already exists on this host.".into());
+    }
+
+    let base_url = add.base_url.trim();
+    if base_url.is_empty() {
+        return Err("Enter the provider's API endpoint URL.".into());
+    }
+
+    let wire = if add.wire_api.trim().is_empty() {
+        "responses"
+    } else {
+        add.wire_api.trim()
+    };
+    if !WIRE_CHOICES.contains(&wire) {
+        return Err("Choose responses, chat_completions or anthropic_messages.".into());
+    }
+
+    let env_key = add.env_key.trim();
+    if !env_key.is_empty() {
+        // This field names where the host finds the key. Rejecting anything
+        // that is not an environment variable name also keeps a pasted key
+        // value out of the request.
+        if !valid_env_name(env_key) {
+            return Err(
+                "Enter a key environment variable name such as OPENROUTER_API_KEY, not the key value."
+                    .into(),
+            );
+        }
+        if matches!(env_key, "CODEOX_TOKEN" | "OX_GATEWAY_KEY") {
+            return Err("That environment variable is reserved by OX. Choose another name.".into());
+        }
+    }
+
+    let model_id = add.model_id.trim();
+    if model_id.is_empty() {
+        return Err("Enter the upstream model ID.".into());
+    }
+
+    let mut fields = Changes::new();
+    if !add.name.trim().is_empty() {
+        fields.insert(Key::Name, Some(Cell::Text(add.name.trim().to_owned())));
+    }
+    fields.insert(Key::BaseUrl, Some(Cell::Text(base_url.to_owned())));
+    fields.insert(Key::WireApi, Some(Cell::Text(wire.to_owned())));
+    if !env_key.is_empty() {
+        fields.insert(Key::CredentialEnv, Some(Cell::Text(env_key.to_owned())));
+    }
+    // The phone adds static models only. Leaving discovery on would let the
+    // host contact the endpoint on its own before the user asked for it.
+    fields.insert(Key::Discovery, Some(Cell::Bool(false)));
+
+    let mut model_fields = Changes::new();
+    model_fields.insert(Key::Id, Some(Cell::Text(model_id.to_owned())));
+    if !add.model_name.trim().is_empty() {
+        model_fields.insert(
+            Key::Name,
+            Some(Cell::Text(add.model_name.trim().to_owned())),
+        );
+    }
+    if !add.context_window.trim().is_empty() {
+        let context_window = add
+            .context_window
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or("Enter a positive whole number for the context window.")?;
+        model_fields.insert(Key::ContextWindow, Some(Cell::Integer(context_window)));
+    }
+
+    let edit = Edit::Providers {
+        changes: vec![ProviderEdit {
+            row: RowEdit {
+                original: None,
+                id: Some(id.to_owned()),
+                fields,
+            },
+            models: vec![RowEdit {
+                original: None,
+                id: Some(model_id.to_owned()),
+                fields: model_fields,
+            }],
+        }],
+    };
+    Ok(protocol::Request::Edit {
+        revision: revision.to_owned(),
+        edit,
+    })
+}
+
+/// The host's rule for a provider table key.
+fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with(['-', '_'])
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_' || ch == b'-')
+}
+
+/// The host's `env_key` format rule, which also keeps a key value out of the
+/// field by construction.
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn snapshot(value: Value) -> Snapshot {
+        serde_json::from_value(value).expect("synthetic snapshot")
+    }
+
+    fn refused(result: Result<protocol::Request, String>) -> String {
+        result.err().expect("the request must be refused")
+    }
+
+    fn registry(providers: Value) -> Snapshot {
+        snapshot(json!({
+            "version": 1,
+            "revisions": {"registry": "revision-1", "favorites": "", "legacy": "", "keys": ""},
+            "registry": {"providers": providers, "search": {}},
+            "legacy": null,
+            "favorites": [],
+            "credentials": [],
+            "models": [],
+            "api_provider": null,
+            "chatgpt_account": null,
+            "claude_account": false,
+            "presets": [],
+            "issues": [],
+            "yolo_grant_projects": []
+        }))
+    }
+
+    #[test]
+    fn a_provider_projection_shows_safe_values_and_hides_private_ones() {
+        let snapshot = registry(json!([{
+            "id": "local_gateway",
+            "fields": {
+                "name": {"type": "text", "value": "Local gateway"},
+                "base_url": {"type": "private"},
+                "wire_api": {"type": "text", "value": "chat_completions"},
+                "env_key": {"type": "text", "value": "LOCAL_API_KEY"},
+                "discovery": {"type": "bool", "value": false}
+            },
+            "models": [{
+                "id": {"type": "text", "value": "qwen3"},
+                "name": {"type": "private"},
+                "context_window": {"type": "integer", "value": 131072}
+            }]
+        }]));
+
+        let rows = providers(&snapshot);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, "local_gateway");
+        assert_eq!(row.name.as_deref(), Some("Local gateway"));
+        assert_eq!(row.base_url, None, "a private URL is never shown");
+        assert_eq!(row.wire_api.as_deref(), Some("chat_completions"));
+        assert_eq!(row.env_key.as_deref(), Some("LOCAL_API_KEY"));
+        assert!(row.has_private);
+        assert_eq!(row.models.len(), 1);
+        assert_eq!(row.models[0].id.as_deref(), Some("qwen3"));
+        assert_eq!(row.models[0].name, None);
+        assert_eq!(row.models[0].context_window, Some(131072));
+    }
+
+    #[test]
+    fn an_unreadable_registry_projects_no_rows() {
+        let snapshot = snapshot(json!({
+            "version": 1,
+            "revisions": {"registry": "", "favorites": "", "legacy": "", "keys": ""},
+            "legacy": null,
+            "favorites": [],
+            "credentials": [],
+            "models": [],
+            "api_provider": null,
+            "chatgpt_account": null,
+            "claude_account": false,
+            "presets": [],
+            "issues": ["Could not read provider settings."],
+            "yolo_grant_projects": []
+        }));
+        assert!(providers(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn an_added_provider_is_one_typed_edit_at_the_loaded_revision() {
+        let form = NewProvider {
+            id: "my_endpoint".into(),
+            name: "My endpoint".into(),
+            base_url: "https://models.example.test/v1".into(),
+            wire_api: "anthropic_messages".into(),
+            env_key: "MY_ENDPOINT_API_KEY".into(),
+            model_id: "model-1".into(),
+            model_name: "Model One".into(),
+            context_window: "65536".into(),
+        };
+        let request = add_provider("revision-1", &[], &form).unwrap();
+        let value = serde_json::to_value(&request).unwrap();
+
+        assert_eq!(value["action"], "edit");
+        assert_eq!(value["revision"], "revision-1");
+        assert_eq!(value["edit"]["section"], "providers");
+        let change = &value["edit"]["changes"][0];
+        assert_eq!(change["row"]["original"], Value::Null);
+        assert_eq!(change["row"]["id"], "my_endpoint");
+        assert_eq!(
+            change["row"]["fields"]["name"],
+            json!({"type": "text", "value": "My endpoint"})
+        );
+        assert_eq!(
+            change["row"]["fields"]["base_url"],
+            json!({"type": "text", "value": "https://models.example.test/v1"})
+        );
+        assert_eq!(
+            change["row"]["fields"]["wire_api"],
+            json!({"type": "text", "value": "anthropic_messages"})
+        );
+        assert_eq!(
+            change["row"]["fields"]["env_key"],
+            json!({"type": "text", "value": "MY_ENDPOINT_API_KEY"})
+        );
+        assert_eq!(
+            change["row"]["fields"]["discovery"],
+            json!({"type": "bool", "value": false}),
+            "the phone adds static models only"
+        );
+        let model = &change["models"][0];
+        assert_eq!(model["original"], Value::Null);
+        assert_eq!(model["id"], "model-1");
+        assert_eq!(
+            model["fields"]["context_window"],
+            json!({"type": "integer", "value": 65536})
+        );
+    }
+
+    #[test]
+    fn the_host_validates_the_endpoint_without_client_rewriting() {
+        let form = NewProvider {
+            id: "local".into(),
+            base_url: "HTTPS://example.test/v1".into(),
+            model_id: "m".into(),
+            ..NewProvider::default()
+        };
+        let request = serde_json::to_value(add_provider("", &[], &form).unwrap()).unwrap();
+        assert!(request.to_string().contains("HTTPS://example.test/v1"));
+    }
+
+    #[test]
+    fn a_duplicate_provider_id_is_refused_before_the_host_is_asked() {
+        let snapshot = registry(json!([{
+            "id": "existing",
+            "fields": {"base_url": {"type": "text", "value": "https://example.test/v1"}},
+            "models": []
+        }]));
+        let form = NewProvider {
+            id: "existing".into(),
+            base_url: "https://other.example.test/v1".into(),
+            model_id: "m".into(),
+            ..NewProvider::default()
+        };
+        let error = refused(add_provider("revision-1", &providers(&snapshot), &form));
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn each_required_field_is_named_in_its_refusal() {
+        let base = NewProvider {
+            id: "provider".into(),
+            base_url: "https://example.test/v1".into(),
+            model_id: "model".into(),
+            ..NewProvider::default()
+        };
+
+        let mut form = base.clone();
+        form.id.clear();
+        assert!(refused(add_provider("", &[], &form)).contains("provider ID"));
+
+        let mut form = base.clone();
+        form.base_url.clear();
+        assert!(refused(add_provider("", &[], &form)).contains("endpoint"));
+
+        let mut form = base;
+        form.model_id.clear();
+        assert!(refused(add_provider("", &[], &form)).contains("model ID"));
+    }
+
+    #[test]
+    fn the_key_field_accepts_a_name_and_refuses_a_pasted_key_value() {
+        let mut form = NewProvider {
+            id: "provider".into(),
+            base_url: "https://example.test/v1".into(),
+            model_id: "model".into(),
+            env_key: "PROVIDER_API_KEY".into(),
+            ..NewProvider::default()
+        };
+        assert!(add_provider("", &[], &form).is_ok());
+
+        form.env_key = "sk-ant-secret-value".into();
+        let error = refused(add_provider("", &[], &form));
+        assert!(error.contains("not the key value"), "{error}");
+    }
+
+    #[test]
+    fn an_unsupported_protocol_is_refused() {
+        let form = NewProvider {
+            id: "provider".into(),
+            base_url: "https://example.test/v1".into(),
+            model_id: "model".into(),
+            wire_api: "grpc".into(),
+            ..NewProvider::default()
+        };
+        assert!(add_provider("", &[], &form).is_err());
+    }
+
+    #[test]
+    fn a_missing_context_window_is_left_to_the_host_default() {
+        let form = NewProvider {
+            id: "provider".into(),
+            base_url: "https://example.test/v1".into(),
+            model_id: "model".into(),
+            ..NewProvider::default()
+        };
+        let value = serde_json::to_value(add_provider("", &[], &form).unwrap()).unwrap();
+        let fields = &value["edit"]["changes"][0]["models"][0]["fields"];
+        assert!(fields.get("context_window").is_none());
+    }
+}
