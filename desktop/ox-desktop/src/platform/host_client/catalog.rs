@@ -1,5 +1,5 @@
 use super::*;
-use ox_desk_core::host_protocol::{Change, SessionView};
+use ox_desk_core::host_protocol::SessionView;
 use std::sync::Mutex;
 
 pub(crate) enum CatalogEvent {
@@ -14,6 +14,32 @@ pub(crate) enum CatalogEvent {
     Archived(Scope, std::collections::HashSet<String>),
     Replace(Scope, Vec<SessionView>),
     Update(Scope, SessionView),
+}
+impl CatalogEvent {
+    /// Adapt a shared catalog mutation, adding the desktop-only host decoration.
+    fn from_live(
+        event: ox_desk_core::live_catalog::LiveCatalogEvent,
+        host_name: &Option<String>,
+    ) -> Self {
+        use ox_desk_core::live_catalog::LiveCatalogEvent as Live;
+        match event {
+            Live::Reset => Self::Reset,
+            Live::Archived(scope, ids) => Self::Archived(scope, ids),
+            Live::DraftWaiting(scope, waiting) => Self::DraftWaiting(scope, waiting),
+            Live::Waiting(scope, ids) => Self::Waiting(scope, ids),
+            Live::Replace(scope, rows) => Self::Replace(scope, rows),
+            Live::Update(scope, row) => Self::Update(scope, row),
+            Live::Notice(notice) => Self::Notice(crate::app::notifications::Notice {
+                host_name: host_name.clone(),
+                cursor: notice.cursor,
+                scope: notice.scope,
+                thread: notice.thread,
+                title: notice.title,
+                kind: notice.kind,
+                goal_reached: notice.goal_reached,
+            }),
+        }
+    }
 }
 pub(crate) struct CatalogWatch {
     // Drop disconnects even a reader asleep on an idle socket.
@@ -131,90 +157,21 @@ impl HostLink {
                                 emit(CatalogEvent::Projects(directory))?;
                             }
                             Server::Snapshot { scopes, .. } => {
-                                emit(CatalogEvent::Reset)?;
-                                for s in scopes {
-                                    if let Ok(ids) =
-                                        serde_json::from_value(s.detail["archived"].clone())
-                                    {
-                                        emit(CatalogEvent::Archived(s.scope.clone(), ids))?;
-                                    }
-                                    let draft = s.detail["draft_requests"]
-                                        .as_array()
-                                        .is_some_and(|ids| !ids.is_empty())
-                                        || s.asks.iter().any(|a| a.thread.is_none());
-                                    emit(CatalogEvent::DraftWaiting(s.scope.clone(), draft))?;
-                                    let waiting =
-                                        serde_json::from_value(s.detail["request_threads"].clone())
-                                            .unwrap_or_else(|_| {
-                                                s.asks
-                                                    .into_iter()
-                                                    .filter_map(|ask| ask.thread)
-                                                    .collect()
-                                            });
-                                    emit(CatalogEvent::Waiting(s.scope.clone(), waiting))?;
-                                    emit(CatalogEvent::Replace(s.scope, s.sessions))?;
-                                }
+                                ox_desk_core::live_catalog::decode_snapshot(scopes, |event| {
+                                    emit(CatalogEvent::from_live(event, &host_name))
+                                })?;
                             }
                             Server::Delta {
                                 scope,
                                 changes,
                                 cursor,
                             } => {
-                                for change in changes {
-                                    match change {
-                                        Change::Notification {
-                                            thread,
-                                            title,
-                                            event,
-                                            goal_reached,
-                                        } => emit(CatalogEvent::Notice(
-                                            crate::app::notifications::Notice {
-                                                host_name: host_name.clone(),
-                                                cursor: cursor.clone(),
-                                                scope: scope.clone(),
-                                                thread,
-                                                title,
-                                                kind: event,
-                                                goal_reached,
-                                            },
-                                        ))?,
-                                        Change::Sessions { sessions } => {
-                                            emit(CatalogEvent::Replace(scope.clone(), sessions))?
-                                        }
-                                        Change::Session { session } => {
-                                            emit(CatalogEvent::Update(scope.clone(), session))?
-                                        }
-                                        Change::Asks { asks } => {
-                                            emit(CatalogEvent::DraftWaiting(
-                                                scope.clone(),
-                                                asks.iter().any(|a| a.thread.is_none()),
-                                            ))?;
-                                            emit(CatalogEvent::Waiting(
-                                                scope.clone(),
-                                                asks.into_iter().filter_map(|a| a.thread).collect(),
-                                            ))?;
-                                        }
-                                        Change::State { detail, .. } => {
-                                            if let Some(ids) = detail["draft_requests"].as_array() {
-                                                emit(CatalogEvent::DraftWaiting(
-                                                    scope.clone(),
-                                                    !ids.is_empty(),
-                                                ))?;
-                                            }
-                                            if let Ok(ids) = serde_json::from_value(
-                                                detail["request_threads"].clone(),
-                                            ) {
-                                                emit(CatalogEvent::Waiting(scope.clone(), ids))?;
-                                            }
-                                            if let Ok(ids) =
-                                                serde_json::from_value(detail["archived"].clone())
-                                            {
-                                                emit(CatalogEvent::Archived(scope.clone(), ids))?;
-                                            }
-                                        }
-                                        _ => (),
-                                    }
-                                }
+                                ox_desk_core::live_catalog::decode_delta(
+                                    scope,
+                                    cursor,
+                                    changes,
+                                    |event| emit(CatalogEvent::from_live(event, &host_name)),
+                                )?;
                             }
                             Server::Error { message, .. } => return Err(io::Error::other(message)),
                             _ => (),
