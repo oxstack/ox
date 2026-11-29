@@ -18,6 +18,7 @@
 //! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button, column};
+use crate::approval_routing::{self, PairingHint};
 use crate::{
     android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
@@ -82,18 +83,34 @@ impl EnrollmentCommand {
         matches!(self, Self::Disable)
     }
 
-    async fn run(self, client: PairedClient) -> io::Result<HostStatus> {
-        let reply = client::runtime()?.block_on(client.settings(self.request()))?;
-        match reply["status"].as_str() {
-            Some("not_configured") => Ok(HostStatus::NotConfigured),
-            Some("disabled") => Ok(HostStatus::Disabled),
-            Some("pending") => Ok(HostStatus::Pending),
-            Some("enabled") => Ok(HostStatus::Enabled),
-            _ => Err(io::Error::other(
-                "The host returned an unknown approval alert status.",
-            )),
+    async fn run(self, client: PairedClient) -> io::Result<(HostStatus, Option<PairingHint>)> {
+        let runtime = client::runtime()?;
+        if matches!(self, Self::Status) {
+            return parse_status(runtime.block_on(approval_routing::read_status(&client))?);
         }
+        let (status, _) = parse_status(runtime.block_on(client.settings(self.request()))?)?;
+        if status == HostStatus::Enabled
+            && let Ok(reply) = runtime.block_on(approval_routing::read_status(&client))
+        {
+            return parse_status(reply);
+        }
+        Ok((status, None))
     }
+}
+
+fn parse_status(reply: serde_json::Value) -> io::Result<(HostStatus, Option<PairingHint>)> {
+    let status = match reply["status"].as_str() {
+        Some("not_configured") => HostStatus::NotConfigured,
+        Some("disabled") => HostStatus::Disabled,
+        Some("pending") => HostStatus::Pending,
+        Some("enabled") => HostStatus::Enabled,
+        _ => {
+            return Err(io::Error::other(
+                "The host returned an unknown approval alert status.",
+            ));
+        }
+    };
+    Ok((status, approval_routing::status_hint(&reply)))
 }
 
 #[derive(Default)]
@@ -125,6 +142,17 @@ pub(super) struct Alerts {
 }
 
 impl Alerts {
+    fn for_confirmed_tap(identity: &str, intent: Intent) -> Option<Self> {
+        intent.on.then(|| Self {
+            binding: Some(identity.into()),
+            generation: android_alerts::next_generation(intent.generation),
+            on: true,
+            host: Some(HostStatus::Enabled),
+            host_checked: true,
+            ..Self::default()
+        })
+    }
+
     fn configured(&self) -> bool {
         matches!(
             self.host,
@@ -172,6 +200,10 @@ impl Alerts {
 }
 
 impl Mobile {
+    pub(super) fn approval_alerts_enabled(&self) -> bool {
+        self.alerts.on
+    }
+
     pub(super) fn android_alerts_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alerts = &self.alerts;
         let toggle = if alerts.can_disable() {
@@ -252,6 +284,23 @@ impl Mobile {
         self.alerts = alerts;
         if self.alerts.error.is_none() {
             self.check_android_alerts(window, cx);
+        }
+    }
+
+    pub(super) fn bind_tapped_alerts(&mut self, identity: &str) {
+        if self
+            .client
+            .as_ref()
+            .is_none_or(|client| client.local_pairing_id() != identity)
+            || (self.alerts.binding.as_deref() == Some(identity) && self.alerts.on)
+        {
+            return;
+        }
+        if let Ok(Some(intent)) = Intent::load(identity)
+            && let Some(mut alerts) = Alerts::for_confirmed_tap(identity, intent)
+        {
+            alerts.permission = Some(android_fcm::notification_permission());
+            self.alerts = alerts;
         }
     }
 
@@ -354,6 +403,10 @@ impl Mobile {
             return;
         }
         self.alerts.binding = Some(pairing.clone());
+        if !on {
+            self.interrupt_tap();
+        }
+        self.save_alert_routing_hint(None);
         self.alerts.generation = generation;
         self.alerts.on = on;
         self.alerts.error = None;
@@ -491,7 +544,11 @@ impl Mobile {
     }
 
     fn sync_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.alerts.busy {
+        if self.alerts.busy
+            || self.client.as_ref().is_none_or(|client| {
+                self.alerts.binding.as_deref() != Some(client.local_pairing_id())
+            })
+        {
             return;
         }
         if !self.alerts.on {
@@ -603,7 +660,12 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(status) => {
+                    Ok((status, hint)) => {
+                        if status != HostStatus::Pending {
+                            app.save_alert_routing_hint(
+                                hint.filter(|_| app.approval_alerts_enabled()),
+                            );
+                        }
                         app.alerts.host = Some(status);
                         app.alerts.host_checked = true;
                         app.alerts.error = None;
@@ -618,7 +680,10 @@ impl Mobile {
                         }
                         app.sync_android_alerts(window, cx);
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            app.save_alert_routing_hint(None);
+                        }
                         app.alerts.host_checked = true;
                         app.alerts.error =
                             Some("Could not reach this host's approval alert settings.");
@@ -676,5 +741,27 @@ impl Mobile {
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_tap_binds_the_saved_android_intent_without_reconciling() {
+        let mut intent = Intent {
+            generation: 12,
+            on: false,
+        };
+        assert!(Alerts::for_confirmed_tap("destination", intent).is_none());
+        intent.on = true;
+        let alerts = Alerts::for_confirmed_tap("destination", intent).unwrap();
+        assert_eq!(alerts.binding.as_deref(), Some("destination"));
+        assert_eq!(alerts.generation, 13);
+        assert!(alerts.on && alerts.host_checked);
+        assert!(alerts.host == Some(HostStatus::Enabled));
+        assert!(alerts.registration_attempt.is_none() && alerts.permission_attempt.is_none());
+        assert!(!alerts.busy && !alerts.revocation.is_pending());
     }
 }

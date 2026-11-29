@@ -18,8 +18,15 @@ requests no authorization and no APNs token until a Rust caller calls
 authorization, registration, token-rotation and tap events with
 `push::drain_events`, or just approval taps with `push::drain_taps`.
 
-A tap carries only the relay's opaque `ox.approval_ref`, validated against
-`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+A tap carries the relay's opaque `ox.approval_ref` and may include an opaque
+`ox.pairing_hint`. Approval decisions remain in the signed paired session.
+The app follows a hinted tap when exactly one saved pairing matches and
+the same host confirms its enabled enrollment through signed status. A tap
+for another paired host opens the verified live approval temporarily and
+keeps the phone's startup host choice. For older alerts with no hint, the
+current credential must be the phone's sole saved pairing. Open the alert's
+host in **Paired hosts** to review pending approvals if a tap cannot be
+matched.
 Both the queue and the duplicate-response memory are bounded. A newer
 request makes an earlier callback stale, so a late denial cannot turn a newer
 grant into an opt-out, and a status read cannot cancel the prompt that was
@@ -235,6 +242,15 @@ The mobile CI run on `main` provides `mobile-android-arm64-unsigned`. Its
 version code is the CI run number times 1,000 plus the attempt number. Use the
 APK from the exact run you intend to release.
 
+Main builds the standard APK by default. To select the FCM build, set the
+repository variable `OX_ANDROID_RELEASE_VARIANT` to `fcm` and set
+`OX_ANDROID_FCM_CLIENT_CONFIG_JSON` to the contents of the Firebase Android
+app's `google-services.json` for `dev.ox.mobile`. This is public client
+configuration embedded in the APK. The relay keeps its provider credentials,
+and the release signing credentials stay in the signing environment. A failed
+FCM build fails the Android release for that run. Set the variant to
+`standard` or clear it to select the standard APK again.
+
 Build the release APK without access to the signing key. Set the version code
 to an integer greater than the previous release's code when building locally.
 
@@ -261,6 +277,17 @@ The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
 
+For CI signing, configure an `android-release` environment restricted to
+`main`. Set its `OX_ANDROID_SIGNING_KEYSTORE_BASE64` and
+`OX_ANDROID_SIGNING_STORE_PASSWORD` secrets, and add the optional
+`OX_ANDROID_SIGNING_KEY_PASSWORD` secret if the key uses a separate password.
+Set `OX_ANDROID_SIGNING_ALIAS` and `OX_ANDROID_SIGNING_CERT_SHA256` as
+environment variables. Then set the repository variable
+`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the single unsigned
+artifact by the producer's artifact ID in the same run and publishes
+`mobile-android-arm64-signed` after checking the release certificate and
+alignment. Keep the signing key for future updates.
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
@@ -281,6 +308,23 @@ targetSdk 36, the keyboard inset adapter,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
 the selected ABI is packaged.
 
+To build the unsigned ARM64 Firebase release, pass the same version variables
+as the standard APK:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
+```
+
+This writes `desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.apk`
+with the release Rust library and the same Firebase manifest as the debug
+pilot. Pass that APK to `sign-android-apk.sh` on the separate signing machine.
+The Firebase client JSON is bundled as app configuration. Keep the release
+keystore on the signing machine and the Firebase service account on the relay.
+Use one increasing Android version-code sequence for both variants because
+they share the same package name. Delivery also needs a relay configured for
+the Firebase project registered to this app.
+
 The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
 Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
@@ -294,7 +338,7 @@ resolved to one absolute directory before Gradle, `TMPDIR` or
 
 Gradle itself is not pinned to a version number. An installed `gradle` is
 probed first: it is used when a configure pass over the whole
-`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`:app:assembleDebug` or `:app:assembleRelease` task graph succeeds. Otherwise the script reads
 `https://services.gradle.org/versions/all`, Gradle's own release metadata, and
 takes the newest official stable release of each minor line (`9.5`, `8.14`,
 ...) that Gradle reports as built at least 24 hours earlier. Every managed run
@@ -345,7 +389,7 @@ without a network or Gradle.
 
 The pilot also contains the optional Rust/Java adapter. It is compiled only
 with the `android-fcm` Cargo feature, which `build-android-fcm.sh` enables
-after the normal no-config APK has been built. The normal APK and emulator
+for both Firebase variants. The normal APK and emulator
 check keep the existing manifest, Java host and permission set; none of the
 Firebase Java classes are on their source path.
 
@@ -391,14 +435,11 @@ A cold notification tap whose FCM message sets
 the existing exported GPUI activity. The pilot's debug manifest adds only an
 overlay intent filter for that exact action with the `DEFAULT` category; the
 base manifest keeps its launcher filter, the normal no-config APK never sees
-the overlay, and no new exported component is added. The typed
-`android.data.approval_ref` extra is captured at app start. Only a String
-value and the canonical 43-character base64url spelling of a 32-byte SHA-256
-value are accepted, matching the host lookup; the pilot keeps a deduplicated
-16-entry store. Other extras, notification bodies and malformed refs are
-ignored. A launch is an untrusted hint: nothing acts on an approval, displays
-a notification, opens host settings or contacts the host, and the static
-checks use synthetic configuration only.
+the overlay, and no new exported component is added. The pilot captures the
+typed `approval_ref` and optional `pairing_hint` extras at app start. Both
+values use the canonical 43-character base64url spelling of a 32-byte digest.
+The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
+app applies the same saved-pairing and signed status checks used on iOS.
 
 ### Opt-in approval alerts in Android Settings
 
@@ -551,9 +592,11 @@ The signing environment uses these values with the existing App Store Connect ke
 | `APPLE_IOS_APP_STORE_PROFILE_BASE64` | Base64 App Store Connect provisioning profile for `dev.ox.mobile` using that identity |
 
 The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
-`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After Apple processes
-the build, select it in an internal TestFlight group and add your
-App Store Connect user as a tester.
+`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After an accepted upload,
+the release job checks the processing state of that exact build and records it
+in the run summary. Apple can still be processing the build when this check
+ends. After processing, select the build in an internal TestFlight group and
+add your App Store Connect user as a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
 
 For the internal Live Activity pilot, register the extension App ID
 `dev.ox.mobile.LiveActivityWidget` and create an App Store Connect provisioning profile

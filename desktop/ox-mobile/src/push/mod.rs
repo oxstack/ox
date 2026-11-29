@@ -11,9 +11,9 @@
 //! only functions that start either operation, so importing the app has no
 //! push side effects.
 //!
-//! A tap carries one opaque `ox.approval_ref` string and nothing else. There
-//! is no URL opening and no approval decision here.
+//! A tap carries an opaque approval reference and an optional pairing hint.
 
+use crate::approval_routing::TapHint;
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -57,6 +57,7 @@ impl fmt::Debug for ApprovalRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalTap {
     pub approval_ref: ApprovalRef,
+    pub(crate) pairing_hint: TapHint,
 }
 
 /// The device token APNs registered with the system.
@@ -378,9 +379,8 @@ impl State {
             .push(PushEvent::Registration(RegistrationOutcome::Failed(error)));
     }
 
-    pub(crate) fn record_tap(&mut self, approval_ref: ApprovalRef) {
-        self.inbox
-            .push(PushEvent::Tap(ApprovalTap { approval_ref }));
+    pub(crate) fn record_tap(&mut self, tap: ApprovalTap) {
+        self.inbox.push(PushEvent::Tap(tap));
     }
 
     pub(crate) fn drain(&mut self) -> Vec<PushEvent> {
@@ -398,6 +398,7 @@ mod ios {
         ApprovalRef, ApprovalTap, AuthorizationOptions, AuthorizationOutcome, AuthorizationSource,
         AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
     };
+    use crate::approval_routing::TapHint;
     use std::slice;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -517,7 +518,13 @@ mod ios {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn ox_ios_push_bridge_tap(bytes: *const u8, length: usize) {
+    pub extern "C" fn ox_ios_push_bridge_tap(
+        bytes: *const u8,
+        length: usize,
+        has_hint: i32,
+        hint_bytes: *const u8,
+        hint_length: usize,
+    ) {
         if bytes.is_null() || length == 0 || length > 4096 {
             return;
         }
@@ -528,7 +535,19 @@ mod ios {
             return;
         };
         if let Some(approval_ref) = ApprovalRef::parse(value) {
-            state().record_tap(approval_ref);
+            let pairing_hint = if has_hint == 0 {
+                TapHint::Legacy
+            } else if !hint_bytes.is_null() && hint_length == 43 {
+                // SAFETY: the Objective-C callback keeps the NSData alive for this call.
+                let hint = unsafe { slice::from_raw_parts(hint_bytes, hint_length) };
+                TapHint::present(std::str::from_utf8(hint).ok())
+            } else {
+                TapHint::Malformed
+            };
+            state().record_tap(ApprovalTap {
+                approval_ref,
+                pairing_hint,
+            });
             wake();
         }
     }

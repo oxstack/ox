@@ -86,9 +86,11 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
+    android/java/dev/ox/mobile/OxTextScale.java \
     android/java/dev/ox/mobile/ProviderKeyPrompt.java \
     "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \
     android/java/dev/ox/mobile/OxKeyboardInset.java \
+    android/java/dev/ox/mobile/OXImagePickerActivity.java \
     android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java \
     "${prototype_sources[@]}"
 jar cf "$work/glue.jar" -C "$work/classes" .

@@ -19,7 +19,13 @@
 //! A decode failure is reported as [`io::ErrorKind::InvalidData`], separately
 //! from a temporary storage-access failure, so the UI can offer an explicit
 //! [`reset`] only for data this build cannot read.
+//!
+//! A credential that decodes but whose saved software key or cookie cannot be
+//! opened is a narrower case: [`discard_damaged_active`] removes that one
+//! pairing on explicit request, after revalidating its identity under the
+//! storage lock, and leaves every other record in place.
 
+use crate::approval_routing::{PairingHint, TapHint};
 use ox_host_web::client::{Credential, canonical_origin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +45,13 @@ const PAIRING_ID_LEN: usize = 32;
 /// Fields this version does not know, kept so a later version's metadata is
 /// not erased by a downgrade and re-save.
 type Extras = BTreeMap<String, Value>;
+const ROUTING_HINT: &str = "approval_routing_hint";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RoutingBinding {
+    identity: String,
+    hint: PairingHint,
+}
 
 /// One saved pairing as the host list shows it: the local reference that
 /// selects it and the canonical origin its credential holds. No key, token or
@@ -109,6 +122,20 @@ struct Entry {
     extras: Extras,
 }
 
+impl Entry {
+    fn credential_identity(&self) -> Option<String> {
+        serde_json::from_value::<Credential>(self.credential.clone())
+            .ok()
+            .map(|credential| credential.identity())
+    }
+
+    fn routing_binding(&self) -> Option<RoutingBinding> {
+        self.extras
+            .get(ROUTING_HINT)
+            .and_then(|value| serde_json::from_value::<RoutingBinding>(value.clone()).ok())
+    }
+}
+
 impl fmt::Debug for Envelope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Envelope")
@@ -177,6 +204,32 @@ impl Envelope {
             .iter()
             .find(|entry| entry.pairing == pairing)
             .map(|entry| &entry.credential)
+    }
+
+    fn accepts_approval_tap(&self, pairing: &str, identity: &str, hint: &TapHint) -> bool {
+        let is_current = |entry: &Entry| {
+            entry.pairing == pairing && entry.credential_identity().as_deref() == Some(identity)
+        };
+        match hint {
+            // The registry count includes saved entries whose platform key can no longer load.
+            TapHint::Legacy => self.hosts.len() == 1 && is_current(&self.hosts[0]),
+            TapHint::Routed(hint) => self
+                .approval_pairing(hint)
+                .is_some_and(|(selected, bound)| selected == pairing && bound == identity),
+            TapHint::Malformed => false,
+        }
+    }
+
+    fn approval_pairing(&self, hint: &PairingHint) -> Option<(&str, String)> {
+        let mut matching = self.hosts.iter().filter_map(|entry| {
+            let binding = entry.routing_binding()?;
+            (binding.hint == *hint).then_some((entry, binding.identity))
+        });
+        let (entry, identity) = matching.next()?;
+        if matching.next().is_some() || entry.credential_identity().as_deref() != Some(&identity) {
+            return None;
+        }
+        Some((&entry.pairing, identity))
     }
 
     /// The host list: each local pairing reference with the canonical origin
@@ -254,12 +307,14 @@ impl Envelope {
         let origin = credential_origin(&credential)?;
         if let Some(entry) = self.hosts.iter_mut().find(|entry| entry.pairing == pairing) {
             entry.credential = credential;
+            entry.extras.remove(ROUTING_HINT);
             return self.activate(pairing);
         }
         if let Some(entry) = self.hosts.iter_mut().find(|entry| {
             credential_origin(&entry.credential).is_ok_and(|existing| existing == origin)
         }) {
             entry.credential = credential;
+            entry.extras.remove(ROUTING_HINT);
             let pairing = entry.pairing.clone();
             return self.activate(&pairing);
         }
@@ -402,6 +457,63 @@ pub(crate) fn credential(storage: &mut impl Storage, pairing: &str) -> io::Resul
     Ok(stored_envelope(storage)?.credential(pairing).cloned())
 }
 
+pub(crate) fn accepts_approval_tap(
+    storage: &mut impl Storage,
+    pairing: &str,
+    identity: &str,
+    hint: &TapHint,
+) -> io::Result<bool> {
+    Ok(stored_envelope(storage)?.accepts_approval_tap(pairing, identity, hint))
+}
+
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "android", feature = "android-fcm"),
+    test
+))]
+pub(crate) fn approval_pairing(
+    storage: &mut impl Storage,
+    hint: &PairingHint,
+) -> io::Result<Option<(String, String)>> {
+    Ok(stored_envelope(storage)?
+        .approval_pairing(hint)
+        .map(|(pairing, identity)| (pairing.into(), identity)))
+}
+
+pub(crate) fn save_routing_hint(
+    storage: &mut impl Storage,
+    pairing: &str,
+    identity: &str,
+    hint: Option<PairingHint>,
+) -> io::Result<()> {
+    let mut envelope = stored_envelope(storage)?;
+    let Some(entry) = envelope.hosts.iter_mut().find(|entry| {
+        entry.pairing == pairing && entry.credential_identity().as_deref() == Some(identity)
+    }) else {
+        return Ok(());
+    };
+    let value = hint
+        .map(|hint| {
+            serde_json::to_value(RoutingBinding {
+                identity: identity.into(),
+                hint,
+            })
+        })
+        .transpose()
+        .map_err(|_| io::Error::other(Error::Encode))?;
+    if entry.extras.get(ROUTING_HINT) == value.as_ref() {
+        return Ok(());
+    }
+    if let Some(value) = value {
+        entry.extras.insert(ROUTING_HINT.into(), value);
+    } else {
+        entry.extras.remove(ROUTING_HINT);
+    }
+    let bytes = envelope.encode().map_err(io::Error::other)?;
+    storage.write(&bytes)?;
+    Ok(())
+}
+
 /// Persist a freshly paired credential and make it active. Returns the pairing
 /// reference that is now active; re-pairing the same origin reuses its entry
 /// and therefore keeps the reference the host list already displays.
@@ -510,16 +622,59 @@ pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Write the envelope that no longer holds the removed pairing and remove the
-/// legacy record, but only after the new envelope is durable. A merely visible
-/// write is a failed removal: the old host could return on the next start.
-fn finish_removal(storage: &mut impl Storage, envelope: &Envelope) -> io::Result<()> {
+/// Remove the active pairing when its saved credential cannot be opened for a
+/// deterministic local reason.
+///
+/// Callers hold the storage lock. The envelope is re-read and decoded here, so
+/// a record that changed since startup is preserved unless `pairing` still
+/// names the active credential with `identity` and a local defect. If the
+/// pairing is already absent, a previous attempt may have made the removal
+/// visible before the directory was synced. Rewrite the current envelope
+/// durably in either case, then clean up a stale legacy record best-effort.
+/// Unreadable bytes are left for [`reset`]. Returns whether the removal is
+/// confirmed.
+pub(crate) fn discard_damaged_active(
+    storage: &mut impl Storage,
+    pairing: &str,
+    identity: &str,
+) -> io::Result<bool> {
+    let Some(bytes) = storage.envelope()? else {
+        return Ok(false);
+    };
+    let Ok(mut envelope) = Envelope::decode(&bytes) else {
+        return Ok(false);
+    };
+    check_pairing(pairing).map_err(io::Error::other)?;
+    if let Some(value) = envelope.credential(pairing) {
+        if envelope.active_pairing() != Some(pairing) {
+            return Ok(false);
+        }
+        let Ok(credential) = serde_json::from_value::<Credential>(value.clone()) else {
+            return Ok(false);
+        };
+        if credential.identity() != identity || credential.local_corruption().is_none() {
+            return Ok(false);
+        }
+        envelope.remove(pairing).map_err(io::Error::other)?;
+    }
+    persist(storage, &envelope)?;
+    // An envelope exists, so a legacy record is stale and never authoritative.
+    retry_legacy_delete(storage);
+    Ok(true)
+}
+
+fn persist(storage: &mut impl Storage, envelope: &Envelope) -> io::Result<()> {
     let bytes = envelope.encode().map_err(io::Error::other)?;
     if storage.write(&bytes)? != Committed::Durable {
         return Err(io::Error::other(
             "Could not confirm the pairing removal on this phone. Try again.",
         ));
     }
+    Ok(())
+}
+
+fn finish_removal(storage: &mut impl Storage, empty: &Envelope) -> io::Result<()> {
+    persist(storage, empty)?;
     remove_legacy(storage)
 }
 
@@ -566,6 +721,8 @@ mod tests {
     const B: &str = "https://bravo.example.ts.net";
     const TOKEN: &str = "synthetic-token-4f1c";
     const KEY: &str = "c3ludGhldGlj";
+    // A synthetic valid P-256 scalar: 32 bytes of one.
+    const VALID_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
     const EXTRA: &str = "future-metadata-9a2e";
 
     fn id(n: u8) -> String {
@@ -574,6 +731,16 @@ mod tests {
 
     fn cred(origin: &str, token: &str) -> Value {
         json!({ "origin": origin, "key": { "Software": KEY }, "token": token })
+    }
+
+    fn healthy(origin: &str, token: &str) -> Value {
+        json!({ "origin": origin, "key": { "Software": VALID_KEY }, "token": token })
+    }
+
+    fn identity(value: &Value) -> String {
+        serde_json::from_value::<Credential>(value.clone())
+            .unwrap()
+            .identity()
     }
 
     fn entry(pairing: &str, origin: &str, token: &str) -> Value {
@@ -1130,6 +1297,88 @@ mod tests {
     }
 
     #[test]
+    fn tap_routing_binds_the_saved_slot_and_credential_and_rejects_ambiguity() {
+        let (one, two) = (id(1), id(2));
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
+        let identity = |origin, token| {
+            serde_json::from_value::<Credential>(cred(origin, token))
+                .unwrap()
+                .identity()
+        };
+        let first = identity(A, TOKEN);
+        let second = identity(B, "second");
+        let hint = PairingHint::parse("AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ").unwrap();
+        let routed = TapHint::Routed(hint.clone());
+
+        assert!(accepts_approval_tap(&mut storage, &one, &first, &TapHint::Legacy).unwrap());
+        assert!(!accepts_approval_tap(&mut storage, &one, &second, &TapHint::Legacy).unwrap());
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &TapHint::Malformed).unwrap());
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+        save_routing_hint(&mut storage, &one, &first, Some(hint.clone())).unwrap();
+        assert!(accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+
+        save(&mut storage, &two, cred(B, "second")).unwrap();
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &TapHint::Legacy).unwrap());
+        assert!(!accepts_approval_tap(&mut storage, &two, &second, &routed).unwrap());
+        save_routing_hint(&mut storage, &two, &second, Some(hint.clone())).unwrap();
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+        remove(&mut storage, &two).unwrap();
+        assert!(accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+
+        let rotated = PairingHint::parse(&"A".repeat(43)).unwrap();
+        save_routing_hint(&mut storage, &one, &first, Some(rotated.clone())).unwrap();
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+        assert!(
+            accepts_approval_tap(&mut storage, &one, &first, &TapHint::Routed(rotated)).unwrap()
+        );
+
+        save_routing_hint(&mut storage, &one, &first, None).unwrap();
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+        save_routing_hint(&mut storage, &one, &first, Some(hint.clone())).unwrap();
+        assert_eq!(
+            save(&mut storage, &id(3), cred(A, "replacement")).unwrap(),
+            one
+        );
+        let replacement = identity(A, "replacement");
+        save_routing_hint(&mut storage, &one, &first, Some(hint)).unwrap();
+        assert!(!accepts_approval_tap(&mut storage, &one, &replacement, &routed).unwrap());
+        assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+    }
+
+    #[test]
+    fn a_saved_hint_selects_the_other_credential_without_activating_it() {
+        let (source, destination) = (id(1), id(2));
+        let stored = stored(
+            &source,
+            vec![entry(&source, A, TOKEN), entry(&destination, B, "second")],
+        );
+        let mut storage = Memory::new(Some(stored), None);
+        let identity = serde_json::from_value::<Credential>(cred(B, "second"))
+            .unwrap()
+            .identity();
+        let hint = PairingHint::parse(&"A".repeat(43)).unwrap();
+        save_routing_hint(&mut storage, &destination, &identity, Some(hint.clone())).unwrap();
+
+        let writes = storage.writes;
+        assert_eq!(
+            approval_pairing(&mut storage, &hint).unwrap(),
+            Some((destination.clone(), identity))
+        );
+        assert_eq!(storage.writes, writes);
+        assert_eq!(
+            stored_envelope(&mut storage).unwrap().active_pairing(),
+            Some(source.as_str())
+        );
+
+        remove(&mut storage, &destination).unwrap();
+        assert_eq!(approval_pairing(&mut storage, &hint).unwrap(), None);
+        assert_eq!(
+            stored_envelope(&mut storage).unwrap().active_pairing(),
+            Some(source.as_str())
+        );
+    }
+
+    #[test]
     fn remove_keeps_the_other_hosts_and_returns_the_new_active() {
         let (one, two, three) = (id(1), id(2), id(3));
         let charlie = "https://charlie.example.ts.net";
@@ -1442,5 +1691,179 @@ mod tests {
         storage.visible_write = false;
         assert!(!reset(&mut storage).unwrap());
         assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn discard_damaged_active_removes_only_the_matching_corrupt_entry() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let original = json!({
+            "version": VERSION,
+            "active": one,
+            "hosts": [
+                { "pairing": one, "credential": broken.clone(), "label": EXTRA },
+                { "pairing": two, "credential": healthy(B, "other-token") },
+            ],
+            "future_envelope_field": EXTRA,
+        });
+        let mut storage = Memory::new(Some(bytes(original.clone())), legacy());
+
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.order, ["write", "delete_legacy"]);
+        assert!(storage.legacy.is_none());
+
+        let after: Value = serde_json::from_slice(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(after["active"], json!(two));
+        assert_eq!(after["hosts"], json!([original["hosts"][1].clone()]));
+        assert_eq!(after["future_envelope_field"], json!(EXTRA));
+    }
+
+    #[test]
+    fn discard_damaged_active_removes_a_malformed_cookie_entry() {
+        let one = id(1);
+        let broken = json!({
+            "origin": A,
+            "key": { "Software": VALID_KEY },
+            "token": "synthetic\ncookie",
+        });
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": broken.clone() })],
+            )),
+            None,
+        );
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn discard_damaged_active_preserves_a_usable_or_unclassified_record() {
+        let one = id(1);
+        let usable = healthy(A, TOKEN);
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": usable.clone() })],
+            )),
+            legacy(),
+        );
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&usable)).unwrap());
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+
+        // A Secure Enclave reference is deliberately never classified: whether
+        // its key is missing is a Keychain answer, not stored-data corruption.
+        #[cfg(target_os = "macos")]
+        {
+            let one = id(1);
+            let enclave = json!({
+                "origin": A,
+                "key": { "Enclave": "c3ludGhldGlj" },
+                "token": TOKEN,
+            });
+            let mut storage = Memory::new(
+                Some(stored(
+                    &one,
+                    vec![json!({ "pairing": one, "credential": enclave.clone() })],
+                )),
+                None,
+            );
+            assert!(!discard_damaged_active(&mut storage, &one, &identity(&enclave)).unwrap());
+            assert_eq!(storage.writes, 0);
+        }
+    }
+
+    #[test]
+    fn discard_damaged_active_preserves_a_record_whose_identity_changed() {
+        let one = id(1);
+        let broken = cred(A, TOKEN);
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": broken.clone() })],
+            )),
+            None,
+        );
+        let stale_identity = identity(&healthy(A, "a-newer-token"));
+        assert!(!discard_damaged_active(&mut storage, &one, &stale_identity).unwrap());
+        assert_eq!(storage.writes, 0);
+
+        // Unreadable bytes are the structural reset's case, not this one.
+        let mut storage = Memory::new(Some(b"not json".to_vec()), None);
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.writes, 0);
+    }
+
+    #[test]
+    fn recovery_of_one_pairing_cannot_remove_another_using_the_same_credential() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let stored = bytes(json!({
+            "version": VERSION,
+            "active": two,
+            "hosts": [
+                {"pairing": one, "credential": broken.clone()},
+                {"pairing": two, "credential": broken.clone()},
+            ],
+        }));
+        let mut storage = Memory::new(Some(stored.clone()), None);
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.envelope, Some(stored));
+        assert_eq!(storage.writes, 0);
+    }
+
+    #[test]
+    fn discard_damaged_active_reports_access_and_durability_failures() {
+        let one = id(1);
+        let broken = cred(A, TOKEN);
+        let stored = stored(
+            &one,
+            vec![json!({ "pairing": one, "credential": broken.clone() })],
+        );
+        let mut storage = Memory::new(Some(stored.clone()), legacy());
+        storage.fail_read_envelope = true;
+        let error = discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(Some(stored), legacy());
+        storage.visible_write = true;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn discard_damaged_active_can_finish_a_visible_removal() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let other = healthy(B, "other-token");
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![
+                    json!({ "pairing": one, "credential": broken.clone() }),
+                    json!({ "pairing": two, "credential": other.clone() }),
+                ],
+            )),
+            legacy(),
+        );
+        storage.visible_write = true;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).is_err());
+        let visible = storage.envelope.clone();
+        assert!(storage.legacy.is_some());
+
+        storage.visible_write = false;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.order, ["write", "write", "delete_legacy"]);
+        assert_eq!(storage.envelope, visible);
+        let saved = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(saved.active_pairing(), Some(two.as_str()));
+        assert_eq!(saved.credential(&two), Some(&other));
+        assert!(saved.credential(&one).is_none());
     }
 }

@@ -5,6 +5,9 @@ export const TEAM_ID = 'TEAM123456';
 export const TOPIC = 'dev.ox.mobile';
 export const DEVICE_TOKEN = `apns-${'a'.repeat(59)}`;
 export const APPROVAL_REF = 'AbCdEfGhIjKlMnOpQrStUvWx';
+// Wire vector shared with docs/mobile-push-relay-host.md and the Rust host test.
+export const PAIRING_HINT_INSTALLATION = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+export const PAIRING_HINT = 'AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ';
 export const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 
 /** A throwaway P-256 key standing in for the APNs `.p8` file. */

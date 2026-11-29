@@ -42,7 +42,7 @@ typedef struct {
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool can_submit, bool running, bool enter_sends, bool attachments,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
 // The editor's selection, reported after every text or selection change. The
@@ -58,6 +58,9 @@ void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action
 // The phone's light or dark appearance changed while OX Mobile is on screen.
 // Rust re-reads it on its own turn, and only acts on the System choice.
 void ox_mobile_appearance_changed(void);
+
+// Copy exactly this UTF-8 slice to the system clipboard on the main thread.
+bool ox_ios_copy_patch(const uint8_t *text, size_t length);
 
 // Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
 enum {

@@ -16,65 +16,81 @@ use ox_desk_core::{
     runtime::{Route, Runtime},
     store::Connection,
 };
+use uuid::Uuid;
+
+mod linked;
 
 #[derive(Clone)]
 enum Submission {
-    Waiting(String),
+    Waiting { request: String, host: Option<Uuid> },
     Complete(&'static str),
+    PreparingLinked,
     Unknown,
 }
 
 pub(super) struct WorkerForm {
     binding: Binding,
-    route: Route,
+    local_route: Option<Route>,
     task: Entity<TextareaState>,
     _input: Subscription,
     mode: WorkerMode,
     permission: ModeRequest,
+    linked: Option<linked::LinkedForm>,
     submission: Option<Submission>,
     error: Option<String>,
 }
 
 impl Mobile {
-    fn worker_launch_binding(&self) -> Option<Binding> {
-        Some(Binding::new(
-            self.client.as_ref()?.local_pairing_id().to_owned(),
-            self.scope.clone()?,
-            self.owner()?.to_owned(),
-        ))
+    fn ready_worker_parent(&self) -> Option<Binding> {
+        let binding = self.worker_binding()?;
+        let store = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)?;
+        store
+            .transcript(binding.thread())
+            .filter(|transcript| transcript.is_ready())?;
+        Some(binding)
+    }
+
+    fn initial_worker_placement(&self) -> Option<worker_launch::Placement<'_>> {
+        worker_launch::initial_placement(
+            &self.directory.routes,
+            self.scope.as_ref().map(|scope| &scope.route),
+            self.supports_linked_placement(),
+        )
     }
 
     pub(super) fn can_start_worker(&self) -> bool {
-        self.owner()
-            .and_then(|owner| {
-                self.store()
-                    .filter(|store| store.state() == &Connection::Ready)?
-                    .transcript(owner)
-            })
-            .is_some_and(|transcript| transcript.is_ready())
-            && worker_launch::routes(&self.directory.routes)
-                .next()
-                .is_some()
+        self.ready_worker_parent().is_some()
+            && worker_launch::initial_placement(
+                &self.directory.routes,
+                None,
+                self.supports_linked_placement(),
+            )
+            .is_some()
     }
 
     pub(super) fn open_worker_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != Screen::Conversation || !self.can_start_worker() {
+        if self.screen != Screen::Conversation {
             return;
         }
-        let Some(binding) = self.worker_launch_binding() else {
+        let Some((binding, placement)) = self
+            .ready_worker_parent()
+            .zip(self.initial_worker_placement())
+        else {
             return;
         };
+        let (route, linked) = match placement {
+            worker_launch::Placement::Local(route) => (Some(route.clone()), None),
+            worker_launch::Placement::Linked => (None, Some(linked::LinkedForm::default())),
+        };
         if self.worker_form.as_ref().is_none_or(|form| {
-            form.binding != binding || matches!(form.submission, Some(Submission::Complete(_)))
+            form.binding != binding
+                || matches!(
+                    form.submission,
+                    Some(Submission::Complete(_) | Submission::PreparingLinked)
+                )
         }) {
-            let preferred = self.scope.as_ref().map(|scope| &scope.route);
-            let Some(route) = worker_launch::routes(&self.directory.routes)
-                .find(|route| Some(*route) == preferred)
-                .or_else(|| worker_launch::routes(&self.directory.routes).next())
-                .cloned()
-            else {
-                return;
-            };
             let task = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(3, 8)
@@ -86,14 +102,31 @@ impl Mobile {
             });
             self.worker_form = Some(WorkerForm {
                 binding,
-                route,
+                local_route: route,
                 task,
                 _input: input,
                 mode: WorkerMode::Session,
                 permission: ModeRequest::Inherit,
+                linked,
                 submission: None,
                 error: None,
             });
+        } else if let Some(form) = self.worker_form.as_mut()
+            && form.submission.is_none()
+        {
+            // Reopening the form keeps the task and linked placement, but
+            // requires another look at the destinations before submitting.
+            if let Some(linked) = &mut form.linked {
+                linked.invalidate_inventory();
+            } else {
+                form.linked = linked;
+            }
+            if form.local_route.as_ref().is_none_or(|selected| {
+                !worker_launch::routes(&self.directory.routes).any(|offered| offered == selected)
+            }) {
+                form.local_route = route;
+                form.mode = WorkerMode::Session;
+            }
         }
         self.interrupt_tap();
         self.navigate(Screen::WorkerLaunch, window, cx);
@@ -101,7 +134,7 @@ impl Mobile {
 
     pub(super) fn worker_reply(&self, events: &[LinkEvent]) -> Option<worker_launch::Reply> {
         let form = self.worker_form.as_ref()?;
-        let Submission::Waiting(request) = form.submission.as_ref()? else {
+        let Submission::Waiting { request, host } = form.submission.as_ref()? else {
             return None;
         };
         // This receiver belongs to the same subscription that sent the
@@ -109,7 +142,7 @@ impl Mobile {
         // receiver starts, even if another thread now owns the view.
         events
             .iter()
-            .find_map(|event| worker_launch::reply(request, event))
+            .find_map(|event| worker_launch::reply(request, *host, event))
     }
 
     pub(super) fn finish_worker(&mut self, reply: worker_launch::Reply) {
@@ -120,44 +153,81 @@ impl Mobile {
             worker_launch::Reply::Accepted => Some(Submission::Complete(
                 "The host accepted the worker. Find it in Live sessions.",
             )),
+            worker_launch::Reply::PreparingLinked => Some(Submission::PreparingLinked),
             worker_launch::Reply::NeedsApproval => Some(Submission::Complete(
                 "The worker needs a person. Check the conversation and Live sessions for the request.",
             )),
             worker_launch::Reply::Unknown => Some(Submission::Unknown),
             worker_launch::Reply::Refused(error) => {
-                form.error = Some(error);
+                if let Some(linked) = &mut form.linked {
+                    linked.invalidate_inventory();
+                    form.error = Some("The source host refused the linked worker. Check linked hosts before trying again.".into());
+                } else {
+                    form.error = Some(error);
+                }
                 None
             }
         };
     }
 
     pub(super) fn worker_connection_replaced(&mut self) {
-        if let Some(form) = self.worker_form.as_mut()
-            && matches!(form.submission, Some(Submission::Waiting(_)))
-        {
-            form.submission = Some(Submission::Unknown);
+        let hardware_supported = self.supports_worker_hardware();
+        if let Some(form) = self.worker_form.as_mut() {
+            if matches!(form.submission, Some(Submission::Waiting { .. })) {
+                form.submission = Some(Submission::Unknown);
+            } else if form.submission.is_none()
+                && let Some(linked) = &mut form.linked
+            {
+                linked.invalidate_inventory();
+                if !hardware_supported {
+                    linked.clear_hardware();
+                }
+            }
         }
     }
 
-    fn submit_worker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_worker(
+        &mut self,
+        choice: Option<&worker_launch::Choice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(form) = self.worker_form.as_ref() else {
             return;
         };
         if self.screen != Screen::WorkerLaunch
             || form.submission.is_some()
-            || self.worker_launch_binding().as_ref() != Some(&form.binding)
-            || !self.can_start_worker()
+            || self.ready_worker_parent().as_ref() != Some(&form.binding)
         {
             return;
         }
-        let request = worker_launch::start(
-            form.binding.thread(),
-            &form.route,
-            &self.directory.routes,
-            form.task.read(cx).value().as_ref(),
-            form.mode,
-            form.permission,
-        );
+        let task = form.task.read(cx).value();
+        let request = match (&form.linked, choice) {
+            (None, None) => {
+                let Some(route) = &form.local_route else {
+                    return;
+                };
+                worker_launch::start(
+                    form.binding.thread(),
+                    route,
+                    &self.directory.routes,
+                    task.as_ref(),
+                    form.mode,
+                    form.permission,
+                )
+            }
+            (Some(linked), Some(choice))
+                if self.supports_linked_placement() && linked.choice().as_ref() == Some(choice) =>
+            {
+                linked.review.start(
+                    choice,
+                    form.binding.thread(),
+                    task.as_ref(),
+                    self.supports_worker_hardware(),
+                )
+            }
+            _ => return,
+        };
         let result = request.and_then(|request| {
             let store = self
                 .store()
@@ -169,7 +239,10 @@ impl Mobile {
         if let Some(form) = self.worker_form.as_mut() {
             match result {
                 Ok(request) => {
-                    form.submission = Some(Submission::Waiting(request));
+                    form.submission = Some(Submission::Waiting {
+                        request,
+                        host: choice.map(|choice| choice.host),
+                    });
                     form.error = None;
                     window.blur(cx);
                 }
@@ -184,15 +257,22 @@ impl Mobile {
         let Some(form) = self
             .worker_form
             .as_ref()
-            .filter(|form| self.worker_launch_binding().as_ref() == Some(&form.binding))
+            .filter(|form| self.worker_binding().as_ref() == Some(&form.binding))
         else {
             return view.child("This conversation changed. Go back and open Start worker again.");
         };
         if let Some(submission) = &form.submission {
+            let linked = form.linked.is_some();
             return view.child(match submission {
-                Submission::Waiting(_) => "Waiting for the host to confirm the worker.",
+                Submission::Waiting { .. } => "Waiting for the host to confirm the worker.",
                 Submission::Complete(message) => message,
+                Submission::PreparingLinked => "The source host is preparing the checkout. Follow this worker in the conversation’s Workers list.",
+                Submission::Unknown if linked => "The source host did not confirm the request. Check Workers before starting another worker.",
                 Submission::Unknown => "The host did not confirm the request. Check Live sessions before starting another worker.",
+            }).when(linked && matches!(submission, Submission::PreparingLinked | Submission::Unknown), |view| {
+                view.child(button("check-worker-roster", "View Workers").on_click(
+                    cx.listener(|app, _, window, cx| app.open_placement_workers(window, cx)),
+                ))
             }).when(matches!(submission, Submission::Unknown), |view| {
                 view.child(button("new-worker-form", "Start a separate worker").on_click(
                     cx.listener(|app, _, window, cx| {
@@ -207,6 +287,14 @@ impl Mobile {
         if let Some(error) = &form.error {
             view = view.child(div().text_color(cx.theme().danger).child(error.clone()));
         }
+        if let Some(linked) = &form.linked {
+            return view.child(self.linked_placement_screen(form, linked, cx));
+        }
+        let Some(route) = &form.local_route else {
+            return view.child("No worker route is available on this host.");
+        };
+        let local_route_offered =
+            worker_launch::routes(&self.directory.routes).any(|offered| offered == route);
         let routes = column().child("Model route").children(
             worker_launch::routes(&self.directory.routes)
                 .enumerate()
@@ -214,25 +302,16 @@ impl Mobile {
                     let label = route.label();
                     let route = route.clone();
                     button(("worker-model-route", index), label)
-                        .selected(form.route == route)
+                        .selected(form.local_route.as_ref() == Some(&route))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(form) = app
-                                .worker_form
-                                .as_mut()
-                                .filter(|form| form.submission.is_none())
-                            {
-                                form.route = route.clone();
+                            if let Some(form) = app.editable_worker_form() {
+                                form.local_route = Some(route.clone());
                                 form.mode = WorkerMode::Session;
                                 cx.notify();
                             }
                         }))
                 }),
         );
-        let modes = [
-            (WorkerMode::Session, "Session"),
-            (WorkerMode::Goal, "Goal"),
-            (WorkerMode::Workflow, "Workflow"),
-        ];
         let permissions = [
             ModeRequest::Inherit,
             ModeRequest::Level(Level::Read),
@@ -240,36 +319,35 @@ impl Mobile {
             ModeRequest::Level(Level::Classifier),
         ];
         view.child("The worker starts on this host in this project.")
+            .when(self.supports_linked_placement(), |view| {
+                view.child(
+                    button("choose-linked-worker-host", "Choose linked host").on_click(
+                        cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx)),
+                    ),
+                )
+            })
             .child(keyboard_on_tap(
                 Textarea::new(&form.task),
                 form.task.read(cx).focus_handle(cx),
             ))
             .child(routes)
             .child(
-                column().child("Run as").children(
-                    modes
-                        .into_iter()
-                        .filter(|(mode, _)| match mode {
-                            WorkerMode::Session => true,
-                            WorkerMode::Goal => form.route.runtime == Runtime::Codex,
-                            WorkerMode::Workflow => form.route.runtime == Runtime::Claude,
-                        })
-                        .enumerate()
-                        .map(|(index, (mode, label))| {
-                            button(("worker-run-mode", index), label)
-                                .selected(form.mode == mode)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(form) = app
-                                        .worker_form
-                                        .as_mut()
-                                        .filter(|form| form.submission.is_none())
-                                    {
-                                        form.mode = mode;
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                ),
+                column()
+                    .child("Run as")
+                    .children(
+                        modes(route.runtime)
+                            .enumerate()
+                            .map(|(index, (mode, label))| {
+                                button(("worker-run-mode", index), label)
+                                    .selected(form.mode == mode)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if let Some(form) = app.editable_worker_form() {
+                                            form.mode = mode;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
             )
             .child(
                 column()
@@ -281,16 +359,12 @@ impl Mobile {
                             .map(|(index, permission)| {
                                 let label = match permission {
                                     ModeRequest::Inherit => "Inherit from conversation",
-                                    ModeRequest::Level(level) => level.label(form.route.runtime),
+                                    ModeRequest::Level(level) => level.label(route.runtime),
                                 };
                                 button(("worker-permission", index), label)
                                     .selected(form.permission == permission)
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(form) = app
-                                            .worker_form
-                                            .as_mut()
-                                            .filter(|form| form.submission.is_none())
-                                        {
+                                        if let Some(form) = app.editable_worker_form() {
                                             form.permission = permission;
                                             cx.notify();
                                         }
@@ -302,9 +376,27 @@ impl Mobile {
                 button("submit-worker", "Start worker")
                     .primary()
                     .disabled(
-                        !self.can_start_worker() || form.task.read(cx).value().trim().is_empty(),
+                        !local_route_offered
+                            || self.ready_worker_parent().is_none()
+                            || form.task.read(cx).value().trim().is_empty(),
                     )
-                    .on_click(cx.listener(|app, _, window, cx| app.submit_worker(window, cx))),
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx)),
+                    ),
             )
     }
+}
+
+fn modes(runtime: Runtime) -> impl Iterator<Item = (WorkerMode, &'static str)> {
+    [
+        (WorkerMode::Session, "Session"),
+        (WorkerMode::Goal, "Goal"),
+        (WorkerMode::Workflow, "Workflow"),
+    ]
+    .into_iter()
+    .filter(move |(mode, _)| match mode {
+        WorkerMode::Session => true,
+        WorkerMode::Goal => runtime == Runtime::Codex,
+        WorkerMode::Workflow => runtime == Runtime::Claude,
+    })
 }

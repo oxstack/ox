@@ -98,7 +98,11 @@ impl Editor {
 
 impl Providers {
     pub(super) fn begin_edit_legacy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((legacy, revision)) = self.legacy.as_ref().filter(|_| !self.busy) else {
+        let Some((legacy, revision)) = self
+            .legacy
+            .as_ref()
+            .filter(|_| !self.busy && self.provider_editor.is_none())
+        else {
             return;
         };
         self.legacy_editor = Some(Editor::new(legacy, revision, window, cx));

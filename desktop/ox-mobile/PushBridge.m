@@ -4,6 +4,7 @@
 
 static NSString *const OXApprovalContainerKey = @"ox";
 static NSString *const OXApprovalRefKey = @"approval_ref";
+static NSString *const OXPairingHintKey = @"pairing_hint";
 static const NSUInteger OXMaxSeenResponses = 16;
 
 @interface OXPushBridge : NSObject <UNUserNotificationCenterDelegate>
@@ -110,14 +111,18 @@ static const NSUInteger OXMaxSeenResponses = 16;
         return;
     }
 
-    // The relay payload is `{ "aps": ..., "ox": { "approval_ref": ... } }`.
-    // Nothing else in the payload is read, and the UTF-8 bytes are validated
-    // against the relay's EVENT_REF_PATTERN in Rust.
+    // Read only the approval reference and the optional routing hint. Rust
+    // distinguishes an absent hint from a field with a malformed value.
     NSData *bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
     if (bytes.length == 0 || bytes.length > 4096) {
         return;
     }
-    ox_ios_push_bridge_tap((const uint8_t *)bytes.bytes, (uintptr_t)bytes.length);
+    id hint = ((NSDictionary *)container)[OXPairingHintKey];
+    NSData *hintBytes = [hint isKindOfClass:NSString.class] && [(NSString *)hint length] == 43
+        ? [(NSString *)hint dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    ox_ios_push_bridge_tap((const uint8_t *)bytes.bytes, (uintptr_t)bytes.length,
+                          hint != nil, (const uint8_t *)hintBytes.bytes,
+                          (uintptr_t)hintBytes.length);
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center

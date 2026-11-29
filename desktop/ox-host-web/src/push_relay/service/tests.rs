@@ -18,6 +18,15 @@ fn routing(value: &str) -> RoutingToken {
     RoutingToken::new(value).unwrap()
 }
 
+#[test]
+fn routing_hint_v1_matches_the_wire_vector() {
+    let installation = InstallationId::new(&URL_SAFE_NO_PAD.encode([0u8; 32])).unwrap();
+    assert_eq!(
+        installation.routing_hint_v1(),
+        "AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ"
+    );
+}
+
 fn state_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -227,6 +236,75 @@ async fn enable_stays_pending_until_the_relay_confirms_the_exact_generation() {
         }
         _ => panic!("expected a registration"),
     }
+}
+
+#[tokio::test]
+async fn routing_hint_survives_token_rotation_and_changes_after_reenrollment() {
+    let dir = state_dir();
+    write_config(dir.path());
+    let service = Service::new(dir.path().to_path_buf());
+    let member = |_: &str| true;
+    let fake = Fake::new([], []);
+    let phone = "phone-1";
+
+    assert_eq!(
+        service.status_with_hint(phone).await,
+        (Status::Disabled, None)
+    );
+    service
+        .enable(phone, Provider::Apns, routing("routing-token-one"))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.status_with_hint(phone).await,
+        (Status::Pending, None)
+    );
+    assert_eq!(
+        service.reconcile_one(phone, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    let (status, hint) = service.status_with_hint(phone).await;
+    assert_eq!(status, Status::Enabled);
+    let hint = hint.unwrap();
+    assert_eq!(hint.len(), 43);
+
+    service
+        .enable(phone, Provider::Apns, routing("routing-token-two"))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.status_with_hint(phone).await,
+        (Status::Pending, None)
+    );
+    assert_eq!(
+        service.reconcile_one(phone, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    assert_eq!(
+        service.status_with_hint(phone).await,
+        (Status::Enabled, Some(hint.clone()))
+    );
+
+    assert_eq!(service.disable(phone).await, Ok(Status::Disabled));
+    assert_eq!(
+        service.status_with_hint(phone).await,
+        (Status::Disabled, None)
+    );
+    assert_eq!(
+        service.reconcile_one(phone, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    service
+        .enable(phone, Provider::Apns, routing("routing-token-two"))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.reconcile_one(phone, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    let (status, new_hint) = service.status_with_hint(phone).await;
+    assert_eq!(status, Status::Enabled);
+    assert_ne!(new_hint.unwrap(), hint);
 }
 
 #[tokio::test]

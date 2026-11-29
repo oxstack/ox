@@ -99,7 +99,7 @@ alert can be dispatched.
 A paired phone uses the existing signed settings request to read or change its
 own native push enrollment. The caller is the authenticated paired device; the
 request carries no device id, and an expired, removed, desktop or worker-host
-pairing is refused. Every successful reply has exactly one field:
+pairing is refused. The existing requests keep their one-field reply:
 
 ```json
 {"status": "not_configured"}
@@ -108,6 +108,7 @@ pairing is refused. Every successful reply has exactly one field:
 | Request | Effect |
 | --- | --- |
 | `{"action":"native_push_status"}` | Read the current state. |
+| `{"action":"native_push_status","routing_hint_version":1}` | Read the current state and this phone's opaque routing hint when its enrollment is enabled. |
 | `{"action":"native_push_enable","provider":"apns","routing_token":"..."}` | Record this phone's opt-in. `provider` is `apns` or `fcm`; the token is the provider routing token. |
 | `{"action":"native_push_disable"}` | Make this phone ineligible at once and revoke it at the relay. |
 
@@ -125,3 +126,17 @@ diagnostic. Relay work happens in the background; a timeout is not success and
 only the relay's answer for the exact operation generation settles the record.
 A local revocation is written before the relay is told, so delivery stops even
 when the relay cannot be reached.
+
+An enabled version-1 status reply adds the string field `routing_hint`.
+Other statuses omit it. Hosts that lack version-1 support reject the extended
+request. The client can retry the original status request to read enrollment
+state from such hosts.
+
+The version-1 hint is unpadded base64url of SHA-256 over the UTF-8 bytes of
+`ox.push_pairing_hint.v1`, one zero byte, and the ASCII bytes of the installation
+ID as written on the host-to-relay wire. The ID text is hashed directly. For
+the installation ID `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`, the hint is
+`AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ`. The hint survives a confirmed
+provider token rotation and changes when a completed revocation is followed
+by a new enrollment. The phone can use it as an enrollment selector. Approval
+lookup and decisions still use the authenticated pairing and the live ask.

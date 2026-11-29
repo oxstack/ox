@@ -19,14 +19,14 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
-#[cfg(target_os = "android")]
-use gpui::EntityInputHandler as _;
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    list, prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
+    prelude::FluentBuilder, px, relative,
 };
+#[cfg(target_os = "android")]
+use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
@@ -34,6 +34,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
     text::TextView,
 };
 use ox_desk_core::{
@@ -71,6 +72,7 @@ use crate::{
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
+mod attachment_picker;
 #[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -110,6 +112,7 @@ enum Screen {
     Handoff,
     WorkerLaunch,
     MoveDestinations,
+    WorkerLinks,
     LinkedWorkers,
     Settings,
     Connection,
@@ -136,6 +139,7 @@ enum SessionOpen {
     Tap {
         generation: u64,
         thread: Option<String>,
+        destination: Option<Box<remote::ApprovalPairing>>,
     },
 }
 
@@ -219,6 +223,7 @@ impl SuggestionRow {
 struct TappedApproval {
     scope: Scope,
     thread: Option<String>,
+    destination: Option<remote::ApprovalPairing>,
 }
 
 /// The open "Continue in…" form. Its source binding is fixed when it opens, so
@@ -315,6 +320,8 @@ pub(crate) struct Mobile {
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
+    #[cfg(target_os = "android")]
+    _text_scale_events: Task<()>,
     enter_key: EnterKey,
     enter_key_back: Screen,
     before_test: Screen,
@@ -331,6 +338,7 @@ pub(crate) struct Mobile {
     pub(crate) move_destinations: move_destinations::Review,
     move_control: Option<move_controls::MoveControlState>,
     pub(crate) move_review_task: Option<Task<()>>,
+    worker_links: Option<Entity<crate::worker_links::WorkerLinks>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     /// The debounced file search for the token under the caret. Dropping it
@@ -367,6 +375,8 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
+    image_picker: attachment_picker::Picker,
+    _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
@@ -441,6 +451,10 @@ pub(crate) struct Mobile {
     /// Set only when stored pairing data cannot be decoded. A temporary
     /// access failure leaves this false, so the reset action is not offered.
     unreadable_storage: bool,
+    /// The active pairing whose saved credential decoded but is damaged.
+    /// Holds the opaque local identity for the locked revalidation; never
+    /// displayed.
+    damaged_pairing: Option<remote::DamagedPairing>,
     notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
@@ -455,6 +469,12 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    no_saved_pairing: bool,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    native_pairing_entry: i64,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    _native_pairing_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
@@ -463,6 +483,10 @@ pub(crate) struct Mobile {
     tap: Taps<TappedApproval>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap_task: Option<Task<()>>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    recovering_tap_startup: bool,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    opening_cross_host_tap: bool,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     android_tap_booting: bool,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -484,8 +508,25 @@ impl Mobile {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let enter_key = preferences::load_enter_key();
-        let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
+        #[cfg(target_os = "android")]
+        let text_scale_events = {
+            let changes = crate::android_text_scale::watch();
+            cx.spawn_in(window, async move |app, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if app
+                        .update_in(cx, |app, _, cx| app.sync_android_text_size(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let address_placeholder = "Host address or link";
+        #[cfg(not(target_os = "android"))]
+        let address_placeholder = "Host address or invitation link";
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(address_placeholder));
         let code = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Pairing code")
@@ -500,6 +541,19 @@ impl Mobile {
                 while let Ok(event) = events.recv_async().await {
                     if this
                         .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        let image_picker_events = {
+            let events = attachment_picker::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| app.finish_image_pick(event, cx))
                         .is_err()
                     {
                         break;
@@ -556,7 +610,10 @@ impl Mobile {
                 ) && this.enter_key == EnterKey::Send
                     && this.screen == Screen::Conversation
                     && this.can_submit()
-                    && !input.read(cx).value().trim().is_empty()
+                    && (!input.read(cx).value().trim().is_empty()
+                        || this
+                            .store()
+                            .is_some_and(|store| !store.draft_images(this.owner()).is_empty()))
                     && input.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     })
@@ -631,9 +688,30 @@ impl Mobile {
                                 if app.android_tap_booting {
                                     app.pending_android_tap = Some(reference);
                                 } else {
-                                    app.follow_tap(reference.as_str(), window, cx);
+                                    app.follow_tap(
+                                        reference.as_str(),
+                                        reference.pairing_hint(),
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let native_pairing_events = {
+            let openings = crate::native_pairing::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(ticket) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.open_native_pairing(ticket, window, cx);
                         })
                         .is_err()
                     {
@@ -648,6 +726,8 @@ impl Mobile {
             appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
+            #[cfg(target_os = "android")]
+            _text_scale_events: text_scale_events,
             enter_key,
             enter_key_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -663,6 +743,7 @@ impl Mobile {
             move_destinations: move_destinations::Review::default(),
             move_control: None,
             move_review_task: None,
+            worker_links: None,
             #[cfg(target_os = "android")]
             composer,
             mention_task: None,
@@ -690,6 +771,8 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
+            image_picker: attachment_picker::Picker::default(),
+            _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
@@ -746,6 +829,7 @@ impl Mobile {
             busy: false,
             error: None,
             unreadable_storage: false,
+            damaged_pairing: None,
             notice: None,
             request: None,
             events: None,
@@ -757,6 +841,12 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            no_saved_pairing: false,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            native_pairing_entry: 0,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            _native_pairing_events: native_pairing_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
@@ -765,6 +855,10 @@ impl Mobile {
             tap: Taps::new(),
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap_task: None,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            recovering_tap_startup: false,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            opening_cross_host_tap: false,
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             android_tap_booting: true,
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -809,6 +903,8 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
+                #[cfg(target_os = "android")]
+                app.sync_android_text_size(cx);
                 app.sync_platform_appearance(cx);
             }
         });
@@ -829,18 +925,39 @@ impl Mobile {
                 {
                     app.android_tap_booting = false;
                 }
-                // A buffered tap with no readable pairing belongs to no
-                // host the phone can identify.
-                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if !matches!(&result, Ok(Some(_))) {
-                    app.discard_taps();
-                }
                 match result {
                     Ok(Some((pairing, origin, client, identity))) => {
                         app.connected(pairing, origin, client, identity, window, cx)
                     }
-                    Ok(None) => cx.notify(),
-                    Err(error) => app.load_failed(error, cx),
+                    Ok(None) => {
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        app.discard_taps();
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        {
+                            app.no_saved_pairing = true;
+                            app.sync_native_pairing_entry();
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        app.load_failed(error, cx);
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        {
+                            app.recovering_tap_startup = true;
+                        }
+                        #[cfg(target_os = "ios")]
+                        app.tapped(window, cx);
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        if let Some(tap) = app.pending_android_tap.take() {
+                            app.follow_tap(tap.as_str(), tap.pairing_hint(), window, cx);
+                        }
+                    }
                 }
             });
         }));
@@ -1206,22 +1323,28 @@ impl Mobile {
     fn sync_native_composer(&mut self) {
         let owner = self.current_composer_owner();
         if owner != self.composer_owner {
+            self.image_picker.invalidate();
             self.composer_epoch += 1;
             self.composer_revision = 0;
             self.composer_caret = None;
             self.composer_owner = owner;
         }
-        let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
+        let (visible, conversation, can_submit, running, attachments, text) = match &self
+            .composer_owner
+        {
             ComposerOwner::Conversation(_, owner, _) => {
                 let id = owner.as_deref();
                 let running = id
                     .and_then(|id| self.store()?.transcript(id))
                     .is_some_and(|transcript| transcript.active_turn().is_some());
                 let text = self.store().map_or("", |store| store.draft(id));
-                (true, true, self.can_submit(), running, text)
+                let attachments = self
+                    .store()
+                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                (true, true, self.can_submit(), running, attachments, text)
             }
-            ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
-            ComposerOwner::Hidden => (false, false, false, false, ""),
+            ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Hidden => (false, false, false, false, false, ""),
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
@@ -1239,6 +1362,7 @@ impl Mobile {
                 can_submit,
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
+                attachments,
             },
             text,
             &suggestions,
@@ -1313,11 +1437,14 @@ impl Mobile {
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
-                let has_text = !text.trim().is_empty();
+                let has_input = !text.trim().is_empty()
+                    || self
+                        .store()
+                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
                 self.edit_conversation(text);
                 self.clear_mention_search();
                 self.composer_caret = None;
-                if has_text && self.can_submit() {
+                if has_input && self.can_submit() {
                     self.submit(window, cx);
                 } else {
                     self.schedule_draft_save(window, cx);
@@ -1380,11 +1507,26 @@ impl Mobile {
     }
 
     /// The cached load failed before a screen was shown. Only unreadable bytes
-    /// offer the reset; a temporary access failure keeps the data and shows
-    /// the error alone.
+    /// offer the structural reset, and only a typed local defect offers the
+    /// damaged-pairing removal; a temporary access failure keeps the data and
+    /// shows the error alone.
     fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
-        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.note_load_failure(&error);
         self.failure(error, cx);
+    }
+
+    /// Remember which explicit recovery, if any, this load error allows.
+    fn note_load_failure(&mut self, error: &io::Error) {
+        if let Some(damaged) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<remote::DamagedPairing>())
+        {
+            self.damaged_pairing = Some(damaged.clone());
+            self.unreadable_storage = false;
+        } else {
+            self.damaged_pairing = None;
+            self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        }
     }
 
     /// Explicitly discard stored pairing data this build cannot read, then let
@@ -1393,6 +1535,7 @@ impl Mobile {
         if self.busy {
             return;
         }
+        self.interrupt_tap();
         self.busy = true;
         self.navigation_locked = true;
         self.error = None;
@@ -1437,14 +1580,63 @@ impl Mobile {
         cx.notify();
     }
 
+    /// Explicitly remove one pairing whose saved device key or session is
+    /// damaged, then let the user pair again. Never runs on its own. The
+    /// identity is revalidated against the stored record under the storage
+    /// lock, so a changed or usable record is preserved.
+    fn reset_damaged_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(damaged) = self.damaged_pairing.clone() else {
+            return;
+        };
+        if self.busy || self.screen != Screen::Pair {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "Pairing removed from this phone. Revoke the old device on the host, then pair again."
+                                .into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "The saved pairing changed or is usable; nothing was removed.".into(),
+                        );
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
+            self.interrupt_tap();
+        }
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
             self.clear_move_offer();
             self.flush_drafts();
+            self.image_picker.invalidate();
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
@@ -1550,12 +1742,17 @@ impl Mobile {
         if self.screen == Screen::Devices && screen != Screen::Devices {
             self.devices.leave();
         }
+        if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
+            self.worker_links = None;
+        }
         self.screen = screen;
         if screen == Screen::Conversation {
             self.refresh_move_offer(window, cx);
         }
         self.error = None;
         self.notice = None;
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        self.sync_native_pairing_entry();
         if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
         }
@@ -1638,7 +1835,7 @@ impl Mobile {
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
-                            app.unreadable_storage = true;
+                            app.note_load_failure(&error);
                         }
                         let error = if matches!(
                             error.kind(),
@@ -1652,8 +1849,13 @@ impl Mobile {
                             error
                         };
                         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-                        if _native_form {
-                            crate::native_pairing::show_error(&error.to_string());
+                        {
+                            app.sync_native_pairing_entry();
+                            if _native_form {
+                                crate::native_pairing::show_error(
+                                    "Check the host address and pairing code, then try again.",
+                                );
+                            }
                         }
                         app.failure(error, cx);
                     }
@@ -1667,6 +1869,7 @@ impl Mobile {
         if self.busy || self.qr_scanning {
             return;
         }
+        self.interrupt_tap();
         self.qr_scanning = true;
         self.error = None;
         window.blur(cx);
@@ -1740,7 +1943,7 @@ impl Mobile {
         {
             self.bind_android_alerts(window, cx);
             if let Some(reference) = self.pending_android_tap.take() {
-                self.follow_tap(reference.as_str(), window, cx);
+                self.follow_tap(reference.as_str(), reference.pairing_hint(), window, cx);
             }
         }
     }
@@ -1763,6 +1966,10 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        {
+            self.recovering_tap_startup = false;
+        }
         self.pair_back = None;
         self.unreadable_storage = false;
     }
@@ -1824,6 +2031,7 @@ impl Mobile {
         // them for the next one.
         self.host_connection.reset();
         self.account = Account::default();
+        self.damaged_pairing = None;
         self.terminal = None;
         self.login = None;
         self.status = None;
@@ -2063,12 +2271,27 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+        if self.busy {
+            return;
+        }
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let cross_tap = match &intent {
+            SessionOpen::Tap {
+                destination: Some(destination),
+                ..
+            } if !self.is_tap_host_current(destination) => Some(destination.client.clone()),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
+        let cross_tap: Option<PairedClient> = None;
+        let switching_for_tap = cross_tap.is_some();
+        let Some(client) = cross_tap.or_else(|| self.client.clone()) else {
             return;
         };
         let binding = client.local_pairing_id().to_owned();
+        let source_epoch = self.pairing_epoch;
         self.busy = true;
-        if !matches!(&intent, SessionOpen::LinkedWorker(_)) {
+        if !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
             self.error = None;
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
@@ -2084,6 +2307,11 @@ impl Mobile {
             _ => None,
         };
         let task = cx.background_spawn(async move {
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            if switching_for_tap {
+                return remote::subscribe_approval(&client, subscribing)
+                    .map(|(session, directory)| (session, Some((client, directory))));
+            }
             if let Some((receipt, saved)) = target {
                 remote::subscribe_move(&receipt, &saved)
                     .map(|moved| (moved.session, Some((moved.client, moved.directory))))
@@ -2120,7 +2348,11 @@ impl Mobile {
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap = match &intent {
-                    SessionOpen::Tap { generation, thread } => Some((generation, thread)),
+                    SessionOpen::Tap {
+                        generation,
+                        thread,
+                        destination,
+                    } => Some((generation, thread, destination.as_deref())),
                     _ => None,
                 };
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2148,10 +2380,12 @@ impl Mobile {
                 // The pairing can be removed while the subscription opens. A
                 // session from the old host must not replace the pairing
                 // screen, and no completion from it may navigate.
-                if app
-                    .client
-                    .as_ref()
-                    .is_none_or(|client| client.local_pairing_id() != binding)
+                if app.pairing_epoch != source_epoch
+                    || (!switching_for_tap
+                        && app
+                            .client
+                            .as_ref()
+                            .is_none_or(|client| client.local_pairing_id() != binding))
                 {
                     cx.notify();
                     return;
@@ -2172,7 +2406,7 @@ impl Mobile {
                             target_os = "ios",
                             all(target_os = "android", feature = "android-fcm")
                         ))]
-                        if let Some((generation, _)) = tap {
+                        if let Some((generation, _, _)) = tap {
                             app.tap.settle(*generation, tap::Notice::Unreachable);
                             app.pump_tap(window, cx);
                             cx.notify();
@@ -2189,7 +2423,7 @@ impl Mobile {
                 };
                 let resolved = Scope {
                     project: session.store.profile().project.clone(),
-                    route: scope.route,
+                    route: scope.route.clone(),
                 };
                 if opened.is_some_and(|opened| opened.scope != resolved) {
                     app.catalog.clear_pending();
@@ -2204,9 +2438,16 @@ impl Mobile {
                 // from the active session. Keep its first snapshot until the
                 // replacement store has those drafts and restore markers.
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                let tap_snapshot = if let Some((generation, thread)) = tap {
+                let mut target = target;
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+                let tap_snapshot = if let Some((generation, thread, destination)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if destination.is_some_and(|destination| !destination.still_eligible()) {
+                        app.tap.settle(*generation, tap::Notice::ChoosePairedHost);
                         cx.notify();
                         return;
                     }
@@ -2216,7 +2457,13 @@ impl Mobile {
                         cx.notify();
                         return;
                     };
-                    let live = match tap::snapshot_reference(&first, &resolved, thread.as_deref()) {
+                    let expected_scope = if switching_for_tap { &scope } else { &resolved };
+                    let live = match tap::snapshot_reference(
+                        &first,
+                        expected_scope,
+                        thread.as_deref(),
+                        switching_for_tap,
+                    ) {
                         Ok(live) => live,
                         Err(notice) => {
                             app.tap.settle(*generation, notice);
@@ -2237,6 +2484,25 @@ impl Mobile {
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
+                    }
+                    if let (Some(destination), Some((client, directory))) =
+                        (destination, target.take())
+                    {
+                        app.adopt_host(
+                            destination.pairing.clone(),
+                            destination.origin.clone(),
+                            client,
+                            destination.identity.clone(),
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = true;
+                        app.opening_cross_host_tap = false;
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                    }
+                    if let Some(destination) = destination {
+                        app.bind_tapped_alerts(&destination.identity);
                     }
                     Some(first)
                 } else {
@@ -2322,6 +2588,7 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
+                app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
                 if draft_changed {
@@ -2346,7 +2613,7 @@ impl Mobile {
                     app.navigate(Screen::Sessions, window, cx);
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if let Some((_, thread)) = tap {
+                if let Some((_, thread, _)) = tap {
                     app.show_tapped(thread.clone(), window, cx);
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
@@ -2593,6 +2860,9 @@ impl Mobile {
                     self.list.remeasure_items(index..index + 1);
                 }
             }
+        }
+        if owner != self.list_owner {
+            self.image_picker.invalidate();
         }
         self.list_owner = owner.clone();
         self.list_len = len;
@@ -3030,6 +3300,7 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
         let draft = store.draft(owner.as_deref());
@@ -3332,6 +3603,8 @@ impl Mobile {
     fn interrupt_tap(&mut self) {
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
+            self.recovering_tap_startup = false;
+            self.opening_cross_host_tap = false;
             self.tap.cancel();
             drop(self.tap_task.take());
         }
@@ -3359,49 +3632,138 @@ impl Mobile {
     /// inbox: this returns without sending anything.
     #[cfg(target_os = "ios")]
     fn tapped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.client.is_none() || self.screen == Screen::Pair {
+        if (self.client.is_none() || self.screen == Screen::Pair) && !self.recovering_tap_startup {
             return;
         }
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        self.follow_tap(tap.approval_ref.as_str(), window, cx);
+        self.follow_tap(tap.approval_ref.as_str(), &tap.pairing_hint, window, cx);
     }
 
-    fn follow_tap(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Push carries an opaque reference without a host address. The moved
-        // conversation has not selected a new host for approval alerts.
-        if self.temporary_host {
-            self.notice =
-                Some("Choose the alert’s host in Paired hosts to review pending approvals.".into());
-            cx.notify();
+    fn save_alert_routing_hint(&self, hint: Option<crate::approval_routing::PairingHint>) {
+        if let (Some(pairing), Some(client)) = (&self.pairing, &self.client) {
+            let _ = crate::credentials::save_routing_hint(pairing, client.local_pairing_id(), hint);
+        }
+    }
+
+    fn follow_tap(
+        &mut self,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::approval_routing::TapHint;
+
+        if self.screen == Screen::Pair && !self.recovering_tap_startup {
             return;
         }
-        let Some(client) = self.client.clone().filter(|_| self.screen != Screen::Pair) else {
-            return;
+        let destination = match hint {
+            TapHint::Routed(hint) => match remote::ApprovalPairing::open(hint) {
+                Ok(Some(destination)) => Some(destination),
+                _ => return self.tap_needs_pairing(cx),
+            },
+            TapHint::Legacy if !self.temporary_host => None,
+            _ => return self.tap_needs_pairing(cx),
         };
-        let pairing = client.local_pairing_id().to_owned();
-        let generation = self.tap.begin(reference, &pairing);
-        // A newer tap cancels the lookup of the older one.
+        let client = match &destination {
+            Some(destination) => destination.client.clone(),
+            None => {
+                let Some(client) = self.client.clone() else {
+                    return self.tap_needs_pairing(cx);
+                };
+                if !self.pairing.as_ref().is_some_and(|saved| {
+                    crate::credentials::accepts_approval_tap(saved, client.local_pairing_id(), hint)
+                        .unwrap_or(false)
+                }) {
+                    return self.tap_needs_pairing(cx);
+                }
+                client
+            }
+        };
+        let identity = client.local_pairing_id().to_owned();
+        let generation = self.tap.begin(reference, &identity);
+        self.opening_cross_host_tap = destination
+            .as_ref()
+            .is_some_and(|destination| !self.is_tap_host_current(destination));
         drop(self.tap_task.take());
         if !approval_ref::is_ref(reference) {
-            // The relay only mints `ox.approval_ref` values, but a tap this
-            // app cannot ask about sends no request and opens nothing.
-            let _ = self
-                .tap
-                .resolve(generation, &pairing, tap::Lookup::Malformed);
+            self.tap
+                .resolve(generation, &identity, tap::Lookup::Malformed);
             cx.notify();
             return;
         }
         let reference = reference.to_owned();
+        if let Some(destination) = destination {
+            if !destination.still_eligible() {
+                return self.tap_needs_pairing(cx);
+            }
+            let checking = destination.clone();
+            let check = cx.background_spawn(async move { checking.host_confirms() });
+            self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let status = check.await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if !app.tap.bound_to(generation, &identity) {
+                        return;
+                    }
+                    match status {
+                        Ok(true) if destination.still_eligible() => {
+                            app.lookup_tap(
+                                client,
+                                reference,
+                                generation,
+                                Some(destination),
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(_) => {
+                            app.tap.settle(generation, tap::Notice::ChoosePairedHost);
+                            cx.notify();
+                        }
+                        Err(error) => app.tap_looked_up(
+                            generation,
+                            identity,
+                            Some(destination),
+                            Err(error),
+                            window,
+                            cx,
+                        ),
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            self.lookup_tap(client, reference, generation, None, window, cx);
+        }
+    }
+
+    fn tap_needs_pairing(&mut self, cx: &mut Context<Self>) {
+        self.opening_cross_host_tap = false;
+        self.tap.cancel();
+        drop(self.tap_task.take());
+        self.tap.warn(tap::Notice::ChoosePairedHost);
+        cx.notify();
+    }
+
+    fn lookup_tap(
+        &mut self,
+        client: PairedClient,
+        reference: String,
+        generation: u64,
+        destination: Option<remote::ApprovalPairing>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let identity = client.local_pairing_id().to_owned();
         let lookup = cx.background_spawn(async move {
-            host_client::runtime()
-                .and_then(|runtime| runtime.block_on(client.lookup_approval(&reference)))
+            host_client::runtime()?.block_on(client.lookup_approval(&reference))
         });
         self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                app.tap_looked_up(generation, pairing, result, window, cx);
+                app.tap_looked_up(generation, identity, destination, result, window, cx);
             });
         }));
         cx.notify();
@@ -3411,13 +3773,18 @@ impl Mobile {
         &mut self,
         generation: u64,
         pairing: String,
+        destination: Option<remote::ApprovalPairing>,
         result: io::Result<ApprovalLookup>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lookup = match result {
             Ok(ApprovalLookup::Available { scope, thread }) => {
-                tap::Lookup::Available(TappedApproval { scope, thread })
+                tap::Lookup::Available(TappedApproval {
+                    scope,
+                    thread,
+                    destination,
+                })
             }
             Ok(ApprovalLookup::Unavailable) => tap::Lookup::Unavailable,
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => tap::Lookup::Malformed,
@@ -3434,19 +3801,37 @@ impl Mobile {
     /// It waits while another host request is in flight, so a tap taken during
     /// launch does not race the directory load or a route the user chose.
     fn pump_tap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.screen == Screen::Pair || self.catalog.pending().is_some() {
+        if self.busy
+            || (self.screen == Screen::Pair && !self.recovering_tap_startup)
+            || self.catalog.pending().is_some()
+        {
             return;
         }
         let Some((generation, target)) = self.tap.target() else {
             return;
         };
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        if !self.tap.bound_to(generation, client.local_pairing_id()) {
+        let identity = target
+            .destination
+            .as_ref()
+            .map(|destination| destination.identity.as_str())
+            .or_else(|| self.client.as_ref().map(PairedClient::local_pairing_id));
+        if !identity.is_some_and(|identity| self.tap.bound_to(generation, identity)) {
             return;
         }
-        let same_scope = self.scope.as_ref() == Some(&target.scope);
+        if target
+            .destination
+            .as_ref()
+            .is_some_and(|destination| !destination.still_eligible())
+        {
+            self.tap.settle(generation, tap::Notice::ChoosePairedHost);
+            cx.notify();
+            return;
+        }
+        let same_host = target
+            .destination
+            .as_ref()
+            .is_none_or(|destination| self.is_tap_host_current(destination));
+        let same_scope = same_host && self.scope.as_ref() == Some(&target.scope);
         let state = self.store().map(Store::state);
         match self.tap.phase() {
             // Only a store whose snapshot has been applied can answer for the
@@ -3461,6 +3846,14 @@ impl Mobile {
             }
             _ => {}
         }
+    }
+
+    fn is_tap_host_current(&self, destination: &remote::ApprovalPairing) -> bool {
+        self.pairing.as_deref() == Some(&destination.pairing)
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.local_pairing_id() == destination.identity)
     }
 
     fn open_tap(
@@ -3489,6 +3882,7 @@ impl Mobile {
                 SessionOpen::Tap {
                     generation,
                     thread: target.thread,
+                    destination: target.destination.map(Box::new),
                 },
                 window,
                 cx,
@@ -3512,7 +3906,12 @@ impl Mobile {
             .store()
             .and_then(|store| store_in_view_ref(store, target.thread.as_deref()));
         match self.tap.confirm(generation, live.as_deref()) {
-            Some(true) => self.show_tapped(target.thread, window, cx),
+            Some(true) => {
+                if let Some(destination) = &target.destination {
+                    self.bind_tapped_alerts(&destination.identity);
+                }
+                self.show_tapped(target.thread, window, cx);
+            }
             _ => cx.notify(),
         }
     }
@@ -3791,6 +4190,7 @@ impl Render for Mobile {
             Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::WorkerLinks => ("Worker links", Some(Screen::Settings)),
             Screen::LinkedWorkers => ("Workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
@@ -3878,6 +4278,10 @@ impl Render for Mobile {
             Screen::WorkerLaunch => self.worker_launch_screen(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::WorkerLinks => self
+                .worker_links
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
@@ -3990,6 +4394,15 @@ impl Mobile {
         self.navigate(Screen::InputTest, window, cx);
     }
 
+    fn open_worker_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.navigate(Screen::WorkerLinks, window, cx);
+        self.worker_links =
+            Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
+    }
+
     fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -3999,17 +4412,43 @@ impl Mobile {
     }
 
     #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+    fn sync_native_pairing_entry(&mut self) {
+        let eligible = self.no_saved_pairing
+            && self.screen == Screen::Pair
+            && self.client.is_none()
+            && self.pair_back.is_none()
+            && !self.unreadable_storage;
+        if eligible && self.native_pairing_entry == 0 {
+            self.native_pairing_entry = crate::native_pairing::next_entry();
+            crate::native_pairing::set_entry(self.native_pairing_entry);
+        } else if !eligible && self.native_pairing_entry != 0 {
+            self.native_pairing_entry = 0;
+            crate::native_pairing::set_entry(0);
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, ticket: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.qr_scanning
+            || self.screen != Screen::Pair
+            || (ticket != 0 && self.native_pairing_entry != ticket)
+        {
             return;
         }
+        let epoch = self.pairing_epoch;
         self.busy = true;
-        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        window.blur(cx);
+        let prompt = cx.background_spawn(async move { crate::native_pairing::prompt(ticket) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = prompt.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
-                if let Some((address, code)) = result {
+                if let Some((address, code)) = result
+                    && app.screen == Screen::Pair
+                    && app.pairing_epoch == epoch
+                    && (ticket == 0 || app.native_pairing_entry == ticket)
+                {
                     app.pair_values(address, code, true, window, cx);
                 }
                 cx.notify();
@@ -4085,6 +4524,20 @@ impl Mobile {
                 .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
             )
         })
+        .when(self.damaged_pairing.is_some(), |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again."),
+            )
+            .child(
+                button(
+                    "discard-damaged-pairing",
+                    if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
+            )
+        })
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
@@ -4093,7 +4546,7 @@ impl Mobile {
         let form = form.child(
             button("native-pairing", "Try Android pairing form")
                 .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(0, window, cx))),
         );
         form
     }
@@ -4244,9 +4697,7 @@ impl Mobile {
         // Root copies the theme's base font size into the window's rem size
         // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
         // the app follows this choice.
-        Theme::update(cx, |theme| {
-            theme.font_size = px(self.text_size.base_font_px())
-        });
+        self.apply_text_size(cx);
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -4303,11 +4754,34 @@ impl Mobile {
         cx.notify();
     }
 
+    fn apply_text_size(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let font_size = self.text_size.base_font_px();
+        #[cfg(target_os = "android")]
+        let font_size = self.text_size.android_font_px(
+            (self.text_size == TextSize::Default)
+                .then(crate::android_text_scale::font_px)
+                .flatten(),
+        );
+        let font_size = px(font_size);
+        if cx.theme().font_size != font_size {
+            Theme::update(cx, |theme| theme.font_size = font_size);
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_text_size(&self, cx: &mut Context<Self>) {
+        if self.text_size == TextSize::Default {
+            self.apply_text_size(cx);
+        }
+    }
+
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         let detail = "The message box follows your iPhone's system text size.";
         #[cfg(target_os = "android")]
-        let detail = "This changes text size throughout OX Mobile.";
+        let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
             .child(div().text_sm().child(detail))
             .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
@@ -4325,7 +4799,7 @@ impl Mobile {
             return;
         }
         self.text_size = size;
-        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        self.apply_text_size(cx);
         self.error = preferences::save_text_size(size)
             .err()
             .map(|_| "Could not save text size for the next launch.".into());
@@ -4704,6 +5178,11 @@ impl Mobile {
                         devices::refresh(app, window, cx);
                     },
                 )),
+            )
+            .child(
+                button("worker-links", "Worker links")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
             )
             .children(notification_controls)
             .child(
@@ -5636,8 +6115,10 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
-        let can_send =
-            self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        let can_send = self.can_submit()
+            && store.is_some_and(|store| {
+                !store.draft(owner).trim().is_empty() || !store.draft_images(owner).is_empty()
+            });
         #[cfg(target_os = "android")]
         let suggestions = {
             let input = self.composer.read(cx);
@@ -5867,10 +6348,13 @@ impl Mobile {
             )
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
-                #[cfg(target_os = "ios")]
-                let controls: Vec<AnyElement> = Vec::new();
+                let controls: Vec<AnyElement> = self
+                    .attachment_controls(cx)
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .collect();
                 #[cfg(target_os = "android")]
-                let mut controls: Vec<AnyElement> = Vec::new();
+                let mut controls = controls;
                 #[cfg(target_os = "android")]
                 if !suggestions.is_empty() {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
@@ -6469,7 +6953,11 @@ impl Mobile {
                 }
                 let page = patch_page(&patches, shown);
                 let more = page.more;
-                let mut block = Self::patch_block(page, cx);
+                let scroll_id = SharedString::from(format!(
+                    "inline-patch-scroll-{}-{file_index}-{shown}",
+                    key.item
+                ));
+                let mut block = Self::patch_block(scroll_id, page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -6516,12 +7004,9 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
-        column()
+    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let lines = column()
             .gap_1()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .children(page.lines.into_iter().map(|line| {
@@ -6531,13 +7016,18 @@ impl Mobile {
                     file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
                     file_change::Kind::Other => None,
                 };
-                let row = div().w_full().child(line.text);
-                if let Some(color) = color {
-                    row.text_color(color)
-                } else {
-                    row
-                }
-            }))
+                div()
+                    .whitespace_nowrap()
+                    .when_some(color, |row, color| row.text_color(color))
+                    .child(line.text)
+            }));
+        column()
+            .w_full()
+            .min_w_0()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
     }
 
     /// A review of the changed files already projected for the turn the
@@ -6638,43 +7128,68 @@ impl Mobile {
             let Some(offset) = shown else {
                 continue;
             };
+            let whole_patch = turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT);
             let patches: Vec<&FileChange> = patches
                 .into_iter()
                 .filter(|patch| file_change::has_text(patch.diff.as_ref()))
                 .collect();
             let page = patch_page(&patches, offset);
             let more = page.more;
-            let copy = page
-                .plain()
-                .zip(self.client.as_ref())
-                .map(|(text, client)| {
-                    let binding = state.binding.clone();
-                    let pairing = client.local_pairing_id().to_owned();
-                    let path = path.to_owned();
+            let copy_target =
+                self.pairing
+                    .as_deref()
+                    .zip(self.client.as_ref())
+                    .map(|(pairing, client)| {
+                        state.copy_target(path, offset, pairing, client.local_pairing_id())
+                    });
+            let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
+                button(
+                    SharedString::from(format!("review-copy-{index}-{offset}")),
+                    if state.copied(turn_review::CopyKind::Page) {
+                        "Copied"
+                    } else {
+                        "Copy page"
+                    },
+                )
+                .accessibility_label(if state.copied(turn_review::CopyKind::Page) {
+                    format!("Page copied for {label}. Copy again")
+                } else {
+                    format!("Copy visible patch page for {label}")
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let current = app.current_review_patches(&target).and_then(|mut patches| {
+                        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+                        patch_page(&patches, target.offset).plain()
+                    });
+                    if current.as_deref() == Some(text.as_str()) {
+                        app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
+                    }
+                }))
+            });
+            let file_copy = whole_patch
+                .filter(|text| turn_review::file_spans_pages(text, &page, offset))
+                .cloned()
+                .zip(copy_target)
+                .map(|(text, target)| {
                     button(
-                        SharedString::from(format!("review-copy-{index}-{offset}")),
-                        if state.page_copied() {
-                            "Copied"
+                        SharedString::from(format!("review-copy-file-{index}")),
+                        if state.copied(turn_review::CopyKind::File) {
+                            "File patch copied"
                         } else {
-                            "Copy page"
+                            "Copy file patch"
                         },
                     )
-                    .accessibility_label(if state.page_copied() {
-                        format!("Page copied for {label}. Copy again")
+                    .accessibility_label(if state.copied(turn_review::CopyKind::File) {
+                        format!("File patch copied for {label}. Copy again")
                     } else {
-                        format!("Copy visible patch page for {label}")
+                        format!("Copy full patch for {label}")
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if app
-                            .current_review_page(&binding, &pairing, &path, offset)
-                            .as_deref()
-                            == Some(text.as_str())
-                        {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            if let Some(state) = app.turn_review.as_mut() {
-                                state.mark_page_copied();
-                            }
-                            cx.notify();
+                        if app.current_review_patches(&target).is_some_and(|patches| {
+                            turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT)
+                                .is_some_and(|current| current == &text)
+                        }) {
+                            app.copy_review_patch(&text, turn_review::CopyKind::File, cx);
                         }
                     }))
                 });
@@ -6690,6 +7205,7 @@ impl Mobile {
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
                 .children(copy)
+                .children(file_copy)
                 .children(
                     [
                         (
@@ -6717,33 +7233,59 @@ impl Mobile {
                         }))
                     }),
                 );
-            let block = column().child(controls).child(Self::patch_block(page, cx));
+            let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
+            let block = column()
+                .child(controls)
+                .when(state.copy_failed(), |block| {
+                    block.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().warning)
+                            .child("Could not copy the patch. Try again."),
+                    )
+                })
+                .child(Self::patch_block(scroll_id, page, cx));
             view = view.child(block);
         }
         view
     }
 
-    fn current_review_page(
-        &self,
-        binding: &turn_review::Binding,
-        pairing: &str,
-        path: &str,
-        offset: usize,
-    ) -> Option<String> {
+    fn copy_review_patch(
+        &mut self,
+        text: &str,
+        kind: turn_review::CopyKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.turn_review.as_mut() else {
+            return;
+        };
+        let succeeded = turn_review::write_clipboard(text);
+        // GPUI's Android editor reads its own clipboard store for in-app paste.
+        #[cfg(target_os = "android")]
+        if succeeded {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+        state.record_copy(kind, succeeded);
+        cx.notify();
+    }
+
+    fn current_review_patches(&self, target: &turn_review::CopyTarget) -> Option<Vec<&FileChange>> {
         let state = self.turn_review.as_ref()?;
         let client = self.client.as_ref()?;
         if self.screen != Screen::TurnReview
-            || client.local_pairing_id() != pairing
-            || !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
-            || !state.matches_page(binding, path, offset)
+            || !target
+                .binding
+                .is_current(self.scope.as_ref(), self.owner(), &self.origin)
         {
             return None;
         }
         let transcript = self.store()?.transcript(self.owner()?)?;
-        let files = turn_review::changed_files(&transcript.reviews, &binding.turn)?;
-        let (_, mut patches) = files.into_iter().find(|(file, _)| *file == path)?;
-        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
-        patch_page(&patches, offset).plain()
+        target.patches(
+            state,
+            self.pairing.as_deref()?,
+            client.local_pairing_id(),
+            &transcript.reviews,
+        )
     }
 }
 

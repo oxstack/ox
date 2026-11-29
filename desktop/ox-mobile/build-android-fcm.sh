@@ -11,14 +11,17 @@ cd "$(dirname "$0")"
 
 usage() {
     cat <<'EOF'
-usage: build-android-fcm.sh [--validate-config] [target]
+usage: build-android-fcm.sh [--validate-config] [target [--unsigned]]
 
   target      x86_64-linux-android (default) or aarch64-linux-android
   --validate-config  check OX_FIREBASE_GOOGLE_SERVICES_JSON and exit
+  --unsigned         build an aligned, non-debuggable release APK without signing
 
 Environment:
   OX_FIREBASE_GOOGLE_SERVICES_JSON  pilot google-services.json, outside this
                                     checkout (required)
+  OX_ANDROID_VERSION_CODE, OX_ANDROID_VERSION_NAME
+                                    app version (required with --unsigned)
   ANDROID_HOME, JAVA_HOME           Android SDK and JDK 21 or newer
   OX_ANDROID_FCM_CACHE              cache root, made absolute (default: target/fcm)
   OX_ANDROID_FCM_GRADLE_USER_HOME   Gradle home, made absolute
@@ -41,11 +44,13 @@ die() {
 }
 
 validate_only=false
+variant=debug
 target=x86_64-linux-android
 target_set=false
 for arg in "$@"; do
     case "$arg" in
         --validate-config) validate_only=true ;;
+        --unsigned) variant=release ;;
         -h|--help) usage; exit 0 ;;
         -*)
             usage >&2
@@ -166,10 +171,19 @@ if $validate_only; then
 fi
 
 case "$target" in
-    x86_64-linux-android) abi=x86_64 ;;
-    aarch64-linux-android) abi=arm64-v8a ;;
+    x86_64-linux-android) abi=x86_64; machine="Advanced Micro Devices X86-64" ;;
+    aarch64-linux-android) abi=arm64-v8a; machine=AArch64 ;;
     *) die "Unsupported Android target: $target" ;;
 esac
+
+version_code=1
+version_name=0.1.0
+if [[ "$variant" == release ]]; then
+    : "${OX_ANDROID_VERSION_CODE:?Set OX_ANDROID_VERSION_CODE for a release APK}"
+    : "${OX_ANDROID_VERSION_NAME:?Set OX_ANDROID_VERSION_NAME for a release APK}"
+    version_code="$OX_ANDROID_VERSION_CODE"
+    version_name="$OX_ANDROID_VERSION_NAME"
+fi
 
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK}"
@@ -192,24 +206,34 @@ export GRADLE_USER_HOME="$gradle_user_home"
 printf -v gradle_temp_option '%q' "-Djava.io.tmpdir=$gradle_tmp"
 export GRADLE_OPTS="${GRADLE_OPTS:+$GRADLE_OPTS }$gradle_temp_option"
 
-# Rebuild the normal APK first. It proves the no-config path still works and
-# leaves the native library that this variant packages.
-./build-android.sh "$target"
-
 cargo_target="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo_target="$(mkdir -p "$cargo_target" && cd "$cargo_target" && pwd -P)"
 out="$cargo_target/$target"
-keystore="$cargo_target/ox-android-debug.jks"
-# Rebuild only the native library with the opt-in adapter. This deliberately
-# leaves the normal APK above untouched and does not enable the feature for
-# any later no-config build.
-OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"
-native_lib="$out/debug/libox_mobile.so"
+staging="$cache_root/staging/$target"
+if [[ "$variant" == release ]]; then
+    # Reuse the normal release profile and version checks. Native-only exits
+    # before the normal Java packaging and does not create a debug keystore.
+    OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target" --unsigned
+    task=:app:assembleRelease
+    gradle_output=release/app-release-unsigned.apk
+    final="$out/OXMobile-fcm-unsigned.apk"
+    staging="$staging-release"
+    variant_args=(-Pox.versionCode="$version_code" -Pox.versionName="$version_name")
+else
+    # Keep the pilot's original debug path and prove the no-config build first.
+    ./build-android.sh "$target"
+    OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"
+    keystore="$cargo_target/ox-android-debug.jks"
+    [[ -f "$keystore" ]] || die "expected the debug key at $keystore"
+    task=:app:assembleDebug
+    gradle_output=debug/app-debug.apk
+    final="$out/OXMobile-fcm-debug.apk"
+    variant_args=(-Pox.keystore="$keystore" -Pox.keystorePassword=android -Pox.keyAlias=androiddebugkey)
+fi
+native_lib="$out/$variant/libox_mobile.so"
 [[ -f "$native_lib" ]] || die "expected the native library at $native_lib"
-[[ -f "$keystore" ]] || die "expected the debug key at $keystore"
 
 gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
-staging="$cache_root/staging/$target"
 rm -rf "$staging"
 mkdir -p "$staging/jniLibs/$abi" "$staging/assets/fonts" "$staging/java/dev/gpui/mobile"
 cp "$native_lib" "$staging/jniLibs/$abi/libox_mobile.so"
@@ -226,15 +250,13 @@ done
 gradle_args=(
     --no-daemon --console=plain
     --project-dir "$PWD/android/fcm-pilot"
-    :app:assembleDebug
+    "$task"
     -Pox.abi="$abi"
     -Pox.jniLibsDir="$staging/jniLibs"
     -Pox.assetsDir="$staging/assets"
     -Pox.gpuiJavaDir="$staging/java"
     -Pox.googleServicesJson="$config_abs"
-    -Pox.keystore="$keystore"
-    -Pox.keystorePassword=android
-    -Pox.keyAlias=androiddebugkey
+    "${variant_args[@]}"
 )
 
 # Gradle is not pinned here. An installed Gradle is tried first; otherwise the
@@ -272,6 +294,9 @@ probe_key="$(python3 "$release_tool" fingerprint \
     --file android/fcm-pilot/gradle.properties \
     --file android/fcm-pilot/app/build.gradle.kts)" ||
     die "cannot read the pilot's Gradle build files"
+if [[ "$variant" == release ]]; then
+    accepted="$accepted-release"
+fi
 
 accepted_version() { # the release an earlier probe accepted for these files
     [[ -f "$accepted" ]] || return 0
@@ -505,36 +530,79 @@ fi
 
 "$gradle_bin" "${gradle_args[@]}"
 
-built="$PWD/android/fcm-pilot/app/build/outputs/apk/debug/app-debug.apk"
+built="$PWD/android/fcm-pilot/app/build/outputs/apk/$gradle_output"
 [[ -f "$built" ]] || die "Gradle did not produce $built"
-final="$out/OXMobile-fcm-debug.apk"
-cp "$built" "$final"
 
 tools="$ANDROID_HOME/build-tools/36.0.0"
 android_jar="$ANDROID_HOME/platforms/android-36/android.jar"
 [[ -f "$android_jar" ]] || die "missing $android_jar"
+apk="$(mktemp "$out/.ox-mobile-fcm.XXXXXX.apk")"
+trap 'rm -f -- "$apk"' EXIT
+if [[ "$variant" == release ]]; then
+    # Check the Gradle output before rewriting its ZIP layout. apksigner
+    # verify alone cannot distinguish an unsigned APK from a broken signature.
+    python3 - "$built" <<'PYAPK'
+import re
+import sys
+from zipfile import ZipFile
 
-"$tools/apksigner" verify "$final" >/dev/null || die "the pilot APK signature does not verify"
-badging="$("$tools/aapt2" dump badging "$final")"
-grep -Fq "package: name='dev.ox.mobile'" <<<"$badging" || die "the pilot APK does not keep package dev.ox.mobile"
-grep -Fq "native-code: '$abi'" <<<"$badging" || die "the pilot APK does not contain only $abi"
+with ZipFile(sys.argv[1]) as apk:
+    if any(re.fullmatch(r"META-INF/(?:[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)", name, re.I)
+           for name in apk.namelist()):
+        raise SystemExit("The release APK contains a JAR signing entry.")
+    # APK v2+ signature blocks end with this magic immediately before the
+    # ZIP central directory.
+    with open(sys.argv[1], "rb") as data:
+        if apk.start_dir >= 16:
+            data.seek(apk.start_dir - 16)
+            if data.read(16) == b"APK Sig Block 42":
+                raise SystemExit("The release APK contains an APK signing block.")
+PYAPK
+    "$tools/zipalign" -f -P 16 4 "$built" "$apk"
+else
+    "$tools/apksigner" verify "$built" >/dev/null || die "the pilot APK signature does not verify"
+    cp "$built" "$apk"
+fi
+
+badging="$("$tools/aapt2" dump badging "$apk")"
+grep -Fq "package: name='dev.ox.mobile' versionCode='$version_code' versionName='$version_name'" <<<"$badging" ||
+    die "the pilot APK does not have the expected package and version"
+grep -Fxq "minSdkVersion:'28'" <<<"$badging" || die "the pilot APK does not have minSdk 28"
+grep -Fxq "targetSdkVersion:'36'" <<<"$badging" || die "the pilot APK does not have targetSdk 36"
+grep -Fxq "native-code: '$abi'" <<<"$badging" || die "the pilot APK does not contain only $abi"
 grep -Fq "uses-permission: name='android.permission.CAMERA'" <<<"$badging" || die "the pilot APK lost the camera permission"
-"$tools/zipalign" -c -P 16 4 "$final" || die "the pilot APK is not 16 KiB aligned"
+if [[ "$variant" == release ]] && grep -q '^application-debuggable' <<<"$badging"; then
+    die "the release APK is debuggable"
+fi
+"$tools/zipalign" -c -P 16 4 "$apk" || die "the pilot APK is not 16 KiB aligned"
 
-apk_entries="$(unzip -Z1 "$final")"
+apk_entries="$(unzip -Z1 "$apk")"
 other_abis="$(awk -F/ -v want="$abi" '/^lib\// && $2 != want { print $2 }' <<<"$apk_entries" | sort -u)"
 [[ -z "$other_abis" ]] || die "the pilot APK contains unexpected ABIs: $other_abis"
 grep -Fxq "lib/$abi/libox_mobile.so" <<<"$apk_entries" || die "the pilot APK is missing the Rust library"
 grep -Fxq "assets/fonts/NotoColorEmoji.ttf" <<<"$apk_entries" || die "the pilot APK is missing the emoji font"
 grep -Fxq "assets/fonts/NotoColorEmoji-LICENSE.txt" <<<"$apk_entries" || die "the pilot APK is missing the emoji font license"
 
-manifest_tree="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$final")"
+manifest_tree="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
 grep -Fq "com.google.firebase.messaging.FirebaseMessagingService" <<<"$manifest_tree" || die "the merged manifest has no Firebase messaging service"
 grep -Fq "com.google.firebase.provider.FirebaseInitProvider" <<<"$manifest_tree" || die "the merged manifest has no Firebase init provider"
-grep -Fq "firebase_messaging_auto_init_enabled" <<<"$manifest_tree" || die "automatic Firebase Messaging registration was not disabled"
-grep -Fq "firebase_messaging_installation_id_enabled" <<<"$manifest_tree" || die "the installation-ID registration API was not enabled"
-grep -Fq "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" || die "the pilot has no Firebase messaging service callback"
+manifest_bool() {
+    grep -E "android:$1\([^)]*\)=$2$"
+}
+grep -F -A 1 "firebase_messaging_auto_init_enabled" <<<"$manifest_tree" |
+    manifest_bool value false >/dev/null || die "automatic Firebase Messaging registration was not disabled"
+grep -F -A 1 "firebase_messaging_installation_id_enabled" <<<"$manifest_tree" |
+    manifest_bool value true >/dev/null || die "the installation-ID registration API was not enabled"
+manifest_bool allowBackup false <<<"$manifest_tree" >/dev/null || die "the pilot APK permits backup"
+manifest_bool usesCleartextTraffic false <<<"$manifest_tree" >/dev/null || die "the pilot APK permits cleartext traffic"
+manifest_bool extractNativeLibs true <<<"$manifest_tree" >/dev/null || die "the pilot APK does not use native extraction"
+if [[ "$variant" == release ]] && manifest_bool testOnly true <<<"$manifest_tree" >/dev/null; then
+    die "the release APK is marked test-only"
+fi
+grep -F -A 1 "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" |
+    manifest_bool exported false >/dev/null || die "the pilot has no private Firebase messaging service callback"
 grep -Fq "dev.ox.mobile.OXNotificationPermissionActivity" <<<"$manifest_tree" || die "the pilot has no notification permission activity"
+grep -Fq "dev.ox.mobile.OXImagePickerActivity" <<<"$manifest_tree" || die "the pilot APK lost the image picker activity"
 grep -Fq "dev.ox.mobile.OXQrScannerActivity" <<<"$manifest_tree" || die "the pilot APK lost the QR scanner activity"
 # The overlay adds the relay's exact click_action to the existing exported GPUI
 # activity, beside the launcher filter the base manifest still owns. The
@@ -572,10 +640,13 @@ approval_activity="$(
 [[ "$approval_activity" == ok ]] ||
     die "the merged manifest does not attach the approval action and DEFAULT category to the existing GPUI activity alongside its launcher filter"
 grep -Fq "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<<"$badging" || die "the pilot APK lost the notification permission"
-resources="$("$tools/aapt2" dump resources "$final")"
+resources="$("$tools/aapt2" dump resources "$apk")"
 grep -Fq "string/google_app_id" <<<"$resources" || die "the pilot APK has no generated Firebase app id"
 dex_dump="$cache_root/dexdump-$target.txt"
-"$tools/dexdump" -d "$final" >"$dex_dump"
+if [[ "$variant" == release ]]; then
+    dex_dump="$cache_root/dexdump-$target-release.txt"
+fi
+"$tools/dexdump" -d "$apk" >"$dex_dump"
 grep -Fq "Class descriptor  : 'Lcom/google/firebase/messaging/FirebaseMessaging;'" "$dex_dump" || die "the pilot APK has no FirebaseMessaging class"
 grep -Fq "Class descriptor  : 'Lcom/google/firebase/messaging/FirebaseMessagingService;'" "$dex_dump" || die "the pilot APK has no FirebaseMessagingService class"
 grep -Fq "Class descriptor  : 'Ldev/ox/mobile/OXCloudMessagingService;'" "$dex_dump" || die "the pilot APK has no OX Cloud Messaging service"
@@ -600,19 +671,70 @@ for candidate in "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
     fi
 done
 [[ -x "$llvm_readelf" ]] || die "missing llvm-readelf under $ndk"
-load_aligns="$("$llvm_readelf" -lW "$native_lib" | awk '/LOAD/ { print $NF }' | sort -u)"
-[[ "$load_aligns" == "0x4000" ]] || die "native library LOAD alignment is $load_aligns, expected 0x4000"
+packaged_lib="$staging/packaged-libox_mobile.so"
+unzip -p "$apk" "lib/$abi/libox_mobile.so" >"$packaged_lib"
+if [[ "$variant" == release ]]; then
+    # Firebase dependencies can contribute native code. Read each matching ZIP
+    # record exactly into a scratch file created independently of its name.
+    python3 - "$apk" "$abi" "$machine" "$llvm_readelf" "$staging" <<'PYLIBS'
+import shutil
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+from zipfile import ZipFile
+
+apk_path, abi, machine, readelf, staging = sys.argv[1:]
+page_size = 16 * 1024
+with ZipFile(apk_path) as apk:
+    seen = set()
+    for entry in apk.infolist():
+        parts = entry.filename.split("/")
+        if parts[:2] != ["lib", abi] or not entry.filename.endswith(".so"):
+            continue
+        if len(parts) != 3 or entry.filename in seen:
+            raise SystemExit(f"Unexpected or duplicate native library {entry.filename!r}.")
+        seen.add(entry.filename)
+        with apk.open(entry) as library, NamedTemporaryFile(dir=staging) as scratch:
+            shutil.copyfileobj(library, scratch)
+            scratch.flush()
+            result = subprocess.run(
+                [readelf, "-h", "-lW", scratch.name], capture_output=True, text=True,
+            )
+        lines = result.stdout.splitlines()
+        machines = [line.split(":", 1)[1].strip() for line in lines
+                    if line.lstrip().startswith("Machine:")]
+        if result.returncode or machines != [machine]:
+            raise SystemExit(f"Native library {entry.filename!r} does not match ABI {abi}.")
+        segments = [line.split() for line in lines if line.split()[:1] == ["LOAD"]]
+        if not segments:
+            raise SystemExit(f"Native library {entry.filename!r} has no PT_LOAD segments.")
+        for segment in segments:
+            offset, address, align = (int(segment[index], 16) for index in (1, 2, -1))
+            if (align < page_size or align & (align - 1)
+                    or offset % page_size != address % page_size):
+                raise SystemExit(f"Native library {entry.filename!r} has a PT_LOAD segment "
+                                 f"incompatible with 16 KiB pages (alignment {align:#x}).")
+    if f"lib/{abi}/libox_mobile.so" not in seen:
+        raise SystemExit("The pilot APK is missing the Rust library.")
+PYLIBS
+else
+    actual_machine="$("$llvm_readelf" -h "$packaged_lib" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')"
+    [[ "$actual_machine" == "$machine" ]] || die "the pilot APK contains the wrong native machine for $abi"
+    load_aligns="$("$llvm_readelf" -lW "$packaged_lib" | awk '/LOAD/ { print $NF }' | sort -u)"
+    [[ "$load_aligns" == "0x4000" ]] || die "native library LOAD alignment is $load_aligns, expected 0x4000"
+fi
 llvm_nm="${llvm_readelf%llvm-readelf}llvm-nm"
 [[ -x "$llvm_nm" ]] || die "missing llvm-nm under $ndk"
-"$llvm_nm" -D --defined-only "$native_lib" |
+"$llvm_nm" -D --defined-only "$packaged_lib" |
     grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistered" ||
     die "the pilot native library has no registration callback"
-"$llvm_nm" -D --defined-only "$native_lib" |
+"$llvm_nm" -D --defined-only "$packaged_lib" |
     grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered" ||
     die "the pilot native library has no unregistration callback"
-"$llvm_nm" -D --defined-only "$native_lib" |
+"$llvm_nm" -D --defined-only "$packaged_lib" |
     grep -Fq "Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationHint" ||
     die "the pilot native library has no untagged hint callback"
 
+mv -- "$apk" "$final"
 printf 'Built %s\n' "$final"
 printf 'Firebase project: %s\n' "$project_id"

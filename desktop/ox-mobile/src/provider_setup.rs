@@ -5,12 +5,17 @@
 //! the web settings page, and adds one custom endpoint with one static model
 //! through the signed typed `Edit` request. This module only builds values the
 //! protocol already defines: it accepts no key value, imports no raw document
-//! and contacts no endpoint.
+//! and contacts no endpoint. Existing providers keep their fields when a
+//! static model is added or edited.
 
 use ox_desk_core::settings_protocol::{
     self as protocol,
     model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
 };
+use std::net::IpAddr;
+use url::Url;
+
+pub(crate) mod display_name;
 
 /// The wire protocols the host accepts for a provider, in the order the screen
 /// offers them.
@@ -26,6 +31,7 @@ pub(crate) struct ProviderView {
     pub wire_api: Option<String>,
     pub env_key: Option<String>,
     pub models: Vec<ModelView>,
+    pub lossless_input_modalities: bool,
     /// At least one value in this provider is retained on the host.
     pub has_private: bool,
 }
@@ -35,6 +41,59 @@ pub(crate) struct ModelView {
     pub id: Option<String>,
     pub name: Option<String>,
     pub context_window: Option<i64>,
+    pub input_types: ModelInputTypes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputTypes {
+    ProviderDefault,
+    TextOnly,
+    TextAndImages,
+}
+
+impl InputTypes {
+    fn cell(self) -> Option<Cell> {
+        let values = match self {
+            Self::ProviderDefault => return None,
+            Self::TextOnly => &["text"][..],
+            Self::TextAndImages => &["text", "image"][..],
+        };
+        Some(Cell::List(
+            values.iter().map(|value| (*value).into()).collect(),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelInputTypes {
+    Editable(InputTypes),
+    OlderHost,
+    Private,
+    Custom,
+}
+
+impl ModelInputTypes {
+    fn read(lossless: bool, value: Option<&Cell>) -> Self {
+        if !lossless {
+            return Self::OlderHost;
+        }
+        match value {
+            None => Self::Editable(InputTypes::ProviderDefault),
+            Some(Cell::List(values)) if values == &["text"] => Self::Editable(InputTypes::TextOnly),
+            Some(Cell::List(values)) if values == &["text", "image"] => {
+                Self::Editable(InputTypes::TextAndImages)
+            }
+            Some(Cell::Private) => Self::Private,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn choice(self) -> Option<InputTypes> {
+        match self {
+            Self::Editable(choice) => Some(choice),
+            _ => None,
+        }
+    }
 }
 
 /// The values typed into the compact add form.
@@ -51,16 +110,129 @@ pub(crate) struct NewProvider {
     pub context_window: String,
 }
 
+impl NewProvider {
+    pub(crate) fn is_empty(&self) -> bool {
+        [
+            &self.id,
+            &self.name,
+            &self.base_url,
+            &self.wire_api,
+            &self.env_key,
+            &self.model_id,
+            &self.model_name,
+            &self.context_window,
+        ]
+        .into_iter()
+        .all(String::is_empty)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderPreset {
+    pub label: String,
+    pub draft: NewProvider,
+}
+
+/// Prefill only the settings this form can represent. In particular a
+/// catalog URL or adapter override could change where or how OX contacts
+/// a provider, so a template that supplies one does not fit this form.
+pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
+    snapshot
+        .presets
+        .iter()
+        .filter_map(|(label, row)| {
+            if !valid_provider_id(&row.id)
+                || row.fields.keys().any(|key| {
+                    !matches!(
+                        key,
+                        Key::Name
+                            | Key::BaseUrl
+                            | Key::WireApi
+                            | Key::CredentialEnv
+                            | Key::Discovery
+                    )
+                })
+            {
+                return None;
+            }
+            let base_url = text(&row.fields, Key::BaseUrl)?;
+            let url = Url::parse(&base_url).ok()?;
+            let host = url.host_str()?;
+            let loopback = host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if host == "your-endpoint"
+                || !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return None;
+            }
+            let wire_api = match row.fields.get(&Key::WireApi) {
+                None => "responses",
+                Some(Cell::Text(wire)) if WIRE_CHOICES.contains(&wire.as_str()) => wire,
+                _ => return None,
+            };
+            let env_key = text(&row.fields, Key::CredentialEnv)
+                .filter(|key| valid_env_name(key) && !reserved_env_name(key))
+                .unwrap_or_default();
+            let mut draft = NewProvider {
+                id: row.id.clone(),
+                name: text(&row.fields, Key::Name).unwrap_or_default(),
+                base_url,
+                wire_api: wire_api.to_owned(),
+                env_key,
+                ..NewProvider::default()
+            };
+            if let [model] = row.models.as_slice() {
+                draft.model_id = text(model, Key::Id)
+                    .filter(|id| {
+                        // The built-in Custom template uses this example ID.
+                        (row.id != "custom" || id != "my-model")
+                            && !id.is_empty()
+                            && id.len() <= 200
+                            && !id.starts_with('-')
+                            && !id.chars().any(|ch| {
+                                ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\\')
+                            })
+                    })
+                    .unwrap_or_default();
+            }
+            let label = label.trim();
+            let label =
+                if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                    row.id.as_str()
+                } else {
+                    label
+                };
+            Some(ProviderPreset {
+                label: label.to_owned(),
+                draft,
+            })
+        })
+        .collect()
+}
+
 /// Project the host's registry into safe rows, in file order.
 pub(crate) fn providers(snapshot: &Snapshot) -> Vec<ProviderView> {
     snapshot
         .registry
         .as_ref()
-        .map(|registry| registry.providers.iter().map(view).collect())
+        .map(|registry| {
+            registry
+                .providers
+                .iter()
+                .map(|provider| view(provider, snapshot.lossless_input_modalities))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn view(provider: &ProviderRow) -> ProviderView {
+fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView {
     let mut has_private = provider
         .fields
         .values()
@@ -77,6 +249,10 @@ fn view(provider: &ProviderRow) -> ProviderView {
                     Some(Cell::Integer(value)) => Some(*value),
                     _ => None,
                 },
+                input_types: ModelInputTypes::read(
+                    lossless_input_modalities,
+                    fields.get(&Key::InputModalities),
+                ),
             }
         })
         .collect();
@@ -87,6 +263,7 @@ fn view(provider: &ProviderRow) -> ProviderView {
         wire_api: text(&provider.fields, Key::WireApi),
         env_key: text(&provider.fields, Key::CredentialEnv),
         models,
+        lossless_input_modalities,
         has_private,
     }
 }
@@ -146,15 +323,12 @@ pub(crate) fn add_provider(
                     .into(),
             );
         }
-        if matches!(env_key, "CODEOX_TOKEN" | "OX_GATEWAY_KEY") {
+        if reserved_env_name(env_key) {
             return Err("That environment variable is reserved by OX. Choose another name.".into());
         }
     }
 
-    let model_id = add.model_id.trim();
-    if model_id.is_empty() {
-        return Err("Enter the upstream model ID.".into());
-    }
+    let model = new_model(&add.model_id, &add.model_name, &add.context_window, None)?;
 
     let mut fields = Changes::new();
     if !add.name.trim().is_empty() {
@@ -169,18 +343,6 @@ pub(crate) fn add_provider(
     // host contact the endpoint on its own before the user asked for it.
     fields.insert(Key::Discovery, Some(Cell::Bool(false)));
 
-    let mut model_fields = Changes::new();
-    model_fields.insert(Key::Id, Some(Cell::Text(model_id.to_owned())));
-    if !add.model_name.trim().is_empty() {
-        model_fields.insert(
-            Key::Name,
-            Some(Cell::Text(add.model_name.trim().to_owned())),
-        );
-    }
-    if let Some(context_window) = context_window(&add.context_window)? {
-        model_fields.insert(Key::ContextWindow, Some(Cell::Integer(context_window)));
-    }
-
     let edit = Edit::Providers {
         changes: vec![ProviderEdit {
             row: RowEdit {
@@ -188,11 +350,7 @@ pub(crate) fn add_provider(
                 id: Some(id.to_owned()),
                 fields,
             },
-            models: vec![RowEdit {
-                original: None,
-                id: Some(model_id.to_owned()),
-                fields: model_fields,
-            }],
+            models: vec![model],
         }],
     };
     Ok(protocol::Request::Edit {
@@ -201,13 +359,77 @@ pub(crate) fn add_provider(
     })
 }
 
-/// Update only the chosen static model's visible name and context window.
+/// Append one model to the exact saved provider without resending its fields.
+pub(crate) fn add_static_model(
+    revision: &str,
+    providers: &[ProviderView],
+    provider: &str,
+    id: &str,
+    name: &str,
+    context: &str,
+    input_types: Option<InputTypes>,
+) -> Result<protocol::Request, String> {
+    let row = providers
+        .iter()
+        .find(|row| row.id == provider && !revision.is_empty())
+        .ok_or("The provider list changed. Refresh it before adding a model.")?;
+    let input_types = input_types.filter(|_| row.lossless_input_modalities);
+    let model = new_model(id, name, context, input_types)?;
+    if row.models.iter().any(|saved| saved.id == model.id) {
+        return Err("A static model with that ID is already saved for this provider.".into());
+    }
+    Ok(protocol::Request::Edit {
+        revision: revision.to_owned(),
+        edit: Edit::Providers {
+            changes: vec![ProviderEdit {
+                row: RowEdit {
+                    original: Some(provider.to_owned()),
+                    id: Some(provider.to_owned()),
+                    fields: Changes::new(),
+                },
+                models: vec![model],
+            }],
+        },
+    })
+}
+
+fn new_model(
+    id: &str,
+    name: &str,
+    context: &str,
+    input_types: Option<InputTypes>,
+) -> Result<RowEdit, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Enter the upstream model ID.".into());
+    }
+    let mut fields = Changes::new();
+    fields.insert(Key::Id, Some(Cell::Text(id.to_owned())));
+    let name = name.trim();
+    if !name.is_empty() {
+        fields.insert(Key::Name, Some(Cell::Text(name.to_owned())));
+    }
+    if let Some(context) = context_window(context)? {
+        fields.insert(Key::ContextWindow, Some(Cell::Integer(context)));
+    }
+    if let Some(cell) = input_types.and_then(InputTypes::cell) {
+        fields.insert(Key::InputModalities, Some(cell));
+    }
+    Ok(RowEdit {
+        original: None,
+        id: Some(id.to_owned()),
+        fields,
+    })
+}
+
+/// Patch only the changed fields of the exact saved model.
 pub(crate) fn edit_static_model(
     revision: &str,
     provider: &str,
     original: &ModelView,
     name: &str,
     context: &str,
+    input_types: Option<InputTypes>,
 ) -> Result<protocol::Request, String> {
     let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
         return Err("Select a model with a visible ID.".into());
@@ -222,8 +444,16 @@ pub(crate) fn edit_static_model(
     if context != original.context_window {
         fields.insert(Key::ContextWindow, context.map(Cell::Integer));
     }
+    if let Some(input_types) = input_types
+        && original
+            .input_types
+            .choice()
+            .is_some_and(|before| before != input_types)
+    {
+        fields.insert(Key::InputModalities, input_types.cell());
+    }
     if fields.is_empty() {
-        return Err("Change the model name or context window before saving.".into());
+        return Err("Change a model setting before saving.".into());
     }
     Ok(protocol::Request::Edit {
         revision: revision.to_owned(),
@@ -279,6 +509,26 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn reserved_env_name(name: &str) -> bool {
+    matches!(name, "CODEOX_TOKEN" | "OX_GATEWAY_KEY")
+}
+
+/// Test the on-disk provider associated with the rendered button.
+pub(crate) fn test_saved_provider(
+    id: &str,
+    rendered_revision: &str,
+    current_revision: &str,
+    rows: &[ProviderView],
+) -> Option<protocol::Request> {
+    (!rendered_revision.is_empty()
+        && rendered_revision == current_revision
+        && rows.iter().any(|row| row.id == id))
+    .then(|| protocol::Request::TestProvider {
+        id: id.to_owned(),
+        revision: rendered_revision.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +558,141 @@ mod tests {
             "issues": [],
             "yolo_grant_projects": []
         }))
+    }
+
+    #[test]
+    fn older_read_rows_without_presets_still_loads_the_registry() {
+        let mut wire = serde_json::to_value(registry(json!([{
+            "id":"saved", "fields":{}, "models":[]
+        }])))
+        .unwrap();
+        wire.as_object_mut().unwrap().remove("presets");
+        let old = snapshot(wire);
+        assert_eq!(providers(&old)[0].id, "saved");
+        assert!(presets(&old).is_empty());
+    }
+
+    fn preset(id: &str, base_url: &str) -> ProviderRow {
+        ProviderRow {
+            id: id.into(),
+            fields: [
+                (Key::BaseUrl, Cell::Text(base_url.into())),
+                (Key::WireApi, Cell::Text("responses".into())),
+                (Key::CredentialEnv, Cell::Text("EXAMPLE_API_KEY".into())),
+                (Key::Discovery, Cell::Bool(true)),
+            ]
+            .into(),
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn presets_with_connection_options_the_form_cannot_preserve_are_omitted() {
+        let source = "https://models.example.invalid/v1";
+        let mut catalog = preset("catalog", source);
+        catalog
+            .fields
+            .insert(Key::ModelsUrl, Cell::Text(format!("{source}/catalog")));
+        let mut versioned = preset("versioned", source);
+        versioned
+            .fields
+            .insert(Key::AnthropicVersion, Cell::Text("2026-10-21".into()));
+        let mut private = preset("private", source);
+        private.fields.insert(Key::BaseUrl, Cell::Private);
+        let mut unknown_wire = preset("unknown-wire", source);
+        unknown_wire
+            .fields
+            .insert(Key::WireApi, Cell::Text("future-api".into()));
+        let mut snapshot = registry(json!([]));
+        snapshot.presets = [
+            catalog,
+            versioned,
+            private,
+            unknown_wire,
+            preset("placeholder", "https://YOUR-ENDPOINT/v1"),
+            preset(
+                "user-info",
+                "https://fixture:private@models.example.invalid/v1",
+            ),
+            preset("query", "https://models.example.invalid/v1?key=private"),
+            preset("fragment", "https://models.example.invalid/v1#private"),
+            preset("remote-http", "http://models.example.invalid/v1"),
+            preset("loopback", "http://127.0.0.1:9/v1"),
+            preset("ready", source),
+        ]
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+        let choices = presets(&snapshot);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|p| p.draft.id.as_str())
+                .collect::<Vec<_>>(),
+            ["loopback", "ready"]
+        );
+    }
+
+    #[test]
+    fn preset_drafts_only_copy_visible_valid_names_and_a_single_real_model() {
+        let mut snapshot = registry(json!([]));
+        let model = |id: Cell| Values::from([(Key::Id, id)]);
+        let mut ready = preset("ready", "https://models.example.invalid/v1");
+        ready.models.push(model(Cell::Text("fixture/given".into())));
+        let mut custom = preset("custom", "http://127.0.0.1:9/v1");
+        custom.models.push(model(Cell::Text("my-model".into())));
+        custom
+            .fields
+            .insert(Key::CredentialEnv, Cell::Text("OX_GATEWAY_KEY".into()));
+        let mut multiple = ready.clone();
+        multiple.id = "multiple".into();
+        multiple
+            .models
+            .push(model(Cell::Text("fixture/another".into())));
+        multiple.fields.insert(Key::CredentialEnv, Cell::Private);
+        let mut hidden_model = ready.clone();
+        hidden_model.id = "hidden-model".into();
+        hidden_model.models = vec![model(Cell::Private)];
+        hidden_model
+            .fields
+            .insert(Key::CredentialEnv, Cell::Text("sk-fixture-private".into()));
+        snapshot.presets = [ready, custom, multiple, hidden_model]
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let choices = presets(&snapshot);
+        assert_eq!(choices[0].draft.model_id, "fixture/given");
+        assert_eq!(choices[0].draft.env_key, "EXAMPLE_API_KEY");
+        for preset in &choices[1..] {
+            assert!(preset.draft.env_key.is_empty());
+            assert!(preset.draft.model_id.is_empty());
+            assert!(add_provider("r1", &[], &preset.draft).is_err());
+        }
+        let request =
+            serde_json::to_value(add_provider("r1", &[], &choices[0].draft).unwrap()).unwrap();
+        assert_eq!(
+            request["edit"]["changes"][0]["row"]["fields"]["discovery"],
+            json!({"type":"bool", "value":false})
+        );
+    }
+
+    #[test]
+    fn any_user_draft_field_including_the_default_wire_prevents_prefill() {
+        assert!(NewProvider::default().is_empty());
+        assert!(
+            !NewProvider {
+                model_name: " ".into(),
+                ..NewProvider::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !NewProvider {
+                wire_api: "responses".into(),
+                ..NewProvider::default()
+            }
+            .is_empty()
+        );
     }
 
     #[test]
@@ -344,6 +729,21 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_test_is_bound_to_a_saved_provider_and_its_rendered_revision() {
+        let snapshot = registry(json!([{"id": "fixture", "fields": {}, "models": []}]));
+        let rows = providers(&snapshot);
+        let current = &snapshot.revisions.registry;
+        let request = test_saved_provider("fixture", current, current, &rows).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"action": "test_provider", "id": "fixture", "revision": "revision-1"})
+        );
+        assert!(test_saved_provider("unsaved", current, current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "old-revision", current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "", "", &rows).is_none());
+    }
+
+    #[test]
     fn an_unreadable_registry_projects_no_rows() {
         let snapshot = snapshot(json!({
             "version": 1,
@@ -363,13 +763,94 @@ mod tests {
     }
 
     #[test]
+    fn a_static_model_append_patches_only_the_exact_saved_provider() {
+        let snapshot = registry(json!([
+            {
+                "id": "fixture",
+                "fields": {
+                    "base_url": {"type": "private"},
+                    "discovery": {"type": "bool", "value": true}
+                },
+                "models": [{"id": {"type": "text", "value": "existing"}}],
+            },
+            {
+                "id": "other",
+                "fields": {},
+                "models": [{"id": {"type": "text", "value": "vendor/new"}}],
+            }
+        ]));
+        let rows = providers(&snapshot);
+        let revision = &snapshot.revisions.registry;
+        let request = add_static_model(
+            revision,
+            &rows,
+            "fixture",
+            " vendor/new ",
+            " Display ",
+            " 65536 ",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "action": "edit",
+                "revision": "revision-1",
+                "edit": {
+                    "section": "providers",
+                    "changes": [{
+                        "row": {"original": "fixture", "id": "fixture", "fields": {}},
+                        "models": [{
+                            "original": null,
+                            "id": "vendor/new",
+                            "fields": {
+                                "id": {"type": "text", "value": "vendor/new"},
+                                "name": {"type": "text", "value": "Display"},
+                                "context_window": {"type": "integer", "value": 65536},
+                            },
+                        }],
+                    }],
+                },
+            }),
+        );
+
+        for (revision, provider, id, context) in [
+            ("", "fixture", "vendor/new", ""),
+            (revision, "Fixture", "vendor/new", ""),
+            (revision, "fixture", " existing ", ""),
+            (revision, "fixture", " ", ""),
+            (revision, "fixture", "vendor/new", "0"),
+            (revision, "fixture", "vendor/new", "1.5"),
+        ] {
+            assert!(add_static_model(revision, &rows, provider, id, "", context, None).is_err());
+        }
+
+        let minimal =
+            add_static_model(revision, &rows, "fixture", "vendor/new", "", "", None).unwrap();
+        let minimal = serde_json::to_value(minimal).unwrap();
+        assert_eq!(
+            minimal["edit"]["changes"][0]["models"][0]["fields"],
+            json!({"id": {"type": "text", "value": "vendor/new"}}),
+        );
+    }
+
+    #[test]
     fn a_static_model_edit_targets_the_original_row_with_only_changed_fields() {
         let original = ModelView {
             id: Some("provider-model".into()),
             name: Some("Before".into()),
             context_window: Some(42000),
+            input_types: ModelInputTypes::Editable(InputTypes::TextAndImages),
         };
-        let request = edit_static_model("r1", "fixture", &original, "After", "42000").unwrap();
+        let request = edit_static_model(
+            "r1",
+            "fixture",
+            &original,
+            "After",
+            "42000",
+            Some(InputTypes::TextAndImages),
+        )
+        .unwrap();
         let protocol::Request::Edit {
             revision,
             edit: Edit::Providers { changes },
@@ -391,8 +872,155 @@ mod tests {
         assert_eq!(model.id, model.original);
         assert_eq!(model.fields.len(), 1);
         assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000").is_err());
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3").is_err());
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000", None).is_err());
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None).is_err());
+    }
+
+    fn input_types_snapshot(input_types: Option<Cell>, lossless: bool) -> Snapshot {
+        let mut snapshot = registry(json!([{
+            "id": "fixture", "fields": {}, "models": [{"id": {"type":"text", "value":"saved"}}]
+        }]));
+        snapshot.lossless_input_modalities = lossless;
+        if let Some(cell) = input_types {
+            snapshot.registry.as_mut().unwrap().providers[0].models[0]
+                .insert(Key::InputModalities, cell);
+        }
+        snapshot
+    }
+
+    fn model_fields(request: protocol::Request) -> Value {
+        serde_json::to_value(request).unwrap()["edit"]["changes"][0]["models"][0]["fields"].clone()
+    }
+
+    #[test]
+    fn unsupported_or_noncanonical_input_types_are_never_replaced_by_mobile() {
+        let legacy = registry(json!([{
+            "id":"fixture", "fields": {}, "models": [
+                {"id":{"type":"text","value":"missing"}},
+                {"id":{"type":"text","value":"lossy-array"},
+                 "input_modalities":{"type":"list","value":["text"]}}
+            ]
+        }]));
+        assert!(!legacy.lossless_input_modalities);
+        let legacy = providers(&legacy);
+        let mut protected: Vec<_> = legacy[0]
+            .models
+            .iter()
+            .cloned()
+            .map(|model| (model, ModelInputTypes::OlderHost))
+            .collect();
+        let lists = [
+            vec![],
+            vec!["image"],
+            vec!["image", "text"],
+            vec!["text", "text", "image"],
+            vec!["text", "image", "future"],
+        ];
+        let cells = lists
+            .into_iter()
+            .map(|values| {
+                (
+                    Cell::List(values.into_iter().map(str::to_owned).collect()),
+                    ModelInputTypes::Custom,
+                )
+            })
+            .chain([
+                (Cell::Private, ModelInputTypes::Private),
+                (Cell::Text("text".into()), ModelInputTypes::Custom),
+            ]);
+        for (cell, expected) in cells {
+            let mut rows = providers(&input_types_snapshot(Some(cell), true));
+            protected.push((rows.remove(0).models.remove(0), expected));
+        }
+        for (model, expected) in protected {
+            assert_eq!(model.input_types, expected);
+            assert!(model.input_types.choice().is_none());
+            for choice in [InputTypes::ProviderDefault, InputTypes::TextOnly] {
+                let request = edit_static_model(
+                    "revision-1",
+                    "fixture",
+                    &model,
+                    "New name",
+                    "",
+                    Some(choice),
+                )
+                .unwrap();
+                assert_eq!(
+                    model_fields(request),
+                    json!({"name":{"type":"text","value":"New name"}})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_input_type_edits_use_a_list_or_explicit_removal() {
+        for (before, after, expected) in [
+            (
+                InputTypes::ProviderDefault,
+                InputTypes::TextOnly,
+                json!({"type":"list","value":["text"]}),
+            ),
+            (
+                InputTypes::TextOnly,
+                InputTypes::TextAndImages,
+                json!({"type":"list","value":["text","image"]}),
+            ),
+            (
+                InputTypes::TextAndImages,
+                InputTypes::ProviderDefault,
+                Value::Null,
+            ),
+        ] {
+            let snapshot = input_types_snapshot(before.cell(), true);
+            let rows = providers(&snapshot);
+            let model = &rows[0].models[0];
+            assert_eq!(model.input_types.choice(), Some(before));
+            let request = edit_static_model(
+                &snapshot.revisions.registry,
+                "fixture",
+                model,
+                "",
+                "",
+                Some(after),
+            )
+            .unwrap();
+            assert_eq!(model_fields(request), json!({"input_modalities":expected}));
+        }
+    }
+
+    #[test]
+    fn new_static_models_only_send_an_explicit_supported_list() {
+        for (lossless, choice, expected) in [
+            (true, InputTypes::ProviderDefault, None),
+            (false, InputTypes::TextAndImages, None),
+            (
+                true,
+                InputTypes::TextOnly,
+                Some(json!({"type":"list","value":["text"]})),
+            ),
+            (
+                true,
+                InputTypes::TextAndImages,
+                Some(json!({"type":"list","value":["text","image"]})),
+            ),
+        ] {
+            let snapshot = input_types_snapshot(None, lossless);
+            let request = add_static_model(
+                &snapshot.revisions.registry,
+                &providers(&snapshot),
+                "fixture",
+                "new",
+                "",
+                "",
+                Some(choice),
+            )
+            .unwrap();
+            assert_eq!(
+                model_fields(request).get("input_modalities"),
+                expected.as_ref()
+            );
+        }
     }
 
     #[test]

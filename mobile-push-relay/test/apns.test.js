@@ -14,6 +14,7 @@ import {
   DEVICE_TOKEN,
   KEY_ID,
   NOW,
+  PAIRING_HINT,
   TEAM_ID,
   TOPIC,
   apnsKey,
@@ -135,6 +136,17 @@ test('returns the apns-id of a delivered notification', async () => {
   const transport = scriptedTransport([{ status: 200, headers: { 'apns-id': apnsId }, bodyText: '' }]);
   const outcome = await adapter(transport).send(approvalRequest());
   assert.deepEqual({ ...outcome }, { provider: 'apns', status: Status.DELIVERED, messageId: apnsId });
+});
+
+test('adds the pairing hint inside APNs approval data', async () => {
+  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '' }]);
+  const outcome = await adapter(transport).send(approvalRequest({ pairingHint: PAIRING_HINT }));
+
+  assert.equal(outcome.status, Status.DELIVERED);
+  assert.deepEqual(JSON.parse(transport.calls[0].payload), {
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    ox: { approval_ref: APPROVAL_REF, pairing_hint: PAIRING_HINT },
+  });
 });
 
 test('does not send once the approval has expired', async () => {

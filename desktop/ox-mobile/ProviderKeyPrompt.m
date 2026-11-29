@@ -171,7 +171,9 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
     }
     self.presenter = presenter;
     self.scene = presenter.view.window.windowScene;
-    [presenter presentViewController:self.alert animated:YES completion:nil];
+    [presenter presentViewController:self.alert
+                            animated:!UIAccessibilityIsReduceMotionEnabled()
+                          completion:nil];
     return YES;
 }
 
@@ -187,7 +189,8 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
     UIAlertController *alert = self.alert;
     [self finishWithValue:textField.text];
     if (alert != nil && presenter.presentedViewController == alert) {
-        [presenter dismissViewControllerAnimated:YES completion:nil];
+        [presenter dismissViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled()
+                                     completion:nil];
     }
     return NO;
 }
@@ -285,7 +288,8 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
     UIAlertController *alert = prompt.alert;
     [prompt finishWithValue:nil];
     if (alert != nil && presenter.presentedViewController == alert) {
-        [presenter dismissViewControllerAnimated:YES completion:nil];
+        [presenter dismissViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled()
+                                     completion:nil];
     }
 }
 

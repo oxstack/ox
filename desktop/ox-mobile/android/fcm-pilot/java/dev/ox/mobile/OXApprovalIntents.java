@@ -16,16 +16,16 @@ import java.util.List;
  * to {@link #ACTION_APPROVAL} and carries the reference in
  * <code>android.data.approval_ref</code>, which the framework delivers as the
  * string extra of the same name. Only the exact action, a String extra under
- * {@link #EXTRA_APPROVAL_REF} and a canonical 43-character base64url value are
- * accepted. A launch is only a hint: other extras, payloads and notification
- * bodies are ignored, and nothing here approves, denies, routes or contacts
- * the host. Captured refs are deduplicated in a bounded store so a repeated
- * launch cannot enqueue the same reference twice.</p>
+ * {@link #EXTRA_APPROVAL_REF} with a canonical 43-character base64url value is
+ * accepted. The optional {@link #EXTRA_PAIRING_HINT} distinguishes the exact
+ * enrolled pairing. Captured ref and hint pairs are deduplicated in a bounded
+ * store. This class only captures the intent.</p>
  */
 public final class OXApprovalIntents {
     public static final String ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL";
     /** The FCM data key, delivered unchanged as the launch intent's extra. */
     public static final String EXTRA_APPROVAL_REF = "approval_ref";
+    public static final String EXTRA_PAIRING_HINT = "pairing_hint";
 
     static final int REF_LENGTH = 43;
     static final int MAX_STORED = 16;
@@ -36,8 +36,8 @@ public final class OXApprovalIntents {
     private static final Base64.Encoder REF_ENCODER = Base64.getUrlEncoder().withoutPadding();
 
     /**
-     * Return newly captured refs, or an empty array when the intent is not a
-     * typed approval launch or the ref was already seen.
+     * Return zero items, a legacy ref, or a ref and its optional routing hint.
+     * An empty second item means the intent carried a malformed hint.
      */
     public static String[] capture(Activity activity) {
         Intent intent = activity.getIntent();
@@ -51,16 +51,27 @@ public final class OXApprovalIntents {
             return new String[0];
         }
         if (!canonical(reference)) return new String[0];
+        boolean hasHint = intent.hasExtra(EXTRA_PAIRING_HINT);
+        String hint = null;
+        if (hasHint) {
+            try {
+                hint = intent.getStringExtra(EXTRA_PAIRING_HINT);
+            } catch (ClassCastException ignored) {
+                return new String[] { reference, "" };
+            }
+            if (!canonical(hint)) return new String[] { reference, "" };
+        }
+        String key = hasHint ? reference + ":" + hint : reference;
 
         synchronized (OXApprovalIntents.class) {
             SharedPreferences preferences =
                     activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             List<String> refs = stored(preferences);
-            if (refs.contains(reference)) return new String[0];
-            refs.add(reference);
+            if (refs.contains(key)) return new String[0];
+            refs.add(key);
             while (refs.size() > MAX_STORED) refs.remove(0);
             preferences.edit().putString(STORED, String.join("\n", refs)).commit();
-            return new String[] { reference };
+            return hasHint ? new String[] { reference, hint } : new String[] { reference };
         }
     }
 
@@ -82,7 +93,12 @@ public final class OXApprovalIntents {
         String raw = preferences.getString(STORED, "");
         if (raw == null || raw.isEmpty()) return refs;
         for (String value : raw.split("\n", -1)) {
-            if (canonical(value)) refs.add(value);
+            if (canonical(value) || (value.length() == 2 * REF_LENGTH + 1
+                    && value.charAt(REF_LENGTH) == ':'
+                    && canonical(value.substring(0, REF_LENGTH))
+                    && canonical(value.substring(REF_LENGTH + 1)))) {
+                refs.add(value);
+            }
         }
         return refs;
     }

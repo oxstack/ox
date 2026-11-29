@@ -87,9 +87,21 @@ registration tokens. Both send a single destination in the
 [FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
 
 The Android alert uses the app's `dev.ox.mobile.action.APPROVAL` intent action
-and carries only the opaque `approval_ref` in its data. The Firebase client
+and carries the opaque `approval_ref` in its data. The Firebase client
 handles the notification directly so the tap can carry the typed intent. The
 paired host remains responsible for looking up and authorizing the request.
+
+### Optional pairing hint
+
+For a validated delivery lease with a canonical, unpadded base64url
+installation ID of 32 bytes, the dispatcher derives a version-1 pairing hint.
+APNs carries it as `ox.pairing_hint` and FCM carries it as
+`message.data.pairing_hint`. Both keep the existing `approval_ref` and generic
+alert copy. Legacy installation IDs retain the original payload. The hint
+comes from the validated lease, and the host API continues to accept only its
+existing request fields. The hint is stable for an enrollment and gives the
+phone a local pairing selector. Approval lookup and decisions remain on the
+authenticated paired path. [Derivation and shared test vector](../docs/mobile-push-relay-host.md#paired-phone-settings)
 
 ## Durable event storage
 
