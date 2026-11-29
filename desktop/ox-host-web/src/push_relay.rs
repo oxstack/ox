@@ -795,10 +795,11 @@ fn unix_ms() -> i64 {
 #[cfg(test)]
 mod tests;
 
-// The server wiring that calls these lands separately.
-/// Durable local enrollment state. Wire sending and server wiring land
-/// separately, so nothing outside this module and its tests calls it yet.
+/// Durable local enrollment state. The host lifecycle that uses it is
+/// [`service`], which the server starts under the existing state directory.
 #[allow(dead_code)]
 pub(crate) mod enrollment;
 #[allow(dead_code)]
 pub(crate) mod host_config;
+#[cfg(feature = "server")]
+pub(crate) mod service;
