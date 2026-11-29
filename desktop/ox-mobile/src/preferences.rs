@@ -360,6 +360,7 @@ mod tests {
     fn an_unset_or_unknown_enter_key_keeps_newlines() {
         for key in EnterKey::ALL {
             assert_eq!(EnterKey::parse(key.key()), Some(key));
+            assert!(!key.label().is_empty());
         }
         assert_eq!(EnterKey::parse("").unwrap_or_default(), EnterKey::NewLine);
         assert_eq!(
@@ -443,5 +444,7 @@ mod tests {
         assert_eq!(super::load_text_size(), TextSize::Default);
         super::save_appearance(Appearance::Dark).unwrap();
         assert_eq!(super::load_appearance(), Appearance::System);
+        super::save_enter_key(EnterKey::Send).unwrap();
+        assert_eq!(super::load_enter_key(), EnterKey::NewLine);
     }
 }
