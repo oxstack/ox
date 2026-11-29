@@ -41,6 +41,10 @@ pub(super) const PLAN_PREFIX: &str = "@plan:";
 /// API alias, so the two kinds of row never share an id; stars still store the bare alias.
 pub(super) const API_PREFIX: &str = "@api:";
 
+pub(super) fn plan_id(runtime: Runtime) -> String {
+    format!("{PLAN_PREFIX}{}", runtime.executable())
+}
+
 /// The bare catalog alias of an API row id; any other id is returned unchanged.
 pub(super) fn bare(id: &str) -> &str {
     id.strip_prefix(API_PREFIX).unwrap_or(id)
@@ -958,6 +962,20 @@ impl Render for ModelPicker {
                     )),
             );
         if let Some(runtime) = self.runtime {
+            let antigravity = Runtime::Antigravity;
+            let current = self.source_runtime == Some(antigravity);
+            view = view.child(kit::row().gap_1().child(small(p, "Google account")).child(
+                kit::button(
+                    p,
+                    "model-open-antigravity",
+                    antigravity.name(),
+                    current,
+                    !current,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(ModelPickerEvent::Choose(plan_id(antigravity)));
+                    }),
+                ),
+            ));
             let mut control = kit::row().gap_1().child(small(p, "Run with"));
             for (id, choice) in [
                 ("model-run-codex", Runtime::Codex),
