@@ -1287,20 +1287,20 @@ impl Mobile {
                 .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
         )
         .child(pair)
-    .when(self.unreadable_storage, |view| {
-        view.child(
-            div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
-        )
-        .child(
-            button(
-                "reset-pairing",
-                if self.busy { "Resetting…" } else { "Reset pairing data" },
+        .when(self.unreadable_storage, |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
             )
-            .disabled(self.busy)
-            .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
-        )
-    })
+            .child(
+                button(
+                    "reset-pairing",
+                    if self.busy { "Resetting…" } else { "Reset pairing data" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
@@ -1627,6 +1627,16 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
 
         column()
             .flex_1()
@@ -1636,6 +1646,30 @@ impl Mobile {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title.to_owned()),
             )
+            .when_some(memory_activity, |view, labels| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Recent memory activity"),
+                        )
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned())
+                        })),
+                )
+            })
             .child(self.connection(cx))
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
