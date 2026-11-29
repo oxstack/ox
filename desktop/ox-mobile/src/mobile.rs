@@ -26,6 +26,8 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
@@ -492,31 +494,28 @@ impl Mobile {
         if self.screen != Screen::Catalog || self.scope.as_ref() != Some(&pending.scope) {
             return;
         }
-        let found = {
-            let Some(store) = self.store() else {
-                return;
-            };
-            match store.state() {
-                Connection::Ready => store
+        let Some(store) = self.store() else {
+            return;
+        };
+        let retry = "Could not open this session. Refresh the live list and try again.";
+        let opened = match store.state() {
+            Connection::Connecting => return,
+            Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
+            Connection::Closed(_) => Err(retry),
+            Connection::Ready => {
+                // Both subscriptions must still describe the same live thread.
+                let exists = store
                     .threads()
                     .iter()
-                    .any(|thread| thread.id == pending.thread),
-                Connection::Closed(_) => false,
-                _ => return,
+                    .any(|thread| thread.id == pending.thread)
+                    && self.catalog.row_exists(&pending.scope, &pending.thread);
+                exists.then_some(()).ok_or(retry)
             }
         };
-        // The catalog is live too: do not open a row it has since dropped.
-        let found = found && self.catalog.row_exists(&pending.scope, &pending.thread);
         self.catalog.clear_pending();
-        if found {
-            self.open_thread(pending.thread, window, cx);
-        } else {
-            self.failure(
-                io::Error::other(
-                    "Could not open this session. Refresh the live list and try again.",
-                ),
-                cx,
-            );
+        match opened {
+            Ok(()) => self.open_thread(pending.thread, window, cx),
+            Err(message) => self.failure(io::Error::other(message), cx),
         }
     }
 
@@ -1117,9 +1116,7 @@ impl Mobile {
             Some(Connection::Connecting) => {
                 return div().text_sm().child("Connecting…").into_any_element();
             }
-            Some(Connection::SignInRequired) => div()
-                .text_sm()
-                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
                 .text_color(cx.theme().danger)
