@@ -279,6 +279,22 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Test the on-disk provider associated with the rendered button.
+pub(crate) fn test_saved_provider(
+    id: &str,
+    rendered_revision: &str,
+    current_revision: &str,
+    rows: &[ProviderView],
+) -> Option<protocol::Request> {
+    (!rendered_revision.is_empty()
+        && rendered_revision == current_revision
+        && rows.iter().any(|row| row.id == id))
+    .then(|| protocol::Request::TestProvider {
+        id: id.to_owned(),
+        revision: rendered_revision.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +357,21 @@ mod tests {
         assert_eq!(row.models[0].id.as_deref(), Some("qwen3"));
         assert_eq!(row.models[0].name, None);
         assert_eq!(row.models[0].context_window, Some(131072));
+    }
+
+    #[test]
+    fn a_connection_test_is_bound_to_a_saved_provider_and_its_rendered_revision() {
+        let snapshot = registry(json!([{"id": "fixture", "fields": {}, "models": []}]));
+        let rows = providers(&snapshot);
+        let current = &snapshot.revisions.registry;
+        let request = test_saved_provider("fixture", current, current, &rows).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"action": "test_provider", "id": "fixture", "revision": "revision-1"})
+        );
+        assert!(test_saved_provider("unsaved", current, current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "old-revision", current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "", "", &rows).is_none());
     }
 
     #[test]
