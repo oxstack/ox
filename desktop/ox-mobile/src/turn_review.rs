@@ -2,10 +2,13 @@
 //! file's bounded page is open. The transcript stays the only source of paths
 //! and patch text.
 
+use crate::file_change::{self, PAGE_LINES, Page};
 use ox_desk_core::{
     host_protocol::Scope,
     transcript::{item::FileChange, review::Reviews},
 };
+use std::sync::Arc;
+use uuid::Uuid;
 
 /// The exact host, scope, thread and turn an open review was opened for.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,7 +30,10 @@ impl Binding {
     ) -> bool {
         !self.turn.is_empty()
             && origin == self.origin
-            && scope == Some(&self.scope)
+            && scope.is_some_and(|scope| {
+                scope.project.as_os_str() == self.scope.project.as_os_str()
+                    && scope.route == self.scope.route
+            })
             && thread == Some(self.thread.as_str())
     }
 }
@@ -40,20 +46,28 @@ struct OpenFile {
     offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopyKind {
+    Page,
+    File,
+}
+
 /// What the review screen is showing. Only one file patch is open at once.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct State {
     pub binding: Binding,
+    instance: Uuid,
     open: Option<OpenFile>,
-    page_copied: bool,
+    copied: Option<CopyKind>,
 }
 
 impl State {
     pub(crate) fn new(binding: Binding) -> Self {
         Self {
             binding,
+            instance: Uuid::new_v4(),
             open: None,
-            page_copied: false,
+            copied: None,
         }
     }
 
@@ -68,18 +82,35 @@ impl State {
         self.binding == *binding && self.shown(path) == Some(offset)
     }
 
-    pub(crate) fn page_copied(&self) -> bool {
-        self.page_copied
+    pub(crate) fn copied(&self, kind: CopyKind) -> bool {
+        self.copied == Some(kind)
     }
 
-    pub(crate) fn mark_page_copied(&mut self) {
-        self.page_copied = true;
+    pub(crate) fn mark_copied(&mut self, kind: CopyKind) {
+        self.copied = Some(kind);
+    }
+
+    pub(crate) fn copy_target(
+        &self,
+        path: &str,
+        offset: usize,
+        pairing: &str,
+        credential: &str,
+    ) -> CopyTarget {
+        CopyTarget {
+            binding: self.binding.clone(),
+            instance: self.instance,
+            path: path.to_owned(),
+            offset,
+            pairing: pairing.to_owned(),
+            credential: credential.to_owned(),
+        }
     }
 
     /// Open the file at its first page, or close it if it is already open.
     /// Opening another file closes the previous one.
     pub(crate) fn toggle(&mut self, path: &str) {
-        self.page_copied = false;
+        self.copied = None;
         if self.open.as_ref().is_some_and(|open| open.path == path) {
             self.open = None;
         } else {
@@ -94,9 +125,69 @@ impl State {
     pub(crate) fn set_offset(&mut self, path: &str, offset: usize) {
         if let Some(open) = self.open.as_mut().filter(|open| open.path == path) {
             open.offset = offset;
-            self.page_copied = false;
+            self.copied = None;
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct CopyTarget {
+    pub binding: Binding,
+    instance: Uuid,
+    path: String,
+    pub offset: usize,
+    pairing: String,
+    credential: String,
+}
+
+impl CopyTarget {
+    pub(crate) fn patches<'a>(
+        &self,
+        current: &State,
+        pairing: &str,
+        credential: &str,
+        reviews: &'a Reviews,
+    ) -> Option<Vec<&'a FileChange>> {
+        if current.instance != self.instance
+            || !current.matches_page(&self.binding, &self.path, self.offset)
+            || self.pairing != pairing
+            || self.credential != credential
+        {
+            return None;
+        }
+        changed_files(reviews, &self.binding.turn)?
+            .into_iter()
+            .find_map(|(path, patches)| (path == self.path).then_some(patches))
+    }
+}
+
+/// Android writes text through Binder's shared buffer. This gives the UTF-16 text and parcel
+/// metadata headroom below the 1 MB transaction limit.
+pub(crate) const ANDROID_FILE_COPY_BYTES: usize = 256 * 1024;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) const FILE_COPY_LIMIT: Option<usize> = if cfg!(target_os = "android") {
+    Some(ANDROID_FILE_COPY_BYTES)
+} else {
+    None
+};
+
+pub(crate) fn whole_file_patch<'a>(
+    patches: &[&'a FileChange],
+    max_bytes: Option<usize>,
+) -> Option<&'a Arc<str>> {
+    let [patch] = patches else {
+        return None;
+    };
+    let diff = &patch.diff;
+    (max_bytes.is_none_or(|max| diff.len() <= max) && file_change::has_text(diff)).then_some(diff)
+}
+
+/// The last display page still belongs to a multi-page patch. A new projection can
+/// shorten the file while a later page is showing, so an empty later page needs a recheck.
+pub(crate) fn file_spans_pages(diff: &str, page: &Page, offset: usize) -> bool {
+    page.more
+        || (offset >= PAGE_LINES
+            && (!page.lines.is_empty() || file_change::page([diff], 0, PAGE_LINES).more))
 }
 
 /// The changed files already projected for this turn by `ox_desk_core`.
@@ -147,6 +238,14 @@ mod tests {
             "https://host.example"
         ));
         assert!(!binding.is_current(None, Some("thread-a"), "https://host.example"));
+        assert!(!binding.is_current(
+            Some(&Scope {
+                project: "/synthetic/project/.".into(),
+                ..scope()
+            }),
+            Some("thread-a"),
+            "https://host.example",
+        ));
     }
 
     #[test]
@@ -179,19 +278,138 @@ mod tests {
         let mut state = State::new(binding.clone());
         state.toggle("src/a.rs");
         assert!(state.matches_page(&binding, "src/a.rs", 0));
-        state.mark_page_copied();
-        assert!(state.page_copied());
+        state.mark_copied(CopyKind::Page);
+        assert!(state.copied(CopyKind::Page));
+        assert!(!state.copied(CopyKind::File));
+        state.mark_copied(CopyKind::File);
+        assert!(state.copied(CopyKind::File));
+        assert!(!state.copied(CopyKind::Page));
         state.set_offset("src/a.rs", 64);
         assert!(!state.matches_page(&binding, "src/a.rs", 0));
-        assert!(!state.page_copied());
+        assert!(!state.copied(CopyKind::File));
+        assert!(!state.copied(CopyKind::Page));
         assert!(state.matches_page(&binding, "src/a.rs", 64));
         let other_turn = Binding {
             turn: "turn-2".into(),
             ..binding.clone()
         };
         assert!(!state.matches_page(&other_turn, "src/a.rs", 64));
+        state.mark_copied(CopyKind::File);
         state.toggle("src/b.rs");
         assert!(!state.matches_page(&binding, "src/a.rs", 64));
+        assert!(!state.copied(CopyKind::File));
+    }
+
+    #[test]
+    fn whole_file_copy_keeps_raw_utf8_line_endings_and_requires_one_record() {
+        let raw = format!(
+            "@@ -0,0 +1 @@\r\n{}é final\r\n",
+            "+a\r\n".repeat(PAGE_LINES)
+        );
+        let patch = FileChange {
+            path: "src/a.rs".into(),
+            diff: raw.as_str().into(),
+        };
+        let first = file_change::page([raw.as_str()], 0, PAGE_LINES);
+        let last = file_change::page([raw.as_str()], PAGE_LINES, PAGE_LINES);
+        assert!(file_spans_pages(&raw, &first, 0));
+        assert!(!last.more);
+        assert!(file_spans_pages(&raw, &last, PAGE_LINES));
+        assert_eq!(
+            whole_file_patch(&[&patch], None).unwrap().as_bytes(),
+            raw.as_bytes()
+        );
+        let empty_record = FileChange {
+            path: patch.path.clone(),
+            diff: "".into(),
+        };
+        assert!(whole_file_patch(&[&patch, &empty_record], None).is_none());
+        assert!(whole_file_patch(&[&empty_record], None).is_none());
+        assert!(whole_file_patch(&[], None).is_none());
+
+        let shortened = "+one\r\n";
+        let stale_page = file_change::page([shortened], PAGE_LINES, PAGE_LINES);
+        assert!(!file_spans_pages(shortened, &stale_page, PAGE_LINES));
+        let exact_page = "+a\n".repeat(PAGE_LINES);
+        assert!(!file_spans_pages(
+            &exact_page,
+            &file_change::page([exact_page.as_str()], 0, PAGE_LINES),
+            0
+        ));
+    }
+
+    #[test]
+    fn android_whole_patch_limit_is_inclusive_and_counts_utf8_bytes() {
+        let boundary = "é".repeat(ANDROID_FILE_COPY_BYTES / 2);
+        let patch = FileChange {
+            path: "src/a.rs".into(),
+            diff: boundary.as_str().into(),
+        };
+        assert!(whole_file_patch(&[&patch], Some(ANDROID_FILE_COPY_BYTES)).is_some());
+        let excess = FileChange {
+            path: patch.path.clone(),
+            diff: format!("{boundary}\n").into(),
+        };
+        assert!(whole_file_patch(&[&excess], Some(ANDROID_FILE_COPY_BYTES)).is_none());
+        assert!(whole_file_patch(&[&excess], None).is_some());
+    }
+
+    #[test]
+    fn clipboard_rechecks_the_current_review_pairing_open_page_and_payload() {
+        let binding = binding();
+        let mut state = State::new(binding.clone());
+        state.toggle("src/a.rs");
+        let target = state.copy_target("src/a.rs", 0, "pair-slot", "credential");
+        let reviews = |diff| -> Reviews {
+            serde_json::from_value(json!({
+                "order": ["turn-1"],
+                "turns": {"turn-1": {
+                    "aggregate": [{"path":"src/a.rs", "diff":diff}], "items":[],
+                    "steps":[], "plan_text":""
+                }}
+            }))
+            .unwrap()
+        };
+        let rendered = "+first\r\n";
+        let same = reviews(rendered);
+        let patches = target
+            .patches(&state, "pair-slot", "credential", &same)
+            .unwrap();
+        assert_eq!(whole_file_patch(&patches, None).unwrap().as_ref(), rendered);
+        let updated = reviews("+first\n");
+        let patches = target
+            .patches(&state, "pair-slot", "credential", &updated)
+            .unwrap();
+        assert_ne!(whole_file_patch(&patches, None).unwrap().as_ref(), rendered);
+        assert!(
+            target
+                .patches(&state, "other-slot", "credential", &same)
+                .is_none()
+        );
+        assert!(
+            target
+                .patches(&state, "pair-slot", "rotated-credential", &same)
+                .is_none()
+        );
+        let mut reopened = State::new(binding);
+        reopened.toggle("src/a.rs");
+        assert!(
+            target
+                .patches(&reopened, "pair-slot", "credential", &same)
+                .is_none()
+        );
+        state.set_offset("src/a.rs", PAGE_LINES);
+        assert!(
+            target
+                .patches(&state, "pair-slot", "credential", &same)
+                .is_none()
+        );
+        state.toggle("src/b.rs");
+        assert!(
+            target
+                .patches(&state, "pair-slot", "credential", &same)
+                .is_none()
+        );
     }
 
     #[test]
