@@ -99,6 +99,20 @@ impl LinkedWorkerSummary {
     }
 }
 
+/// Read a session's `linked_workers` host mark as a typed roster. Host versions
+/// differ, so an entry this build cannot decode is skipped instead of hiding the
+/// rest of the list.
+pub fn linked_worker_roster(value: &serde_json::Value) -> Vec<LinkedWorkerSummary> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| serde_json::from_value(row.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The session and checkout reported by the receiving worker host.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LinkedWorkerSession {
@@ -620,6 +634,40 @@ mod tests {
             Some("Claude subscription · claude-opus-5-5")
         );
         assert_eq!(model_line(&json!({})), None);
+    }
+
+    #[test]
+    fn a_linked_worker_roster_names_status_and_skips_malformed_entries() {
+        let mark = serde_json::json!([
+            {
+                "job": 1, "host": "studio", "name": "Studio", "title": "Review retries",
+                "route": {"runtime": "codex", "billing": "subscription"},
+                "status": "running", "ceiling": null, "actual_model": null,
+                "target": null, "phone_target": null
+            },
+            {"job": "not-a-number"},
+            42,
+            {
+                "job": 2, "host": "lab", "name": "Lab", "title": null,
+                "route": {"runtime": "claude", "billing": {"api": "fixture/demo"}},
+                "status": "future-status", "ceiling": "read", "actual_model": "claude-opus-5-5",
+                "target": {
+                    "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+                    "session": "remote-session"
+                },
+                "phone_target": "remote-session~secret"
+            }
+        ]);
+        let roster = linked_worker_roster(&mark);
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[0].status_label(), "Running");
+        assert_eq!(roster[0].route.label(), "ChatGPT subscription");
+        assert_eq!(roster[1].status_label(), "Status unavailable");
+        assert_eq!(roster[1].title, None);
+        // A missing mark, or one an older host wrote as something other than a list,
+        // reads as an empty roster instead of a failure.
+        assert!(linked_worker_roster(&serde_json::json!(null)).is_empty());
+        assert!(linked_worker_roster(&serde_json::json!({"job": 1})).is_empty());
     }
 
     #[test]
