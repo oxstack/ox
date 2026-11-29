@@ -12,8 +12,8 @@ use crate::{
     running, updates,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ListAlignment, ListState, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
     prelude::FluentBuilder, px, relative,
 };
@@ -31,10 +31,15 @@ use ox_desk_core::{
     host_protocol::Scope,
     runtime::{RequestId, Route},
     store::{Connection, Store, replica::ReplicaDrafts},
-    transcript::{Row, item::Item},
+    transcript::{
+        Entry, ItemKey, Row, Transcript,
+        item::{FileChange, Item},
+    },
 };
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+
+use crate::file_change;
 
 #[cfg(target_os = "ios")]
 mod notifications;
@@ -124,6 +129,9 @@ pub(crate) struct Mobile {
     scope: Option<Scope>,
     session: Option<Session>,
     drafts: HashMap<Scope, ReplicaDrafts>,
+    /// File patches the person opened, by transcript turn, item and file index.
+    /// The map holds only display counts; the patch text stays in the transcript.
+    file_patch: Option<((String, String, usize), usize)>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -281,6 +289,7 @@ impl Mobile {
             scope: None,
             session: None,
             drafts: HashMap::new(),
+            file_patch: None,
             creating: false,
             list,
             list_owner: None,
@@ -948,6 +957,7 @@ impl Mobile {
                 (transcript.len(), transcript.prepended())
             });
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+            self.file_patch = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -2088,10 +2098,13 @@ impl Mobile {
                 )))
             })
             .child(
-                list(self.list.clone(), move |index, _, cx| {
+                list(self.list.clone(), move |index, window, cx| {
                     weak.upgrade().map_or_else(
                         || div().into_any_element(),
-                        |app| app.read(cx).message_row(index),
+                        |app| {
+                            let view = app.read(cx);
+                            view.message_row(index, &app, window, cx)
+                        },
                     )
                 })
                 .min_h_0()
@@ -2243,95 +2256,347 @@ impl Mobile {
             .child(pane.flex_shrink_0())
     }
 
-    fn message_row(&self, index: usize) -> AnyElement {
+    fn message_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
             return div().into_any_element();
         };
         match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
-                .map(|entry| message(&key.item, &entry.item, &entry.output))
+                .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
                 .unwrap_or_else(|| div().into_any_element()),
             Some(Row::Tools(keys)) => column()
                 .children(keys.iter().filter_map(|key| {
-                    transcript
-                        .entry(key)
-                        .map(|entry| message(&key.item, &entry.item, &entry.output))
+                    transcript.entry(key).map(|entry| {
+                        self.message(index, key, entry, transcript, entity, window, cx)
+                    })
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
         }
     }
-}
 
-fn message(id: &str, item: &Item, output: &str) -> AnyElement {
-    let (label, text, markdown) = match item {
-        Item::UserMessage { content } => (
-            "You",
-            content
-                .iter()
-                .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            false,
-        ),
-        Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
-        Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
-        Item::Plan { text } => ("Plan", text.clone(), true),
-        Item::CommandExecution {
-            command,
-            status,
-            aggregated_output,
-            ..
-        } => (
-            "Command",
-            format!(
-                "{command}\n{status}\n{}",
-                excerpt(if output.is_empty() {
-                    aggregated_output.as_deref().unwrap_or_default()
+    #[allow(clippy::too_many_arguments)]
+    fn message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        entry: &Entry,
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let Item::FileChange { status, changes } = &entry.item else {
+            let (label, text, markdown) = match &entry.item {
+                Item::UserMessage { content } => (
+                    "You",
+                    content
+                        .iter()
+                        .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    false,
+                ),
+                Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
+                Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
+                Item::Plan { text } => ("Plan", text.clone(), true),
+                Item::CommandExecution {
+                    command,
+                    status,
+                    aggregated_output,
+                    ..
+                } => (
+                    "Command",
+                    format!(
+                        "{command}\n{status}\n{}",
+                        excerpt(if entry.output.is_empty() {
+                            aggregated_output.as_deref().unwrap_or_default()
+                        } else {
+                            entry.output.as_str()
+                        })
+                    ),
+                    false,
+                ),
+                Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
+                    ("Tool", format!("{tool} · {status}"), false)
+                }
+                Item::McpToolCall {
+                    tool,
+                    server,
+                    status,
+                } => ("Tool", format!("{server}/{tool} · {status}"), false),
+                Item::WebSearch { query } => ("Search", query.clone(), false),
+                Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
+                Item::FileChange { .. } => unreachable!("handled above"),
+            };
+            return column()
+                .py_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(if markdown {
+                    TextView::markdown(SharedString::from(key.item.clone()), text)
+                        .into_any_element()
                 } else {
-                    output
+                    div().text_sm().child(text).into_any_element()
                 })
-            ),
-            false,
-        ),
-        Item::FileChange { status, changes } => (
-            "Files",
-            format!(
-                "{status}\n{}",
-                changes
-                    .iter()
-                    .map(|change| change.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-            false,
-        ),
-        Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
-            ("Tool", format!("{tool} · {status}"), false)
-        }
-        Item::McpToolCall {
-            tool,
-            server,
-            status,
-        } => ("Tool", format!("{server}/{tool} · {status}"), false),
-        Item::WebSearch { query } => ("Search", query.clone(), false),
-        Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
-    };
-    column()
-        .py_2()
-        .child(
+                .into_any_element();
+        };
+        self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
+    }
+
+    /// A file edit already projected into the signed transcript. Opening a row
+    /// lays out a bounded page of the exact patch text; it never reads the path,
+    /// runs a command, follows a link or copies anything.
+    #[allow(clippy::too_many_arguments)]
+    fn file_change_message(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        status: &str,
+        changes: &[FileChange],
+        transcript: &Transcript,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let pending = patch_pending(status);
+        let mut card = column().py_2().child(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(label),
-        )
-        .child(if markdown {
-            TextView::markdown(SharedString::from(id.to_owned()), text).into_any_element()
+                .child("Files"),
+        );
+        let count = match changes.len() {
+            0 => "No files".to_owned(),
+            1 => "1 file".to_owned(),
+            count => format!("{count} files"),
+        };
+        let status = status.trim();
+        card = card.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(if status.is_empty() {
+                    count
+                } else {
+                    format!("{status} · {count}")
+                }),
+        );
+        if changes.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if pending {
+                        "No file changes reported yet."
+                    } else {
+                        "No file changes in this item."
+                    }),
+            );
+            return card.into_any_element();
+        }
+
+        // The turn review is already in this transcript. It is only consulted
+        // when the item itself carries no patch for a path.
+        let turn_patches = if changes
+            .iter()
+            .all(|change| file_change::has_text(change.diff.as_ref()))
+        {
+            Vec::new()
         } else {
-            div().text_sm().child(text).into_any_element()
-        })
-        .into_any_element()
+            transcript
+                .reviews
+                .get(&key.turn)
+                .map(|review| review.file_groups())
+                .unwrap_or_default()
+        };
+        let showable = changes.iter().any(|change| {
+            file_change::has_text(change.diff.as_ref())
+                || turn_patches.iter().any(|(path, patches)| {
+                    *path == change.path.as_str()
+                        && patches
+                            .iter()
+                            .any(|patch| file_change::has_text(patch.diff.as_ref()))
+                })
+        });
+        if showable {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Tap a file to show or hide its patch."),
+            );
+        }
+
+        for (file_index, change) in changes.iter().enumerate() {
+            let use_turn_patch = !file_change::has_text(change.diff.as_ref());
+            let patches: Vec<&FileChange> = if use_turn_patch {
+                turn_patches
+                    .iter()
+                    .filter(|(path, _)| *path == change.path.as_str())
+                    .flat_map(|(_, patches)| patches.iter().copied())
+                    .filter(|patch| file_change::has_text(patch.diff.as_ref()))
+                    .collect()
+            } else {
+                vec![change]
+            };
+            let path = if change.path.is_empty() {
+                "Patch"
+            } else {
+                change.path.as_str()
+            };
+            if patches.is_empty() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(div().text_sm().child(path.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if pending {
+                                    "Patch not available yet."
+                                } else {
+                                    "Diff unavailable in this transcript."
+                                }),
+                        ),
+                );
+                continue;
+            }
+
+            let patch_key = (key.turn.clone(), key.item.clone(), file_index);
+            let shown = self
+                .file_patch
+                .as_ref()
+                .filter(|(key, _)| key == &patch_key)
+                .map(|(_, offset)| *offset);
+            let open = shown.is_some();
+            let toggle_key = patch_key.clone();
+            let mut file = column().gap_1().child(
+                button(
+                    SharedString::from(format!("file-patch-{}-{file_index}", key.item)),
+                    format!("{} {path}", if open { "▾" } else { "▸" }),
+                )
+                .w_full()
+                .accessibility_label(format!(
+                    "{} patch for {path}",
+                    if open { "Hide" } else { "Show" }
+                ))
+                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    app.file_patch = if app
+                        .file_patch
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == toggle_key)
+                    {
+                        None
+                    } else {
+                        Some((toggle_key.clone(), 0))
+                    };
+                    app.list.remeasure_items(0..app.list_len);
+                    cx.notify();
+                })),
+            );
+
+            if let Some(shown) = shown {
+                if use_turn_patch {
+                    file = file.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("From this turn's transcript patch."),
+                    );
+                }
+                let mut block = column()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_sm();
+                let page = file_change::page(
+                    patches.iter().map(|patch| patch.diff.as_ref()),
+                    shown,
+                    file_change::PAGE_LINES,
+                );
+                block = block.children(page.lines.into_iter().map(|line| {
+                    let color = match line.kind {
+                        file_change::Kind::Added => Some(cx.theme().success),
+                        file_change::Kind::Removed => Some(cx.theme().danger),
+                        file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+                        file_change::Kind::Other => None,
+                    };
+                    let row = div().w_full().child(line.text);
+                    if let Some(color) = color {
+                        row.text_color(color)
+                    } else {
+                        row
+                    }
+                }));
+                let controls = div().flex().gap_2().children(
+                    [
+                        (
+                            "Previous",
+                            (shown > 0).then_some(shown.saturating_sub(file_change::PAGE_LINES)),
+                        ),
+                        (
+                            "Next",
+                            page.more
+                                .then_some(shown.saturating_add(file_change::PAGE_LINES)),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, offset)| offset.map(|offset| (label, offset)))
+                    .map(|(label, offset)| {
+                        let key = patch_key.clone();
+                        button(
+                            SharedString::from(format!(
+                                "file-patch-{label}-{}-{file_index}",
+                                key.1
+                            )),
+                            label,
+                        )
+                        .on_click(window.listener_for(
+                            entity,
+                            move |app, _, _, cx| {
+                                if let Some((current, displayed)) = app.file_patch.as_mut()
+                                    && *current == key
+                                {
+                                    *displayed = offset;
+                                    app.list.remeasure_items(index..index + 1);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+                );
+                block = block.child(controls);
+                file = file.child(block);
+            }
+            card = card.child(file);
+        }
+        card.into_any_element()
+    }
+}
+
+fn patch_pending(status: &str) -> bool {
+    matches!(
+        status,
+        "inProgress" | "in_progress" | "running" | "pending" | "started"
+    )
 }
 
 fn excerpt(text: &str) -> String {
