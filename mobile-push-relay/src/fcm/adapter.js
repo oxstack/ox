@@ -23,13 +23,16 @@ const KNOWN_WORDS = new Set([
   ...FCM_TRANSIENT_REASONS,
 ]);
 
-/** The alert body is fixed here; only the opaque reference is added. */
-export function buildFcmMessage({ routingToken, approvalRef, ttlSeconds, targetField = 'token' }) {
+/** The alert copy is fixed. Its data carries the opaque reference and optional hint. */
+export function buildFcmMessage({ routingToken, approvalRef, pairingHint, ttlSeconds, targetField = 'token' }) {
   return {
     message: {
       [targetField === 'fid' ? 'fid' : 'token']: routingToken,
       notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
-      data: { approval_ref: approvalRef },
+      data: {
+        approval_ref: approvalRef,
+        ...(pairingHint === undefined ? {} : { pairing_hint: pairingHint }),
+      },
       android: {
         priority: 'high',
         ttl: `${ttlSeconds}s`,
@@ -85,7 +88,7 @@ export class FcmPushAdapter {
   }
 
   /**
-   * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number }} request
+   * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number, pairingHint?: string }} request
    */
   async send(request) {
     const parsed = readApprovalRequest(request);
@@ -94,10 +97,14 @@ export class FcmPushAdapter {
     // The ttl string only shrinks with the real value, so this probe is an
     // upper bound: an oversized payload is refused before a credential is
     // fetched for a send that could never happen.
-    const oversized =
-      Buffer.byteLength(upperBoundBody(parsed.routingToken, parsed.approvalRef, this.#targetField)) >
-      MAX_PAYLOAD_BYTES;
-    if (oversized) {
+    const message = {
+      routingToken: parsed.routingToken,
+      approvalRef: parsed.approvalRef,
+      pairingHint: parsed.pairingHint,
+      targetField: this.#targetField,
+    };
+    const upperBound = JSON.stringify(buildFcmMessage({ ...message, ttlSeconds: MAX_TTL_SECONDS }));
+    if (Buffer.byteLength(upperBound) > MAX_PAYLOAD_BYTES) {
       return invalidRequest('fcm', 'payload_too_large');
     }
 
@@ -113,14 +120,7 @@ export class FcmPushAdapter {
       MAX_TTL_SECONDS,
       Math.floor((parsed.expiresAtMs - nowMs) / 1000),
     );
-    const body = JSON.stringify(
-      buildFcmMessage({
-        routingToken: parsed.routingToken,
-        approvalRef: parsed.approvalRef,
-        ttlSeconds,
-        targetField: this.#targetField,
-      }),
-    );
+    const body = JSON.stringify(buildFcmMessage({ ...message, ttlSeconds }));
 
     const timeoutMs = Math.min(FCM_REQUEST_TIMEOUT_MS, parsed.expiresAtMs - nowMs);
 
@@ -166,12 +166,6 @@ export class FcmPushAdapter {
     }
     return accessToken;
   }
-}
-
-function upperBoundBody(routingToken, approvalRef, targetField) {
-  return JSON.stringify(
-    buildFcmMessage({ routingToken, approvalRef, ttlSeconds: MAX_TTL_SECONDS, targetField }),
-  );
 }
 
 /**
