@@ -901,6 +901,7 @@ impl Mobile {
         use ox_desk_core::slash::Action as Command;
         let action = match store.parse_command(owner.as_deref(), draft) {
             Some(Command::New) => {
+                self.stop_live_activity();
                 self.creating = true;
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());

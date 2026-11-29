@@ -420,6 +420,17 @@ class SessionPreviewWiringTests(unittest.TestCase):
         self.assertNotIn("live_activity_tick", self.mobile)
 
 
+    def test_new_conversation_ends_the_preview_without_waiting_for_the_host(self):
+        start = self.mobile.index("Some(Command::New) => {")
+        end = self.mobile.index("Some(Command::Resume)", start)
+        branch = self.mobile[start:end]
+        self.assertLess(
+            branch.index("self.stop_live_activity();"),
+            branch.index("self.creating = true;"),
+        )
+        self.assertNotIn("sync_live_activity", branch)
+
+
 class SymbolCheckTests(unittest.TestCase):
     """Exercise the test-only binary symbol checker on tiny C programs."""
 
