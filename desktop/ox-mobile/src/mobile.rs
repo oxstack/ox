@@ -4608,18 +4608,17 @@ impl Mobile {
                     ),
             )
             .child(
-                button(
-                    "pair-scan",
-                    if self.qr_scanning {
-                        "Opening camera…"
-                    } else {
-                        "Scan pairing QR code"
-                    },
+                arcade::primary_keycap(
+                    button(
+                        "pair-scan",
+                        if self.qr_scanning {
+                            "Opening camera…"
+                        } else {
+                            "Scan pairing QR code"
+                        },
+                    ),
+                    palette,
                 )
-                .primary()
-                .h(px(arcade::PRIMARY_HEIGHT))
-                .border_b(px(arcade::KEYCAP_BEVEL))
-                .border_color(rgb(palette.accent_dim))
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             );
@@ -4707,7 +4706,14 @@ impl Mobile {
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("projects")
+        let palette = Palette::get(cx);
+        let project_count = self.directory.projects.len();
+        let projects_heading = if project_count == 0 {
+            "PROJECTS".to_owned()
+        } else {
+            format!("PROJECTS · {project_count}")
+        };
+        let quick_actions = arcade::card(palette)
             .child(
                 button("paired-hosts", "Paired hosts")
                     .disabled(self.busy)
@@ -4734,18 +4740,28 @@ impl Mobile {
                 button("live-sessions", "Live sessions")
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
-            )
+            );
+        scroll("projects")
+            .child(arcade::section_rule(palette, "HOST & DISCOVERY", cx))
+            .child(quick_actions)
             .when(self.browsing_unavailable, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This host does not offer folder browsing. Update OX on the host, then try again."),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "HOST UPDATE",
+                    "This host does not offer folder browsing. Update OX on the host, then try again.",
+                    cx,
+                ))
             })
+            .child(arcade::section_rule(palette, projects_heading, cx))
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    "No projects are registered on this host yet. Browse host folders to choose one.",
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No projects are registered on this host yet. Browse host folders to choose one."),
+                    ),
                 )
             })
             .children(
@@ -4760,10 +4776,7 @@ impl Mobile {
                             .unwrap_or(path.as_os_str())
                             .to_string_lossy()
                             .into_owned();
-                        column()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
+                        arcade::card(palette)
                             .child(button(("project", index), label).on_click(cx.listener(
                                 move |app, _, window, cx| {
                                     app.interrupt_tap();
@@ -4773,8 +4786,10 @@ impl Mobile {
                             )))
                             .child(
                                 div()
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
                                     .child(path.display().to_string()),
                             )
                     }),
@@ -4796,28 +4811,29 @@ impl Mobile {
     }
 
     fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("appearance")
+            .child(arcade::section_rule(palette, "OX ARCADE THEME", cx))
             .child(
-                div()
-                    .text_sm()
-                    .child("System follows this phone's light or dark setting."),
-            )
-            .children(
-                Appearance::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, appearance)| {
-                        let selected = self.appearance == appearance;
-                        button(("phone-appearance", index), appearance.label())
-                            .selected(selected)
-                            .toggled(selected)
-                            .accessibility_label(appearance.accessibility_label())
-                            .on_click(
-                                cx.listener(move |app, _, _, cx| {
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("System follows this phone's light or dark setting."),
+                    )
+                    .children(Appearance::ALL.into_iter().enumerate().map(
+                        |(index, appearance)| {
+                            let selected = self.appearance == appearance;
+                            button(("phone-appearance", index), appearance.label())
+                                .selected(selected)
+                                .toggled(selected)
+                                .accessibility_label(appearance.accessibility_label())
+                                .on_click(cx.listener(move |app, _, _, cx| {
                                     app.set_appearance(appearance, cx)
-                                }),
-                            )
-                    }),
+                                }))
+                        },
+                    )),
             )
     }
 
@@ -4882,18 +4898,23 @@ impl Mobile {
     }
 
     fn enter_key_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("enter-key")
+            .child(arcade::section_rule(palette, "HARDWARE KEYBOARD", cx))
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+                    )
+                    .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
+                        button(("enter-key-choice", index), key.label())
+                            .selected(self.enter_key == key)
+                            .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
+                    })),
             )
-            .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
-                button(("enter-key-choice", index), key.label())
-                    .selected(self.enter_key == key)
-                    .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
-            }))
     }
 
     fn set_enter_key(&mut self, key: EnterKey, cx: &mut Context<Self>) {
@@ -4927,20 +4948,25 @@ impl Mobile {
     }
 
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         #[cfg(target_os = "ios")]
         let detail = "The message box follows your iPhone's system text size.";
         #[cfg(target_os = "android")]
         let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
-            .child(div().text_sm().child(detail))
-            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
-                let selected = self.text_size == size;
-                button(("phone-text-size", index), size.label())
-                    .selected(selected)
-                    .toggled(selected)
-                    .accessibility_label(size.accessibility_label())
-                    .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
-            }))
+            .child(arcade::section_rule(palette, "TEXT SCALE", cx))
+            .child(
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(detail))
+                    .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                        let selected = self.text_size == size;
+                        button(("phone-text-size", index), size.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(size.accessibility_label())
+                            .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+                    })),
+            )
     }
 
     fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
@@ -4959,38 +4985,58 @@ impl Mobile {
     /// and whether it is the host this app currently holds; the local pairing
     /// reference stays internal and no host is contacted to draw the list.
     fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("paired-hosts")
+            .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(rgb(palette.muted))
                     .child("This phone keeps a separate device pairing for each host."),
             )
-            .when(self.busy, |view| view.child("Loading hosts…"))
+            .when(self.busy, |view| {
+                view.child(arcade::card(palette).child("Loading hosts…"))
+            })
             .when(self.hosts.is_empty() && !self.busy, |view| {
-                view.child("No hosts are saved on this phone yet.")
+                view.child(
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No hosts are saved on this phone yet."),
+                    ),
+                )
             })
             .children(self.hosts.iter().enumerate().map(|(index, host)| {
                 let pairing = host.pairing.clone();
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .child(div().child(host.origin.clone()))
-                    .when(current, |card| {
-                        card.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if open {
-                                    "Current host"
-                                } else {
-                                    "Saved as the current host"
-                                }),
-                        )
-                    })
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(host.origin.clone()),
+                            )
+                            .when(current, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    if open { Tone::Success } else { Tone::Accent },
+                                    if open { "ACTIVE" } else { "CURRENT" },
+                                    cx,
+                                ))
+                            }),
+                    )
                     .child(
                         button(
                             ("host", index),
@@ -5009,8 +5055,7 @@ impl Mobile {
                     )
             }))
             .child(
-                button("add-host", "Add a host")
-                    .primary()
+                arcade::primary_keycap(button("add-host", "Add a host"), palette)
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
             )
@@ -5085,9 +5130,43 @@ impl Mobile {
     }
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("routes")
+            .when_some(self.project.as_ref(), |view, project| {
+                let name = project
+                    .file_name()
+                    .unwrap_or(project.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                view.child(
+                    arcade::card(palette)
+                        .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(project.display().to_string()),
+                        ),
+                )
+            })
+            .child(arcade::section_rule(palette, "CHOOSE A ROUTE", cx))
             .when(self.directory.routes.is_empty(), |view| {
-                view.child("Configure a runtime on the host, then refresh projects.")
+                view.child(
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Configure a runtime on the host, then refresh projects."),
+                    ),
+                )
             })
             .children(
                 self.directory
@@ -5096,54 +5175,101 @@ impl Mobile {
                     .enumerate()
                     .map(|(index, route)| {
                         let route = route.clone();
-                        button(("route", index), route.label())
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.interrupt_tap();
-                                if let Some(project) = app.project.clone() {
-                                    let scope = Scope {
-                                        project,
-                                        route: route.clone(),
-                                    };
-                                    if app.scope.as_ref() == Some(&scope)
-                                        && app.store().is_some_and(|store| {
-                                            !matches!(store.state(), Connection::Closed(_))
-                                        })
-                                    {
-                                        app.navigate(Screen::Sessions, window, cx);
-                                    } else {
-                                        app.connect_scope(scope, window, cx);
-                                    }
-                                }
-                            }))
+                        let kind = arcade::cartridge_for_route(&route);
+                        arcade::card(palette).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(arcade::cartridge(palette, kind, true))
+                                .child(
+                                    button(("route", index), route.label())
+                                        .flex_1()
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.interrupt_tap();
+                                            if let Some(project) = app.project.clone() {
+                                                let scope = Scope {
+                                                    project,
+                                                    route: route.clone(),
+                                                };
+                                                if app.scope.as_ref() == Some(&scope)
+                                                    && app.store().is_some_and(|store| {
+                                                        !matches!(
+                                                            store.state(),
+                                                            Connection::Closed(_)
+                                                        )
+                                                    })
+                                                {
+                                                    app.navigate(Screen::Sessions, window, cx);
+                                                } else {
+                                                    app.connect_scope(scope, window, cx);
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
                     }),
             )
     }
 
     fn sessions_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let store = self.store();
         let terminal_scope = self.scope.clone();
         let terminal_pairing = self
             .client
             .as_ref()
             .map(|client| client.local_pairing_id().to_owned());
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         scroll("sessions")
             .when_some(self.scope.as_ref(), |view, scope| {
+                let project_name = scope
+                    .project
+                    .file_name()
+                    .unwrap_or(scope.project.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
                 view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{} · {}",
-                            scope.project.display(),
-                            scope.route.label()
-                        )),
+                    arcade::card(palette)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(arcade::cartridge(palette, route_cartridge, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(project_name),
+                                )
+                                .child(arcade::status_pill(
+                                    palette,
+                                    Tone::Accent,
+                                    scope.route.label(),
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(scope.project.display().to_string()),
+                        ),
                 )
             })
             .child(self.connection(cx))
             .child(
-                button("new-conversation", "New conversation")
-                    .primary()
+                arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.interrupt_tap();
                         app.creating = true;
@@ -5166,34 +5292,74 @@ impl Mobile {
                         }
                     })),
             )
+            .child(arcade::section_rule(palette, "CONVERSATIONS", cx))
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
-                |view| view.child("No conversations on this route yet."),
+                |view| {
+                    view.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No conversations on this route yet."),
+                        ),
+                    )
+                },
             )
             .children(store.into_iter().flat_map(Store::threads).map(|thread| {
                 let id = thread.id.clone();
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                let waiting = store.is_some_and(|s| {
+                    s.asks()
+                        .iter()
+                        .any(|ask| ask.thread.as_deref() == Some(id.as_str()))
+                });
+                let live = store
+                    .is_some_and(|s| s.transcript(&id).is_some_and(|t| t.active_turn().is_some()));
+                let kind = if thread.worker || thread.parent_thread_id.is_some() {
+                    ox_desk_core::cartridge::Cartridge::Worker
+                } else {
+                    route_cartridge
+                };
+                arcade::card(palette)
                     .child(
-                        button(
-                            (
-                                gpui::ElementId::from("thread"),
-                                SharedString::from(id.clone()),
-                            ),
-                            thread.title().to_owned(),
-                        )
-                        .on_click(cx.listener(
-                            move |app, _, window, cx| app.open_thread(id.clone(), window, cx),
-                        )),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(arcade::cartridge(palette, kind, waiting || live))
+                            .child(
+                                button(
+                                    (
+                                        gpui::ElementId::from("thread"),
+                                        SharedString::from(id.clone()),
+                                    ),
+                                    thread.title().to_owned(),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.open_thread(id.clone(), window, cx)
+                                    },
+                                )),
+                            )
+                            .when(waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(!waiting && live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            }),
                     )
                     .when(!thread.preview.is_empty(), |row| {
                         row.child(
                             div()
                                 .text_xs()
                                 .truncate()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(rgb(palette.muted))
                                 .child(thread.preview.clone()),
                         )
                     })
@@ -6322,22 +6488,35 @@ impl Mobile {
             (!labels.is_empty()).then_some(labels)
         });
 
-        column()
-            .flex_1()
-            .min_h_0()
+        let palette = Palette::get(cx);
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        let header_card = arcade::card(palette)
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
-                    .justify_between()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
+                    .child(arcade::cartridge(palette, route_cartridge, true))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
                     })
@@ -6345,26 +6524,27 @@ impl Mobile {
                         row.child(permissions)
                     })
                     .when(owner.is_some() && !self.creating, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_2()
-                                .when(self.can_review_move_destinations(), |actions| {
-                                    actions.child(
-                                        button("review-move-destinations", "Review destinations")
-                                            .on_click(cx.listener(|app, _, window, cx| {
-                                                app.open_move_destinations(window, cx)
-                                            })),
-                                    )
-                                })
-                                .child(button("continue-in", "Continue in…").on_click(
-                                    cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
-                                )),
+                        row.when(self.can_review_move_destinations(), |actions| {
+                            actions.child(
+                                button("review-move-destinations", "Review destinations").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.open_move_destinations(window, cx)
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            button("continue-in", "Continue in…").on_click(
+                                cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                            ),
                         )
                     }),
-            )
+            );
+
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(header_card)
             .when_some(live_activity, |view, control| view.child(control))
             .when(worker_count > 0, |view| {
                 view.child(
@@ -6619,23 +6799,33 @@ impl Mobile {
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let review = self.reviewed_ask(&ask.id);
-        let mut pane = column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
+        let mut content = column()
+            .flex_1()
+            .min_w_0()
+            .p(px(12.))
+            .child(div().flex().items_center().justify_between().gap_2().child(
+                arcade::status_pill(palette, Tone::Warning, "NEEDS YOU · INSERT COIN", cx),
+            ))
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
                     .child(ask.title().to_owned()),
             )
             .when(!ask.detail.is_empty(), |card| {
-                card.child(div().text_sm().child(ask.detail.clone()))
+                card.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(ask.detail.clone()),
+                )
             });
         if let Some(command) = &ask.command {
-            pane = pane.child(div().text_sm().child(command.command.clone()));
+            content = content.child(arcade::mono_well(palette, cx).child(command.command.clone()));
         }
-        pane = pane.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
+        content = content.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
             let review = review.clone();
             let label = match &decision.detail {
                 Some(detail) => format!("{}. {detail}", decision.label),
@@ -6643,10 +6833,16 @@ impl Mobile {
             };
             column()
                 .when_some(decision.detail.as_ref(), |choice, detail| {
-                    choice.child(div().text_sm().child(detail.clone()))
+                    choice.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(detail.clone()),
+                    )
                 })
                 .child(
                     button(("decision", index), decision.label.clone())
+                        .h(px(arcade::PRIMARY_HEIGHT))
                         .accessibility_label(label)
                         .disabled(review.is_none())
                         .on_click(cx.listener(move |app, _, window, cx| {
@@ -6667,12 +6863,16 @@ impl Mobile {
             let ready = fields
                 .iter()
                 .all(|field| !field.read(cx).value().trim().is_empty());
-            pane = pane
+            content = content
                 .children(ask.questions.iter().zip(fields).enumerate().map(
                     |(index, (question, field))| {
                         let choices = question.options.as_deref().unwrap_or_default();
                         column()
-                            .child(question.question.clone())
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(question.question.clone()),
+                            )
                             .children(choices.iter().enumerate().map(|(item, choice)| {
                                 let field = field.clone();
                                 let label = choice.label.clone();
@@ -6698,8 +6898,7 @@ impl Mobile {
                     },
                 ))
                 .child(
-                    button("answer-questions", "Send answers")
-                        .primary()
+                    arcade::primary_keycap(button("answer-questions", "Send answers"), palette)
                         .disabled(!ready)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if !app.review_is_current(&form_review, cx) {
@@ -6723,11 +6922,22 @@ impl Mobile {
                         })),
                 );
         }
+        let pane = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(arcade::CARD_RADIUS))
+            .bg(rgb(palette.panel))
+            .border_1()
+            .border_color(rgb(palette.line_strong))
+            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.warning)))
+            .child(content);
         column()
             .id("approval")
-            .max_h(relative(0.5))
+            .max_h(relative(0.55))
             .overflow_y_scroll()
-            .child(pane.flex_shrink_0())
+            .child(pane)
     }
 
     fn find_binding(&self) -> Option<crate::session_usage::Binding> {
@@ -6874,64 +7084,182 @@ impl Mobile {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
+        let palette = Palette::get(cx);
         let Item::FileChange { status, changes } = &entry.item else {
-            let (label, text, markdown) = match &entry.item {
-                Item::UserMessage { content } => (
-                    "You",
-                    content
+            return match &entry.item {
+                Item::UserMessage { content } => {
+                    let text = content
                         .iter()
                         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
                         .collect::<Vec<_>>()
-                        .join("\n"),
-                    false,
-                ),
-                Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
-                Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
-                Item::Plan { text } => ("Plan", text.clone(), true),
+                        .join("\n");
+                    div()
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .overflow_hidden()
+                                .rounded(px(arcade::CARD_RADIUS))
+                                .bg(rgb(palette.panel))
+                                .border_1()
+                                .border_color(rgb(palette.line))
+                                .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.accent)))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .px(px(12.))
+                                        .py(px(10.))
+                                        .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
+                                        .child(
+                                            div().text_sm().text_color(rgb(palette.fg)).child(text),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Item::AgentMessage { text, .. } => column()
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .child(arcade::eyebrow(palette, Tone::Accent, "AGENT", cx))
+                    .child(TextView::markdown(
+                        SharedString::from(key.item.clone()),
+                        text.clone(),
+                    ))
+                    .into_any_element(),
+                Item::Plan { text } => div()
+                    .py(px(6.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
+                            .child(TextView::markdown(
+                                SharedString::from(key.item.clone()),
+                                text.clone(),
+                            )),
+                    )
+                    .into_any_element(),
+                Item::Reasoning { summary } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "THINKING", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(summary.join("\n")),
+                            ),
+                    )
+                    .into_any_element(),
                 Item::CommandExecution {
                     command,
                     status,
                     aggregated_output,
                     ..
-                } => (
-                    "Command",
-                    format!(
-                        "{command}\n{status}\n{}",
-                        excerpt(if entry.output.is_empty() {
-                            aggregated_output.as_deref().unwrap_or_default()
-                        } else {
-                            entry.output.as_str()
-                        })
-                    ),
-                    false,
-                ),
+                } => {
+                    let output = excerpt(if entry.output.is_empty() {
+                        aggregated_output.as_deref().unwrap_or_default()
+                    } else {
+                        entry.output.as_str()
+                    });
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::mono_well(palette, cx)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            "COMMAND",
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(palette.muted))
+                                                .child(status.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(command.clone()),
+                                )
+                                .when(!output.is_empty(), |well| {
+                                    well.child(div().text_color(rgb(palette.muted)).child(output))
+                                }),
+                        )
+                        .into_any_element()
+                }
                 Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
-                    ("Tool", format!("{tool} · {status}"), false)
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::card(palette)
+                                .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{tool} · {status}")),
+                                ),
+                        )
+                        .into_any_element()
                 }
                 Item::McpToolCall {
                     tool,
                     server,
                     status,
-                } => ("Tool", format!("{server}/{tool} · {status}"), false),
-                Item::WebSearch { query } => ("Search", query.clone(), false),
-                Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
+                } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("{server}/{tool} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::WebSearch { query } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Accent, "SEARCH", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.fg))
+                                    .child(query.clone()),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::Unknown { kind, status } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "ACTIVITY", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!("{kind} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
                 Item::FileChange { .. } => unreachable!("handled above"),
             };
-            return column()
-                .py_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(label),
-                )
-                .child(if markdown {
-                    TextView::markdown(SharedString::from(key.item.clone()), text)
-                        .into_any_element()
-                } else {
-                    div().text_sm().child(text).into_any_element()
-                })
-                .into_any_element();
         };
         self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
     }
@@ -6951,28 +7279,35 @@ impl Mobile {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
+        let palette = Palette::get(cx);
         let pending = patch_pending(status);
-        let mut card = column().py_2().child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Files"),
-        );
         let count = match changes.len() {
             0 => "No files".to_owned(),
             1 => "1 file".to_owned(),
             count => format!("{count} files"),
         };
         let status = status.trim();
-        card = card.child(
+        let mut card = arcade::card(palette).my(px(4.)).child(
             div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(if status.is_empty() {
-                    count
-                } else {
-                    format!("{status} · {count}")
-                }),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(arcade::eyebrow(palette, Tone::Accent, "FILES", cx))
+                .child(arcade::status_pill(
+                    palette,
+                    if pending {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    if status.is_empty() {
+                        count.clone()
+                    } else {
+                        format!("{status} · {count}")
+                    },
+                    cx,
+                )),
         );
         if changes.is_empty() {
             card = card.child(

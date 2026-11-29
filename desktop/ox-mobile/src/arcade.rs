@@ -9,6 +9,25 @@
 pub(crate) mod runner;
 pub(crate) mod scene;
 
+use ox_desk_core::{
+    cartridge::Cartridge,
+    runtime::{Billing, Route, Runtime},
+};
+
+/// Map a runtime + billing route to its shared 7x7 OX Arcade cartridge glyph.
+#[allow(dead_code)]
+pub(crate) fn cartridge_for_route(route: &Route) -> Cartridge {
+    if matches!(route.billing, Billing::Api(_)) {
+        return Cartridge::Api;
+    }
+    match route.runtime {
+        Runtime::Codex => Cartridge::Codex,
+        Runtime::Claude => Cartridge::Claude,
+        Runtime::Antigravity => Cartridge::Antigravity,
+        Runtime::OpenCode => Cartridge::Api,
+    }
+}
+
 /// Touch-first sizing and crisp arcade radii on the 4pt grid (Apple HIG 44pt minimum).
 #[allow(dead_code)]
 pub(crate) const TOUCH_TARGET: f32 = 44.;
@@ -196,7 +215,10 @@ mod gpui_impl {
         App, Bounds, Div, FontWeight, Global, IntoElement, ParentElement as _, SharedString,
         Styled as _, canvas, div, fill, point, px, rgb, size,
     };
-    use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
+    use gpui_component::{
+        ActiveTheme as _, Theme, ThemeMode,
+        button::{Button, ButtonVariants as _},
+    };
     use ox_desk_core::cartridge::Cartridge;
 
     impl Global for Palette {}
@@ -735,6 +757,43 @@ mod gpui_impl {
             .border_1()
             .border_color(rgb(p.line))
     }
+
+    /// Signature OX Arcade primary key-cap CTA: 48pt height, accent fill, and a
+    /// crisp 3pt bottom bevel in `accent_dim`.
+    pub(crate) fn primary_keycap(button: Button, p: Palette) -> Button {
+        button
+            .primary()
+            .h(px(PRIMARY_HEIGHT))
+            .border_b(px(KEYCAP_BEVEL))
+            .border_color(rgb(p.accent_dim))
+    }
+
+    /// Recessed monospace well for shell commands, paths, and tool output.
+    pub(crate) fn mono_well(p: Palette, cx: &App) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(CONTROL_RADIUS))
+            .bg(rgb(p.nav))
+            .border_1()
+            .border_color(rgb(p.line))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(cx.theme().mono_font_size)
+            .text_color(rgb(p.fg))
+    }
+
+    /// Small uppercase monospaced eyebrow for message roles and card labels.
+    pub(crate) fn eyebrow(p: Palette, tone: Tone, label: impl Into<SharedString>, cx: &App) -> Div {
+        div()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(tone.color(p)))
+            .child(label.into())
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -742,8 +801,8 @@ pub(crate) use gpui_impl::refresh_android_motion;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, card, cartridge, flame, marquee, ox, section_rule,
-    status_pill,
+    apply_font_size, apply_theme, banner, card, cartridge, eyebrow, flame, marquee, mono_well, ox,
+    primary_keycap, section_rule, status_pill,
 };
 
 #[cfg(test)]
@@ -833,5 +892,29 @@ mod tests {
             assert!(TOUCH_TARGET >= 44.0);
             assert!(PRIMARY_HEIGHT >= TOUCH_TARGET);
         }
+    }
+
+    #[test]
+    fn routes_map_to_their_matching_arcade_cartridges() {
+        assert_eq!(
+            cartridge_for_route(&Runtime::Codex.route(None)).pixels(),
+            Cartridge::Codex.pixels()
+        );
+        assert_eq!(
+            cartridge_for_route(&Runtime::Claude.route(None)).pixels(),
+            Cartridge::Claude.pixels()
+        );
+        assert_eq!(
+            cartridge_for_route(&Runtime::Antigravity.route(None)).pixels(),
+            Cartridge::Antigravity.pixels()
+        );
+        assert_eq!(
+            cartridge_for_route(&Runtime::Codex.route(Some("openrouter".into()))).pixels(),
+            Cartridge::Api.pixels()
+        );
+        assert_eq!(
+            cartridge_for_route(&Runtime::OpenCode.route(None)).pixels(),
+            Cartridge::Api.pixels()
+        );
     }
 }
