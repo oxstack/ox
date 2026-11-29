@@ -5,7 +5,7 @@
 
 use crate::{
     handoff::Binding,
-    mobile::{Mobile, button, column, scroll},
+    mobile::{Mobile, button, scroll},
     move_destinations, move_status, remote,
 };
 use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Window, div};
@@ -151,28 +151,34 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| load(app, window, cx))),
         );
     }
+    let palette = crate::arcade::Palette::get(cx);
     if !current {
-        view = view.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().warning)
-                .child(move_destinations::STALE_REVIEW),
-        );
+        view = view.child(crate::arcade::banner(
+            palette,
+            crate::arcade::Tone::Warning,
+            "STALE REVIEW",
+            move_destinations::STALE_REVIEW,
+            cx,
+        ));
     }
     if let Some(refusal) = app.move_destinations.refusal() {
-        view = view.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(refusal.to_owned()),
-        );
+        view = view.child(crate::arcade::banner(
+            palette,
+            crate::arcade::Tone::Error,
+            "REFUSED",
+            refusal.to_owned(),
+            cx,
+        ));
     }
     if let Some(progress) = confirmed {
         return view.child(
-            column()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().secondary)
+            crate::arcade::card(palette)
+                .child(crate::arcade::eyebrow(
+                    palette,
+                    crate::arcade::Tone::Accent,
+                    "MOVE STATUS",
+                    cx,
+                ))
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -181,58 +187,65 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(gpui::rgb(palette.muted))
                         .child(progress.detail),
                 ),
         );
     }
     if scheduled.is_some() {
         // Written to the host; the signed progress has not named it yet.
-        return view.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(if ready {
-                    move_destinations::WAITING_CONFIRM
-                } else {
-                    move_destinations::RECONNECT_STATUS
-                }),
-        );
+        return view.child(crate::arcade::banner(
+            palette,
+            crate::arcade::Tone::Accent,
+            "SCHEDULED",
+            if ready {
+                move_destinations::WAITING_CONFIRM
+            } else {
+                move_destinations::RECONNECT_STATUS
+            },
+            cx,
+        ));
     }
     if moving {
-        view = view.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().warning)
-                .child(move_destinations::ALSO_MOVING),
-        );
+        view = view.child(crate::arcade::banner(
+            palette,
+            crate::arcade::Tone::Warning,
+            "IN PROGRESS",
+            move_destinations::ALSO_MOVING,
+            cx,
+        ));
     }
     match app.move_destinations.result() {
-        None if loading => view = view.child(div().text_sm().child("Checking connected hosts…")),
+        None if loading => {
+            view = view.child(crate::arcade::card(palette).child("Checking connected hosts…"))
+        }
         None => {}
         Some(Err(error)) => {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
+            view = view.child(crate::arcade::banner(
+                palette,
+                crate::arcade::Tone::Error,
+                "ERROR",
+                error.clone(),
+                cx,
+            ));
         }
         Some(Ok(inventory)) => {
             if let Some(warning) = inventory.warning.clone() {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child(warning),
-                );
+                view = view.child(crate::arcade::banner(
+                    palette,
+                    crate::arcade::Tone::Warning,
+                    "NOTICE",
+                    warning,
+                    cx,
+                ));
             } else if let Some(message) = move_destinations::guidance(&inventory.destinations) {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child(message),
-                );
+                view = view.child(crate::arcade::banner(
+                    palette,
+                    crate::arcade::Tone::Warning,
+                    "GUIDANCE",
+                    message,
+                    cx,
+                ));
             }
             let offer = running
                 .filter(|_| current && ready && !moving)
@@ -337,22 +350,20 @@ fn card(
     offer: Option<(bool, &str)>,
     cx: &Context<Mobile>,
 ) -> gpui::Div {
-    let (status, color) = if destination.available() {
-        ("Available", cx.theme().success)
+    let palette = crate::arcade::Palette::get(cx);
+    let (status, tone) = if destination.available() {
+        ("AVAILABLE", crate::arcade::Tone::Success)
     } else {
         (
             destination.unavailable.unwrap_or("Unavailable"),
-            cx.theme().muted_foreground,
+            crate::arcade::Tone::Muted,
         )
     };
-    let mut card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .gap_1()
+    let mut card = crate::arcade::card(palette)
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_2()
@@ -362,12 +373,12 @@ fn card(
                         .truncate()
                         .child(destination.name.clone()),
                 )
-                .child(div().text_sm().text_color(color).child(status)),
+                .child(crate::arcade::status_pill(palette, tone, status, cx)),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(gpui::rgb(palette.muted))
                 .child(destination.detail.clone()),
         );
     if let Some((after_turn, pairing_id)) = offer.filter(|_| destination.available()) {

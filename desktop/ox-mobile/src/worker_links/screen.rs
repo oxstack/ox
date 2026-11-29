@@ -1,10 +1,13 @@
 use super::{Incoming, Inventory, MemoryEdit};
-use crate::mobile::{button, column, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    mobile::{button, scroll},
+};
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
-    div, prelude::FluentBuilder as _,
+    div, prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Disableable as _};
 use ox_desk_core::modes::Level;
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
@@ -160,24 +163,45 @@ fn incoming(
     view: &WorkerLinks,
     cx: &mut Context<WorkerLinks>,
 ) -> gpui::Div {
+    let palette = Palette::get(cx);
     let grant = &link.worker;
-    let mode = match grant.ceiling {
-        Level::Read => "Read",
-        Level::Write => "Write",
-        Level::Classifier => "Auto-review",
-        Level::Yolo => "YOLO",
+    let (mode, mode_tone) = match grant.ceiling {
+        Level::Read => ("READ", Tone::Accent),
+        Level::Write => ("WRITE", Tone::Accent),
+        Level::Classifier => ("AUTO-REVIEW", Tone::Success),
+        Level::Yolo => ("YOLO", Tone::Warning),
     };
     let state = |allowed| if allowed { "allowed" } else { "disabled" };
-    let card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .child(title(link.label.clone()))
-        .child(format!("Worker launches {}", state(grant.may_launch)))
-        .child(format!("Maximum worker mode · {mode}"))
-        .child(format!("Memory sync {}", state(grant.may_sync_memory)))
+    let card = arcade::card(palette)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(title(link.label.clone()))
+                .child(arcade::status_pill(palette, mode_tone, mode, cx)),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(format!("Worker launches {}", state(grant.may_launch))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(format!("Memory sync {}", state(grant.may_sync_memory))),
+        )
         .when(inventory.supports_session_moves, |card| {
-            card.child(format!("Session moves {}", state(grant.may_accept_moves)))
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(format!("Session moves {}", state(grant.may_accept_moves))),
+            )
         });
     let Some(edit) = link.memory_edit().filter(|edit| inventory.matches(edit)) else {
         return card;
@@ -195,11 +219,13 @@ fn incoming(
     };
     let pending = view.pending.as_ref() == Some(&edit);
     card.child(div().text_sm().child(detail)).child(
-        button(
-            ("save-memory-sync", index),
-            if pending { "Saving…" } else { action },
+        arcade::primary_keycap(
+            button(
+                ("save-memory-sync", index),
+                if pending { "Saving…" } else { action },
+            ),
+            palette,
         )
-        .primary()
         .accessibility_label(format!("{action} for {}", link.label))
         .disabled(view.busy)
         .on_click(cx.listener(move |view, _, window, cx| {
@@ -210,6 +236,7 @@ fn incoming(
 
 impl Render for WorkerLinks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("worker-links")
             .child(
                 button(
@@ -224,32 +251,43 @@ impl Render for WorkerLinks {
                 .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
             .when_some(self.error, |view, error| {
-                view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
             })
             .when_some(self.notice, |view, notice| {
-                view.child(div().text_sm().text_color(cx.theme().success).child(notice))
+                view.child(arcade::banner(palette, Tone::Success, "SAVED", notice, cx))
             })
             .when_some(self.inventory.as_ref(), |view, inventory| {
-                view.child(title("Outgoing links"))
+                view.child(arcade::section_rule(palette, "OUTGOING LINKS", cx))
                     .when(inventory.outgoing.is_empty(), |view| {
-                        view.child("No outgoing worker links.")
-                    })
-                    .children(inventory.outgoing.iter().map(|link| {
-                        column()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
-                            .child(title(link.name.clone()))
-                            .child(
+                        view.child(
+                            arcade::card(palette).child(
                                 div()
                                     .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(link.origin.clone()),
-                            )
+                                    .text_color(rgb(palette.muted))
+                                    .child("No outgoing worker links."),
+                            ),
+                        )
+                    })
+                    .children(inventory.outgoing.iter().map(|link| {
+                        arcade::card(palette).child(title(link.name.clone())).child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(link.origin.clone()),
+                        )
                     }))
-                    .child(title("Incoming links"))
+                    .child(arcade::section_rule(palette, "INCOMING LINKS", cx))
                     .when(inventory.incoming.is_empty(), |view| {
-                        view.child("No incoming worker links.")
+                        view.child(
+                            arcade::card(palette).child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("No incoming worker links."),
+                            ),
+                        )
                     })
                     .children(
                         inventory

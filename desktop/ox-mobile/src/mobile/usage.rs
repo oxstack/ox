@@ -6,11 +6,14 @@
 //! pairing, scope and thread that opened it keeps a later selection, route
 //! change or unpair from showing another conversation's numbers.
 
-use super::{Mobile, Screen, button, column, scroll};
-use crate::session_usage::{self, Snapshot};
+use super::{Mobile, Screen, button, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    session_usage::{self, Snapshot},
+};
 use gpui::{
     AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, progress::Progress};
 
@@ -101,21 +104,35 @@ fn muted(text: impl Into<gpui::SharedString>, cx: &Context<Mobile>) -> gpui::Div
         .child(text.into())
 }
 
-fn metric(label: impl Into<gpui::SharedString>, value: impl Into<gpui::SharedString>) -> gpui::Div {
+fn metric(
+    label: impl Into<gpui::SharedString>,
+    value: impl Into<gpui::SharedString>,
+    cx: &Context<Mobile>,
+) -> gpui::Div {
+    let palette = Palette::get(cx);
     div()
         .flex()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap_2()
-        .child(div().text_sm().child(label.into()))
         .child(
             div()
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(value.into()),
         )
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let now = epoch_seconds();
     let snapshot = snapshot(app, now);
     let title = title(app);
@@ -124,85 +141,111 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .map(|store| session_usage::bounded(&store.profile().route.label(), 48));
     let mut view = scroll("session-usage");
     let Some(snapshot) = snapshot else {
-        return view.child(muted("This conversation is no longer open.", cx));
+        return view
+            .child(arcade::card(palette).child(muted("This conversation is no longer open.", cx)));
     };
-    if let Some(title) = title {
+    if title.is_some() || route.is_some() {
         view = view.child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .truncate()
-                .child(title),
+            arcade::card(palette)
+                .when_some(title, |card, title| {
+                    card.child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(title),
+                    )
+                })
+                .when_some(route, |card, route| {
+                    card.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(route),
+                    )
+                }),
         );
-    }
-    if let Some(route) = route {
-        view = view.child(muted(route, cx));
     }
     if let Some(tokens) = &snapshot.tokens {
         if let Some(context) = &tokens.context {
-            view = view.child(
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Context"),
-                    )
-                    .child(metric("Used", format!("{:.0}%", context.percent)))
-                    .child(
-                        Progress::new("usage-context")
-                            .color(cx.theme().primary)
-                            .value(context.percent as f32),
-                    )
-                    .child(muted(
-                        format!(
-                            "{} of {} tokens",
-                            session_usage::compact(context.used),
-                            session_usage::compact(context.window)
-                        ),
-                        cx,
-                    )),
-            );
+            let tone = if context.percent >= 85.0 {
+                Tone::Warning
+            } else {
+                Tone::Accent
+            };
+            view = view
+                .child(arcade::section_rule(palette, "CONTEXT WINDOW", cx))
+                .child(
+                    arcade::card(palette)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(arcade::eyebrow(palette, tone, "CONTEXT", cx))
+                                .child(arcade::status_pill(
+                                    palette,
+                                    tone,
+                                    format!("{:.0}% USED", context.percent),
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            Progress::new("usage-context")
+                                .color(rgb(tone.color(palette)))
+                                .value(context.percent as f32),
+                        )
+                        .child(muted(
+                            format!(
+                                "{} of {} tokens",
+                                session_usage::compact(context.used),
+                                session_usage::compact(context.window)
+                            ),
+                            cx,
+                        )),
+                );
         }
-        view = view.child(
-            column()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().secondary)
-                .gap_1()
-                .child(metric("Total tokens", tokens.total.to_string()))
-                .child(metric("Input", tokens.input.to_string()))
-                .child(metric("Output", tokens.output.to_string())),
-        );
+        view = view
+            .child(arcade::section_rule(palette, "TOKEN USAGE", cx))
+            .child(
+                arcade::card(palette)
+                    .child(metric("Total tokens", tokens.total.to_string(), cx))
+                    .child(metric("Input", tokens.input.to_string(), cx))
+                    .child(metric("Output", tokens.output.to_string(), cx)),
+            );
     } else {
-        view = view.child(muted(
+        view = view.child(arcade::card(palette).child(muted(
             "No token usage reported for this conversation yet.",
             cx,
-        ));
+        )));
     }
     if !snapshot.limits.is_empty() {
-        view = view.child(
-            div()
-                .mt_2()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Account limits"),
-        );
+        view = view.child(arcade::section_rule(palette, "ACCOUNT LIMITS", cx));
         for (index, limit) in snapshot.limits.iter().enumerate() {
-            view = view
-                .child(metric(
-                    limit.label.clone(),
-                    format!("{}%", limit.used_percent),
-                ))
-                .child(
-                    Progress::new(("usage-limit", index))
-                        .color(cx.theme().primary)
-                        .value(limit.used_percent as f32),
-                )
-                .when_some(limit.resets.clone(), |view, resets| {
-                    view.child(muted(resets, cx))
-                });
+            let tone = if limit.used_percent >= 85 {
+                Tone::Warning
+            } else {
+                Tone::Accent
+            };
+            view = view.child(
+                arcade::card(palette)
+                    .child(metric(
+                        limit.label.clone(),
+                        format!("{}%", limit.used_percent),
+                        cx,
+                    ))
+                    .child(
+                        Progress::new(("usage-limit", index))
+                            .color(rgb(tone.color(palette)))
+                            .value(limit.used_percent as f32),
+                    )
+                    .when_some(limit.resets.clone(), |card, resets| {
+                        card.child(muted(resets, cx))
+                    }),
+            );
         }
     }
     view
