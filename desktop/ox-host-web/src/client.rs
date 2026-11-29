@@ -101,6 +101,7 @@ pub struct Credential {
 #[derive(Clone)]
 pub struct PairedClient {
     origin: String,
+    local_pairing_id: String,
     key: DeviceKey,
     cookie: header::HeaderValue,
     http: Client,
@@ -344,6 +345,18 @@ impl Credential {
         &self.origin
     }
 
+    /// An opaque, non-secret identifier for this pairing. It scopes private
+    /// local state, including composer drafts, so a new pairing never reads
+    /// what the previous one left on the phone.
+    pub fn identity(&self) -> String {
+        let digest = Sha256::digest(self.token.as_bytes());
+        digest[..16].iter().fold(String::new(), |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
     pub fn discard_key(&self) -> io::Result<()> {
         match DeviceKey::load(&self.key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -581,6 +594,7 @@ impl PairedClient {
         let http = http()?;
         Ok(Self {
             origin,
+            local_pairing_id: credential.identity(),
             key,
             cookie,
             http,
@@ -588,6 +602,11 @@ impl PairedClient {
             fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// A local storage key for this credential's per-pairing preferences.
+    pub fn local_pairing_id(&self) -> &str {
+        &self.local_pairing_id
     }
     pub(crate) async fn post(
         &self,

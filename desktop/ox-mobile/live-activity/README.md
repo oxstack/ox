@@ -84,6 +84,26 @@ returns the outcome for callers that can await it. A non-positive
 `startedAtEpoch` means the elapsed time is unknown. Compile the shim into the
 app target, not the widget extension.
 
+The C functions may be called from any thread and in rapid succession, so the
+shim does not create one Task per call. Each call copies its phase (and start
+time) into an `OXSessionLiveActivityRequest` before it returns, then submits it
+to the single `OXSessionLiveActivityDispatcher` in
+`Sources/OXSessionLiveActivity/`. The dispatcher keeps one latest request
+pending and applies requests one at a time on the main actor, awaiting the
+existing `OXSessionLiveActivityBridge` before taking the next.
+
+That gives a simple ordering contract:
+
+- A request submitted before `ox_live_activity_end` either ran before the end
+  or was replaced by it. It can never run after the end, even when an
+  ActivityKit await suspends the main actor.
+- A request submitted after the end is newer and runs after it: that is an
+  explicit new activity, not a stale update.
+- Start and update are absolute states. If several are pending, only the last
+  one is applied, so the phase the caller requested last is the phase shown.
+  At most one request is in flight and one is pending, which bounds a fast UI
+  without blocking it.
+
 The opt-in `OX_LIVE_ACTIVITY=1` simulator build does that: it compiles
 `OXSessionActivity`, `OXSessionLiveActivity` and the C shim into static
 libraries, then links them into `OXGPUIProbe` with the Swift driver. The
@@ -113,13 +133,15 @@ without a host. The in-app buttons exercise the same bridge.
 desktop/ox-mobile/live-activity/scripts/check.sh
 ```
 
-These 23 tests check the generic payload fixture, the stored properties of the
+These 28 tests check the generic payload fixture, the stored properties of the
 model, the empty attributes, the app-local bridge policy, the two-minute stale
 date, the widget's `ActivityConfiguration` and stale presentation, both plists,
-the xtool extension wiring, the C header and the generated extension plist.
-Six of them check the opt-in linkage and its symbol checker: four inspect the
-`build.sh` wiring, and two run the checker on tiny C binaries. They are
-contract checks, not a Swift compile or a device test.
+the xtool extension wiring, the C header, the shim's ordering and coalescing
+contract and the generated extension plist. Six of them check the opt-in
+linkage and its symbol checker: four inspect the `build.sh` wiring, and two run
+the checker on tiny C binaries. They are contract checks, not a Swift compile
+or a device test. The dispatcher's runtime ordering is covered by
+`Tests/OXSessionLiveActivityTests`, which needs a Swift toolchain.
 
 ## iPhone build checks
 
