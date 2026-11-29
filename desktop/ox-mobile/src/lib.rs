@@ -1,19 +1,28 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod handoff;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod running;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 

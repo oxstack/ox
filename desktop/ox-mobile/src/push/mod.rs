@@ -175,6 +175,8 @@ pub struct TokenRotation {
 /// Events handed from the platform adapter to the Rust caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushEvent {
+    /// The app can recheck notification settings when it returns to the foreground.
+    Activated,
     Authorization(AuthorizationOutcome),
     Registration(RegistrationOutcome),
     TokenRotation(TokenRotation),
@@ -251,6 +253,15 @@ impl Inbox {
         }
         self.events = kept;
         taps
+    }
+
+    pub(crate) fn drain_controls(&mut self) -> Vec<PushEvent> {
+        let (controls, taps) = self
+            .events
+            .drain(..)
+            .partition(|event| !matches!(event, PushEvent::Tap(_)));
+        self.events = taps;
+        controls.into()
     }
 
     #[cfg(test)]
@@ -388,9 +399,18 @@ mod ios {
         AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
     };
     use std::slice;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     static STATE: Mutex<State> = Mutex::new(State::new());
+    static WAKE: OnceLock<(flume::Sender<()>, flume::Receiver<()>)> = OnceLock::new();
+
+    fn wake_channel() -> &'static (flume::Sender<()>, flume::Receiver<()>) {
+        WAKE.get_or_init(|| flume::bounded(1))
+    }
+
+    fn wake() {
+        let _ = wake_channel().0.try_send(());
+    }
 
     fn state() -> MutexGuard<'static, State> {
         STATE
@@ -402,6 +422,7 @@ mod ios {
         fn ox_ios_push_request_authorization(sequence: u64, options: u32);
         fn ox_ios_push_read_authorization(sequence: u64);
         fn ox_ios_push_register_for_remote_notifications();
+        fn ox_ios_push_open_settings();
     }
 
     /// Ask UserNotifications to prompt, but only because a Rust caller asked.
@@ -431,6 +452,22 @@ mod ios {
         state().drain()
     }
 
+    /// The settings UI owns enrollment, while cold launch taps wait for the
+    /// conversation navigator to be ready.
+    pub(crate) fn drain_controls() -> Vec<PushEvent> {
+        state().inbox.drain_controls()
+    }
+
+    pub(crate) fn open_settings() {
+        unsafe { ox_ios_push_open_settings() };
+    }
+
+    /// A coalesced wakeup for the app's single push event consumer. The queue
+    /// holds the events, including ones delivered before the app subscribed.
+    pub fn event_wakeups() -> flume::Receiver<()> {
+        wake_channel().1.clone()
+    }
+
     /// Drain only buffered approval taps, leaving other events queued.
     pub fn drain_taps() -> Vec<ApprovalTap> {
         state().drain_taps()
@@ -454,7 +491,9 @@ mod ios {
             granted: granted != 0,
             error: (has_error != 0).then_some(PushError { code: error_code }),
         };
-        state().accept_authorization(sequence, outcome);
+        if state().accept_authorization(sequence, outcome) {
+            wake();
+        }
     }
 
     #[unsafe(no_mangle)]
@@ -467,12 +506,14 @@ mod ios {
         let bytes = unsafe { slice::from_raw_parts(bytes, length) };
         if let Some(token) = DeviceToken::from_bytes(bytes) {
             state().record_token(token);
+            wake();
         }
     }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn ox_ios_push_bridge_registration_failed(error_code: i64) {
         state().record_registration_failure(PushError { code: error_code });
+        wake();
     }
 
     #[unsafe(no_mangle)]
@@ -488,15 +529,27 @@ mod ios {
         };
         if let Some(approval_ref) = ApprovalRef::parse(value) {
             state().record_tap(approval_ref);
+            wake();
         }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ox_ios_push_bridge_activated() {
+        state().inbox.push(PushEvent::Activated);
+        wake();
     }
 }
 
 #[cfg(target_os = "ios")]
+pub(crate) use ios::{drain_controls, open_settings};
+#[cfg(target_os = "ios")]
 pub use ios::{
-    drain_events, drain_taps, read_authorization_status, register_for_remote_notifications,
-    request_authorization,
+    drain_events, drain_taps, event_wakeups, read_authorization_status,
+    register_for_remote_notifications, request_authorization,
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "ios")]
+pub(crate) mod settings;

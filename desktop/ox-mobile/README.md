@@ -26,6 +26,13 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+On iPhone, open **Host settings → Approval alerts** on a paired host.
+**Turn on** asks for iOS notification permission and enrolls with that host.
+The setting shows **On** after the host confirms enrollment. If permission is
+off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
+saves your choice on the phone and updates the current host. Use **Check
+again** after reconnecting if an update could not reach the host.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -85,8 +92,10 @@ it exits.
 prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
-builds an app bundle with the extension in a separate output directory. See its
-[README](live-activity/README.md) and
+builds an app bundle with the extension in a separate output directory and
+links the app-side ActivityKit bridge and its C shim into the app binary. The
+standard app binary contains none of those symbols, and no host code calls them
+yet. See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
 ## Run on Android
