@@ -64,7 +64,7 @@ memory, 6 advanced configuration.
 | P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
-| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `absent` - see N1-N2 below and gate G6. The browser's Web Push path is not an APNs/FCM path. |
+| P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - see N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
 | P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `absent` - the native client follows GPUI defaults and has no phone preference screen. |
 
 ### 3. Terminal
@@ -110,7 +110,7 @@ Issue #95 requires these native capabilities before PWA retirement.
 
 | # | Capability | Native today | Gate |
 | --- | --- | --- | --- |
-| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `absent`. The repo has browser Web Push (`ox-host-web/src/push.rs`, `sw.js`) but no APNs/FCM relay, registration or native push code. | G6, G1, G2 |
+| N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. `mobile-push-relay` already provides APNs and FCM transports, durable SQLite registrations, and leased dispatch. The host has a signed relay client. Native enrollment, production deployment, and verified tap-through are pending. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
 | N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `absent`. | G6 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
@@ -137,7 +137,7 @@ need a real run before this document can call anything complete.
 | G3 Camera QR scanning | `Info.plist` has no `NSCameraUsageDescription`, and the native app has no camera code. The browser scanner (`pair-camera.js`) does not carry over. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
-| G6 Approval push and tap-through | No relay, APNs/FCM credentials, native registration, push entitlement or device run exists. Browser Web Push is a separate mechanism and does not satisfy the native requirement. |
+| G6 Approval push and tap-through | Verify production relay deployment and APNs/FCM credentials, native registration, delivery to physical devices, and cold-start tap-through. The iOS release pipeline can require and verify the production APNs entitlement, but an APNs-enabled pilot build still needs verification. |
 | G7 Live Activity and biometric gate | No code path. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
 | G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
