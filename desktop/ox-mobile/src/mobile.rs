@@ -4,7 +4,7 @@ use crate::android_qr as qr;
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
-use crate::preferences::{self, TextSize};
+use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
@@ -20,7 +20,7 @@ use gpui::{
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -43,6 +43,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
+    Appearance,
     TextSize,
     Projects,
     Folders,
@@ -86,6 +87,9 @@ struct HandoffForm {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    /// This phone's choice, applied to the GPUI theme and the native surfaces.
+    appearance: Appearance,
+    appearance_back: Screen,
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
@@ -106,6 +110,9 @@ pub(crate) struct Mobile {
     composer_revision: u64,
     #[cfg(target_os = "ios")]
     probe_text: String,
+    /// Wakes when UIKit reports a new phone appearance.
+    #[cfg(target_os = "ios")]
+    _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
@@ -156,6 +163,7 @@ use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
@@ -239,8 +247,27 @@ impl Mobile {
                 }
             })
         };
+        // UIKit reports a phone appearance change that happens while OX Mobile
+        // is on screen through the trait handler, which has no GPUI integration
+        // of its own. The pinned platform never calls its appearance callback.
+        #[cfg(target_os = "ios")]
+        let appearance_events = {
+            let changes = ios_appearance::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, _, cx| app.sync_platform_appearance(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
+            appearance,
+            appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -260,6 +287,8 @@ impl Mobile {
             composer_revision: 0,
             #[cfg(target_os = "ios")]
             probe_text: String::new(),
+            #[cfg(target_os = "ios")]
+            _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
             question_fields: None,
@@ -324,11 +353,23 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
-        // Root copies the theme's base font size into the window's rem size
-        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
-        // the app follows this choice. Setting it before the first render also
-        // means a large-text user never sees a frame at the default size.
-        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
+        // Paint the stored appearance before the first frame, so a dark-mode
+        // phone never shows a light frame at launch.
+        app.apply_appearance(cx);
+        // Android reports a night-mode change as a window appearance change.
+        // The pinned iOS platform registers that callback but never calls it,
+        // so iOS arrives two other ways: the trait handler in App.m while the
+        // app is on screen, and this activation hook for a change made while
+        // OX Mobile was in the background.
+        let appearance_changed =
+            cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
+        let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.sync_platform_appearance(cx);
+            }
+        });
+        app._subscriptions.push(appearance_changed);
+        app._subscriptions.push(scene_activated);
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -1325,6 +1366,98 @@ pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
+/// Whether the phone itself is in dark appearance right now.
+#[cfg(target_os = "android")]
+fn platform_is_dark() -> bool {
+    // The pinned Android platform starts its window at Light and only learns
+    // the night-mode configuration after a config change, so ask the system.
+    gpui_mobile::android::jni::query_night_mode_via_jni()
+}
+
+#[cfg(target_os = "ios")]
+fn platform_is_dark() -> bool {
+    ios_appearance::system_is_dark()
+}
+
+/// The UIKit surfaces behind the GPUI view: the window's interface style and
+/// the native composer's keyboard. Both use system colours, so they need the
+/// same choice the GPUI theme uses to stay legible.
+#[cfg(target_os = "ios")]
+mod ios_appearance {
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        /// UIKit's `UIUserInterfaceStyle`: 0 follows the system, 1 light, 2 dark.
+        fn ox_ios_set_appearance(style: i32);
+        /// The same value for the native composer's editor and keyboard.
+        fn ox_ios_composer_set_appearance(style: i32);
+        fn ox_ios_system_is_dark() -> bool;
+    }
+
+    /// The latest subscriber, woken by the UIKit trait handler. Only one view
+    /// exists, so a new subscriber replaces the previous one.
+    static CHANGES: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
+
+    /// Starts listening before the first frame, so a change that lands during
+    /// launch is still read once the app is up.
+    pub(super) fn watch() -> flume::Receiver<()> {
+        let (sender, receiver) = flume::unbounded();
+        *CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// UIKit reports the phone's new light or dark appearance on the main
+    /// thread. Sending wakes the GPUI task, which re-reads the phone setting
+    /// on its own turn instead of running inside UIKit's trait change.
+    #[unsafe(no_mangle)]
+    extern "C" fn ox_mobile_appearance_changed() {
+        let changes = CHANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(changes) = changes.as_ref() {
+            let _ = changes.send(());
+        }
+    }
+
+    pub(super) fn apply(style: i32) {
+        // GPUI renders on the UIKit main thread, and the launch path needs the
+        // value before the first frame, so this is not deferred.
+        unsafe {
+            ox_ios_set_appearance(style);
+            ox_ios_composer_set_appearance(style);
+        }
+    }
+
+    pub(super) fn system_is_dark() -> bool {
+        // Read `UIScreen` rather than the window: the window inherits the
+        // override above, while the screen keeps reporting the phone's own
+        // setting. The GPUI view is also not in the window hierarchy yet when
+        // the stored choice is applied during launch.
+        unsafe { ox_ios_system_is_dark() }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
+    use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
+
+    let rgb = Theme::global(cx).background.to_rgb();
+    let color = ((rgb.r * 255.).round() as u32) << 16
+        | ((rgb.g * 255.).round() as u32) << 8
+        | ((rgb.b * 255.).round() as u32);
+    gpui_mobile::set_system_chrome(&SystemChromeStyle {
+        status_bar_color: Some(color),
+        status_bar_style: if dark {
+            StatusBarContentStyle::Light
+        } else {
+            StatusBarContentStyle::Dark
+        },
+        navigation_bar_color: Some(color),
+    });
+}
+
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
@@ -1332,6 +1465,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
+            Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
@@ -1373,6 +1507,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
@@ -1459,6 +1594,7 @@ impl Mobile {
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -1571,6 +1707,90 @@ impl Mobile {
             app.text_size_back = app.screen;
             app.navigate(Screen::TextSize, window, cx);
         }))
+    }
+
+    fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-appearance", "Appearance").on_click(cx.listener(|app, _, window, cx| {
+            app.appearance_back = app.screen;
+            app.navigate(Screen::Appearance, window, cx);
+        }))
+    }
+
+    fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("appearance")
+            .child(
+                div()
+                    .text_sm()
+                    .child("System follows this phone's light or dark setting."),
+            )
+            .children(
+                Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let selected = self.appearance == appearance;
+                        button(("phone-appearance", index), appearance.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(appearance.accessibility_label())
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| {
+                                    app.set_appearance(appearance, cx)
+                                }),
+                            )
+                    }),
+            )
+    }
+
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.apply_appearance(cx);
+        self.error = preferences::save_appearance(appearance)
+            .err()
+            .map(|_| "Could not save appearance for the next launch.".into());
+        cx.notify();
+    }
+
+    /// Repaints the app, the native surfaces and the system bars for the
+    /// current choice. The theme's base font size is part of the theme load,
+    /// so it is restored here as well.
+    fn apply_appearance(&self, cx: &mut Context<Self>) {
+        let dark = self.appearance.resolves_dark(platform_is_dark());
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply(self.appearance.ios_style_code());
+        Theme::change(
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice.
+        Theme::update(cx, |theme| {
+            theme.font_size = px(self.text_size.base_font_px())
+        });
+        #[cfg(target_os = "android")]
+        set_android_system_chrome(cx, dark);
+    }
+
+    /// Applies a new phone appearance only while the System choice is active,
+    /// so an explicit Light or Dark choice stays fixed.
+    fn sync_platform_appearance(&mut self, cx: &mut Context<Self>) {
+        if self.appearance != Appearance::System {
+            return;
+        }
+        if cx.theme().is_dark() == platform_is_dark() {
+            return;
+        }
+        self.apply_appearance(cx);
+        cx.notify();
     }
 
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1825,6 +2045,7 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
             .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
             .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),

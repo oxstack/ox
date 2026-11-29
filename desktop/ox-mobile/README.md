@@ -59,6 +59,14 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+**Appearance** on the pairing screen and in Host settings offers System, Light
+and Dark. The choice applies at once to the GPUI screens, the system bars and
+the iPhone composer, and is stored on this phone. System follows the phone's
+own setting: a change made while OX Mobile is on screen is picked up at once,
+and one made while it was in the background when OX Mobile becomes active
+again. The iPhone composer keeps the system text size rather than OX Mobile's
+text size.
+
 ## Sign in to ChatGPT from the phone
 
 **Settings → Sign in with ChatGPT** opens the host's stock

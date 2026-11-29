@@ -66,7 +66,7 @@ memory, 6 advanced configuration.
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
 | P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
 | P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - see N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
-| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `partial` - **Text size** is available before pairing and in Host settings. It applies to GPUI text and is saved on this phone. The iPhone composer follows system Dynamic Type. Theme, Enter behavior, and motion settings are pending. |
+| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `partial` - **Appearance** offers System, Light and Dark, and **Text size** offers three steps. Both are available before pairing and in Host settings, apply at once and are saved on this phone. Appearance reaches the GPUI screens, the system bars and the iPhone composer; System follows the phone, re-read as soon as the phone reports a change and again when OX Mobile becomes active. The iPhone composer keeps system Dynamic Type. Enter behavior and motion settings are pending. |
 
 ### 3. Terminal
 
