@@ -41,7 +41,7 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
-use crate::file_change;
+use crate::{devices, file_change};
 
 #[cfg(target_os = "ios")]
 use crate::{
@@ -72,6 +72,7 @@ enum Screen {
     Settings,
     Connection,
     ChatGpt,
+    Devices,
     Updates,
     HostDetails,
     Running,
@@ -168,6 +169,7 @@ pub(crate) struct Mobile {
     login: Option<ChatGptLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
+    pub(crate) devices: devices::Devices,
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
@@ -338,6 +340,7 @@ impl Mobile {
             login: None,
             status: None,
             client: None,
+            devices: devices::Devices::default(),
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
@@ -934,6 +937,7 @@ impl Mobile {
         self.folders = None;
         self.details.reset(window, cx);
         self.browsing_unavailable = false;
+        self.devices = devices::Devices::default();
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
@@ -1690,6 +1694,7 @@ impl Mobile {
                         app.account = Account::default();
                         app.terminal = None;
                         app.status = None;
+                        app.devices = devices::Devices::default();
                         app.updates.reset();
                         app.running.reset();
                         app.session = None;
@@ -1975,6 +1980,7 @@ impl Render for Mobile {
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
+            Screen::Devices => ("Paired devices", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
@@ -2023,6 +2029,7 @@ impl Render for Mobile {
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
+            Screen::Devices => devices::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
@@ -2517,6 +2524,14 @@ impl Mobile {
                     updates::refresh(app, window, cx);
                 },
             )))
+            .child(
+                button("paired-devices", "Paired devices").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Devices, window, cx);
+                        devices::refresh(app, window, cx);
+                    },
+                )),
+            )
             .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(

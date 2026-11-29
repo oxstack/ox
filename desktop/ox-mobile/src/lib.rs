@@ -11,6 +11,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android"))]
