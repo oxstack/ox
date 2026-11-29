@@ -7,7 +7,7 @@ use crate::host_details;
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
-use crate::preferences::{self, Appearance, EnterKey, TextSize};
+use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
     move_destinations, move_status,
@@ -53,7 +53,7 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, drafts::DraftStorage, file_change};
+use crate::{devices, drafts::DraftStorage, file_change, preferences::EnterKey};
 
 #[cfg(target_os = "ios")]
 use crate::{
