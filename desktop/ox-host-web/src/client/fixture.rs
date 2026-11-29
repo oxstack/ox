@@ -151,13 +151,27 @@ fn native_desktop() {
         }
         settings(json!({"action":"host_mode_policy","set":"follow_interface"}));
     }
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let home_operator = rt
+        .block_on(client.operator(OpenTerminal::HostShell))
+        .unwrap();
+    assert!(matches!(
+        rt.block_on(home_operator.next()),
+        Some(Event::Review { cwd, .. }) if cwd == home
+    ));
+    assert_eq!(
+        home_operator.keys("exit 0\r").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    drop(home_operator);
+
     let (input, events) = rt
         .block_on(client.terminal(OpenTerminal::Shell {
             project: project.clone(),
         }))
         .unwrap();
     let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(matches!(next(), Event::Review { .. }));
+    assert!(matches!(next(), Event::Review { cwd, .. } if cwd == project));
     input.send(Input::Run).unwrap();
     assert!(matches!(next(), Event::Running { running: true }));
     input

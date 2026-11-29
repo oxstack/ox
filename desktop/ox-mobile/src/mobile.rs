@@ -2916,15 +2916,40 @@ impl Mobile {
         true
     }
 
-    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.screen, Screen::Sessions | Screen::Conversation) {
+            return;
+        }
         let (Some(client), Some(scope)) = (self.client.clone(), self.scope.clone()) else {
             self.failure(
-                io::Error::other("Choose a project and route before opening the host terminal."),
+                io::Error::other("Choose a project and route before opening the project terminal."),
                 cx,
             );
             return;
         };
         self.show_terminal(client, scope, None, window, cx);
+    }
+
+    fn open_host_terminal(
+        &mut self,
+        pairing: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen != Screen::Settings || self.busy {
+            return;
+        }
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|client| pairing == Some(client.local_pairing_id()))
+        else {
+            return;
+        };
+        let host = self.origin.clone();
+        self.host_terminal = Some(cx.new(|cx| Terminal::new_host(client, host, window, cx)));
+        self.host_terminal_back = self.screen;
+        self.navigate(Screen::Terminal, window, cx);
     }
 
     fn session_terminal_target(&self) -> Option<(&str, &Scope, &str)> {
@@ -3280,7 +3305,7 @@ impl Mobile {
                     store.edit(owner.as_deref(), String::new());
                 }
                 self.refresh_conversation(window, cx);
-                self.open_terminal(window, cx);
+                self.open_project_terminal(window, cx);
                 return;
             }
             Some(_) => {
@@ -4135,7 +4160,7 @@ impl Render for Mobile {
             Screen::Terminal => (
                 self.host_terminal
                     .as_ref()
-                    .map_or("Host terminal", |terminal| terminal.read(cx).title()),
+                    .map_or("Terminal", |terminal| terminal.read(cx).title()),
                 Some(self.host_terminal_back),
             ),
             Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
@@ -4924,6 +4949,11 @@ impl Mobile {
 
     fn sessions_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
+        let terminal_scope = self.scope.clone();
+        let terminal_pairing = self
+            .client
+            .as_ref()
+            .map(|client| client.local_pairing_id().to_owned());
         scroll("sessions")
             .when_some(self.scope.as_ref(), |view, scope| {
                 view.child(
@@ -4949,10 +4979,19 @@ impl Mobile {
                     })),
             )
             .child(
-                button("host-terminal", "Host terminal")
-                    .disabled(self.busy)
-                    .accessibility_label("Open the reviewed host terminal for this project")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_terminal(window, cx))),
+                button("project-terminal", "Project terminal")
+                    .disabled(self.busy || terminal_scope.is_none() || terminal_pairing.is_none())
+                    .accessibility_label("Open the reviewed shell for this project")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.screen == Screen::Sessions
+                            && app.scope == terminal_scope
+                            && app.client.as_ref().is_some_and(|client| {
+                                terminal_pairing.as_deref() == Some(client.local_pairing_id())
+                            })
+                        {
+                            app.open_project_terminal(window, cx);
+                        }
+                    })),
             )
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
@@ -5033,8 +5072,20 @@ impl Mobile {
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
+        let terminal_pairing = self
+            .client
+            .as_ref()
+            .map(|client| client.local_pairing_id().to_owned());
         let settings = scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("host-terminal", "Host terminal")
+                    .disabled(self.busy || terminal_pairing.is_none())
+                    .accessibility_label("Open the reviewed shell in the host home folder")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_host_terminal(terminal_pairing.as_deref(), window, cx);
+                    })),
+            )
             .child(button("host-details", "Host details").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::HostDetails, window, cx);

@@ -621,10 +621,12 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
 
-## Open the host terminal
+## Open a terminal
 
-Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
-conversation. Review the command and project, then tap **Run**. Enter or
+Tap **Host terminal** in Host settings to start in the host's home folder.
+Tap **Project terminal** on the Sessions screen, or enter `/terminal` in a
+conversation, to start in that project. Review the command and working directory,
+then tap **Run**. Enter or
 **Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
 **Disconnect** closes the shell. **Reconnect** opens a new one.
 

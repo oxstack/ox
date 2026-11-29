@@ -76,6 +76,30 @@ impl Terminal {
                 project: scope.project,
             },
         };
+        Self::with_request(client, request, context, window, cx)
+    }
+
+    /// The reviewed host shell, with no project or runtime selected.
+    ///
+    /// This is the browser's `{"preset":"shell"}` request with the project
+    /// omitted, so the host chooses its own folder and still shows the exact
+    /// command and directory before anything runs.
+    pub(crate) fn new_host(
+        client: PairedClient,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_request(client, OpenTerminal::HostShell, host, window, cx)
+    }
+
+    fn with_request(
+        client: PairedClient,
+        request: OpenTerminal,
+        context: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Command")
@@ -122,7 +146,8 @@ impl Terminal {
     pub(crate) fn title(&self) -> &'static str {
         match self.request {
             OpenTerminal::NativeSession { .. } => "Session terminal",
-            _ => "Host terminal",
+            OpenTerminal::HostShell => "Host terminal",
+            _ => "Project terminal",
         }
     }
 
