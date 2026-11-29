@@ -1170,6 +1170,8 @@ impl Mobile {
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
+        let returning_from_find =
+            self.screen == Screen::FindTranscript && screen == Screen::Conversation;
         if self.screen == Screen::FindTranscript && screen != Screen::FindTranscript {
             self.find_owner = None;
             self.find_input
@@ -1192,10 +1194,8 @@ impl Mobile {
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
         }
-        let returning_to_conversation = matches!(
-            self.screen,
-            Screen::Handoff | Screen::TurnReview | Screen::FindTranscript
-        ) && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
+            && screen == Screen::Conversation;
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
@@ -1248,7 +1248,7 @@ impl Mobile {
         self.screen = screen;
         self.error = None;
         self.notice = None;
-        if returning_to_conversation || returning_from_linked_workers {
+        if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
         }
         if screen != Screen::Usage {
@@ -2960,6 +2960,7 @@ impl Render for Mobile {
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
+            Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
@@ -2970,7 +2971,6 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
-            Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
