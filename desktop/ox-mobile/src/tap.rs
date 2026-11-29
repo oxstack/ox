@@ -12,17 +12,21 @@
 //! captured one; anything else settles as calm feedback and changes nothing.
 
 use ox_desk_core::{
-    host_protocol::{Scope, Server},
+    host_protocol::{Scope, ScopeState, Server},
     links::LinkEvent,
+    store::replica,
 };
 use ox_host_web::approval_ref;
 
 /// Inspect the first signed frame without applying it. A valid snapshot can
 /// name a different or resolved ask, which is distinct from a wrong scope.
+/// A cross-host open also needs a ready exact scope and an openable row for a
+/// thread-bound ask.
 pub(crate) fn snapshot_reference(
     event: &LinkEvent,
     scope: &Scope,
     thread: Option<&str>,
+    cross_host: bool,
 ) -> Result<Option<String>, Notice> {
     let LinkEvent::Host(frame) = event else {
         return Err(Notice::Unreachable);
@@ -33,7 +37,14 @@ pub(crate) fn snapshot_reference(
     let [snapshot] = scopes.as_slice() else {
         return Err(Notice::Unreachable);
     };
-    if &snapshot.scope != scope {
+    if cross_host {
+        if snapshot.connection != "ready"
+            || !crate::move_open::same_scope(&snapshot.scope, scope)
+            || thread.is_some_and(|id| !openable_session(snapshot, id))
+        {
+            return Err(Notice::Unreachable);
+        }
+    } else if &snapshot.scope != scope {
         return Err(Notice::Unreachable);
     }
     let Some(first) = snapshot
@@ -49,6 +60,25 @@ pub(crate) fn snapshot_reference(
         .iter()
         .rfind(|ask| ask.id == first.id)
         .and_then(|ask| approval_ref::ask_ref(&ask.token)))
+}
+
+fn openable_session(snapshot: &ScopeState, id: &str) -> bool {
+    // The replica indexes rows using the inner ID. An aliased projection
+    // could otherwise overwrite the matching row when the snapshot is applied.
+    let mut matches = snapshot
+        .sessions
+        .iter()
+        .filter(|view| view.id == id || view.detail["row"]["id"].as_str() == Some(id));
+    let Some(view) = matches.next() else {
+        return false;
+    };
+    view.id == id
+        && matches.next().is_none()
+        && view
+            .capabilities
+            .iter()
+            .any(|capability| capability == "open")
+        && replica::row(view).is_some_and(|row| row.id == id)
 }
 
 /// How far the current tap has got.
@@ -297,26 +327,36 @@ impl<T: Clone> Taps<T> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_first_scope_frame_names_only_the_visible_ask_for_the_exact_thread() {
-        use ox_desk_core::{
-            host_protocol::{AskView, Cursor, ScopeState},
-            runtime::{RequestId, Route},
-        };
+    use ox_desk_core::{
+        actions::Action,
+        host_protocol::{AskView, Cursor, SessionView},
+        runtime::{RequestId, Route},
+        store::{Connection, Profile, Store},
+    };
+    use serde_json::json;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
 
-        let scope = Scope {
-            project: "/fixture".into(),
-            route: Route::CODEX_SUBSCRIPTION,
-        };
-        let other_scope = Scope {
-            project: "/other".into(),
-            route: Route::CODEX_SUBSCRIPTION,
-        };
-        let ask = |id: &str, thread: Option<&str>, token: &str| AskView {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn snapshot(state: ScopeState) -> LinkEvent {
+        LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "fixture".into(),
+                seq: 1,
+            },
+            scopes: vec![state],
+        }))
+    }
+
+    fn approved_thread_snapshot() -> ScopeState {
+        let ask = |id: &str, thread: &str, token: &str| AskView {
             command: None,
             id: RequestId::Text(id.into()),
             token: token.into(),
-            thread: thread.map(str::to_owned),
+            thread: Some(thread.into()),
             turn: None,
             item: None,
             choice_details: vec![],
@@ -325,40 +365,165 @@ mod tests {
             choices: vec![],
             questions: vec![],
         };
-        let token = "0123456789abcdef0123456789abcdef";
-        let first = LinkEvent::Host(Box::new(Server::Snapshot {
-            cursor: Cursor {
-                epoch: "fixture".into(),
-                seq: 1,
+        ScopeState {
+            scope: Scope {
+                project: "/fixture".into(),
+                route: Route::CODEX_SUBSCRIPTION,
             },
-            scopes: vec![ScopeState {
-                scope: scope.clone(),
-                connection: "ready".into(),
-                capabilities: vec![],
-                sessions: vec![],
-                asks: vec![
-                    ask("other", Some("other-thread"), "invalid"),
-                    ask("first", Some("thread"), token),
-                    ask("later", Some("thread"), "invalid"),
-                ],
-                transcripts: Default::default(),
-                detail: serde_json::Value::Null,
+            connection: "ready".into(),
+            capabilities: vec![],
+            sessions: vec![SessionView {
+                id: "thread".into(),
+                title: "Worker conversation".into(),
+                parent: Some("parent".into()),
+                status: "needs_input".into(),
+                updated_at: 0,
+                capabilities: vec!["open".into()],
+                detail: json!({"worker": true, "row": {
+                    "id": "thread", "cwd": "/fixture/worktree", "modelProvider": "openai",
+                    "preview": "", "parentThreadId": "parent",
+                }}),
             }],
-        }));
+            asks: vec![
+                ask("other", "other-thread", "invalid"),
+                ask("first", "thread", TOKEN),
+                ask("later", "thread", "invalid"),
+            ],
+            transcripts: Default::default(),
+            detail: json!({"provider": "openai"}),
+        }
+    }
 
+    #[test]
+    fn same_host_snapshot_keeps_legacy_scope_and_visible_ask_rules() {
+        let mut state = approved_thread_snapshot();
+        let scope = state.scope.clone();
+        state.scope.project = "/fixture/.".into();
         assert_eq!(
-            snapshot_reference(&first, &scope, Some("thread")),
-            Ok(approval_ref::ask_ref(token))
+            state.scope, scope,
+            "ordinary path equality normalizes this spelling"
+        );
+        state.connection = "connecting".into();
+        state.sessions.clear();
+        let first = snapshot(state);
+        assert_eq!(
+            snapshot_reference(&first, &scope, Some("thread"), false),
+            Ok(approval_ref::ask_ref(TOKEN))
         );
         assert_eq!(
-            snapshot_reference(&first, &scope, Some("missing")),
+            snapshot_reference(&first, &scope, Some("missing"), false),
             Ok(None)
         );
-        assert_eq!(snapshot_reference(&first, &scope, None), Ok(None));
+        assert_eq!(snapshot_reference(&first, &scope, None, false), Ok(None));
+    }
+
+    #[test]
+    fn cross_host_snapshot_rejects_wrong_scope_readiness_and_unopenable_rows() {
+        let state = approved_thread_snapshot();
+        let scope = state.scope.clone();
+        let rejected = |change: fn(&mut ScopeState)| {
+            let mut invalid = state.clone();
+            change(&mut invalid);
+            assert_eq!(
+                snapshot_reference(&snapshot(invalid), &scope, Some("thread"), true),
+                Err(Notice::Unreachable)
+            );
+        };
+        rejected(|s| s.connection = "connecting".into());
+        rejected(|s| s.scope.project = "/fixture/.".into());
+        rejected(|s| s.scope.route = Route::codex_api("provider/model".into()));
+        rejected(|s| s.sessions.clear());
+        rejected(|s| s.sessions.push(s.sessions[0].clone()));
+        rejected(|s| s.sessions[0].capabilities.clear());
+        rejected(|s| s.sessions[0].detail = serde_json::Value::Null);
+        rejected(|s| s.sessions[0].detail["row"]["id"] = json!("different"));
+        rejected(|s| {
+            let mut alias = s.sessions[0].clone();
+            alias.id = "different".into();
+            s.sessions.push(alias);
+        });
+    }
+
+    #[test]
+    fn verified_cross_host_snapshot_projects_a_worker_the_replica_can_select() {
+        let state = approved_thread_snapshot();
+        let scope = state.scope.clone();
+        let first = snapshot(state);
+        let live = snapshot_reference(&first, &scope, Some("thread"), true).unwrap();
+        assert_eq!(live, approval_ref::ask_ref(TOKEN));
+        assert_eq!(snapshot_reference(&first, &scope, None, true), Ok(None));
+
+        let mut taps = Taps::new();
+        for (reference, expected) in [
+            (approval_ref::ask_ref(&"ab".repeat(16)).unwrap(), false),
+            (live.clone().unwrap(), true),
+        ] {
+            let generation = taps.begin(&reference, "destination");
+            assert_eq!(
+                taps.resolve(generation, "destination", Lookup::Available(scope.clone())),
+                Resolution::Open
+            );
+            assert!(taps.advance(generation, Phase::Verifying));
+            assert_eq!(taps.confirm(generation, live.as_deref()), Some(expected));
+        }
+
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let out = forwarded.clone();
+        let mut store = Store::remote_client(
+            Profile {
+                project: scope.project,
+                route: scope.route,
+                provider: String::new(),
+            },
+            move |action, _| {
+                out.lock().unwrap().push(action);
+                Ok("request-fixture".into())
+            },
+        );
+        store.drain(vec![first], Instant::now());
+        assert_eq!(store.state(), &Connection::Ready);
+        let row = store.catalog_row("thread").unwrap();
+        assert!(row.worker);
+        assert_eq!(row.cwd.to_str(), Some("/fixture/worktree"));
+        // This is the selection `show_tapped` makes after applying the snapshot.
+        store
+            .dispatch(Action::SelectThread("thread".into()))
+            .unwrap();
+        assert_eq!(store.selected(), Some("thread"));
+        assert!(
+            matches!(forwarded.lock().unwrap().as_slice(), [Action::SelectThread(id)] if id == "thread")
+        );
+    }
+
+    #[test]
+    fn verified_cross_host_scope_only_ask_needs_no_conversation_row() {
+        let mut state = approved_thread_snapshot();
+        let scope = state.scope.clone();
+        let mut ask = state.asks.remove(1);
+        ask.id = RequestId::Text(format!(
+            "{}fixture",
+            ox_desk_core::asks::YOLO_REQUEST_PREFIX
+        ));
+        ask.thread = None;
+        state.asks = vec![ask];
+        state.sessions.clear();
+        let reference = approval_ref::ask_ref(TOKEN).unwrap();
+        let live = snapshot_reference(&snapshot(state.clone()), &scope, None, true).unwrap();
+        assert_eq!(live.as_deref(), Some(reference.as_str()));
+        state.connection = "connecting".into();
         assert_eq!(
-            snapshot_reference(&first, &other_scope, Some("thread")),
+            snapshot_reference(&snapshot(state), &scope, None, true),
             Err(Notice::Unreachable)
         );
+
+        let mut taps = Taps::new();
+        let generation = taps.begin(&reference, "destination");
+        assert_eq!(
+            taps.resolve(generation, "destination", Lookup::Available(scope)),
+            Resolution::Open
+        );
+        assert!(taps.advance(generation, Phase::Verifying));
+        assert_eq!(taps.confirm(generation, live.as_deref()), Some(true));
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
