@@ -12,9 +12,9 @@ use crate::{
     provider_setup::{self, ModelView, NewProvider, ProviderView, WIRE_CHOICES},
 };
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
