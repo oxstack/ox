@@ -40,12 +40,26 @@ simulator launch check runs without one.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
 
-**Input test** opens the original multiline composer and long-list fixture
-without a host. It is available on the pairing screen and in host settings.
+**Input test** opens the multiline composer and long-list fixture without a
+host. It is available on the pairing screen and in host settings. On iPhone,
+the conversation and input test use a UIKit editor. Tap the transcript to
+dismiss the keyboard. In a conversation, Return inserts a line break and
+Command-Return submits from a hardware keyboard.
+
 **Settings → Paired devices** lists the devices paired with this host, marks
 this phone, revokes another device, and approves or declines a device waiting
 in an open pairing window.
+
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+## Live Activity prototype (experimental, not built)
+
+[`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
+prototype for a generic lock-screen and Dynamic Island status view. It is not
+part of the current `build.sh`, TestFlight or signing path, and no CI lane
+builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+[README](live-activity/README.md) and
+[verification notes](live-activity/VERIFICATION.md).
 
 ## Run on Android
 
