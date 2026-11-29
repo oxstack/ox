@@ -187,9 +187,11 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   stop                      stop the host now; running turns are interrupted
   restart [--timeout SECS]  finish running turns (default bound 600s), then start the installed host
   pair [--terminal] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
-                            print a private Serve invitation, optionally granting a terminal
+                            print a QR code, address and code for a device invitation
   pair --worker-host [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
                             invite another OX host to launch workers here
+  pair --window [--for LOGIN] [--port HTTPS_PORT] [--listen-port LOCAL_PORT]
+                            wait five minutes for any device on the tailnet to pair
   update [setting]          install when idle or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
   policy [set POLICY]       show or set the starting mode for this host

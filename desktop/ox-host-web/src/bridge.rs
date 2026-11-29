@@ -77,7 +77,7 @@ fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
         })
 }
 #[derive(Default)]
-struct Access {
+pub(crate) struct Access {
     class: crate::admin::DeviceClass,
     hello: Option<u32>,
     ready: bool,
@@ -87,6 +87,19 @@ struct Access {
     discovery: Option<String>,
 }
 impl Access {
+    /// A fresh, read-only phone surface for a lookup that is not a live session.
+    ///
+    /// Its reachability answer is the one a phone subscription would get; the
+    /// other fields stay at their defaults because no frame is forwarded.
+    pub(crate) fn for_phone(projects: HashSet<PathBuf>, routes: HashSet<Route>) -> Self {
+        Self {
+            class: crate::admin::DeviceClass::Phone,
+            ready: true,
+            projects,
+            routes,
+            ..Self::default()
+        }
+    }
     /// Track a host frame. Returns the frame the bridge itself must send the host next:
     /// the phone's surface, once a host hello lists that it negotiates one.
     fn host(&mut self, app: &App, bytes: &[u8]) -> io::Result<Option<Client>> {
@@ -147,7 +160,7 @@ impl Access {
         Ok(None)
     }
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
-    fn reachable(&self, app: &App, scope: &Scope) -> bool {
+    pub(crate) fn reachable(&self, app: &App, scope: &Scope) -> bool {
         // OpenCode routes are available only to desktop on the execution host.
         if scope.route.runtime == Runtime::OpenCode {
             return false;

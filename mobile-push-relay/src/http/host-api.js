@@ -1,4 +1,9 @@
-import { InvalidInputError, StoreError } from '../errors.js';
+import {
+  FenceCapacityError,
+  InvalidInputError,
+  StaleOperationError,
+  StoreError,
+} from '../errors.js';
 import { Provider } from '../store/relay-store.js';
 import { createHostAuthenticator } from './host-auth.js';
 
@@ -14,9 +19,20 @@ const ROUTES = new Map([
   ['/v1/notifications', Object.freeze(['POST'])],
 ]);
 
-const REGISTRATION_FIELDS = new Set(['installationId', 'provider', 'routingToken']);
-const REVOCATION_FIELDS = new Set(['installationId']);
-const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt']);
+const REGISTRATION_FIELDS = new Set([
+  'installationId',
+  'provider',
+  'routingToken',
+  'version',
+  'operationExpiresAt',
+]);
+const REVOCATION_FIELDS = new Set([
+  'installationId',
+  'version',
+  'operationExpiresAt',
+]);
+const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
+const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
 /**
  * The host-facing HTTP contract for the approval relay.
@@ -31,13 +47,22 @@ const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt'])
  *
  * The endpoints are:
  *
- * - `PUT /v1/registrations`   `{ installationId, provider, routingToken }`
- * - `DELETE /v1/registrations` `{ installationId }`
+ * - `PUT /v1/registrations`   `{ installationId, provider, routingToken,
+ *                               version?, operationExpiresAt? }`
+ * - `DELETE /v1/registrations` `{ installationId, version?,
+ *                                operationExpiresAt? }`
  * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }`
  *
  * Each requires `Authorization: Bearer <credential>` and
  * `Content-Type: application/json`. Bodies are bounded flat JSON objects with
  * exactly the fields the store takes, minus `hostId`.
+ *
+ * A registration request may carry the ordering envelope: `version` and
+ * `operationExpiresAt` together or not at all. A versioned success echoes the
+ * version; an unversioned success has the same body as before. An ordering
+ * loss is always the fixed `409 {"error":"stale"}` and a full fence set is
+ * `429 {"error":"fence_capacity"}`, with `Retry-After` only when a revoke
+ * fence will actually age out.
  *
  * The OX host pairs and authenticates the phone locally. It alone decides when
  * an installation is registered or revoked; this API has no phone-facing
@@ -47,6 +72,11 @@ const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt'])
  * @param {import('../store/relay-store.js').RelayStore} options.store
  * @param {Array<{hostId: string, credentials: string[]}>} options.hosts At
  *   least one entry; each host may list several credentials for rotation.
+ * @param {ReadonlyArray<'apns'|'fcm'>} [options.providers] The providers this
+ *   deployment can deliver. Defaults to both, which keeps a standalone handler
+ *   compatible with a configuration that has both adapters. A registration
+ *   for any other provider is refused with `422 provider_unavailable` before
+ *   the store is touched.
  * @param {number} [options.maxBodyBytes]
  * @param {number} [options.maxNotificationLifetimeMs]
  * @param {() => number} [options.now]
@@ -55,6 +85,7 @@ const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt'])
 export function createHostApi({
   store,
   hosts,
+  providers = DEFAULT_PROVIDERS,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   maxNotificationLifetimeMs = DEFAULT_MAX_NOTIFICATION_LIFETIME_MS,
   now = Date.now,
@@ -66,6 +97,7 @@ export function createHostApi({
     maxNotificationLifetimeMs,
     'maxNotificationLifetimeMs',
   );
+  const supportedProviders = readProviders(providers);
   const authenticator = createHostAuthenticator(hosts);
 
   return async function handleRequest(request, response) {
@@ -132,10 +164,28 @@ export function createHostApi({
           input,
           now,
           lifetimeLimit,
+          providers: supportedProviders,
         });
       } catch (error) {
         if (error instanceof InvalidInputError) {
           reject(request, response, 400, { error: 'bad_request' });
+          return;
+        }
+        if (error instanceof StaleOperationError) {
+          // One fixed answer for every ordering loss: older version, a
+          // different operation/provider/token at the same version, an
+          // unversioned request on a binding that has ever been versioned, and
+          // a register on a final revoked binding. The response says nothing
+          // about which one.
+          reject(request, response, 409, { error: 'stale' });
+          return;
+        }
+        if (error instanceof FenceCapacityError) {
+          const headers =
+            error.retryAfterMs === undefined
+              ? {}
+              : { 'retry-after': retryAfterSeconds(error.retryAfterMs) };
+          reject(request, response, 429, { error: 'fence_capacity' }, headers);
           return;
         }
         if (error instanceof StoreError) {
@@ -160,31 +210,59 @@ export function createHostApi({
   };
 }
 
-async function dispatch({ store, hostId, method, path, input, now, lifetimeLimit }) {
+async function dispatch({
+  store,
+  hostId,
+  method,
+  path,
+  input,
+  now,
+  lifetimeLimit,
+  providers,
+}) {
   if (path === '/v1/registrations') {
     return method === 'PUT'
-      ? register(store, hostId, input)
+      ? register(store, hostId, input, providers)
       : revoke(store, hostId, input);
   }
   return notify(store, hostId, input, now, lifetimeLimit);
 }
 
-async function register(store, hostId, input) {
+async function register(store, hostId, input, providers) {
   rejectUnknown(input, REGISTRATION_FIELDS);
   const installationId = readString(input.installationId);
   const provider = readString(input.provider);
   if (provider !== Provider.APNS && provider !== Provider.FCM) {
     throw new InvalidInputError('provider');
   }
+  // The service builds adapters only for the configured providers. Answer
+  // before the store sees the request, so no registration exists for a
+  // delivery this deployment has no way to send.
+  if (!providers.has(provider)) {
+    return { status: 422, body: { error: 'provider_unavailable' } };
+  }
   const routingToken = readString(input.routingToken);
-  await store.registerInstallation({ hostId, installationId, provider, routingToken });
-  return { status: 200, body: { status: 'registered' } };
+  const envelope = readVersionEnvelope(input);
+  const request = { hostId, installationId, provider, routingToken };
+  if (envelope) Object.assign(request, envelope);
+  await store.registerInstallation(request);
+  const body = { status: 'registered' };
+  if (envelope) body.version = envelope.version;
+  return { status: 200, body };
 }
 
 async function revoke(store, hostId, input) {
   rejectUnknown(input, REVOCATION_FIELDS);
   const installationId = readString(input.installationId);
-  const result = await store.revokeInstallation({ hostId, installationId });
+  const envelope = readVersionEnvelope(input);
+  const request = { hostId, installationId };
+  if (envelope) Object.assign(request, envelope);
+  const result = await store.revokeInstallation(request);
+  if (envelope) {
+    // A versioned revoke records its tombstone even when there was no binding,
+    // so the success is the same whether or not there was something to remove.
+    return { status: 200, body: { status: 'revoked', version: envelope.version } };
+  }
   return {
     status: 200,
     body: { status: result.status === 'revoked' ? 'revoked' : 'not_registered' },
@@ -196,6 +274,9 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
   const installationId = readString(input.installationId);
   const eventRef = readString(input.eventRef);
   const expiresAt = readInteger(input.expiresAt);
+  const registrationVersion = input.registrationVersion === undefined
+    ? {}
+    : { registrationVersion: readPositiveInteger(input.registrationVersion, 'registrationVersion') };
 
   const current = now();
   if (!Number.isSafeInteger(current)) throw new InvalidInputError('now');
@@ -212,6 +293,7 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
     installationId,
     eventRef,
     expiresAt,
+    ...registrationVersion,
   });
 
   switch (result.status) {
@@ -225,6 +307,8 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
       return { status: 404, body: { error: 'not_registered' } };
     case 'revoked':
       return { status: 410, body: { error: 'revoked' } };
+    case 'stale_registration':
+      return { status: 409, body: { error: 'stale' } };
     case 'rate_limited':
       return {
         status: 429,
@@ -453,6 +537,27 @@ function readString(value) {
   return value;
 }
 
+/**
+ * The optional ordering envelope is all-or-nothing. Types and the positive
+ * range are checked here; the store checks the value against its own clock
+ * inside the registration write transaction.
+ */
+function readVersionEnvelope(input) {
+  const hasVersion = input.version !== undefined;
+  const hasExpiry = input.operationExpiresAt !== undefined;
+  if (!hasVersion && !hasExpiry) return undefined;
+  if (hasVersion !== hasExpiry) {
+    throw new InvalidInputError(hasVersion ? 'operationExpiresAt' : 'version');
+  }
+  return {
+    version: readPositiveInteger(input.version, 'version'),
+    operationExpiresAt: readNonNegativeIntegerField(
+      input.operationExpiresAt,
+      'operationExpiresAt',
+    ),
+  };
+}
+
 function readInteger(value) {
   if (!Number.isSafeInteger(value)) throw new InvalidInputError('field');
   return value;
@@ -470,7 +575,26 @@ function readBodyLimit(value) {
   return limit;
 }
 
+function readProviders(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new InvalidInputError('providers');
+  }
+  const providers = new Set();
+  for (const provider of value) {
+    if (provider !== Provider.APNS && provider !== Provider.FCM) {
+      throw new InvalidInputError('providers');
+    }
+    providers.add(provider);
+  }
+  return providers;
+}
+
 function readPositiveInteger(value, field) {
   if (!Number.isSafeInteger(value) || value <= 0) throw new InvalidInputError(field);
+  return value;
+}
+
+function readNonNegativeIntegerField(value, field) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new InvalidInputError(field);
   return value;
 }
