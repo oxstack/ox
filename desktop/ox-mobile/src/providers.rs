@@ -51,9 +51,14 @@ pub(crate) struct Providers {
     _subscriptions: Vec<Subscription>,
 }
 
+enum ModelTarget {
+    Existing(ModelView),
+    New(Entity<InputState>),
+}
+
 struct ModelEditor {
     provider: String,
-    original: ModelView,
+    target: ModelTarget,
     revision: String,
     name: Entity<InputState>,
     context: Entity<InputState>,
@@ -198,41 +203,59 @@ impl Providers {
         self.save_request(request, notice, false, window, cx);
     }
 
-    fn begin_edit_model(
+    fn begin_model(
         &mut self,
         provider: &str,
-        id: &str,
+        revision: &str,
+        id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || !self.registry_readable {
+        if self.busy
+            || self.model_editor.is_some()
+            || !self.registry_readable
+            || revision.is_empty()
+            || self.revision != revision
+        {
             return;
         }
-        let Some(original) = self
-            .rows
-            .iter()
-            .find(|row| row.id == provider)
-            .and_then(|row| {
-                row.models
-                    .iter()
-                    .find(|model| model.id.as_deref() == Some(id))
-            })
-            .cloned()
-        else {
+        let Some(row) = self.rows.iter().find(|row| row.id == provider) else {
             return;
         };
+        let target = match id {
+            Some(id) => {
+                let Some(model) = row
+                    .models
+                    .iter()
+                    .find(|model| model.id.as_deref() == Some(id))
+                else {
+                    return;
+                };
+                ModelTarget::Existing(model.clone())
+            }
+            None => ModelTarget::New(
+                cx.new(|cx| InputState::new(window, cx).placeholder("Upstream model ID")),
+            ),
+        };
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Model display name"));
-        name.update(cx, |input, cx| {
-            input.set_value(original.name.as_deref().unwrap_or_default(), window, cx);
-        });
         let context = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 131072"));
-        let tokens = original
-            .context_window
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        context.update(cx, |input, cx| input.set_value(tokens, window, cx));
+        if let ModelTarget::Existing(original) = &target {
+            name.update(cx, |input, cx| {
+                input.set_value(original.name.as_deref().unwrap_or_default(), window, cx);
+            });
+            let tokens = original
+                .context_window
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            context.update(cx, |input, cx| input.set_value(tokens, window, cx));
+        }
+        let id_input = match &target {
+            ModelTarget::Existing(_) => None,
+            ModelTarget::New(input) => Some(input),
+        };
         let subscriptions = [&name, &context]
             .into_iter()
+            .chain(id_input)
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
                     keyboard(event);
@@ -242,8 +265,8 @@ impl Providers {
             .collect();
         self.model_editor = Some(ModelEditor {
             provider: provider.to_owned(),
-            original,
-            revision: self.revision.clone(),
+            target,
+            revision: revision.to_owned(),
             name,
             context,
             _subscriptions: subscriptions,
@@ -259,20 +282,43 @@ impl Providers {
         };
         if self.revision != editor.revision || !self.registry_readable {
             self.message = Some(Message::error(
-                "The provider list changed. Open the model again to review the latest settings.",
+                "The provider list changed. Refresh it before saving a model.",
             ));
             cx.notify();
             return;
         }
         let name = editor.name.read(cx).value();
         let context = editor.context.read(cx).value();
-        let request = match provider_setup::edit_static_model(
-            &editor.revision,
-            &editor.provider,
-            &editor.original,
-            name.as_ref(),
-            context.as_ref(),
-        ) {
+        let (request, notice) = match &editor.target {
+            ModelTarget::Existing(original) => (
+                provider_setup::edit_static_model(
+                    &editor.revision,
+                    &editor.provider,
+                    original,
+                    name.as_ref(),
+                    context.as_ref(),
+                ),
+                format!(
+                    "Updated {} on the host.",
+                    original.id.as_deref().unwrap_or_default()
+                ),
+            ),
+            ModelTarget::New(input) => {
+                let id = input.read(cx).value();
+                (
+                    provider_setup::add_static_model(
+                        &editor.revision,
+                        &self.rows,
+                        &editor.provider,
+                        id.as_ref(),
+                        name.as_ref(),
+                        context.as_ref(),
+                    ),
+                    format!("Added {} to {}.", id.trim(), editor.provider),
+                )
+            }
+        };
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 self.message = Some(Message::error(error));
@@ -280,14 +326,7 @@ impl Providers {
                 return;
             }
         };
-        let label = editor.original.id.as_deref().unwrap_or_default();
-        self.save_request(
-            request,
-            format!("Updated {label} on the host."),
-            true,
-            window,
-            cx,
-        );
+        self.save_request(request, notice, true, window, cx);
     }
 
     fn save_request(
@@ -325,6 +364,11 @@ impl Providers {
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
+                        if this.model_editor.take().is_some() {
+                            window.blur(cx);
+                        }
+                        this.loaded = false;
+                        this.registry_readable = false;
                         this.message = Some(Message::error(
                             "Settings changed on the host. Review the refreshed list before saving again.",
                         ));
@@ -424,32 +468,59 @@ impl Providers {
     }
 
     fn edit_model_form(&self, editor: &ModelEditor, cx: &mut Context<Self>) -> gpui::Div {
-        let title = format!(
-            "Edit {}",
-            editor.original.id.as_deref().unwrap_or("static model")
-        );
+        let (title, id_input) = match &editor.target {
+            ModelTarget::Existing(original) => (
+                format!("Edit {}", original.id.as_deref().unwrap_or("static model")),
+                None,
+            ),
+            ModelTarget::New(input) => (format!("Add model to {}", editor.provider), Some(input)),
+        };
+        let stale = self.revision != editor.revision;
+        let fields_disabled = self.busy || stale;
         column()
             .p_2()
             .rounded_md()
             .bg(cx.theme().secondary)
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-            .child(field("Display name", &editor.name, self.busy, cx))
-            .child(field("Context window", &editor.context, self.busy, cx))
+            .when(stale, |form| {
+                form.child(hint(
+                    "The provider list changed. Return to it before saving a model.",
+                    cx,
+                ))
+            })
+            .when_some(id_input, |form, input| {
+                form.child(field(
+                    "Upstream model ID (required)",
+                    input,
+                    fields_disabled,
+                    cx,
+                ))
+            })
+            .child(field("Display name", &editor.name, fields_disabled, cx))
+            .child(field(
+                "Context window (optional)",
+                &editor.context,
+                fields_disabled,
+                cx,
+            ))
             .child(
                 button("save-static-model", "Save model settings")
                     .primary()
-                    .disabled(self.busy || self.revision != editor.revision)
+                    .disabled(fields_disabled)
                     .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
             )
             .child(
-                button("cancel-static-model", "Cancel")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        window.blur(cx);
-                        this.model_editor = None;
-                        this.message = None;
-                        cx.notify();
-                    })),
+                button(
+                    "cancel-static-model",
+                    if stale { "Back to providers" } else { "Cancel" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.blur(cx);
+                    this.model_editor = None;
+                    this.message = None;
+                    cx.notify();
+                })),
             )
     }
 
@@ -624,14 +695,15 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
         let label = model_label(model);
         if let Some(id) = model.id.clone().filter(|id| !id.is_empty()) {
             let provider = provider.id.clone();
+            let revision = view.revision.clone();
             card = card.child(
                 button(
                     SharedString::from(format!("edit-static-model-{provider}-{index}")),
                     format!("Edit {label}"),
                 )
-                .disabled(busy)
+                .disabled(busy || revision.is_empty())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.begin_edit_model(&provider, &id, window, cx);
+                    this.begin_model(&provider, &revision, Some(&id), window, cx);
                 })),
             );
         } else {
@@ -643,7 +715,20 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
     }
     let id = provider.id.clone();
     let revision = view.revision.clone();
+    let add_id = id.clone();
+    let add_revision = revision.clone();
     card.child(
+        button(
+            SharedString::from(format!("add-static-model-{id}")),
+            "Add static model",
+        )
+        .accessibility_label(format!("Add static model to {id}"))
+        .disabled(busy || add_revision.is_empty())
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.begin_model(&add_id, &add_revision, None, window, cx);
+        })),
+    )
+    .child(
         button(
             SharedString::from(format!("test-saved-provider-{id}")),
             if test.is_some_and(|test| test.result.is_none()) {
