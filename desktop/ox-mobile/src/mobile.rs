@@ -64,6 +64,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    Usage,
     Pair,
     Appearance,
     TextSize,
@@ -196,6 +197,10 @@ pub(crate) struct Mobile {
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -405,6 +410,7 @@ impl Mobile {
             },
             folders: None,
             details,
+            usage_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -941,6 +947,12 @@ impl Mobile {
         if returning_to_conversation {
             self.refresh_conversation(window, cx);
         }
+        if screen != Screen::Usage {
+            let left_usage = self.usage_open.take().is_some();
+            if left_usage && screen == Screen::Conversation {
+                self.refresh_conversation(window, cx);
+            }
+        }
         if screen == Screen::Settings {
             self.interrupt_tap();
         }
@@ -1391,7 +1403,9 @@ impl Mobile {
                                                 && store.archived_threads().contains(id)
                                         })
                                 });
-                                if archived_open && app.screen == Screen::Conversation {
+                                if archived_open
+                                    && matches!(app.screen, Screen::Conversation | Screen::Usage)
+                                {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
                                     app.session_actions.archived(requested);
@@ -2341,6 +2355,7 @@ impl Render for Mobile {
         self.sync_native_composer();
 
         let (title, back) = match self.screen {
+            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
@@ -2395,6 +2410,7 @@ impl Render for Mobile {
                 )))
             });
         let body: AnyElement = match self.screen {
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
@@ -3359,6 +3375,7 @@ impl Mobile {
                         })),
                 )
             })
+            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
@@ -4154,3 +4171,4 @@ fn excerpt(text: &str) -> String {
 
 mod access_picker;
 mod session_actions;
+mod usage;
