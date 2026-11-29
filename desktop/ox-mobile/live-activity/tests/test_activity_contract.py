@@ -9,10 +9,15 @@ import datetime
 import json
 import plistlib
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+MOBILE = ROOT.parent
+EXTENSION_INFO = ROOT / "scripts/extension-info.py"
 ALLOWED_PHASES = {"running", "needs_approval", "ended"}
 BANNED_FRAGMENTS = (
     "approval_id",
@@ -142,6 +147,133 @@ class ActivityContractTests(unittest.TestCase):
             header,
         )
         self.assertIn("void ox_live_activity_end(void);", header)
+
+
+class EmbeddedExtensionBuildTests(unittest.TestCase):
+    """The opt-in runs before the app is signed and only on a simulator."""
+
+    def setUp(self):
+        self.build = (MOBILE / "build.sh").read_text(encoding="utf-8")
+
+    def test_opt_in_is_a_darwin_simulator_only_switch(self):
+        self.assertIn('live_activity="${OX_LIVE_ACTIVITY:-0}"', self.build)
+        self.assertIn('"$(uname)" != Darwin', self.build)
+        self.assertIn('"$platform" != iphonesimulator', self.build)
+        self.assertIn("OX_LIVE_ACTIVITY=1 is supported only", self.build)
+
+    def test_swift_build_is_behind_the_opt_in(self):
+        opt_in = self.build.index('if [[ "$live_activity" == 1 ]]; then')
+        swift = self.build.index("xcrun swiftc")
+        self.assertGreater(swift, opt_in)
+        self.assertIn("-emit-executable -module-name OXLiveActivityWidget", self.build)
+        self.assertIn("-lOXSessionActivity", self.build)
+
+    def test_extension_is_embedded_in_the_app_plug_ins(self):
+        self.assertIn(
+            'extension="$app/PlugIns/OXLiveActivityWidget.appex"',
+            self.build,
+        )
+        self.assertIn(
+            'python3 live-activity/scripts/extension-info.py',
+            self.build,
+        )
+        self.assertIn("NSSupportsLiveActivities", self.build)
+
+    def test_extension_is_signed_before_the_app(self):
+        child = self.build.index('codesign --force --sign - "$extension"')
+        parent = self.build.index('codesign --force --sign - "$app"')
+        self.assertLess(child, parent)
+
+    def test_a_default_rebuild_drops_opt_in_output(self):
+        cleanup = self.build.index('rm -rf "$extension" "$out/live-activity"')
+        copy = self.build.index('cp Info.plist "$app/Info.plist"')
+        cargo = self.build.index("cargo rustc --locked")
+        self.assertLess(cleanup, copy)
+        self.assertLess(copy, cargo)
+        self.assertIn('rmdir "$app/PlugIns"', self.build)
+
+
+class ExtensionInfoTests(unittest.TestCase):
+    """Exercise the generated plist locally, without Swift or an SDK."""
+
+    def run_extension_info(self, app_info, template=None):
+        template = template or ROOT / "Support/OXLiveActivityWidget-Info.plist"
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        app_path = directory / "App-Info.plist"
+        output = directory / "Widget-Info.plist"
+        app_path.write_bytes(plistlib.dumps(app_info))
+        result = subprocess.run(
+            [sys.executable, str(EXTENSION_INFO), str(app_path), str(template), str(output)],
+            capture_output=True,
+            text=True,
+        )
+        return result, output
+
+    def test_bundle_id_suffix_and_versions_match_the_app(self):
+        result, output = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "com.example.ox.gpui-probe",
+                "CFBundleShortVersionString": "0.1",
+                "CFBundleVersion": "7",
+                "MinimumOSVersion": "17.0",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(
+            info["CFBundleIdentifier"],
+            "com.example.ox.gpui-probe.LiveActivityWidget",
+        )
+        self.assertEqual(info["CFBundleExecutable"], "OXLiveActivityWidget")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.1")
+        self.assertEqual(info["CFBundleVersion"], "7")
+        self.assertEqual(info["CFBundlePackageType"], "XPC!")
+        self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneSimulator"])
+        self.assertEqual(info["MinimumOSVersion"], "17.0")
+        self.assertEqual(
+            info["NSExtension"]["NSExtensionPointIdentifier"],
+            "com.apple.widgetkit-extension",
+        )
+
+    def test_release_bundle_id_gets_the_same_unique_suffix(self):
+        result, output = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "99",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(info["CFBundleVersion"], "99")
+
+    def test_a_missing_app_version_is_refused(self):
+        result, output = self.run_extension_info(
+            {"CFBundleIdentifier": "dev.ox.mobile", "CFBundleVersion": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CFBundleShortVersionString", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_non_widget_template_is_refused(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        template = Path(temporary.name) / "Info.plist"
+        template.write_bytes(plistlib.dumps({"NSExtension": {}}))
+        result, output = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            },
+            template,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("WidgetKit extension", result.stderr)
+        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

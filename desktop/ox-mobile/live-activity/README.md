@@ -1,8 +1,10 @@
 # OX Live Activity prototype (experimental)
 
 This is a narrow, app-local iPhone Live Activity for one running OX session.
-It is an opt-in prototype: nothing here is built by `desktop/ox-mobile/build.sh`,
-`build-testflight.sh`, the mobile workflow or production signing.
+It is an opt-in prototype: the default `desktop/ox-mobile/build.sh`,
+`build-testflight.sh`, the mobile workflow and production signing do not build
+it. On a Darwin simulator, `OX_LIVE_ACTIVITY=1` embeds the widget extension in
+the real app bundle; see [Opt-in simulator build](#opt-in-simulator-build).
 
 The lock-screen and Dynamic Island views show only:
 
@@ -31,6 +33,7 @@ fixtures/                      platform-neutral state fixture
 tests/                        contract tests that run on Linux
 scripts/check.sh              runs the platform-neutral checks
 scripts/build-fixture.sh      opt-in xtool build, fails without Swift
+scripts/extension-info.py     writes the embedded extension's Info.plist
 ```
 
 ## The reusable model
@@ -93,16 +96,56 @@ installed app with `-OXLiveActivityFixture` or set
 `OX_LIVE_ACTIVITY_FIXTURE=1` to run `running -> needs_approval -> ended`
 without a host. The in-app buttons exercise the same bridge.
 
+## Opt-in simulator build
+
+On a Darwin host with Xcode, the real OX Mobile app can carry the extension:
+
+```sh
+cd desktop/ox-mobile
+OX_LIVE_ACTIVITY=1 CARGO_TARGET_DIR="$PWD/target" ./build.sh aarch64-apple-ios-sim
+app="target/aarch64-apple-ios-sim/OXGPUIProbe.app"
+```
+
+The build compiles `OXSessionActivity` and `OXLiveActivityWidget` with
+`xcrun swiftc`, writes `PlugIns/OXLiveActivityWidget.appex`, adds
+`NSSupportsLiveActivities` to the built app plist, and ad-hoc signs the
+extension before the app. The extension bundle identifier is the app's own
+identifier plus `.LiveActivityWidget`; its short version and build number are
+copied from the app. For the standalone simulator app that is
+`com.example.ox.gpui-probe.LiveActivityWidget`.
+
+`OX_LIVE_ACTIVITY=1` is refused on a device target or outside Darwin. With the
+variable unset, the same output directory is rebuilt as the plain app bundle:
+the embedded appex and `$out/live-activity` are removed before linking and the
+app plist is copied fresh, so the Live Activities flag and the extension do
+not survive a default build.
+
+Check the result with:
+
+```sh
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist"
+/usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "$app/Info.plist"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/PlugIns/OXLiveActivityWidget.appex/Info.plist"
+codesign --verify --strict --verbose=2 "$app/PlugIns/OXLiveActivityWidget.appex"
+codesign --verify --strict --verbose=2 "$app"
+bash check-ios-launch.sh "$app" "$PWD/launch-artifacts"
+```
+
+The launch check proves the real app still starts with the embedded extension.
+This slice does not call the ActivityKit bridge from app state, so it does not
+show a Live Activity on the lock screen; that is the next bridge step.
+
 ## Platform-neutral checks
 
 ```sh
 desktop/ox-mobile/live-activity/scripts/check.sh
 ```
 
-These 11 tests check the generic payload fixture, the stored properties of the
+These tests check the generic payload fixture, the stored properties of the
 model, the empty attributes, the app-local bridge policy, the widget's
-`ActivityConfiguration`, both plists, the xtool extension wiring and the C
-header. They are contract checks, not a Swift compile or a device test.
+`ActivityConfiguration`, both plists, the xtool extension wiring, the C
+header, the build script's opt-in guard and the generated extension plist.
+They are contract checks, not a Swift compile or a device test.
 
 ## iPhone build checks
 
@@ -114,14 +157,15 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 
 ## What release integration needs
 
-1. **A Swift build target.** Add these sources to the iPhone app build and
-   produce `OXLiveActivityWidget.appex` under `PlugIns/`. That means a real
-   Swift/Xcode or xtool build step, or changing `build.sh` on Darwin. This
-   prototype does not change either build script.
-2. **Bundle metadata.** The app needs `NSSupportsLiveActivities`; the
-   extension needs `NSExtensionPointIdentifier =
-   com.apple.widgetkit-extension` and a bundle identifier prefixed by the app
-   identifier. The fixture files show both.
+1. **A Swift build target.** `build.sh` now embeds the extension under an
+   explicit `OX_LIVE_ACTIVITY=1` simulator opt-in. Release packaging still
+   builds only the app; it needs the same step, an extension build product and
+   matching signing.
+2. **Bundle metadata.** The opt-in build adds `NSSupportsLiveActivities` to
+   the app and writes the extension plist with
+   `NSExtensionPointIdentifier = com.apple.widgetkit-extension` and an
+   identifier prefixed by the app identifier. The standalone fixture plists
+   show the same shape.
 3. **Signing.** The extension is a separate App ID and needs its own
    provisioning profile, signed with the same identity as the app. TestFlight
    and App Store profiles must include it. Do not change production signing
@@ -139,7 +183,10 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 ## Known limits
 
 - The Swift sources and Swift tests have not been compiled or run on this
-  Linux host.
+  Linux host. The embedded-extension build path must be run once on a macOS
+  host with Xcode; the contract tests only read the scripts and plists.
+- The app does not call the ActivityKit bridge yet, so the embedded extension
+  does not show an activity. Wiring real session state is a separate change.
 - One activity at a time is assumed. The bridge updates the first activity of
   this type and ends any others.
 - There is no push-to-start, no remote update, no action and no tap-through.
