@@ -17,6 +17,7 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     text::TextView,
 };
@@ -29,7 +30,12 @@ use ox_desk_core::{
     transcript::{Row, item::Item},
 };
 use ox_host_web::client::{self, PairedClient};
-use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    path::PathBuf,
+    time::Instant,
+};
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
@@ -62,11 +68,18 @@ struct ReviewedAsk {
     token: String,
 }
 
-/// Read-only key transfer review state.
+/// Key transfer review and explicit send state.
 ///
 /// One request is outstanding at a time. `generation` is bumped whenever the
 /// screen, the selected destination or the paired host changes, so a reply
 /// that describes anything else is dropped instead of shown.
+///
+/// `chosen` holds only names and scopes copied from `review`; it is cleared
+/// whenever a new review arrives. `sending` blocks a second tap while one send
+/// is out. A send that errors, and a send the host confirmed, both set `stale`
+/// because neither leaves revisions that can authorize another send: an error
+/// may hide a write that reached the host, and a confirmed write changes the
+/// destination. The screen then refuses to send until a fresh review is read.
 #[derive(Default)]
 struct KeyTransferState {
     destinations: Option<Vec<key_transfer::Destination>>,
@@ -74,7 +87,17 @@ struct KeyTransferState {
     selected: Option<key_transfer::Destination>,
     review: Option<key_transfer::Review>,
     review_error: Option<String>,
+    chosen: BTreeSet<key_transfer::Selection>,
+    /// The pairing epoch `review` was read under, rechecked before a send.
+    review_epoch: u64,
+    /// The host's confirmed reply and the request size it answered.
+    receipt: Option<(key_transfer::Receipt, usize)>,
+    /// A send that the phone could not confirm. The review stays stale.
+    send_error: Option<String>,
+    /// The review can no longer authorize a send.
+    stale: bool,
     busy: bool,
+    sending: bool,
     generation: u64,
     request: Option<Task<()>>,
 }
@@ -83,6 +106,9 @@ impl KeyTransferState {
     fn cancel(&mut self) {
         self.request = None;
         self.busy = false;
+        // Dropping the task abandons a send whose outcome is unknown. It is
+        // never replayed; returning to the screen reads a fresh review.
+        self.sending = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -93,6 +119,11 @@ impl KeyTransferState {
         self.selected = None;
         self.review = None;
         self.review_error = None;
+        self.chosen.clear();
+        self.review_epoch = 0;
+        self.receipt = None;
+        self.send_error = None;
+        self.stale = false;
     }
 }
 
@@ -1049,16 +1080,26 @@ fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
         .child(title.to_owned())
 }
 
-fn key_transfer_row(row: &key_transfer::Row, cx: &mut Context<Mobile>) -> gpui::Div {
+fn key_transfer_row(
+    index: usize,
+    row: &key_transfer::Row,
+    chosen: bool,
+    disabled: bool,
+    cx: &mut Context<Mobile>,
+) -> gpui::Div {
+    let selection = row.selection();
     let mut card = column()
         .p_2()
         .rounded_md()
         .bg(cx.theme().secondary)
         .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(row.label()),
+            Checkbox::new(("key-transfer-row", index))
+                .label(row.label())
+                .checked(chosen)
+                .disabled(disabled || !row.available)
+                .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                    app.set_key_transfer_choice(selection.clone(), *checked, cx);
+                })),
         )
         .child(
             div()
@@ -1095,6 +1136,19 @@ async fn fetch_destinations(client: PairedClient) -> io::Result<Vec<key_transfer
 async fn fetch_review(client: PairedClient, host: String) -> io::Result<key_transfer::Review> {
     let request = serde_json::to_value(key_transfer::Request::ReviewKeyTransfer { host })
         .map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
+/// Send exactly the request the reviewed rows produced. The paired client
+/// retries only a host-busy refusal, which the host returns before the action
+/// runs; a timeout or closed connection is returned to the screen and never
+/// replayed here.
+async fn send_review(
+    client: PairedClient,
+    request: key_transfer::Request,
+) -> io::Result<key_transfer::Receipt> {
+    let request = serde_json::to_value(request).map_err(io::Error::other)?;
     let reply = client.settings(request).await?;
     serde_json::from_value(reply).map_err(io::Error::other)
 }
@@ -1499,15 +1553,25 @@ impl Mobile {
     /// Ask this exact paired client for its destination list. The list is
     /// metadata only; the host filters out this host itself.
     fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.busy) else {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.key_transfer.busy && !self.key_transfer.sending)
+        else {
             return;
         };
-        // A fresh list invalidates the destination chosen from the old one.
+        // A fresh list invalidates the destination chosen from the old one and
+        // every choice made against its review.
         self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
         self.key_transfer.destinations = None;
         self.key_transfer.selected = None;
         self.key_transfer.review = None;
         self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
         self.key_transfer.busy = true;
         self.key_transfer.destinations_error = None;
         let epoch = self.pairing_epoch;
@@ -1550,7 +1614,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.key_transfer.busy {
+        if self.key_transfer.busy || self.key_transfer.sending {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -1561,6 +1625,11 @@ impl Mobile {
         self.key_transfer.selected = Some(destination);
         self.key_transfer.review = None;
         self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
         self.key_transfer.busy = true;
         let epoch = self.pairing_epoch;
         let origin = self.origin.clone();
@@ -1584,12 +1653,21 @@ impl Mobile {
                 app.key_transfer.busy = false;
                 match result {
                     Ok(review) => {
+                        // The choices belong to this exact review; a fresh
+                        // review starts from the host's own pre-selection.
+                        app.key_transfer.chosen = review.default_selection();
                         app.key_transfer.review = Some(review);
                         app.key_transfer.review_error = None;
+                        app.key_transfer.review_epoch = epoch;
+                        app.key_transfer.receipt = None;
+                        app.key_transfer.send_error = None;
+                        app.key_transfer.stale = false;
                     }
                     Err(error) => {
                         app.key_transfer.review = None;
                         app.key_transfer.review_error = Some(error.to_string());
+                        app.key_transfer.chosen.clear();
+                        app.key_transfer.review_epoch = 0;
                     }
                 }
                 cx.notify();
@@ -1605,8 +1683,121 @@ impl Mobile {
         self.select_key_destination(destination, window, cx);
     }
 
+    /// Toggle one reviewed row. Only an available row of the review on screen
+    /// can enter the selection, and nothing changes while a send is out or the
+    /// review is stale.
+    fn set_key_transfer_choice(
+        &mut self,
+        selection: key_transfer::Selection,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.sending || self.key_transfer.stale {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.as_ref() else {
+            return;
+        };
+        if !review.allows(&selection) {
+            return;
+        }
+        if chosen {
+            self.key_transfer.chosen.insert(selection);
+        } else {
+            self.key_transfer.chosen.remove(&selection);
+        }
+        cx.notify();
+    }
+
+    /// Send the selected names and scopes through the existing signed
+    /// `send_key_transfer` request, using the destination id, pairing and both
+    /// revisions from the review on screen. No key value, document, or URL
+    /// other than the reviewed key scope is part of the request.
+    ///
+    /// A device-auth gate is optional and left to the #119 follow-up; this path
+    /// adds no authentication of its own and reaches the host only through
+    /// `PairedClient::settings`.
+    fn send_selected_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.key_transfer.sending || self.key_transfer.busy || self.key_transfer.stale {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.clone() else {
+            return;
+        };
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        // Recheck the exact source client and the reviewed destination now,
+        // before anything leaves the phone.
+        if self.pairing_epoch != self.key_transfer.review_epoch || destination.id != review.host.id
+        {
+            self.key_transfer.stale = true;
+            self.key_transfer.send_error =
+                Some("This review is out of date. Refresh it before sending.".into());
+            cx.notify();
+            return;
+        }
+        let (request, requested) =
+            match review.send_request(&destination.id, &self.key_transfer.chosen) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // A stale choice makes the whole review unusable, so the
+                    // screen cannot keep offering a send it will not build.
+                    if error == key_transfer::SendError::Stale {
+                        self.key_transfer.stale = true;
+                    }
+                    self.key_transfer.send_error = Some(error.message().into());
+                    cx.notify();
+                    return;
+                }
+            };
+        self.key_transfer.sending = true;
+        self.key_transfer.send_error = None;
+        self.key_transfer.receipt = None;
+        let epoch = self.pairing_epoch;
+        let origin = self.origin.clone();
+        let generation = self.key_transfer.generation;
+        let destination_id = destination.id.clone();
+        let task = cx.background_spawn(async move {
+            client::runtime()?.block_on(send_review(client, request))
+        });
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // A reply about another pairing, screen or destination is
+                // dropped. The send itself is never replayed.
+                if app.pairing_epoch != epoch
+                    || app.origin != origin
+                    || app.key_transfer.generation != generation
+                    || app.key_transfer.selected.as_ref().map(|d| d.id.as_str())
+                        != Some(destination_id.as_str())
+                {
+                    return;
+                }
+                app.key_transfer.sending = false;
+                // Whether the host confirmed the send or the phone lost the
+                // answer, these revisions cannot authorize another send. A
+                // fresh review is required; nothing retries automatically.
+                app.key_transfer.stale = true;
+                app.key_transfer.chosen.clear();
+                match result {
+                    Ok(receipt) => app.key_transfer.receipt = Some((receipt, requested)),
+                    Err(error) => app.key_transfer.send_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.key_transfer.busy;
+        let sending = self.key_transfer.sending;
+        let stale = self.key_transfer.stale;
+        let blocked = busy || sending;
         let mut view = scroll("key-transfer").child(
             div()
                 .text_sm()
@@ -1621,7 +1812,7 @@ impl Mobile {
                 "Refresh destinations"
             },
         )
-        .disabled(busy)
+        .disabled(blocked)
         .on_click(cx.listener(|app, _, window, cx| {
             app.refresh_key_destinations(window, cx);
         }));
@@ -1650,7 +1841,7 @@ impl Mobile {
                     view = view.child(
                         button(("key-destination", index), destination.label())
                             .selected(selected)
-                            .disabled(busy)
+                            .disabled(blocked)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.select_key_destination(destination.clone(), window, cx);
                             })),
@@ -1675,7 +1866,7 @@ impl Mobile {
                     )
                     .child(
                         button("retry-key-destinations", "Try again")
-                            .disabled(busy)
+                            .disabled(blocked)
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.refresh_key_destinations(window, cx);
                             })),
@@ -1702,6 +1893,7 @@ impl Mobile {
                         .child(error.clone()),
                 );
             }
+            let mut sendable = false;
             if let Some(review) = &self.key_transfer.review {
                 if review.rows.is_empty() {
                     view = view.child(
@@ -1710,7 +1902,28 @@ impl Mobile {
                             .child("This host has no configured API keys to copy."),
                     );
                 } else {
-                    view = view.children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
+                    sendable = true;
+                    // The same warning the browser settings page shows before
+                    // its selection: what the destination can do with a copy.
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(
+                                "Anyone with access to the destination’s OX key store can use these keys and incur charges. The originals stay on this host. Revoking the pairing later leaves the copies on the destination.",
+                            ),
+                    );
+                    for (index, row) in review.rows.iter().enumerate() {
+                        let chosen = self.key_transfer.chosen.contains(&row.selection());
+                        view =
+                            view.child(key_transfer_row(index, row, chosen, blocked || stale, cx));
+                    }
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} selected", self.key_transfer.chosen.len())),
+                    );
                 }
             } else if busy && self.key_transfer.review_error.is_none() {
                 view = view.child(
@@ -1720,6 +1933,58 @@ impl Mobile {
                         .child("Reading the destination review…"),
                 );
             }
+
+            if let Some(error) = &self.key_transfer.send_error {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+            if let Some((receipt, requested)) = &self.key_transfer.receipt {
+                let (message, partial) = receipt.summary(*requested);
+                view = view.child(div().text_sm().child(message));
+                if partial {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(
+                                "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
+                            ),
+                    );
+                }
+                if stale {
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Refresh the review before sending again."),
+                    );
+                }
+            }
+
+            // A stale review never offers a send: a failed send may already
+            // have reached the host, so only a fresh review can authorize
+            // another write.
+            if sendable && !stale {
+                view = view.child(
+                    button(
+                        "send-selected-keys",
+                        if sending {
+                            "Sending…"
+                        } else {
+                            "Send selected keys"
+                        },
+                    )
+                    .disabled(blocked || self.key_transfer.chosen.is_empty())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.send_selected_keys(window, cx);
+                    })),
+                );
+            }
+
             view = view.child(
                 button(
                     "refresh-key-review",
@@ -1729,7 +1994,7 @@ impl Mobile {
                         "Refresh review"
                     },
                 )
-                .disabled(busy)
+                .disabled(blocked)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.refresh_key_review(window, cx);
                 })),
