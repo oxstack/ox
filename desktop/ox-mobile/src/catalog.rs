@@ -13,7 +13,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Disableable as _,
     input::{Input, InputState},
 };
 use ox_desk_core::{
@@ -29,7 +29,7 @@ use std::{
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingOpen {
     pub(crate) scope: Scope,
     pub(crate) thread: String,
@@ -79,10 +79,6 @@ impl Catalog {
         }
     }
 
-    pub(crate) fn token(&self) -> u64 {
-        self.token
-    }
-
     pub(crate) fn pending(&self) -> Option<&PendingOpen> {
         self.pending.as_ref()
     }
@@ -101,7 +97,8 @@ impl Catalog {
     }
 
     pub(crate) fn row_exists(&self, scope: &Scope, id: &str) -> bool {
-        !self.archived_id(scope, id)
+        matches!(self.state, State::Ready)
+            && !self.archived_id(scope, id)
             && self
                 .sessions
                 .get(scope)
@@ -238,9 +235,6 @@ impl Catalog {
                 );
             }
             LiveCatalogEvent::Update(scope, row) => {
-                if self.archived_id(&scope, &row.id) {
-                    return;
-                }
                 self.sessions
                     .entry(scope)
                     .or_default()
@@ -314,11 +308,11 @@ impl Catalog {
                             .rounded_md()
                             .bg(cx.theme().secondary)
                             .child(
-                                button(("catalog-session", index), row.title.clone()).on_click(
-                                    cx.listener(move |app, _, window, cx| {
+                                button(("catalog-session", index), row.title.clone())
+                                    .disabled(self.pending.is_some())
+                                    .on_click(cx.listener(move |app, _, window, cx| {
                                         app.open_catalog_row(scope.clone(), id.clone(), window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
                                 div()
@@ -345,6 +339,7 @@ impl Catalog {
         if matches!(self.state, State::UpdateHost | State::Disconnected(_)) {
             view = view.child(
                 button("catalog-retry", "Retry")
+                    .disabled(self.pending.is_some())
                     .on_click(cx.listener(|app, _, window, cx| app.retry_catalog(window, cx))),
             );
         }

@@ -180,13 +180,9 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
-            // A row opened from the catalog has not selected a thread yet, so
-            // its subscription has nothing the user is looking at.
             if self.catalog.pending().is_some() {
-                self.catalog.clear_pending();
-                self.session = None;
-                self.scope = None;
-                self.events = None;
+                self.request = None;
+                self.busy = false;
             }
             self.catalog.stop();
         }
@@ -320,17 +316,13 @@ impl Mobile {
     }
 
     fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect(scope, false, window, cx);
-    }
-
-    fn connect_from_catalog(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect(scope, true, window, cx);
+        self.connect(scope, None, window, cx);
     }
 
     fn connect(
         &mut self,
         scope: Scope,
-        from_catalog: bool,
+        opened: Option<catalog::PendingOpen>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -339,16 +331,19 @@ impl Mobile {
         };
         self.busy = true;
         self.error = None;
-        let opened = if from_catalog {
-            self.catalog.pending().cloned()
-        } else {
-            None
-        };
+        let from_catalog = opened.is_some();
         let subscribing = scope.clone();
         let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(opened) = &opened
+                    && (app.screen != Screen::Catalog
+                        || opened.origin != app.origin
+                        || app.catalog.pending() != Some(opened))
+                {
+                    return;
+                }
                 app.busy = false;
                 let (mut session, incoming) = match result {
                     Ok(connection) => connection,
@@ -359,18 +354,6 @@ impl Mobile {
                         return app.failure(error, cx);
                     }
                 };
-                if from_catalog {
-                    // The user may have left the screen or paired again while
-                    // this subscription was being made.
-                    let current = opened.as_ref().is_some_and(|opened| {
-                        opened.origin == app.origin
-                            && opened.token == app.catalog.token()
-                            && app.screen == Screen::Catalog
-                    });
-                    if !current {
-                        return;
-                    }
-                }
                 let resolved = Scope {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
@@ -467,7 +450,11 @@ impl Mobile {
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
     pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| !self.busy && self.catalog.pending().is_none())
+        else {
             return;
         };
         self.catalog.start(client, window, cx);
@@ -480,7 +467,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.busy || self.catalog.pending().is_some() {
             return;
         }
         // Confirm the row is still live in this catalog before subscribing.
@@ -493,7 +480,7 @@ impl Mobile {
         }
         self.catalog
             .begin_open(scope.clone(), id, self.origin.clone());
-        self.connect_from_catalog(scope, window, cx);
+        self.connect(scope, self.catalog.pending().cloned(), window, cx);
     }
 
     /// Select the opened thread once the shared subscription reports it, and
@@ -509,13 +496,14 @@ impl Mobile {
             let Some(store) = self.store() else {
                 return;
             };
-            if store.state() != &Connection::Ready {
-                return;
+            match store.state() {
+                Connection::Ready => store
+                    .threads()
+                    .iter()
+                    .any(|thread| thread.id == pending.thread),
+                Connection::Closed(_) => false,
+                _ => return,
             }
-            store
-                .threads()
-                .iter()
-                .any(|thread| thread.id == pending.thread)
         };
         // The catalog is live too: do not open a row it has since dropped.
         let found = found && self.catalog.row_exists(&pending.scope, &pending.thread);
@@ -523,10 +511,10 @@ impl Mobile {
         if found {
             self.open_thread(pending.thread, window, cx);
         } else {
-            self.session = None;
-            self.scope = None;
             self.failure(
-                io::Error::other("That session is no longer on this host. Refresh the list."),
+                io::Error::other(
+                    "Could not open this session. Refresh the live list and try again.",
+                ),
                 cx,
             );
         }
