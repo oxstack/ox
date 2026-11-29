@@ -71,6 +71,7 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    Usage,
     Terminal,
     Handoff,
     Settings,
@@ -168,6 +169,10 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -341,6 +346,7 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
+            usage_open: None,
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -776,6 +782,11 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.session_actions.navigate();
+        if self.screen == Screen::Usage && screen != Screen::Usage {
+            // The Usage screen is bound to the conversation it was opened
+            // from. Leaving it drops that binding with the view.
+            self.usage_open = None;
+        }
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -1253,7 +1264,9 @@ impl Mobile {
                                                 && store.archived_threads().contains(id)
                                         })
                                 });
-                                if archived_open && app.screen == Screen::Conversation {
+                                if archived_open
+                                    && matches!(app.screen, Screen::Conversation | Screen::Usage)
+                                {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
                                     app.session_actions.archived(requested);
@@ -2053,6 +2066,7 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
@@ -2104,6 +2118,7 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
@@ -2906,6 +2921,7 @@ impl Mobile {
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))
+            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()
@@ -3540,3 +3556,4 @@ fn excerpt(text: &str) -> String {
 }
 
 mod session_actions;
+mod usage;
