@@ -2,6 +2,7 @@
 use crate::terminal_protocol::{Event, Input, OpenTerminal};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, StreamExt};
+use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::{Client, Response, header};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ use tokio_tungstenite::{
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const LIMIT: usize = 64 * 1024 * 1024;
+mod operator;
+pub use operator::Operator;
 
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -354,6 +357,21 @@ pub struct OpenHost {
     pub expires_at: i64,
 }
 
+/// The address the host holds for one tapped approval.
+///
+/// A live ask is either on an existing thread, or a supported new-session
+/// draft whose address is its scope alone. The app compares this against the
+/// ask it is displaying before it opens anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalLookup {
+    Available {
+        scope: Scope,
+        thread: Option<String>,
+    },
+    /// Unknown, already resolved or no longer reachable on this host.
+    Unavailable,
+}
+
 /// Ask a host whether its pairing window is open. Only the window's state
 /// crosses the tailnet; the login it admits stays private.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -482,6 +500,41 @@ async fn register_window_kind(
     })
 }
 impl PairedClient {
+    /// Resolve one opaque notification reference to the live ask's address.
+    ///
+    /// The request is a normal signed, cookie-authenticated settings request.
+    /// The reference is checked here too, but the host is authoritative.
+    pub async fn lookup_approval(&self, reference: &str) -> io::Result<ApprovalLookup> {
+        if !crate::approval_ref::is_ref(reference) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid approval reference",
+            ));
+        }
+        let response = self
+            .settings(json!({"action":"lookup_approval","reference":reference}))
+            .await?;
+        match response["status"].as_str() {
+            Some("available") => {
+                let scope: Scope = serde_json::from_value(response["scope"].clone())
+                    .map_err(|_| io::Error::other("Invalid approval address"))?;
+                let thread = match &response["thread"] {
+                    Value::Null => None,
+                    Value::String(thread)
+                        if !thread.is_empty()
+                            && thread.len() <= 256
+                            && !thread.chars().any(char::is_control) =>
+                    {
+                        Some(thread.clone())
+                    }
+                    _ => return Err(io::Error::other("Invalid approval address")),
+                };
+                Ok(ApprovalLookup::Available { scope, thread })
+            }
+            Some("unavailable") => Ok(ApprovalLookup::Unavailable),
+            _ => Err(io::Error::other("Unexpected approval lookup response")),
+        }
+    }
     pub async fn worker_request(&self, call: Value) -> io::Result<Value> {
         let request = call.to_string();
         let proof = self.proof("worker", Some(&request)).await?;
@@ -711,6 +764,17 @@ impl PairedClient {
             tokio::select! {_=send=>(),_=receive=>()}
         });
         Ok((keys, events))
+    }
+
+    /// The same signed operator channel, as a typed session.
+    ///
+    /// It uses this client's TLS, cookie, origin and terminal proof, so the
+    /// host's grant, review expiration and revocation are the ones
+    /// [`PairedClient::terminal`] already has. Nothing starts until the caller
+    /// answers the host's preview with [`Operator::run`].
+    pub async fn operator(&self, request: OpenTerminal) -> io::Result<Operator> {
+        let (input, events) = self.terminal(request).await?;
+        Ok(Operator::new(input, events))
     }
 
     /// Translate WebSocket message boundaries to the desktop reader's NDJSON stream.

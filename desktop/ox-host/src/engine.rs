@@ -16,7 +16,7 @@ use ox_desk_core::{
     links::LinkEvent,
     modes::{Level, YoloAllowance},
     origin::{Origin, ParentCall, WorkerMode, WorkerStart},
-    runtime::RequestId,
+    runtime::{RequestId, Runtime},
     store::{Connection, Store},
     surface::Sender,
 };
@@ -241,6 +241,8 @@ impl ClientState {
     fn supports_scope(&self, scope: &Scope) -> bool {
         self.version
             .is_some_and(|version| wire::supports_route(version, &scope.route))
+            && (scope.route.runtime != Runtime::OpenCode
+                || self.subscription.as_ref().and_then(Option::as_ref) == Some(scope))
     }
 }
 struct Live {
@@ -251,7 +253,7 @@ struct Live {
     /// thread/start. Its launcher hears the outcome only once they do.
     confirming: Option<Confirming>,
     opening: Option<(u64, String)>,
-    /// Existing Codex turns waiting for native admission, keyed by action ID.
+    /// Actions waiting for the owning runtime, keyed by action ID.
     awaiting_input: HashMap<String, AwaitingInput>,
     terminal: Option<(u64, String)>,
     schema_started: bool,
@@ -271,7 +273,7 @@ struct Live {
 
 struct AwaitingInput {
     client: u64,
-    thread: String,
+    codex_thread: Option<String>,
     digest: [u8; 32],
 }
 
@@ -402,6 +404,7 @@ mod mode_requests;
 mod move_receive;
 mod move_send;
 mod notices;
+mod opencode;
 mod source_moves;
 mod target_moves;
 
@@ -509,6 +512,11 @@ impl Engine {
                 let running = self.running_turns();
                 if running == 0 || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
+                    if running == 0 {
+                        crate::transport::flush_outputs(
+                            self.clients.values().map(|client| &client.peer),
+                        );
+                    }
                     break;
                 }
             }
@@ -797,9 +805,14 @@ impl Engine {
         };
         if let Some(version) = client.version {
             if !message.supported_by(version) {
-                return Err(io::Error::other("Antigravity requires OX host protocol 2"));
+                return Err(io::Error::other(
+                    "The requested runtime is unavailable on this OX host protocol version",
+                ));
             }
-        } else if !matches!(message, Client::Hello { .. }) {
+        } else if !matches!(
+            message,
+            Client::Hello { .. } | Client::LocalOpenCodeAvailable { .. }
+        ) {
             return Err(io::Error::other("Send a protocol hello first"));
         }
         match message {
@@ -889,6 +902,9 @@ impl Engine {
                 if prepared.as_ref().is_some_and(|s| s.has_api_provider()) {
                     capabilities.push("worker_api_provider".into());
                 }
+                if wire::supports_runtime(version, Runtime::OpenCode) {
+                    capabilities.push(wire::LOCAL_OPENCODE_AVAILABLE.into());
+                }
                 let client = self.clients.get_mut(&id).unwrap();
                 client.version = Some(version);
                 client.prepared = prepared;
@@ -913,6 +929,7 @@ impl Engine {
             } => {
                 let scope = canonical_scope(scope)?;
                 let result=self.running.get(&scope)
+                    .filter(|_| scope.route.runtime != Runtime::OpenCode)
                     .filter(|_|client.subscription.as_ref()==Some(&Some(scope.clone())) && !key.is_empty() && key.len()<=256)
                     .filter(|l|l.store.can_send(Some(&thread)) && !l.store.in_terminal(&thread)
                         && l.store.transcript(&thread).is_some_and(|t|t.active_turn().is_none())
@@ -986,6 +1003,7 @@ impl Engine {
                     .values()
                     .map(|live| &live.state)
                     .chain(self.cold.values())
+                    .filter(|state| state.scope.route.runtime != Runtime::OpenCode)
                     .map(catalog_snapshot)
                     .collect();
                 self.reply(
@@ -1001,10 +1019,30 @@ impl Engine {
                 after,
                 terminal,
             } => {
+                if scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.route.runtime == Runtime::OpenCode)
+                    && (!terminal
+                        || client.surface != Some(ox_desk_core::surface::Surface::Desktop))
+                {
+                    return Err(io::Error::other(
+                        "OpenCode is available only in local OX Desktop",
+                    ));
+                }
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.terminal = terminal;
                 }
                 self.subscribe(id, scope, after)
+            }
+            Client::LocalOpenCodeAvailable { project } => {
+                // A same-user socket can ask this before Hello. The bridge denies it,
+                // and this boolean projects unchanged at every wire version.
+                let available = (client.version.is_none()
+                    || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
+                    && project.is_absolute()
+                    && project.is_dir()
+                    && self.config.installed(Runtime::OpenCode);
+                self.reply(id, Server::LocalOpenCodeAvailable { available })
             }
             Client::WatchHandoffReads { proof } => {
                 if self
@@ -1115,8 +1153,9 @@ impl Engine {
                     Err(e) => return self.reply(id, fail(e.to_string())),
                 };
                 let subscribed = self.clients[&id].subscription.as_ref();
-                if !matches!(subscribed, Some(None))
-                    && !matches!(subscribed,Some(Some(s)) if s==&scope)
+                if !matches!(subscribed,Some(Some(s)) if s==&scope)
+                    && (scope.route.runtime == Runtime::OpenCode
+                        || !matches!(subscribed, Some(None)))
                 {
                     return self.reply(
                         id,
@@ -1154,7 +1193,8 @@ impl Engine {
                 // there is running, so reopening one only to tell it so would start a runtime
                 // the user just asked to be rid of. The workers and requests under it are
                 // still ended or withdrawn.
-                if !self.running.contains_key(&scope)
+                if scope.route.runtime != Runtime::OpenCode
+                    && !self.running.contains_key(&scope)
                     && self.cold.contains_key(&scope)
                     && let Action::EndSession(thread) | Action::ForceEndSession(thread) = &action
                 {
@@ -1173,7 +1213,8 @@ impl Engine {
                 // A scope the host dropped while idle reopens for a client still subscribed to it.
                 if !self.running.contains_key(&scope)
                     && self.cold.contains_key(&scope)
-                    && let Err(e) = self.ensure(&scope, self.config.prepare().ok())
+                    && let Err(e) =
+                        self.ensure_for_client(&scope, self.config.prepare().ok(), Some(id))
                 {
                     return self.reply(id, fail(e.to_string()));
                 }
@@ -1274,20 +1315,26 @@ impl Engine {
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
                 let awaiting_input = accepted
-                    && input_thread.is_some_and(|thread| {
-                        let live = self.running.get_mut(&scope).expect("accepted send");
-                        if !live.store.track_codex_input(&thread) {
-                            return false;
+                    && (scope.route.runtime == Runtime::OpenCode || input_thread.is_some())
+                    && self.running.get_mut(&scope).is_some_and(|live| {
+                        let waiting = if scope.route.runtime == Runtime::OpenCode {
+                            live.store.opencode_has_pending(&key)
+                        } else {
+                            input_thread
+                                .as_deref()
+                                .is_some_and(|thread| live.store.track_codex_input(thread))
+                        };
+                        if waiting {
+                            live.awaiting_input.insert(
+                                key.clone(),
+                                AwaitingInput {
+                                    client: id,
+                                    codex_thread: input_thread,
+                                    digest: hash,
+                                },
+                            );
                         }
-                        live.awaiting_input.insert(
-                            key.clone(),
-                            AwaitingInput {
-                                client: id,
-                                thread,
-                                digest: hash,
-                            },
-                        );
-                        true
+                        waiting
                     });
                 let waiting = awaiting_input
                     || (accepted && self.waiting_open_client(&scope, &key).is_some());
@@ -1402,7 +1449,7 @@ impl Engine {
         let same_subscription = old.as_ref().is_none_or(|previous| previous == &scope);
         let prepared = client.prepared.take();
         let fresh = if let Some(scope) = &scope {
-            match self.ensure(scope, prepared) {
+            match self.ensure_for_client(scope, prepared, Some(id)) {
                 Ok(fresh) => fresh,
                 Err(e) => {
                     self.clients
@@ -1443,7 +1490,10 @@ impl Engine {
             .iter()
             .map(|(s, l)| (s, &l.state))
             .chain(self.cold.iter())
-            .filter(|(s, _)| scope.as_ref().is_none_or(|wanted| wanted == *s))
+            .filter(|(s, _)| match scope.as_ref() {
+                Some(wanted) => wanted == *s,
+                None => s.route.runtime != Runtime::OpenCode,
+            })
             .map(|(_, s)| s.clone())
             .collect();
         self.reply(
@@ -1481,6 +1531,27 @@ impl Engine {
         scope: &Scope,
         prepared: Option<crate::runtime::Prepared>,
     ) -> io::Result<bool> {
+        self.ensure_for_client(scope, prepared, None)
+    }
+
+    fn ensure_for_client(
+        &mut self,
+        scope: &Scope,
+        prepared: Option<crate::runtime::Prepared>,
+        client: Option<u64>,
+    ) -> io::Result<bool> {
+        if scope.route.runtime == Runtime::OpenCode
+            && !client
+                .and_then(|id| self.clients.get(&id))
+                .is_some_and(|client| {
+                    client.terminal
+                        && client.surface == Some(ox_desk_core::surface::Surface::Desktop)
+                })
+        {
+            return Err(io::Error::other(
+                "OpenCode is available only in local OX Desktop",
+            ));
+        }
         if self.running.get(scope).is_some_and(|live| {
             !matches!(
                 live.store.state(),
@@ -1505,16 +1576,30 @@ impl Engine {
             }
         });
         let into = inbox.clone();
-        let mut store = self
-            .config
-            .open(scope, prepared, move |event| into.push(event))?;
+        let opencode = scope.route.runtime == Runtime::OpenCode;
+        let mut store = if opencode {
+            opencode::open(
+                scope,
+                self.host_id.to_string(),
+                &self.state_dir,
+                &self.config,
+                move |event| into.push(event),
+            )?
+        } else {
+            self.config
+                .open(scope, prepared, move |event| into.push(event))?
+        };
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
-        store.use_host_policy(HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::AlwaysRead));
-        store.enable_memory(
-            ox_desk_core::memory::store_path_for(&self.state_dir),
-            self.host_id.to_string(),
-        );
+        if !opencode {
+            store.use_host_policy(
+                HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::AlwaysRead),
+            );
+            store.enable_memory(
+                ox_desk_core::memory::store_path_for(&self.state_dir),
+                self.host_id.to_string(),
+            );
+        }
         let previous = self.running.get_mut(scope);
         let prior = previous
             .as_ref()
@@ -1540,6 +1625,7 @@ impl Engine {
             .cold
             .remove(scope)
             .or(prior)
+            .filter(|_| !opencode)
             .map(|old| old.sessions)
             .unwrap_or_default();
         // Threads the host had no process for stay resumable by a send.
@@ -1661,12 +1747,17 @@ impl Engine {
             _ => (),
         }
         let live = self.running.get_mut(scope).expect("validated live scope");
-        if let Action::AnswerAsk(ask, _) | Action::AnswerQuestions(ask, _) = &action
+        if let Action::AnswerAsk(ask, _)
+        | Action::AnswerQuestions(ask, _)
+        | Action::AnswerOpenCodeQuestions(ask, _) = &action
             && (approval.is_none() || live.tokens.get(ask) != approval.as_ref())
         {
             return Err(io::Error::other(
                 "Approval was already resolved or belongs to an earlier runtime",
             ));
+        }
+        if scope.route.runtime == Runtime::OpenCode {
+            return live.store.dispatch_opencode(key, action);
         }
         if let Action::AnswerAsk(ask, choice) = &action
             && let Some(job) = crate::yolo::job_of(ask)
@@ -2355,27 +2446,67 @@ impl Engine {
             });
         }
         let mut created = Vec::new();
-        live.awaiting_input.retain(|key, input| {
-            let Some(result) = live.store.take_codex_input_delivery(&input.thread) else {
-                return true;
-            };
-            let frame = match result {
-                Ok(()) => Server::Ack { id: key.clone() },
-                Err(message) => Server::Error {
-                    id: Some(key.clone()),
-                    message,
-                },
-            };
-            self.receipts.insert(
-                scope.clone(),
-                key.clone(),
-                live.generation,
-                input.digest,
-                frame.clone(),
-            );
-            created.push((input.client, frame));
-            false
-        });
+        if scope.route.runtime == Runtime::OpenCode {
+            for (key, result) in live.store.take_opencode_completions() {
+                let Some(input) = live.awaiting_input.remove(&key) else {
+                    continue;
+                };
+                let (thread, frame) = match result {
+                    Ok(thread) => (thread, Server::Ack { id: key.clone() }),
+                    Err(message) => (
+                        None,
+                        Server::Error {
+                            id: Some(key.clone()),
+                            message,
+                        },
+                    ),
+                };
+                self.receipts.insert(
+                    scope.clone(),
+                    key.clone(),
+                    live.generation,
+                    input.digest,
+                    frame.clone(),
+                );
+                if let Some(thread) = thread {
+                    self.receipts.opened(scope, &key, &thread);
+                    created.push((
+                        input.client,
+                        Server::Opened {
+                            id: key,
+                            scope: scope.clone(),
+                            thread,
+                        },
+                    ));
+                }
+                created.push((input.client, frame));
+            }
+        } else {
+            live.awaiting_input.retain(|key, input| {
+                let Some(thread) = input.codex_thread.as_deref() else {
+                    return true;
+                };
+                let Some(result) = live.store.take_codex_input_delivery(thread) else {
+                    return true;
+                };
+                let frame = match result {
+                    Ok(()) => Server::Ack { id: key.clone() },
+                    Err(message) => Server::Error {
+                        id: Some(key.clone()),
+                        message,
+                    },
+                };
+                self.receipts.insert(
+                    scope.clone(),
+                    key.clone(),
+                    live.generation,
+                    input.digest,
+                    frame.clone(),
+                );
+                created.push((input.client, frame));
+                false
+            });
+        }
         let antigravity = scope.route.runtime == ox_desk_core::runtime::Runtime::Antigravity;
         if let Some(thread) = opened
             && let Some((id, key)) = live.opening.take()
@@ -3335,6 +3466,7 @@ impl Engine {
                         ox_desk_core::runtime::Runtime::Codex => "codex",
                         ox_desk_core::runtime::Runtime::Claude => "claude",
                         ox_desk_core::runtime::Runtime::Antigravity => "antigravity",
+                        ox_desk_core::runtime::Runtime::OpenCode => "opencode",
                     }
                 }
                 .into(),
@@ -4364,6 +4496,146 @@ mod tests {
             .collect();
         assert!(
             matches!(sent.as_slice(), [Server::Error { .. }, Server::Ack { .. }]),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn generic_host_flows_cannot_open_an_opencode_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: Runtime::OpenCode.route(Some("fixture/model".into())),
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let error = engine.ensure(&scope, None).unwrap_err();
+        assert!(error.to_string().contains("only in local OX Desktop"));
+        assert!(!engine.running.contains_key(&scope));
+    }
+
+    #[test]
+    fn pending_opencode_actions_survive_completed_receipt_eviction_and_device_reconnect() {
+        use ox_desk_core::store::opencode::{Command, Event};
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: Runtime::OpenCode.route(Some("fixture/model".into())),
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let (send, commands) = std::sync::mpsc::sync_channel(2);
+        let mut store = Store::open_opencode(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "opencode".into(),
+            },
+            send,
+        );
+        store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: store.host_snapshot(&scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        let mut connect = |id| {
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                id,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: Some(Some(scope.clone())),
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            frames
+        };
+        let old = connect(1);
+        let newer = connect(2);
+        let act = |text: &str| Client::Act {
+            id: "send".into(),
+            scope: scope.clone(),
+            action: Action::SendText(None, text.into()),
+            approval: None,
+        };
+        engine.request(1, act("original")).unwrap();
+        for i in 0..2049 {
+            let key = i.to_string();
+            engine.receipts.insert(
+                scope.clone(),
+                key.clone(),
+                1,
+                [0; 32],
+                Server::Ack { id: key },
+            );
+        }
+        engine.request(2, act("original")).unwrap();
+        engine.request(1, act("original")).unwrap();
+        engine.request(2, act("different")).unwrap();
+        let (key, cmd) = commands.try_recv().unwrap();
+        assert_eq!(key, "send");
+        assert!(matches!(cmd, Command::Send(None, text) if text == "original"));
+        assert!(commands.try_recv().is_err());
+        engine
+            .process(
+                &scope,
+                vec![LinkEvent::OpenCode(Event::Finished {
+                    key,
+                    result: Ok(Some("session".into())),
+                })],
+                false,
+            )
+            .unwrap();
+        let replies = |frames: Receiver<crate::transport::Packet>| {
+            frames
+                .try_iter()
+                .map(|p| serde_json::from_slice::<Server>(&p).unwrap())
+                .filter(|f| !matches!(f, Server::Delta { .. }))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            replies(old).is_empty(),
+            "the earlier device cannot retake the receipt"
+        );
+        let sent = replies(newer);
+        assert!(
+            matches!(sent.as_slice(), [
+            Server::Error { message, .. },
+            Server::Opened { thread, .. },
+            Server::Ack { id },
+        ] if message.contains("different request") && thread == "session" && id == "send"),
             "{sent:?}"
         );
     }

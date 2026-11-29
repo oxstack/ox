@@ -80,19 +80,8 @@ impl Host {
                         }
                     }
                     Command::SubmitAnswers => {
-                        if let Some(ask) = store.asks().get(pane.visible_ask_index(store))
-                            && let Some(fields) = pane.answer_fields.get(&ask.id)
-                        {
-                            pane.action(
-                                cx,
-                                DeskAction::AnswerQuestions(
-                                    ask.id.clone(),
-                                    fields
-                                        .iter()
-                                        .map(|f| f.read(cx).value().to_string())
-                                        .collect(),
-                                ),
-                            );
+                        if let Some(ask) = store.asks().get(pane.visible_ask_index(store)) {
+                            pane.submit_question_answers(ask.id.clone(), cx);
                         }
                     }
                     _ => {}
