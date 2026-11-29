@@ -7518,22 +7518,36 @@ impl Mobile {
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
     fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let rows = page
+            .lines
+            .into_iter()
+            .map(|line| Self::patch_text_row(line, cx).into_any_element());
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn patch_text_row(line: file_change::Line, cx: &App) -> gpui::Div {
+        let color = match line.kind {
+            file_change::Kind::Added => Some(cx.theme().success),
+            file_change::Kind::Removed => Some(cx.theme().danger),
+            file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+            file_change::Kind::Other => None,
+        };
+        div()
+            .whitespace_nowrap()
+            .when_some(color, |row, color| row.text_color(color))
+            .child(line.text)
+    }
+
+    fn patch_rows_block(
+        id: SharedString,
+        rows: impl IntoIterator<Item = AnyElement>,
+        cx: &App,
+    ) -> gpui::Div {
         let lines = column()
             .gap_1()
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
-            .children(page.lines.into_iter().map(|line| {
-                let color = match line.kind {
-                    file_change::Kind::Added => Some(cx.theme().success),
-                    file_change::Kind::Removed => Some(cx.theme().danger),
-                    file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                    file_change::Kind::Other => None,
-                };
-                div()
-                    .whitespace_nowrap()
-                    .when_some(color, |row, color| row.text_color(color))
-                    .child(line.text)
-            }));
+            .children(rows);
         column()
             .w_full()
             .min_w_0()
@@ -7541,6 +7555,120 @@ impl Mobile {
             .rounded_md()
             .bg(cx.theme().secondary)
             .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
+    }
+
+    fn review_patch_block(
+        id: SharedString,
+        page: file_change::Page,
+        state: &turn_review::State,
+        target: Option<&turn_review::CopyTarget>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(target) = target.filter(|_| state.picking_line()) else {
+            return Self::patch_block(id, page, cx);
+        };
+        let page = std::sync::Arc::new(page);
+        let selected = state.selected_line(&page).map(|line| line.rows.clone());
+        let rows: Vec<_> = page
+            .lines
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, line)| {
+                let is_selected = selected.as_ref().is_some_and(|rows| rows.contains(&index));
+                let marker = if is_selected {
+                    cx.theme().primary
+                } else {
+                    gpui::transparent_black()
+                };
+                let target = target.clone();
+                let shown = page.clone();
+                Self::patch_text_row(line, cx)
+                    .id(("select-patch-line", index))
+                    .flex()
+                    .items_center()
+                    .min_h(px(44.))
+                    .pl_1()
+                    .border_l_2()
+                    .border_color(marker)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let current = app
+                            .current_review_page(&target)
+                            .and_then(|page| page.visible_line(index));
+                        if let Some(line) = current
+                            && shown.visible_line(index).as_ref() == Some(&line)
+                            && let Some(state) = app.turn_review.as_mut()
+                        {
+                            state.select_line(line);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn review_line_controls(
+        state: &turn_review::State,
+        target: &turn_review::CopyTarget,
+        page: &file_change::Page,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let toggle = target.clone();
+        let selected = state.selected_line(page).cloned();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    "patch-line-selection",
+                    if state.picking_line() {
+                        "Done selecting"
+                    } else {
+                        "Select line"
+                    },
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.current_review_patches(&toggle).is_some()
+                        && let Some(state) = app.turn_review.as_mut()
+                    {
+                        state.toggle_line_selection();
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(state.picking_line() && selected.is_none(), |view| {
+                view.child(div().text_sm().child("Tap a patch line."))
+            })
+            .when_some(selected, |view, selected| {
+                let target = target.clone();
+                view.child(
+                    button(
+                        "copy-selected-patch-line",
+                        if state.copied(turn_review::CopyKind::Line) {
+                            "Copied"
+                        } else if selected.partial {
+                            "Copy fragment"
+                        } else {
+                            "Copy line"
+                        },
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let still_selected = app.current_review_page(&target).is_some_and(|page| {
+                            app.turn_review
+                                .as_ref()
+                                .and_then(|state| state.selected_line(&page))
+                                == Some(&selected)
+                        });
+                        if still_selected {
+                            app.copy_review_patch(&selected.text, turn_review::CopyKind::Line, cx);
+                        }
+                    })),
+                )
+            })
     }
 
     /// A review of the changed files already projected for the turn the
@@ -7670,10 +7798,9 @@ impl Mobile {
                     format!("Copy visible patch page for {label}")
                 })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    let current = app.current_review_patches(&target).and_then(|mut patches| {
-                        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
-                        patch_page(&patches, target.offset).plain()
-                    });
+                    let current = app
+                        .current_review_page(&target)
+                        .and_then(|page| page.plain());
                     if current.as_deref() == Some(text.as_str()) {
                         app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
                     }
@@ -7682,7 +7809,7 @@ impl Mobile {
             let file_copy = whole_patch
                 .filter(|text| turn_review::file_spans_pages(text, &page, offset))
                 .cloned()
-                .zip(copy_target)
+                .zip(copy_target.clone())
                 .map(|(text, target)| {
                     button(
                         SharedString::from(format!("review-copy-file-{index}")),
@@ -7748,7 +7875,13 @@ impl Mobile {
                 );
             let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
             let block = column()
+                .flex_shrink_0()
                 .child(controls)
+                .children(
+                    copy_target
+                        .as_ref()
+                        .map(|target| Self::review_line_controls(state, target, &page, cx)),
+                )
                 .when(state.copy_failed(), |block| {
                     block.child(
                         div()
@@ -7757,7 +7890,13 @@ impl Mobile {
                             .child("Could not copy the patch. Try again."),
                     )
                 })
-                .child(Self::patch_block(scroll_id, page, cx));
+                .child(Self::review_patch_block(
+                    scroll_id,
+                    page,
+                    state,
+                    copy_target.as_ref(),
+                    cx,
+                ));
             view = view.child(block);
         }
         view
@@ -7799,6 +7938,12 @@ impl Mobile {
             client.local_pairing_id(),
             &transcript.reviews,
         )
+    }
+
+    fn current_review_page(&self, target: &turn_review::CopyTarget) -> Option<file_change::Page> {
+        let mut patches = self.current_review_patches(target)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        Some(patch_page(&patches, target.offset))
     }
 }
 
