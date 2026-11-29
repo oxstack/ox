@@ -260,7 +260,9 @@ def worker_links(js, wait, state, source, restart, harness, source_env):
     report = admin(state, {"type": "status"})
     rows = report["devices"]
     link, = report["worker_hosts"]
-    assert link["worker"] == {"source": source_id, "may_launch": True, "ceiling": "yolo"}
+    # A new link starts with every grant on.
+    assert link["worker"] == {"source": source_id, "may_launch": True, "may_sync_memory": True,
+                              "may_accept_moves": True, "ceiling": "yolo"}
     assert not link["terminal"]
     local_view = admin(state, {"type": "worker_links", "command": {"action": "worker_links"}})["worker_links"]
     assert [d["id"] for d in local_view["incoming"]] == [link["id"]]
@@ -322,12 +324,13 @@ def worker_links(js, wait, state, source, restart, harness, source_env):
     wait(lambda: not any(job.parent.glob(".incoming-*")))
     assert not (job.parent / "44").exists()
     current = next(r["worker"] for r in admin(state, {"type": "status"})["worker_hosts"] if r["id"] == link["id"])
-    granted = admin(state, {"type": "worker_access", "id": link["id"], "before": current,
-                            "may_launch": current["may_launch"], "ceiling": current["ceiling"], "may_sync_memory": True})
-    assert granted["worker_hosts"][0]["worker"]["may_sync_memory"] is True
-    ungranted = admin(state, {"type": "worker_access", "id": link["id"], "before": granted["worker_hosts"][0]["worker"],
+    assert current["may_sync_memory"] is True
+    ungranted = admin(state, {"type": "worker_access", "id": link["id"], "before": current,
                               "may_launch": current["may_launch"], "ceiling": current["ceiling"], "may_sync_memory": False})
     assert "may_sync_memory" not in ungranted["worker_hosts"][0]["worker"]
+    granted = admin(state, {"type": "worker_access", "id": link["id"], "before": ungranted["worker_hosts"][0]["worker"],
+                            "may_launch": current["may_launch"], "ceiling": current["ceiling"], "may_sync_memory": True})
+    assert granted["worker_hosts"][0]["worker"]["may_sync_memory"] is True
     print("PASS signed checkout transfer, shared-base negotiation, dirty and untracked inputs, retry and link admission", flush=True)
     click("Remove outgoing link")
     wait(lambda: not admin(state, {"type":"status"}).get("worker_hosts"))
