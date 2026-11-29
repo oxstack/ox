@@ -67,9 +67,9 @@ enum Screen {
     Handoff,
     Settings,
     ChatGpt,
-    Claude,
     Updates,
     Running,
+    Claude,
     Providers,
     InputTest,
 }
@@ -1734,9 +1734,9 @@ impl Render for Mobile {
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
-            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -1779,9 +1779,9 @@ impl Render for Mobile {
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
-            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Providers => self
                 .providers
                 .clone()
