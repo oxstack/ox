@@ -46,6 +46,7 @@ fn paired_phone() -> (tempfile::TempDir, App, String, Subscription) {
         slots: Arc::new(tokio::sync::Semaphore::new(1)),
         inventory: Default::default(),
         discovered: Default::default(),
+        push_relay: None,
     };
     (dir, app, id, sub)
 }

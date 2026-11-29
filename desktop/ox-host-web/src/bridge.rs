@@ -475,6 +475,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let hello = |capabilities: Vec<String>| {
             serde_json::to_vec(&Server::Hello {
@@ -554,6 +555,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let mut a = Access::default();
         let route = Route::CODEX_SUBSCRIPTION;
@@ -671,6 +673,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -787,6 +790,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -869,6 +873,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -933,6 +938,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
         let scope = Scope {
@@ -1023,6 +1029,7 @@ mod tests {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         };
         (dir, app)
     }
