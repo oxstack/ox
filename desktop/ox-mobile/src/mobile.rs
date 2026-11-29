@@ -33,6 +33,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
     text::TextView,
 };
 use ox_desk_core::{
@@ -5524,7 +5525,11 @@ impl Mobile {
                 }
                 let page = patch_page(&patches, shown);
                 let more = page.more;
-                let mut block = Self::patch_block(page, cx);
+                let scroll_id = SharedString::from(format!(
+                    "inline-patch-scroll-{}-{file_index}-{shown}",
+                    key.item
+                ));
+                let mut block = Self::patch_block(scroll_id, page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -5571,12 +5576,9 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
-        column()
+    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let lines = column()
             .gap_1()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .children(page.lines.into_iter().map(|line| {
@@ -5586,13 +5588,18 @@ impl Mobile {
                     file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
                     file_change::Kind::Other => None,
                 };
-                let row = div().w_full().child(line.text);
-                if let Some(color) = color {
-                    row.text_color(color)
-                } else {
-                    row
-                }
-            }))
+                div()
+                    .whitespace_nowrap()
+                    .when_some(color, |row, color| row.text_color(color))
+                    .child(line.text)
+            }));
+        column()
+            .w_full()
+            .min_w_0()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
     }
 
     /// A review of the changed files already projected for the turn the
@@ -5772,7 +5779,10 @@ impl Mobile {
                         }))
                     }),
                 );
-            let block = column().child(controls).child(Self::patch_block(page, cx));
+            let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
+            let block = column()
+                .child(controls)
+                .child(Self::patch_block(scroll_id, page, cx));
             view = view.child(block);
         }
         view
