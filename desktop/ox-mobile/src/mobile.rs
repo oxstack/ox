@@ -1266,6 +1266,9 @@ impl Mobile {
             self.move_destinations.close();
             self.move_review_task = None;
         }
+        if self.screen == Screen::Devices && screen != Screen::Devices {
+            self.devices.leave();
+        }
         self.screen = screen;
         self.error = None;
         self.notice = None;
