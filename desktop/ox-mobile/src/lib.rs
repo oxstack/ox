@@ -14,6 +14,7 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(target_os = "android")]
