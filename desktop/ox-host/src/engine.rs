@@ -883,6 +883,7 @@ impl Engine {
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
                 capabilities.push("worker_placement".into());
+                capabilities.push("worker_exact_needs".into());
                 capabilities.push("remote_handoff".into());
                 capabilities.push("session_moves".into());
                 capabilities.push("handoff_history".into());
@@ -4773,6 +4774,9 @@ mod tests {
             matches!(&hello, Server::Hello { version: wire::VERSION, capabilities, .. } if capabilities.iter().any(|c| c == CAPABILITY)),
             "{hello:?}"
         );
+        assert!(matches!(&hello, Server::Hello { capabilities, .. }
+            if ["worker_placement", "worker_exact_needs"].iter().all(|name|
+                capabilities.iter().any(|capability| capability == *name))));
         engine.request(1, declare(Surface::Phone)).unwrap();
         engine.request(1, declare(Surface::Phone)).unwrap();
         assert!(
