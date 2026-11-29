@@ -189,6 +189,17 @@ fn native_desktop() {
         rt.block_on(operator.next()),
         Some(Event::Exit { exit: Some(0) })
     ) {}
+    // The Claude sign-in reaches the same signed operator and host review.
+    // Dropping it after the preview starts no process and leaves the grant
+    // untouched.
+    let claude = rt
+        .block_on(client.operator(OpenTerminal::ClaudeLogin))
+        .unwrap();
+    let Some(Event::Review { review, .. }) = rt.block_on(claude.next()) else {
+        panic!("expected the Claude sign-in review");
+    };
+    assert!(review.ends_with("login claude"), "{review}");
+    drop(claude);
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
