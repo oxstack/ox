@@ -69,23 +69,75 @@
     _preview.frame = self.view.bounds;
     [self.view.layer insertSublayer:_preview atIndex:0];
 
+    UIColor *hudBg = [UIColor colorWithRed:0x12 / 255.0 green:0x13 / 255.0 blue:0x1f / 255.0 alpha:0.88];
+    UIColor *panelBg = [UIColor colorWithRed:0x22 / 255.0 green:0x25 / 255.0 blue:0x38 / 255.0 alpha:0.94];
+    UIColor *lineStrong = [UIColor colorWithRed:0x49 / 255.0 green:0x4c / 255.0 blue:0x6c / 255.0 alpha:1.0];
+    UIColor *fgInk = [UIColor colorWithRed:0xf0 / 255.0 green:0xef / 255.0 blue:0xf8 / 255.0 alpha:1.0];
+    UIColor *accent = [UIColor colorWithRed:0xa6 / 255.0 green:0xb9 / 255.0 blue:0xff / 255.0 alpha:1.0];
+
+    // Crisp 4-corner OX Arcade viewfinder reticle centered in the safe area.
+    UIView *reticle = [[UIView alloc] init];
+    reticle.translatesAutoresizingMaskIntoConstraints = NO;
+    reticle.userInteractionEnabled = NO;
+    reticle.isAccessibilityElement = NO;
+    [self.view addSubview:reticle];
+
+    const CGFloat arm = 26.0;
+    const CGFloat thick = 3.0;
+    for (int corner = 0; corner < 4; corner++) {
+        BOOL right = (corner & 1) != 0;
+        BOOL bottom = (corner & 2) != 0;
+        UIView *h = [[UIView alloc] init];
+        UIView *v = [[UIView alloc] init];
+        h.backgroundColor = accent;
+        v.backgroundColor = accent;
+        h.translatesAutoresizingMaskIntoConstraints = NO;
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [reticle addSubview:h];
+        [reticle addSubview:v];
+        [NSLayoutConstraint activateConstraints:@[
+            [h.widthAnchor constraintEqualToConstant:arm],
+            [h.heightAnchor constraintEqualToConstant:thick],
+            right ? [h.trailingAnchor constraintEqualToAnchor:reticle.trailingAnchor]
+                  : [h.leadingAnchor constraintEqualToAnchor:reticle.leadingAnchor],
+            bottom ? [h.bottomAnchor constraintEqualToAnchor:reticle.bottomAnchor]
+                   : [h.topAnchor constraintEqualToAnchor:reticle.topAnchor],
+            [v.widthAnchor constraintEqualToConstant:thick],
+            [v.heightAnchor constraintEqualToConstant:arm],
+            right ? [v.trailingAnchor constraintEqualToAnchor:reticle.trailingAnchor]
+                  : [v.leadingAnchor constraintEqualToAnchor:reticle.leadingAnchor],
+            bottom ? [v.bottomAnchor constraintEqualToAnchor:reticle.bottomAnchor]
+                   : [v.topAnchor constraintEqualToAnchor:reticle.topAnchor],
+        ]];
+    }
+
+    UIView *statusCard = [[UIView alloc] init];
+    statusCard.translatesAutoresizingMaskIntoConstraints = NO;
+    statusCard.backgroundColor = hudBg;
+    statusCard.layer.cornerRadius = 8;
+    statusCard.layer.borderWidth = 1;
+    statusCard.layer.borderColor = lineStrong.CGColor;
+    [self.view addSubview:statusCard];
+
     _status = [[UILabel alloc] init];
     _status.translatesAutoresizingMaskIntoConstraints = NO;
     _status.text = @"Point the camera at a pairing QR code from OX Desktop → Settings → Remote access or ox host pair.";
-    _status.textColor = UIColor.whiteColor;
+    _status.textColor = fgInk;
     _status.textAlignment = NSTextAlignmentCenter;
     _status.numberOfLines = 0;
     _status.adjustsFontForContentSizeCategory = YES;
     _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    _status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
-    _status.layer.cornerRadius = 10;
-    _status.clipsToBounds = YES;
-    [self.view addSubview:_status];
+    [statusCard addSubview:_status];
 
     UIButtonConfiguration *cancelConfig = [UIButtonConfiguration filledButtonConfiguration];
     cancelConfig.title = @"Cancel";
-    cancelConfig.baseBackgroundColor = UIColor.blackColor;
-    cancelConfig.baseForegroundColor = UIColor.whiteColor;
+    cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    cancelConfig.background.cornerRadius = 6;
+    cancelConfig.background.strokeWidth = 1;
+    cancelConfig.background.strokeColor = lineStrong;
+    cancelConfig.baseBackgroundColor = panelBg;
+    cancelConfig.baseForegroundColor = fgInk;
+    cancelConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 24, 10, 24);
     UIButton *cancel = [UIButton buttonWithConfiguration:cancelConfig primaryAction:nil];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
     [cancel addTarget:self action:@selector(cancel:) forControlEvents:UIControlEventTouchUpInside];
@@ -93,9 +145,17 @@
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [_status.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
-        [_status.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
-        [_status.bottomAnchor constraintEqualToAnchor:cancel.topAnchor constant:-20],
+        [reticle.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [reticle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:-56],
+        [reticle.widthAnchor constraintEqualToConstant:232],
+        [reticle.heightAnchor constraintEqualToConstant:232],
+        [statusCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [statusCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [statusCard.bottomAnchor constraintEqualToAnchor:cancel.topAnchor constant:-16],
+        [_status.topAnchor constraintEqualToAnchor:statusCard.topAnchor constant:12],
+        [_status.bottomAnchor constraintEqualToAnchor:statusCard.bottomAnchor constant:-12],
+        [_status.leadingAnchor constraintEqualToAnchor:statusCard.leadingAnchor constant:14],
+        [_status.trailingAnchor constraintEqualToAnchor:statusCard.trailingAnchor constant:-14],
         [cancel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [cancel.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
         [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44],

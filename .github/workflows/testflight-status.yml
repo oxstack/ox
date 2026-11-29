@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   status:
-    name: Read App Store Connect processing status
+    name: Read TestFlight processing and internal beta status
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -39,5 +39,5 @@ jobs:
           trap 'rm -rf -- "$work"' EXIT
           printf '%s\n' "$APPLE_API_KEY_P8" > "$work/key.p8"
           unset APPLE_API_KEY_P8
-          python3 desktop/ox-mobile/check-testflight-processing.py --build "$BUILD_NUMBER" \
+          python3 desktop/ox-mobile/check-testflight-processing.py --internal-beta "$BUILD_NUMBER" \
             "$work/key.p8" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID" | tee -a "$GITHUB_STEP_SUMMARY"

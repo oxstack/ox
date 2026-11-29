@@ -95,7 +95,7 @@ from pathlib import Path
 
 
 sys.path.insert(0, sys.argv[3])
-from ios_provisioning import distribution_entitlements, live_activity_signing
+from ios_provisioning import apns_entitlement_state, distribution_entitlements, live_activity_signing
 
 bundle = os.environ["OX_IOS_BUNDLE_ID"]
 work = Path(sys.argv[2])
@@ -121,8 +121,10 @@ except ValueError as error:
 require_apns = os.environ.get("OX_IOS_REQUIRE_PRODUCTION_APNS", "")
 if require_apns not in ("", "0", "1"):
     sys.exit("Set OX_IOS_REQUIRE_PRODUCTION_APNS to 0 or 1.")
+profile_apns_state = apns_entitlement_state(entitlements)
+print(f"App Store Connect profile APNs entitlement is {profile_apns_state}.", file=sys.stderr)
 if require_apns == "1":
-    if entitlements.get("aps-environment") != "production":
+    if profile_apns_state != "production":
         sys.exit("The APNs pilot requires an App Store Connect profile with aps-environment=production.")
     signing_entitlements["aps-environment"] = "production"
 
@@ -195,17 +197,29 @@ fi
 codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlement-der \
   --entitlements "$work/entitlements.plist" "$app"
 codesign --verify --strict --verbose=2 "$app"
-if [[ "${OX_IOS_REQUIRE_PRODUCTION_APNS:-}" == 1 ]]; then
-    codesign -d --entitlements - --xml "$app" > "$work/signed-entitlements.plist"
-    python3 - "$work/signed-entitlements.plist" <<'PY'
+
+signed_apns_state=unavailable
+# The display command and plist reader can emit app details in diagnostics.
+if codesign -d --entitlements - --xml "$app" 2>/dev/null > "$work/signed-entitlements.plist"; then
+    signed_apns_state="$(python3 -B - "$work/signed-entitlements.plist" "$script_dir" 2>/dev/null <<'PY'
 import plistlib
 import sys
 from pathlib import Path
 
+sys.path.insert(0, sys.argv[2])
+from ios_provisioning import apns_entitlement_state
+
 entitlements = plistlib.loads(Path(sys.argv[1]).read_bytes())
-if entitlements.get("aps-environment") != "production":
-    sys.exit("The signed TestFlight app is missing aps-environment=production.")
-print("Verified aps-environment=production in the signed TestFlight app.")
+print(apns_entitlement_state(entitlements))
 PY
+)" || signed_apns_state=unavailable
+fi
+echo "Signed TestFlight app APNs entitlement is ${signed_apns_state}."
+if [[ "${OX_IOS_REQUIRE_PRODUCTION_APNS:-}" == 1 ]]; then
+    if [[ "$signed_apns_state" != production ]]; then
+        echo "The signed TestFlight app is missing aps-environment=production." >&2
+        exit 1
+    fi
+    echo "Verified aps-environment=production in the signed TestFlight app."
 fi
 ditto -c -k --keepParent "$payload" "$output"

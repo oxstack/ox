@@ -2,6 +2,11 @@
 use crate::android_qr as qr;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
+use crate::arcade::{
+    self, Palette, Tone,
+    runner::Runner,
+    scene::{self, Scene},
+};
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -23,14 +28,14 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    prelude::FluentBuilder, px, relative, rgb,
 };
 #[cfg(target_os = "android")]
 use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -83,6 +88,7 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod linked_worker;
 mod memory_view;
 mod worker_launch;
 
@@ -91,6 +97,7 @@ use memory_view::ProjectMemoryState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Usage,
+    SessionDetails,
     Model,
     Pair,
     Appearance,
@@ -133,6 +140,7 @@ enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
     Moved(MovedOpen),
+    LinkedWorker(Box<linked_worker::Opening>),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
@@ -414,6 +422,7 @@ pub(crate) struct Mobile {
     /// reads the live store; this identity keeps a selection change, route
     /// change or unpair from showing another conversation's numbers.
     usage_open: Option<usage::Binding>,
+    session_details_open: Option<crate::session_usage::Binding>,
     model_open: Option<model_picker::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
@@ -423,6 +432,7 @@ pub(crate) struct Mobile {
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
     linked_workers_owner: Option<crate::session_usage::Binding>,
+    linked_worker_request: Option<uuid::Uuid>,
     drafts: HashMap<DraftKey, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
@@ -494,6 +504,7 @@ pub(crate) struct Mobile {
     alert_installation_cleanup: crate::android_alerts::InstallationCleanup,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
+    arcade_runner: Entity<Runner>,
 }
 
 #[path = "signin.rs"]
@@ -801,12 +812,14 @@ impl Mobile {
             folders: None,
             details,
             usage_open: None,
+            session_details_open: None,
             model_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
             session: None,
             linked_workers_owner: None,
+            linked_worker_request: None,
             drafts: HashMap::new(),
             file_patch: None,
             turn_review: None,
@@ -865,6 +878,7 @@ impl Mobile {
             alert_installation_cleanup: crate::android_alerts::InstallationCleanup::default(),
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
+            arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
         };
         #[cfg(target_os = "android")]
         {
@@ -900,7 +914,12 @@ impl Mobile {
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 #[cfg(target_os = "android")]
-                app.sync_android_text_size(cx);
+                {
+                    app.sync_android_text_size(cx);
+                    if arcade::refresh_android_motion(cx) {
+                        app.arcade_runner.update(cx, Runner::motion_changed);
+                    }
+                }
                 app.sync_platform_appearance(cx);
             }
         });
@@ -1655,6 +1674,7 @@ impl Mobile {
         // The linked-worker list belongs to the conversation in front. Leaving
         // either surface closes it; opening it again re-reads the active thread.
         if screen != Screen::LinkedWorkers {
+            self.cancel_linked_worker_open();
             self.linked_workers_owner = None;
         }
         if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
@@ -1671,8 +1691,13 @@ impl Mobile {
         if self.screen == Screen::KeyTransfer && screen != Screen::KeyTransfer {
             self.key_transfer.cancel();
         }
-        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
-            && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(
+            self.screen,
+            Screen::Handoff | Screen::TurnReview | Screen::SessionDetails
+        ) && screen == Screen::Conversation;
+        if screen != Screen::SessionDetails {
+            self.session_details_open = None;
+        }
         if self.screen == Screen::Terminal && screen != Screen::Terminal {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
@@ -1987,6 +2012,7 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_linked_worker_open();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.temporary_host = false;
         self.clear_move_offer();
@@ -2008,6 +2034,7 @@ impl Mobile {
         self.host_terminal = None;
         self.turn_review = None;
         self.usage_open = None;
+        self.session_details_open = None;
         self.model_open = None;
         self.find_owner = None;
         self.find_input
@@ -2285,7 +2312,7 @@ impl Mobile {
         let binding = client.local_pairing_id().to_owned();
         let source_epoch = self.pairing_epoch;
         self.busy = true;
-        if !switching_for_tap {
+        if !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
             self.error = None;
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
@@ -2294,6 +2321,10 @@ impl Mobile {
             SessionOpen::Moved(opening) => {
                 Some((opening.source.receipt.clone(), opening.saved.clone()))
             }
+            _ => None,
+        };
+        let worker = match &intent {
+            SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
             _ => None,
         };
         let task = cx.background_spawn(async move {
@@ -2306,6 +2337,13 @@ impl Mobile {
                 remote::subscribe_move(&receipt, &saved)
                     .map(|moved| (moved.session, Some((moved.client, moved.directory))))
                     .map_err(|_| remote::moved_unavailable())
+            } else if let Some(worker) = worker {
+                worker.subscribe().map(|verified| {
+                    (
+                        verified.session,
+                        Some((verified.client, verified.directory)),
+                    )
+                })
             } else {
                 remote::subscribe(client, subscribing).map(|subscription| (subscription, None))
             }
@@ -2321,6 +2359,14 @@ impl Mobile {
                     SessionOpen::Moved(moved) => Some(moved),
                     _ => None,
                 };
+                let worker = match &intent {
+                    SessionOpen::LinkedWorker(worker) => Some(worker.as_ref()),
+                    _ => None,
+                };
+                if worker.is_some_and(|opening| !app.finish_linked_worker_open(opening)) {
+                    cx.notify();
+                    return;
+                }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap = match &intent {
                     SessionOpen::Tap {
@@ -2368,6 +2414,10 @@ impl Mobile {
                 let ((mut session, incoming), target) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
+                        if worker.is_some() {
+                            app.linked_worker_unavailable(cx);
+                            return;
+                        }
                         if from_catalog {
                             app.catalog.clear_pending();
                         }
@@ -2479,6 +2529,23 @@ impl Mobile {
                 } else {
                     None
                 };
+                let (worker_snapshot, target) = if let Some(worker) = worker {
+                    let Some(first) = target.and_then(|target| {
+                        app.adopt_linked_worker(
+                            worker,
+                            target,
+                            (&mut session, &incoming),
+                            window,
+                            cx,
+                        )
+                    }) else {
+                        app.linked_worker_unavailable(cx);
+                        return;
+                    };
+                    (Some(first), None)
+                } else {
+                    (None, target)
+                };
                 let moved_snapshot =
                     if let (Some(moved), Some((client, directory))) = (moved, target) {
                         let receipt = &moved.source.receipt;
@@ -2534,7 +2601,7 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
-                let first = moved_snapshot;
+                let first = moved_snapshot.or(worker_snapshot);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let first = first.or(tap_snapshot);
                 let draft_changed = first.is_some_and(|first| {
@@ -2559,6 +2626,9 @@ impl Mobile {
                 app.clear_move_offer();
                 if from_catalog {
                     app.creating = false;
+                } else if worker.is_some() {
+                    app.creating = false;
+                    app.navigate(Screen::Conversation, window, cx);
                 } else if !reconnecting && !from_tap {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
@@ -2624,7 +2694,10 @@ impl Mobile {
                                 if archived_open
                                     && matches!(
                                         app.screen,
-                                        Screen::Conversation | Screen::Usage | Screen::Model
+                                        Screen::Conversation
+                                            | Screen::Usage
+                                            | Screen::SessionDetails
+                                            | Screen::Model
                                     )
                                 {
                                     let requested = app.session_actions.archive_requested();
@@ -3944,7 +4017,7 @@ fn epoch_seconds() -> f64 {
 }
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(44.))
+    Button::new(id).label(label).h(px(arcade::TOUCH_TARGET))
 }
 
 pub(crate) fn column() -> gpui::Div {
@@ -4032,10 +4105,7 @@ mod ios_appearance {
 fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
     use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
 
-    let rgb = Theme::global(cx).background.to_rgb();
-    let color = ((rgb.r * 255.).round() as u32) << 16
-        | ((rgb.g * 255.).round() as u32) << 8
-        | ((rgb.b * 255.).round() as u32);
+    let color = Palette::get(cx).nav;
     gpui_mobile::set_system_chrome(&SystemChromeStyle {
         status_bar_color: Some(color),
         status_bar_style: if dark {
@@ -4136,6 +4206,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
+            Screen::SessionDetails => ("Session details", Some(Screen::Conversation)),
             Screen::Model => ("Conversation model", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", self.pair_back),
             Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
@@ -4189,12 +4260,49 @@ impl Render for Mobile {
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
+        let palette = Palette::get(cx);
+        let activity = match self.screen {
+            Screen::Conversation => self
+                .owner()
+                .and_then(|id| scene::live_for_thread(self.store()?, id)),
+            Screen::Pair => Some((Scene::Loading, 0)),
+            _ if self.busy => Some((Scene::Loading, 0)),
+            _ => None,
+        };
+        if let Some((scene, seed)) = activity {
+            let needs_update = {
+                let current = self.arcade_runner.read(cx);
+                current.scene != scene || current.seed != seed
+            };
+            if needs_update {
+                self.arcade_runner
+                    .update(cx, |runner, cx| runner.set_scene(scene, seed, cx));
+            }
+        }
+        // Pair already showcases the full-size OX marquee in its hero card;
+        // show the compact cabinet marquee on the Projects root header.
+        let show_marquee = self.screen == Screen::Projects;
+        // Give large titles their own row when navigation controls share a narrow header.
+        let separate_title = (show_marquee || back.is_some())
+            && window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let title = div()
+            .min_w_0()
+            .text_lg()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(title);
+        let (inline_title, below_controls) = if separate_title {
+            (None, Some(title))
+        } else {
+            (Some(title.flex_1().truncate()), None)
+        };
         let back_locked = self.navigation_locked;
         let header = div()
             .flex()
             .justify_between()
             .items_center()
-            .gap_1()
+            .gap_2()
             .when_some(back, |header, back| {
                 header.child(
                     button("back", "Back")
@@ -4211,13 +4319,10 @@ impl Render for Mobile {
                         })),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
+            .when(show_marquee, |header| {
+                header.child(arcade::marquee(palette, false, true))
+            })
+            .children(inline_title)
             .when(self.screen == Screen::Projects, |header| {
                 header.child(button("settings", "Settings").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -4228,6 +4333,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
+            Screen::SessionDetails => session_details::screen(self, cx).into_any_element(),
             Screen::Model => model_picker::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
@@ -4240,7 +4346,7 @@ impl Render for Mobile {
             Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
-            Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Conversation => self.conversation(window, cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
             Screen::StarredModels => self
                 .starred_models
@@ -4309,54 +4415,104 @@ impl Render for Mobile {
         let tap_notice = self.tap.notice().map(tap::Notice::text);
         #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let tap_notice: Option<&'static str> = None;
-        let header = column()
-            .child(header)
-            .when_some(tap_notice, |root, notice| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
-                )
-            });
         let padding = px(12.);
-        column()
-            .size_full()
-            .pt(insets.top + padding)
+        let header_bar = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .bg(rgb(palette.nav))
+            .border_b_1()
+            .border_color(rgb(palette.line))
+            .pt(insets.top + px(8.))
             .pr(insets.right + padding)
-            .pb(insets.bottom + padding)
+            .pb(px(8.))
             .pl(insets.left + padding)
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
             .child(header)
-            .when_some(
-                self.session_actions.feedback().map(str::to_owned),
-                |root, feedback| {
-                    root.child(
+            .children(below_controls);
+        let activity_strip = activity
+            .filter(|_| self.screen != Screen::Pair)
+            .map(|(scene, _)| {
+                let tone = if scene == Scene::Waiting {
+                    Tone::Warning
+                } else {
+                    Tone::Accent
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .px(padding)
+                    .py(px(6.))
+                    .bg(rgb(palette.panel))
+                    .border_b_1()
+                    .border_color(rgb(palette.line))
+                    .child(self.arcade_runner.clone())
+                    .child(
                         div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(feedback),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(tone.color(palette)))
+                            .child(scene.label()),
                     )
-                },
+            });
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .child(header_bar)
+            .when_some(activity_strip, |root, strip| root.child(strip))
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(padding)
+                    .pr(insets.right + padding)
+                    .pb(insets.bottom + padding)
+                    .pl(insets.left + padding)
+                    .when_some(tap_notice, |root, notice| {
+                        root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                    })
+                    .when_some(
+                        self.session_actions.feedback().map(str::to_owned),
+                        |root, feedback| {
+                            root.child(arcade::banner(
+                                palette,
+                                Tone::Accent,
+                                "SESSION",
+                                feedback,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when_some(self.error.as_ref(), |root, error| {
+                        root.child(arcade::banner(
+                            palette,
+                            Tone::Error,
+                            "ERROR",
+                            error.clone(),
+                            cx,
+                        ))
+                    })
+                    .when_some(self.notice.as_ref(), |root, notice| {
+                        root.child(arcade::banner(
+                            palette,
+                            Tone::Success,
+                            "STATUS",
+                            notice.clone(),
+                            cx,
+                        ))
+                    })
+                    .child(body),
             )
-            .when_some(self.error.as_ref(), |root, error| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                )
-            })
-            .when_some(self.notice.as_ref(), |root, notice| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice.clone()),
-                )
-            })
-            .child(body)
     }
 }
 
@@ -4434,32 +4590,51 @@ impl Mobile {
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = scroll("pair-form").child(
-            "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
-        );
-        let form = form
-            .child(
-                button(
-                    "pair-scan",
-                    if self.qr_scanning {
-                        "Opening camera…"
-                    } else {
-                        "Scan pairing QR code"
-                    },
-                )
-                .primary()
-                .disabled(self.busy || self.qr_scanning)
-                .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
-            )
-            .child(self.text_size_button(cx))
-            .child(self.appearance_button(cx))
-            .child(self.enter_key_button(cx))
+        let palette = Palette::get(cx);
+        let hero = arcade::card(palette)
             .child(
                 div()
-                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(arcade::marquee(palette, false, false))
+                            .child(self.arcade_runner.clone()),
+                    )
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy { Tone::Warning } else { Tone::Accent },
+                        if self.busy { "CONNECTING" } else { "READY" },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
                     .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Or pair manually"),
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
+                    ),
+            )
+            .child(
+                arcade::primary_keycap(
+                    button(
+                        "pair-scan",
+                        if self.qr_scanning {
+                            "Opening camera…"
+                        } else {
+                            "Scan pairing QR code"
+                        },
+                    ),
+                    palette,
+                )
+                .disabled(self.busy || self.qr_scanning)
+                .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             );
         let pair = button(
             "pair",
@@ -4471,53 +4646,70 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        let form = form.child(keyboard_on_tap(
-            Input::new(&self.address).disabled(self.busy),
-            self.address.read(cx).focus_handle(cx),
-        ))
-        .child(keyboard_on_tap(
-            Input::new(&self.code).disabled(self.busy),
-            self.code.read(cx).focus_handle(cx),
-        ))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
-        )
-        .child(pair)
-        .when(self.unreadable_storage, |view| {
-            view.child(
-                div().text_sm().text_color(cx.theme().muted_foreground)
-                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
-            )
+        let manual = arcade::card(palette)
+            .child(keyboard_on_tap(
+                Input::new(&self.address).disabled(self.busy),
+                self.address.read(cx).focus_handle(cx),
+            ))
+            .child(keyboard_on_tap(
+                Input::new(&self.code).disabled(self.busy),
+                self.code.read(cx).focus_handle(cx),
+            ))
             .child(
-                button(
-                    "reset-pairing",
-                    if self.busy { "Resetting…" } else { "Reset pairing data" },
-                )
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
             )
-        })
-        .when(self.damaged_pairing.is_some(), |view| {
-            view.child(
-                div().text_sm().text_color(cx.theme().muted_foreground)
-                    .child("The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again."),
-            )
+            .child(pair);
+        let display = arcade::card(palette)
+            .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
+            .child(self.enter_key_button(cx))
             .child(
-                button(
-                    "discard-damaged-pairing",
-                    if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                button("pair-input-test", "Input test")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+            );
+        let form = scroll("pair-form")
+            .child(hero)
+            .when(self.unreadable_storage, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "RECOVERY",
+                    "The pairing data saved on this phone is unreadable. Reset it to pair again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "reset-pairing",
+                        if self.busy { "Resetting…" } else { "Reset pairing data" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
                 )
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
-            )
-        })
-        .child(
-            button("pair-input-test", "Input test")
-                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-        );
+            })
+            .when(self.damaged_pairing.is_some(), |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "RECOVERY",
+                    "The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "discard-damaged-pairing",
+                        if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
+                )
+            })
+            .child(arcade::section_rule(palette, "MANUAL PAIRING", cx))
+            .child(manual)
+            .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
+            .child(display);
         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
         let form = form.child(
             button("native-pairing", "Try Android pairing form")
@@ -4528,7 +4720,14 @@ impl Mobile {
     }
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll("projects")
+        let palette = Palette::get(cx);
+        let project_count = self.directory.projects.len();
+        let projects_heading = if project_count == 0 {
+            "PROJECTS".to_owned()
+        } else {
+            format!("PROJECTS · {project_count}")
+        };
+        let quick_actions = arcade::card(palette)
             .child(
                 button("paired-hosts", "Paired hosts")
                     .disabled(self.busy)
@@ -4555,18 +4754,28 @@ impl Mobile {
                 button("live-sessions", "Live sessions")
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
-            )
+            );
+        scroll("projects")
+            .child(arcade::section_rule(palette, "HOST & DISCOVERY", cx))
+            .child(quick_actions)
             .when(self.browsing_unavailable, |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This host does not offer folder browsing. Update OX on the host, then try again."),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "HOST UPDATE",
+                    "This host does not offer folder browsing. Update OX on the host, then try again.",
+                    cx,
+                ))
             })
+            .child(arcade::section_rule(palette, projects_heading, cx))
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    "No projects are registered on this host yet. Browse host folders to choose one.",
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No projects are registered on this host yet. Browse host folders to choose one."),
+                    ),
                 )
             })
             .children(
@@ -4581,10 +4790,7 @@ impl Mobile {
                             .unwrap_or(path.as_os_str())
                             .to_string_lossy()
                             .into_owned();
-                        column()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
+                        arcade::card(palette)
                             .child(button(("project", index), label).on_click(cx.listener(
                                 move |app, _, window, cx| {
                                     app.interrupt_tap();
@@ -4594,8 +4800,10 @@ impl Mobile {
                             )))
                             .child(
                                 div()
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
                                     .child(path.display().to_string()),
                             )
                     }),
@@ -4617,28 +4825,29 @@ impl Mobile {
     }
 
     fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("appearance")
+            .child(arcade::section_rule(palette, "OX ARCADE THEME", cx))
             .child(
-                div()
-                    .text_sm()
-                    .child("System follows this phone's light or dark setting."),
-            )
-            .children(
-                Appearance::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, appearance)| {
-                        let selected = self.appearance == appearance;
-                        button(("phone-appearance", index), appearance.label())
-                            .selected(selected)
-                            .toggled(selected)
-                            .accessibility_label(appearance.accessibility_label())
-                            .on_click(
-                                cx.listener(move |app, _, _, cx| {
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("System follows this phone's light or dark setting."),
+                    )
+                    .children(Appearance::ALL.into_iter().enumerate().map(
+                        |(index, appearance)| {
+                            let selected = self.appearance == appearance;
+                            button(("phone-appearance", index), appearance.label())
+                                .selected(selected)
+                                .toggled(selected)
+                                .accessibility_label(appearance.accessibility_label())
+                                .on_click(cx.listener(move |app, _, _, cx| {
                                     app.set_appearance(appearance, cx)
-                                }),
-                            )
-                    }),
+                                }))
+                        },
+                    )),
             )
     }
 
@@ -4654,26 +4863,28 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Repaints the app, the native surfaces and the system bars for the
-    /// current choice. The theme's base font size is part of the theme load,
-    /// so it is restored here as well.
+    fn resolved_font_px(&self) -> f32 {
+        #[cfg(target_os = "ios")]
+        {
+            self.text_size.base_font_px()
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.text_size.android_font_px(
+                (self.text_size == TextSize::Default)
+                    .then(crate::android_text_scale::font_px)
+                    .flatten(),
+            )
+        }
+    }
+
+    /// Repaints the app, the native surfaces and the system bars in the OX
+    /// Arcade house palette for the current choice.
     fn apply_appearance(&self, cx: &mut Context<Self>) {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
         ios_appearance::apply(self.appearance.ios_style_code());
-        Theme::change(
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            None,
-            cx,
-        );
-        // Root copies the theme's base font size into the window's rem size
-        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
-        // the app follows this choice.
-        self.apply_text_size(cx);
+        arcade::apply_theme(cx, dark, self.resolved_font_px());
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -4701,18 +4912,23 @@ impl Mobile {
     }
 
     fn enter_key_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("enter-key")
+            .child(arcade::section_rule(palette, "HARDWARE KEYBOARD", cx))
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+                    )
+                    .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
+                        button(("enter-key-choice", index), key.label())
+                            .selected(self.enter_key == key)
+                            .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
+                    })),
             )
-            .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
-                button(("enter-key-choice", index), key.label())
-                    .selected(self.enter_key == key)
-                    .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
-            }))
     }
 
     fn set_enter_key(&mut self, key: EnterKey, cx: &mut Context<Self>) {
@@ -4731,17 +4947,9 @@ impl Mobile {
     }
 
     fn apply_text_size(&self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "ios")]
-        let font_size = self.text_size.base_font_px();
-        #[cfg(target_os = "android")]
-        let font_size = self.text_size.android_font_px(
-            (self.text_size == TextSize::Default)
-                .then(crate::android_text_scale::font_px)
-                .flatten(),
-        );
-        let font_size = px(font_size);
-        if cx.theme().font_size != font_size {
-            Theme::update(cx, |theme| theme.font_size = font_size);
+        let font_px = self.resolved_font_px();
+        if cx.theme().font_size != px(font_px) {
+            arcade::apply_font_size(cx, font_px);
             cx.notify();
         }
     }
@@ -4754,20 +4962,25 @@ impl Mobile {
     }
 
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         #[cfg(target_os = "ios")]
         let detail = "The message box follows your iPhone's system text size.";
         #[cfg(target_os = "android")]
         let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
-            .child(div().text_sm().child(detail))
-            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
-                let selected = self.text_size == size;
-                button(("phone-text-size", index), size.label())
-                    .selected(selected)
-                    .toggled(selected)
-                    .accessibility_label(size.accessibility_label())
-                    .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
-            }))
+            .child(arcade::section_rule(palette, "TEXT SCALE", cx))
+            .child(
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(detail))
+                    .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                        let selected = self.text_size == size;
+                        button(("phone-text-size", index), size.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(size.accessibility_label())
+                            .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+                    })),
+            )
     }
 
     fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
@@ -4786,38 +4999,58 @@ impl Mobile {
     /// and whether it is the host this app currently holds; the local pairing
     /// reference stays internal and no host is contacted to draw the list.
     fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("paired-hosts")
+            .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(rgb(palette.muted))
                     .child("This phone keeps a separate device pairing for each host."),
             )
-            .when(self.busy, |view| view.child("Loading hosts…"))
+            .when(self.busy, |view| {
+                view.child(arcade::card(palette).child("Loading hosts…"))
+            })
             .when(self.hosts.is_empty() && !self.busy, |view| {
-                view.child("No hosts are saved on this phone yet.")
+                view.child(
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No hosts are saved on this phone yet."),
+                    ),
+                )
             })
             .children(self.hosts.iter().enumerate().map(|(index, host)| {
                 let pairing = host.pairing.clone();
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .child(div().child(host.origin.clone()))
-                    .when(current, |card| {
-                        card.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if open {
-                                    "Current host"
-                                } else {
-                                    "Saved as the current host"
-                                }),
-                        )
-                    })
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(host.origin.clone()),
+                            )
+                            .when(current, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    if open { Tone::Success } else { Tone::Accent },
+                                    if open { "ACTIVE" } else { "CURRENT" },
+                                    cx,
+                                ))
+                            }),
+                    )
                     .child(
                         button(
                             ("host", index),
@@ -4836,8 +5069,7 @@ impl Mobile {
                     )
             }))
             .child(
-                button("add-host", "Add a host")
-                    .primary()
+                arcade::primary_keycap(button("add-host", "Add a host"), palette)
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
             )
@@ -4912,9 +5144,43 @@ impl Mobile {
     }
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         scroll("routes")
+            .when_some(self.project.as_ref(), |view, project| {
+                let name = project
+                    .file_name()
+                    .unwrap_or(project.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                view.child(
+                    arcade::card(palette)
+                        .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(project.display().to_string()),
+                        ),
+                )
+            })
+            .child(arcade::section_rule(palette, "CHOOSE A ROUTE", cx))
             .when(self.directory.routes.is_empty(), |view| {
-                view.child("Configure a runtime on the host, then refresh projects.")
+                view.child(
+                    arcade::card(palette).child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Configure a runtime on the host, then refresh projects."),
+                    ),
+                )
             })
             .children(
                 self.directory
@@ -4923,54 +5189,101 @@ impl Mobile {
                     .enumerate()
                     .map(|(index, route)| {
                         let route = route.clone();
-                        button(("route", index), route.label())
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.interrupt_tap();
-                                if let Some(project) = app.project.clone() {
-                                    let scope = Scope {
-                                        project,
-                                        route: route.clone(),
-                                    };
-                                    if app.scope.as_ref() == Some(&scope)
-                                        && app.store().is_some_and(|store| {
-                                            !matches!(store.state(), Connection::Closed(_))
-                                        })
-                                    {
-                                        app.navigate(Screen::Sessions, window, cx);
-                                    } else {
-                                        app.connect_scope(scope, window, cx);
-                                    }
-                                }
-                            }))
+                        let kind = arcade::cartridge_for_route(&route);
+                        arcade::card(palette).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(arcade::cartridge(palette, kind, true))
+                                .child(
+                                    button(("route", index), route.label())
+                                        .flex_1()
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.interrupt_tap();
+                                            if let Some(project) = app.project.clone() {
+                                                let scope = Scope {
+                                                    project,
+                                                    route: route.clone(),
+                                                };
+                                                if app.scope.as_ref() == Some(&scope)
+                                                    && app.store().is_some_and(|store| {
+                                                        !matches!(
+                                                            store.state(),
+                                                            Connection::Closed(_)
+                                                        )
+                                                    })
+                                                {
+                                                    app.navigate(Screen::Sessions, window, cx);
+                                                } else {
+                                                    app.connect_scope(scope, window, cx);
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
                     }),
             )
     }
 
     fn sessions_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let store = self.store();
         let terminal_scope = self.scope.clone();
         let terminal_pairing = self
             .client
             .as_ref()
             .map(|client| client.local_pairing_id().to_owned());
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         scroll("sessions")
             .when_some(self.scope.as_ref(), |view, scope| {
+                let project_name = scope
+                    .project
+                    .file_name()
+                    .unwrap_or(scope.project.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
                 view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{} · {}",
-                            scope.project.display(),
-                            scope.route.label()
-                        )),
+                    arcade::card(palette)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(arcade::cartridge(palette, route_cartridge, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(project_name),
+                                )
+                                .child(arcade::status_pill(
+                                    palette,
+                                    Tone::Accent,
+                                    scope.route.label(),
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(scope.project.display().to_string()),
+                        ),
                 )
             })
             .child(self.connection(cx))
             .child(
-                button("new-conversation", "New conversation")
-                    .primary()
+                arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.interrupt_tap();
                         app.creating = true;
@@ -4993,34 +5306,74 @@ impl Mobile {
                         }
                     })),
             )
+            .child(arcade::section_rule(palette, "CONVERSATIONS", cx))
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
-                |view| view.child("No conversations on this route yet."),
+                |view| {
+                    view.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No conversations on this route yet."),
+                        ),
+                    )
+                },
             )
             .children(store.into_iter().flat_map(Store::threads).map(|thread| {
                 let id = thread.id.clone();
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                let waiting = store.is_some_and(|s| {
+                    s.asks()
+                        .iter()
+                        .any(|ask| ask.thread.as_deref() == Some(id.as_str()))
+                });
+                let live = store
+                    .is_some_and(|s| s.transcript(&id).is_some_and(|t| t.active_turn().is_some()));
+                let kind = if thread.worker || thread.parent_thread_id.is_some() {
+                    ox_desk_core::cartridge::Cartridge::Worker
+                } else {
+                    route_cartridge
+                };
+                arcade::card(palette)
                     .child(
-                        button(
-                            (
-                                gpui::ElementId::from("thread"),
-                                SharedString::from(id.clone()),
-                            ),
-                            thread.title().to_owned(),
-                        )
-                        .on_click(cx.listener(
-                            move |app, _, window, cx| app.open_thread(id.clone(), window, cx),
-                        )),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(arcade::cartridge(palette, kind, waiting || live))
+                            .child(
+                                button(
+                                    (
+                                        gpui::ElementId::from("thread"),
+                                        SharedString::from(id.clone()),
+                                    ),
+                                    thread.title().to_owned(),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.open_thread(id.clone(), window, cx)
+                                    },
+                                )),
+                            )
+                            .when(waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(!waiting && live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            }),
                     )
                     .when(!thread.preview.is_empty(), |row| {
                         row.child(
                             div()
                                 .text_xs()
                                 .truncate()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(rgb(palette.muted))
                                 .child(thread.preview.clone()),
                         )
                     })
@@ -6098,10 +6451,11 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(meta),
                 )
+                .children(self.linked_worker_action(worker, cx))
         }))
     }
 
-    fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -6147,23 +6501,43 @@ impl Mobile {
             );
             (!labels.is_empty()).then_some(labels)
         });
+        let compact_session_info = window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let session_info = [
+            usage::entry(self, compact_session_info, cx),
+            model_picker::entry(self, cx),
+            session_details::entry(self, cx),
+        ];
 
-        column()
-            .flex_1()
-            .min_h_0()
+        let palette = Palette::get(cx);
+        let route_cartridge = self
+            .scope
+            .as_ref()
+            .map(|scope| arcade::cartridge_for_route(&scope.route))
+            .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+        let header_card = arcade::card(palette)
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
-                    .justify_between()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
+                    .child(arcade::cartridge(palette, route_cartridge, true))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title.to_owned()),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
                     })
@@ -6171,26 +6545,27 @@ impl Mobile {
                         row.child(permissions)
                     })
                     .when(owner.is_some() && !self.creating, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_2()
-                                .when(self.can_review_move_destinations(), |actions| {
-                                    actions.child(
-                                        button("review-move-destinations", "Review destinations")
-                                            .on_click(cx.listener(|app, _, window, cx| {
-                                                app.open_move_destinations(window, cx)
-                                            })),
-                                    )
-                                })
-                                .child(button("continue-in", "Continue in…").on_click(
-                                    cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
-                                )),
+                        row.when(self.can_review_move_destinations(), |actions| {
+                            actions.child(
+                                button("review-move-destinations", "Review destinations").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.open_move_destinations(window, cx)
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            button("continue-in", "Continue in…").on_click(
+                                cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                            ),
                         )
                     }),
-            )
+            );
+
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(header_card)
             .when_some(live_activity, |view, control| view.child(control))
             .when(worker_count > 0, |view| {
                 view.child(
@@ -6231,20 +6606,18 @@ impl Mobile {
                         })),
                 )
             })
-            .children(
-                usage::entry(self, cx)
-                    .into_iter()
-                    .chain(model_picker::entry(self, cx))
-                    .reduce(|usage, model| {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(usage)
-                            .child(model)
-                            .into_any_element()
-                    }),
-            )
+            .when(session_info.iter().any(Option::is_some), |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(compact_session_info, |row| row.gap(px(6.)))
+                        .children(session_info.into_iter().flatten().map(|button| {
+                            button.when(compact_session_info, |button| button.px(px(6.)))
+                        })),
+                )
+            })
             .child(self.connection(cx))
             .when(self.scope.is_some() && owner.is_some(), |view| {
                 view.child(button("project-memory", "OX Memory").on_click(
@@ -6445,23 +6818,33 @@ impl Mobile {
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let review = self.reviewed_ask(&ask.id);
-        let mut pane = column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
+        let mut content = column()
+            .flex_1()
+            .min_w_0()
+            .p(px(12.))
+            .child(div().flex().items_center().justify_between().gap_2().child(
+                arcade::status_pill(palette, Tone::Warning, "NEEDS YOU · INSERT COIN", cx),
+            ))
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
                     .child(ask.title().to_owned()),
             )
             .when(!ask.detail.is_empty(), |card| {
-                card.child(div().text_sm().child(ask.detail.clone()))
+                card.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(ask.detail.clone()),
+                )
             });
         if let Some(command) = &ask.command {
-            pane = pane.child(div().text_sm().child(command.command.clone()));
+            content = content.child(arcade::mono_well(palette, cx).child(command.command.clone()));
         }
-        pane = pane.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
+        content = content.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
             let review = review.clone();
             let label = match &decision.detail {
                 Some(detail) => format!("{}. {detail}", decision.label),
@@ -6469,10 +6852,16 @@ impl Mobile {
             };
             column()
                 .when_some(decision.detail.as_ref(), |choice, detail| {
-                    choice.child(div().text_sm().child(detail.clone()))
+                    choice.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(detail.clone()),
+                    )
                 })
                 .child(
                     button(("decision", index), decision.label.clone())
+                        .h(px(arcade::PRIMARY_HEIGHT))
                         .accessibility_label(label)
                         .disabled(review.is_none())
                         .on_click(cx.listener(move |app, _, window, cx| {
@@ -6493,12 +6882,16 @@ impl Mobile {
             let ready = fields
                 .iter()
                 .all(|field| !field.read(cx).value().trim().is_empty());
-            pane = pane
+            content = content
                 .children(ask.questions.iter().zip(fields).enumerate().map(
                     |(index, (question, field))| {
                         let choices = question.options.as_deref().unwrap_or_default();
                         column()
-                            .child(question.question.clone())
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(question.question.clone()),
+                            )
                             .children(choices.iter().enumerate().map(|(item, choice)| {
                                 let field = field.clone();
                                 let label = choice.label.clone();
@@ -6524,8 +6917,7 @@ impl Mobile {
                     },
                 ))
                 .child(
-                    button("answer-questions", "Send answers")
-                        .primary()
+                    arcade::primary_keycap(button("answer-questions", "Send answers"), palette)
                         .disabled(!ready)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if !app.review_is_current(&form_review, cx) {
@@ -6549,11 +6941,22 @@ impl Mobile {
                         })),
                 );
         }
+        let pane = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(arcade::CARD_RADIUS))
+            .bg(rgb(palette.panel))
+            .border_1()
+            .border_color(rgb(palette.line_strong))
+            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.warning)))
+            .child(content);
         column()
             .id("approval")
-            .max_h(relative(0.5))
+            .max_h(relative(0.55))
             .overflow_y_scroll()
-            .child(pane.flex_shrink_0())
+            .child(pane)
     }
 
     fn find_binding(&self) -> Option<crate::session_usage::Binding> {
@@ -6700,64 +7103,182 @@ impl Mobile {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
+        let palette = Palette::get(cx);
         let Item::FileChange { status, changes } = &entry.item else {
-            let (label, text, markdown) = match &entry.item {
-                Item::UserMessage { content } => (
-                    "You",
-                    content
+            return match &entry.item {
+                Item::UserMessage { content } => {
+                    let text = content
                         .iter()
                         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
                         .collect::<Vec<_>>()
-                        .join("\n"),
-                    false,
-                ),
-                Item::AgentMessage { text, .. } => ("Agent", text.clone(), true),
-                Item::Reasoning { summary } => ("Thinking", summary.join("\n"), false),
-                Item::Plan { text } => ("Plan", text.clone(), true),
+                        .join("\n");
+                    div()
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .overflow_hidden()
+                                .rounded(px(arcade::CARD_RADIUS))
+                                .bg(rgb(palette.panel))
+                                .border_1()
+                                .border_color(rgb(palette.line))
+                                .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.accent)))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .px(px(12.))
+                                        .py(px(10.))
+                                        .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
+                                        .child(
+                                            div().text_sm().text_color(rgb(palette.fg)).child(text),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Item::AgentMessage { text, .. } => column()
+                    .py(px(8.))
+                    .gap(px(4.))
+                    .child(arcade::eyebrow(palette, Tone::Accent, "AGENT", cx))
+                    .child(TextView::markdown(
+                        SharedString::from(key.item.clone()),
+                        text.clone(),
+                    ))
+                    .into_any_element(),
+                Item::Plan { text } => div()
+                    .py(px(6.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
+                            .child(TextView::markdown(
+                                SharedString::from(key.item.clone()),
+                                text.clone(),
+                            )),
+                    )
+                    .into_any_element(),
+                Item::Reasoning { summary } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "THINKING", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(summary.join("\n")),
+                            ),
+                    )
+                    .into_any_element(),
                 Item::CommandExecution {
                     command,
                     status,
                     aggregated_output,
                     ..
-                } => (
-                    "Command",
-                    format!(
-                        "{command}\n{status}\n{}",
-                        excerpt(if entry.output.is_empty() {
-                            aggregated_output.as_deref().unwrap_or_default()
-                        } else {
-                            entry.output.as_str()
-                        })
-                    ),
-                    false,
-                ),
+                } => {
+                    let output = excerpt(if entry.output.is_empty() {
+                        aggregated_output.as_deref().unwrap_or_default()
+                    } else {
+                        entry.output.as_str()
+                    });
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::mono_well(palette, cx)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            "COMMAND",
+                                            cx,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(palette.muted))
+                                                .child(status.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(command.clone()),
+                                )
+                                .when(!output.is_empty(), |well| {
+                                    well.child(div().text_color(rgb(palette.muted)).child(output))
+                                }),
+                        )
+                        .into_any_element()
+                }
                 Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
-                    ("Tool", format!("{tool} · {status}"), false)
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::card(palette)
+                                .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{tool} · {status}")),
+                                ),
+                        )
+                        .into_any_element()
                 }
                 Item::McpToolCall {
                     tool,
                     server,
                     status,
-                } => ("Tool", format!("{server}/{tool} · {status}"), false),
-                Item::WebSearch { query } => ("Search", query.clone(), false),
-                Item::Unknown { kind, status } => ("Activity", format!("{kind} · {status}"), false),
+                } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "TOOL", cx))
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("{server}/{tool} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::WebSearch { query } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Accent, "SEARCH", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.fg))
+                                    .child(query.clone()),
+                            ),
+                    )
+                    .into_any_element(),
+                Item::Unknown { kind, status } => div()
+                    .py(px(4.))
+                    .child(
+                        arcade::card(palette)
+                            .child(arcade::eyebrow(palette, Tone::Muted, "ACTIVITY", cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!("{kind} · {status}")),
+                            ),
+                    )
+                    .into_any_element(),
                 Item::FileChange { .. } => unreachable!("handled above"),
             };
-            return column()
-                .py_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(label),
-                )
-                .child(if markdown {
-                    TextView::markdown(SharedString::from(key.item.clone()), text)
-                        .into_any_element()
-                } else {
-                    div().text_sm().child(text).into_any_element()
-                })
-                .into_any_element();
         };
         self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
     }
@@ -6777,28 +7298,35 @@ impl Mobile {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
+        let palette = Palette::get(cx);
         let pending = patch_pending(status);
-        let mut card = column().py_2().child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Files"),
-        );
         let count = match changes.len() {
             0 => "No files".to_owned(),
             1 => "1 file".to_owned(),
             count => format!("{count} files"),
         };
         let status = status.trim();
-        card = card.child(
+        let mut card = arcade::card(palette).my(px(4.)).child(
             div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(if status.is_empty() {
-                    count
-                } else {
-                    format!("{status} · {count}")
-                }),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(arcade::eyebrow(palette, Tone::Accent, "FILES", cx))
+                .child(arcade::status_pill(
+                    palette,
+                    if pending {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    if status.is_empty() {
+                        count.clone()
+                    } else {
+                        format!("{status} · {count}")
+                    },
+                    cx,
+                )),
         );
         if changes.is_empty() {
             card = card.child(
@@ -7009,22 +7537,36 @@ impl Mobile {
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
     fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let rows = page
+            .lines
+            .into_iter()
+            .map(|line| Self::patch_text_row(line, cx).into_any_element());
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn patch_text_row(line: file_change::Line, cx: &App) -> gpui::Div {
+        let color = match line.kind {
+            file_change::Kind::Added => Some(cx.theme().success),
+            file_change::Kind::Removed => Some(cx.theme().danger),
+            file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
+            file_change::Kind::Other => None,
+        };
+        div()
+            .whitespace_nowrap()
+            .when_some(color, |row, color| row.text_color(color))
+            .child(line.text)
+    }
+
+    fn patch_rows_block(
+        id: SharedString,
+        rows: impl IntoIterator<Item = AnyElement>,
+        cx: &App,
+    ) -> gpui::Div {
         let lines = column()
             .gap_1()
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
-            .children(page.lines.into_iter().map(|line| {
-                let color = match line.kind {
-                    file_change::Kind::Added => Some(cx.theme().success),
-                    file_change::Kind::Removed => Some(cx.theme().danger),
-                    file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
-                    file_change::Kind::Other => None,
-                };
-                div()
-                    .whitespace_nowrap()
-                    .when_some(color, |row, color| row.text_color(color))
-                    .child(line.text)
-            }));
+            .children(rows);
         column()
             .w_full()
             .min_w_0()
@@ -7032,6 +7574,120 @@ impl Mobile {
             .rounded_md()
             .bg(cx.theme().secondary)
             .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
+    }
+
+    fn review_patch_block(
+        id: SharedString,
+        page: file_change::Page,
+        state: &turn_review::State,
+        target: Option<&turn_review::CopyTarget>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(target) = target.filter(|_| state.picking_line()) else {
+            return Self::patch_block(id, page, cx);
+        };
+        let page = std::sync::Arc::new(page);
+        let selected = state.selected_line(&page).map(|line| line.rows.clone());
+        let rows: Vec<_> = page
+            .lines
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, line)| {
+                let is_selected = selected.as_ref().is_some_and(|rows| rows.contains(&index));
+                let marker = if is_selected {
+                    cx.theme().primary
+                } else {
+                    gpui::transparent_black()
+                };
+                let target = target.clone();
+                let shown = page.clone();
+                Self::patch_text_row(line, cx)
+                    .id(("select-patch-line", index))
+                    .flex()
+                    .items_center()
+                    .min_h(px(44.))
+                    .pl_1()
+                    .border_l_2()
+                    .border_color(marker)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let current = app
+                            .current_review_page(&target)
+                            .and_then(|page| page.visible_line(index));
+                        if let Some(line) = current
+                            && shown.visible_line(index).as_ref() == Some(&line)
+                            && let Some(state) = app.turn_review.as_mut()
+                        {
+                            state.select_line(line);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn review_line_controls(
+        state: &turn_review::State,
+        target: &turn_review::CopyTarget,
+        page: &file_change::Page,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let toggle = target.clone();
+        let selected = state.selected_line(page).cloned();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    "patch-line-selection",
+                    if state.picking_line() {
+                        "Done selecting"
+                    } else {
+                        "Select line"
+                    },
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if app.current_review_patches(&toggle).is_some()
+                        && let Some(state) = app.turn_review.as_mut()
+                    {
+                        state.toggle_line_selection();
+                        cx.notify();
+                    }
+                })),
+            )
+            .when(state.picking_line() && selected.is_none(), |view| {
+                view.child(div().text_sm().child("Tap a patch line."))
+            })
+            .when_some(selected, |view, selected| {
+                let target = target.clone();
+                view.child(
+                    button(
+                        "copy-selected-patch-line",
+                        if state.copied(turn_review::CopyKind::Line) {
+                            "Copied"
+                        } else if selected.partial {
+                            "Copy fragment"
+                        } else {
+                            "Copy line"
+                        },
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let still_selected = app.current_review_page(&target).is_some_and(|page| {
+                            app.turn_review
+                                .as_ref()
+                                .and_then(|state| state.selected_line(&page))
+                                == Some(&selected)
+                        });
+                        if still_selected {
+                            app.copy_review_patch(&selected.text, turn_review::CopyKind::Line, cx);
+                        }
+                    })),
+                )
+            })
     }
 
     /// A review of the changed files already projected for the turn the
@@ -7161,10 +7817,9 @@ impl Mobile {
                     format!("Copy visible patch page for {label}")
                 })
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    let current = app.current_review_patches(&target).and_then(|mut patches| {
-                        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
-                        patch_page(&patches, target.offset).plain()
-                    });
+                    let current = app
+                        .current_review_page(&target)
+                        .and_then(|page| page.plain());
                     if current.as_deref() == Some(text.as_str()) {
                         app.copy_review_patch(&text, turn_review::CopyKind::Page, cx);
                     }
@@ -7173,7 +7828,7 @@ impl Mobile {
             let file_copy = whole_patch
                 .filter(|text| turn_review::file_spans_pages(text, &page, offset))
                 .cloned()
-                .zip(copy_target)
+                .zip(copy_target.clone())
                 .map(|(text, target)| {
                     button(
                         SharedString::from(format!("review-copy-file-{index}")),
@@ -7239,7 +7894,13 @@ impl Mobile {
                 );
             let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
             let block = column()
+                .flex_shrink_0()
                 .child(controls)
+                .children(
+                    copy_target
+                        .as_ref()
+                        .map(|target| Self::review_line_controls(state, target, &page, cx)),
+                )
                 .when(state.copy_failed(), |block| {
                     block.child(
                         div()
@@ -7248,7 +7909,13 @@ impl Mobile {
                             .child("Could not copy the patch. Try again."),
                     )
                 })
-                .child(Self::patch_block(scroll_id, page, cx));
+                .child(Self::review_patch_block(
+                    scroll_id,
+                    page,
+                    state,
+                    copy_target.as_ref(),
+                    cx,
+                ));
             view = view.child(block);
         }
         view
@@ -7291,6 +7958,12 @@ impl Mobile {
             &transcript.reviews,
         )
     }
+
+    fn current_review_page(&self, target: &turn_review::CopyTarget) -> Option<file_change::Page> {
+        let mut patches = self.current_review_patches(target)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        Some(patch_page(&patches, target.offset))
+    }
 }
 
 fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
@@ -7318,6 +7991,7 @@ fn excerpt(text: &str) -> String {
 mod access_picker;
 mod model_picker;
 mod session_actions;
+mod session_details;
 mod usage;
 
 mod move_controls;

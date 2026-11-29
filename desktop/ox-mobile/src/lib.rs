@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod arcade;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod advanced_configuration;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -45,6 +48,7 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod key_transfer;
+mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_open;

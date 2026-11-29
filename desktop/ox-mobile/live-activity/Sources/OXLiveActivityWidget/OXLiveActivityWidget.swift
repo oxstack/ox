@@ -22,6 +22,17 @@ struct OXSessionLiveActivityWidget: Widget {
     }
 }
 
+private enum OXArcadePalette {
+    static let nav = Color(red: 0x12 / 255.0, green: 0x13 / 255.0, blue: 0x1f / 255.0)
+    static let panel = Color(red: 0x22 / 255.0, green: 0x25 / 255.0, blue: 0x38 / 255.0)
+    static let lineStrong = Color(red: 0x49 / 255.0, green: 0x4c / 255.0, blue: 0x6c / 255.0)
+    static let fg = Color(red: 0xf0 / 255.0, green: 0xef / 255.0, blue: 0xf8 / 255.0)
+    static let muted = Color(red: 0xb4 / 255.0, green: 0xb7 / 255.0, blue: 0xce / 255.0)
+    static let accent = Color(red: 0xa6 / 255.0, green: 0xb9 / 255.0, blue: 0xff / 255.0)
+    static let success = Color(red: 0x92 / 255.0, green: 0xd9 / 255.0, blue: 0xbc / 255.0)
+    static let warning = Color(red: 0xf3 / 255.0, green: 0xbc / 255.0, blue: 0x80 / 255.0)
+}
+
 private struct OXSessionLockScreenView: View {
     let snapshot: OXSessionActivitySnapshot
     let isStale: Bool
@@ -34,35 +45,60 @@ private struct OXSessionLockScreenView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: showsStale ? "clock" : snapshot.phase.symbolName)
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(showsStale ? Color.secondary : snapshot.phase.tint)
-                .accessibilityHidden(true)
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(OXArcadePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(showsStale ? OXArcadePalette.lineStrong : snapshot.phase.tint, lineWidth: 1.5)
+                    )
+                Image(systemName: showsStale ? "clock" : snapshot.phase.symbolName)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(showsStale ? OXArcadePalette.muted : snapshot.phase.tint)
+            }
+            .frame(width: 40, height: 40)
+            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(showsStale ? "Status unavailable" : snapshot.phase.headline)
                     .font(.headline)
+                    .foregroundStyle(OXArcadePalette.fg)
                 if showsStale {
                     Text("OX Mobile")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(OXArcadePalette.muted)
                 } else if let startedAt = snapshot.startedAt, snapshot.phase != .ended {
                     Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
                         .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(OXArcadePalette.muted)
                 } else {
                     Text("OX Mobile")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(OXArcadePalette.muted)
                 }
             }
 
             Spacer(minLength: 0)
+
+            Text("OX")
+                .font(.caption.monospaced().weight(.bold))
+                .foregroundStyle(showsStale ? OXArcadePalette.muted : OXArcadePalette.accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(OXArcadePalette.panel)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .stroke(OXArcadePalette.lineStrong, lineWidth: 1)
+                        )
+                )
+                .accessibilityHidden(true)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .activityBackgroundTint(Color.black.opacity(0.65))
-        .activitySystemActionForegroundColor(Color.white)
+        .activityBackgroundTint(OXArcadePalette.nav.opacity(0.95))
+        .activitySystemActionForegroundColor(OXArcadePalette.fg)
         .accessibilityElement(children: .combine)
     }
 }
@@ -169,11 +205,11 @@ private extension OXSessionActivityPhase {
     var tint: Color {
         switch self {
         case .running:
-            .green
+            OXArcadePalette.success
         case .needsApproval:
-            .orange
+            OXArcadePalette.warning
         case .ended:
-            .gray
+            OXArcadePalette.accent
         }
     }
 }

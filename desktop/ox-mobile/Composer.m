@@ -33,10 +33,34 @@ enum {
           suggestions:(NSArray<NSArray *> *)suggestions;
 @end
 
+static UIColor *OXComposerDynamicColor(uint32_t darkHex, uint32_t lightHex, CGFloat alpha) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        uint32_t hex = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkHex : lightHex;
+        return [UIColor colorWithRed:((hex >> 16) & 0xff) / 255.0
+                               green:((hex >> 8) & 0xff) / 255.0
+                                blue:(hex & 0xff) / 255.0
+                               alpha:alpha];
+    }];
+}
+
+static UIColor *OXCNav(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
+static UIColor *OXCPanel(void) { return OXComposerDynamicColor(0x222538, 0xeceef8, 1.0); }
+static UIColor *OXCRaised(void) { return OXComposerDynamicColor(0x2d3149, 0xe3e6f4, 1.0); }
+static UIColor *OXCLine(void) { return OXComposerDynamicColor(0x3d415a, 0xa9b0c7, 1.0); }
+static UIColor *OXCLineStrong(void) { return OXComposerDynamicColor(0x494c6c, 0x6875a6, 1.0); }
+static UIColor *OXCFg(void) { return OXComposerDynamicColor(0xf0eff8, 0x191d32, 1.0); }
+static UIColor *OXCMuted(void) { return OXComposerDynamicColor(0xb4b7ce, 0x47516d, 1.0); }
+static UIColor *OXCAccent(void) { return OXComposerDynamicColor(0xa6b9ff, 0x465d9c, 1.0); }
+static UIColor *OXCAccentDim(void) { return OXComposerDynamicColor(0x6b81c8, 0x2f4274, 1.0); }
+static UIColor *OXCOnAccent(void) { return OXComposerDynamicColor(0x12131f, 0xffffff, 1.0); }
+static UIColor *OXCError(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 1.0); }
+static UIColor *OXCErrorFill(void) { return OXComposerDynamicColor(0xf3a598, 0xa82f35, 0.16); }
+
 // OX embeds a single GPUI window and composer on the main thread.
 static __weak OXComposer *composer;
 
 @implementation OXComposer {
+    UIView *_topHairline;
     UITextView *_editor;
     UILabel *_placeholder;
     UIButton *_send;
@@ -74,8 +98,13 @@ static __weak OXComposer *composer;
     _deliveredText = @"";
     _suggestionsCaret = NSNotFound;
     self.hidden = YES;
-    self.backgroundColor = UIColor.systemBackgroundColor;
-    self.layoutMargins = UIEdgeInsetsMake(4, 12, 8, 12);
+    self.backgroundColor = OXCNav();
+    self.layoutMargins = UIEdgeInsetsMake(8, 12, 10, 12);
+
+    _topHairline = [[UIView alloc] init];
+    _topHairline.backgroundColor = OXCLine();
+    _topHairline.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_topHairline];
 
     _editor = [[UITextView alloc] init];
     _editor.delegate = self;
@@ -83,8 +112,11 @@ static __weak OXComposer *composer;
     _editor.adjustsFontForContentSizeCategory = YES;
     _editor.autocorrectionType = UITextAutocorrectionTypeDefault;
     _editor.accessibilityLabel = @"Message";
-    _editor.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    _editor.layer.cornerRadius = 12;
+    _editor.backgroundColor = OXCPanel();
+    _editor.textColor = OXCFg();
+    _editor.tintColor = OXCAccent();
+    _editor.layer.cornerRadius = 8;
+    _editor.layer.borderWidth = 1;
     _editor.textContainerInset = UIEdgeInsetsMake(10, 12, 10, 12);
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:64];
@@ -94,19 +126,73 @@ static __weak OXComposer *composer;
     _placeholder.text = @"Message";
     _placeholder.font = _editor.font;
     _placeholder.adjustsFontForContentSizeCategory = YES;
-    _placeholder.textColor = UIColor.placeholderTextColor;
+    _placeholder.textColor = OXCMuted();
+    _placeholder.alpha = 0.72;
     _placeholder.translatesAutoresizingMaskIntoConstraints = NO;
     _placeholder.isAccessibilityElement = NO;
     [_editor addSubview:_placeholder];
 
-    _send = [UIButton buttonWithConfiguration:[UIButtonConfiguration filledButtonConfiguration]
-                               primaryAction:nil];
+    UIButtonConfiguration *sendConfig = [UIButtonConfiguration filledButtonConfiguration];
+    sendConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    sendConfig.background.cornerRadius = 6;
+    sendConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16);
+    sendConfig.baseBackgroundColor = OXCAccent();
+    sendConfig.baseForegroundColor = OXCOnAccent();
+    sendConfig.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
+            UIFont *base = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+            updated[NSFontAttributeName] = [UIFont systemFontOfSize:base.pointSize weight:UIFontWeightBold];
+            return updated;
+        };
+    _send = [UIButton buttonWithConfiguration:sendConfig primaryAction:nil];
+    _send.layer.masksToBounds = NO;
+    _send.layer.shadowRadius = 0;
+    __weak OXComposer *weakSelf = self;
+    _send.configurationUpdateHandler = ^(UIButton *button) {
+        OXComposer *strongSelf = weakSelf;
+        UIButtonConfiguration *updated = [button.configuration copy];
+        if (!updated) {
+            return;
+        }
+        UITraitCollection *traits = strongSelf ? strongSelf.traitCollection : button.traitCollection;
+        if (button.isEnabled) {
+            updated.baseBackgroundColor = OXCAccent();
+            updated.baseForegroundColor = OXCOnAccent();
+            button.layer.shadowColor = [OXCAccentDim() resolvedColorWithTraitCollection:traits].CGColor;
+            button.layer.shadowOpacity = 1.0f;
+            BOOL pressed = button.isHighlighted && !UIAccessibilityIsReduceMotionEnabled();
+            button.layer.shadowOffset = CGSizeMake(0, pressed ? 1 : 3);
+            button.transform = pressed ? CGAffineTransformMakeTranslation(0, 2) : CGAffineTransformIdentity;
+        } else {
+            updated.baseBackgroundColor = OXCRaised();
+            updated.baseForegroundColor = OXCMuted();
+            button.layer.shadowOpacity = 0.0f;
+            button.layer.shadowOffset = CGSizeZero;
+            button.transform = CGAffineTransformIdentity;
+        }
+        button.configuration = updated;
+    };
     [_send addTarget:self action:@selector(send) forControlEvents:UIControlEventTouchUpInside];
-    _stop = [UIButton buttonWithConfiguration:[UIButtonConfiguration tintedButtonConfiguration]
-                               primaryAction:nil];
-    [_stop setTitle:@"Stop" forState:UIControlStateNormal];
+
+    UIButtonConfiguration *stopConfig = [UIButtonConfiguration filledButtonConfiguration];
+    stopConfig.title = @"Stop";
+    stopConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    stopConfig.background.cornerRadius = 6;
+    stopConfig.background.strokeWidth = 1;
+    stopConfig.background.strokeColor = OXCError();
+    stopConfig.baseBackgroundColor = OXCErrorFill();
+    stopConfig.baseForegroundColor = OXCError();
+    stopConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    stopConfig.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
+            UIFont *base = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+            updated[NSFontAttributeName] = [UIFont systemFontOfSize:base.pointSize weight:UIFontWeightSemibold];
+            return updated;
+        };
+    _stop = [UIButton buttonWithConfiguration:stopConfig primaryAction:nil];
     _stop.accessibilityLabel = @"Stop turn";
-    _stop.tintColor = UIColor.systemRedColor;
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
     _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_stop, _send]];
@@ -150,6 +236,10 @@ static __weak OXComposer *composer;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
+        [_topHairline.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_topHairline.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_topHairline.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_topHairline.heightAnchor constraintEqualToConstant:1],
         [_content.topAnchor constraintEqualToAnchor:margins.topAnchor],
         footerBottom,
         [_content.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
@@ -166,7 +256,21 @@ static __weak OXComposer *composer;
         [_suggestionsStack.trailingAnchor constraintEqualToAnchor:_suggestionsScroll.contentLayoutGuide.trailingAnchor],
         [_suggestionsStack.widthAnchor constraintEqualToAnchor:_suggestionsScroll.frameLayoutGuide.widthAnchor],
     ]];
+
+    [self updateArcadeLayerColors];
+    [self registerForTraitChanges:@[UITraitUserInterfaceStyle.class]
+                      withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+        (void)environment;
+        (void)previous;
+        [weakSelf updateArcadeLayerColors];
+    }];
     return self;
+}
+
+- (void)updateArcadeLayerColors {
+    UIColor *border = _editor.isFirstResponder ? OXCAccent() : OXCLineStrong();
+    _editor.layer.borderColor = [border resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    [_send setNeedsUpdateConfiguration];
 }
 
 - (void)layoutSubviews {
@@ -194,7 +298,7 @@ static __weak OXComposer *composer;
     UIKeyCommand *send = [UIKeyCommand keyCommandWithInput:@"\r"
                                             modifierFlags:UIKeyModifierCommand
                                                    action:@selector(send)];
-    send.discoverabilityTitle = _send.currentTitle;
+    send.discoverabilityTitle = _send.configuration.title ?: @"Send";
     if (!_enterSends) {
         return @[send];
     }
@@ -246,26 +350,33 @@ static __weak OXComposer *composer;
         if (insert.length) {
             _mentionRows = YES;
         }
-        UIButtonConfiguration *configuration = [UIButtonConfiguration grayButtonConfiguration];
+        UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
         configuration.title = command;
         configuration.subtitle = label;
+        configuration.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+        configuration.background.cornerRadius = 6;
+        configuration.background.strokeWidth = 1;
+        configuration.background.strokeColor = OXCLine();
+        configuration.baseBackgroundColor = OXCPanel();
+        configuration.baseForegroundColor = OXCAccent();
         configuration.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
         configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;
         configuration.subtitleLineBreakMode = NSLineBreakByTruncatingTail;
-        configuration.contentInsets = NSDirectionalEdgeInsetsMake(4, 12, 4, 12);
+        configuration.contentInsets = NSDirectionalEdgeInsetsMake(6, 12, 6, 12);
         configuration.titleTextAttributesTransformer =
             ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
                 NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
                 updated[NSFontAttributeName] =
                     [UIFont monospacedSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize
-                                                 weight:UIFontWeightRegular];
+                                                 weight:UIFontWeightSemibold];
+                updated[NSForegroundColorAttributeName] = OXCAccent();
                 return updated;
             };
         configuration.subtitleTextAttributesTransformer =
             ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
                 NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
                 updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
-                updated[NSForegroundColorAttributeName] = UIColor.secondaryLabelColor;
+                updated[NSForegroundColorAttributeName] = OXCMuted();
                 return updated;
             };
         UIButton *row = [UIButton buttonWithConfiguration:configuration primaryAction:nil];
@@ -273,7 +384,7 @@ static __weak OXComposer *composer;
         row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
         row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", command, label];
         [row addTarget:self action:@selector(useSuggestion:) forControlEvents:UIControlEventTouchUpInside];
-        [row.heightAnchor constraintEqualToConstant:44].active = YES;
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
         [_suggestionsStack addArrangedSubview:row];
     }
     // Every file row in one list answers the same caret. A later move makes
@@ -391,7 +502,11 @@ static __weak OXComposer *composer;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
-    [_send setTitle:running ? @"Steer" : @"Send" forState:UIControlStateNormal];
+    UIButtonConfiguration *sendConfig = [_send.configuration copy];
+    if (sendConfig) {
+        sendConfig.title = running ? @"Steer" : @"Send";
+        _send.configuration = sendConfig;
+    }
     if (revision == _revision) {
         _suggestionsRevision = revision;
         _suggestionsText = [text copy];
@@ -399,6 +514,16 @@ static __weak OXComposer *composer;
     }
     [self updateActions];
     [self updateEditorHeight];
+}
+
+- (void)textViewDidBeginEditing:(UITextView *)textView {
+    (void)textView;
+    [self updateArcadeLayerColors];
+}
+
+- (void)textViewDidEndEditing:(UITextView *)textView {
+    (void)textView;
+    [self updateArcadeLayerColors];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
@@ -442,6 +567,9 @@ static __weak OXComposer *composer;
 
 - (void)send {
     if (_send.enabled && !_editor.markedTextRange) {
+        UIImpactFeedbackGenerator *haptic =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [haptic impactOccurred];
         NSString *text = _editor.text;
         // Begin the next draft now, even if the host's reply takes a moment.
         // The shared store restores the submitted text on failure.
@@ -453,10 +581,13 @@ static __weak OXComposer *composer;
 }
 
 - (void)stop {
+    UIImpactFeedbackGenerator *haptic =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [haptic impactOccurred];
     [self emit:OXComposerStop text:nil];
 }
 
-// The editor's colours are dynamic system colours, so the view's interface
+// The editor's colours are dynamic OX Arcade colours, so the view's interface
 // style decides its contrast. Following it explicitly keeps the message box
 // legible when the app's Light or Dark choice differs from the phone's.
 - (void)setAppearanceStyle:(int32_t)style {
@@ -474,6 +605,7 @@ static __weak OXComposer *composer;
             _editor.keyboardAppearance = UIKeyboardAppearanceDefault;
             break;
     }
+    [self updateArcadeLayerColors];
 }
 
 - (void)emit:(OXComposerAction)action text:(NSString *)text {

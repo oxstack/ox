@@ -428,6 +428,45 @@ impl Providers {
         self.save_request(request, notice, SaveKind::Model, window, cx);
     }
 
+    fn model_removal_request(&self, editor: &ModelEditor) -> Option<protocol::Request> {
+        let ModelTarget::Existing(model) = &editor.target else {
+            return None;
+        };
+        if !self.registry_readable {
+            return None;
+        }
+        provider_setup::remove_static_model(
+            &editor.revision,
+            &self.revision,
+            &self.rows,
+            &editor.provider,
+            model,
+        )
+    }
+
+    fn remove_model(
+        &mut self,
+        revision: &str,
+        provider: &str,
+        model: &ModelView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.model_editor.as_ref().filter(|editor| {
+            !self.busy
+                && editor.revision == revision
+                && editor.provider == provider
+                && matches!(&editor.target, ModelTarget::Existing(current) if current == model)
+        }) else {
+            return;
+        };
+        let Some(request) = self.model_removal_request(editor) else {
+            return;
+        };
+        let notice = format!("Removed the saved static entry for {}.", model_label(model));
+        self.save_request(request, notice, SaveKind::Model, window, cx);
+    }
+
     fn save_request(
         &mut self,
         request: protocol::Request,
@@ -594,11 +633,20 @@ impl Providers {
         };
         let stale = self.revision != editor.revision;
         let fields_disabled = self.busy || stale;
+        let removable = match &editor.target {
+            ModelTarget::Existing(model) if self.model_removal_request(editor).is_some() => {
+                Some(model.clone())
+            }
+            _ => None,
+        };
         column()
             .p_2()
             .rounded_md()
             .bg(cx.theme().secondary)
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .when(id_input.is_none(), |form| {
+                form.child(hint(format!("Provider: {}", editor.provider), cx))
+            })
             .when(stale, |form| {
                 form.child(hint(
                     "The provider list changed. Return to it before saving a model.",
@@ -640,6 +688,20 @@ impl Providers {
                     cx.notify();
                 })),
             )
+            .when_some(removable, |form, model| {
+                let revision = editor.revision.clone();
+                let provider = editor.provider.clone();
+                let label = format!("Remove {} from {}", model_label(&model), provider);
+                form.child(
+                    button("remove-static-model", "Remove model")
+                        .danger()
+                        .accessibility_label(label)
+                        .disabled(fields_disabled)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.remove_model(&revision, &provider, &model, window, cx);
+                        })),
+                )
+            })
     }
 
     fn model_input_types(
@@ -1049,11 +1111,11 @@ fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {
 }
 
 fn column() -> gpui::Div {
-    div().flex().flex_col().min_h_0().gap_2()
+    div().flex().flex_col().flex_shrink_0().gap_2()
 }
 
 fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    column().id(id).flex_1().overflow_y_scroll()
+    column().id(id).flex_1().min_h_0().overflow_y_scroll()
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
