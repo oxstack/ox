@@ -235,6 +235,15 @@ The mobile CI run on `main` provides `mobile-android-arm64-unsigned`. Its
 version code is the CI run number times 1,000 plus the attempt number. Use the
 APK from the exact run you intend to release.
 
+Main builds the standard APK by default. To select the FCM build, set the
+repository variable `OX_ANDROID_RELEASE_VARIANT` to `fcm` and set
+`OX_ANDROID_FCM_CLIENT_CONFIG_JSON` to the contents of the Firebase Android
+app's `google-services.json` for `dev.ox.mobile`. This is public client
+configuration embedded in the APK. The relay keeps its provider credentials,
+and the release signing credentials stay in the signing environment. A failed
+FCM build fails the Android release for that run. Set the variant to
+`standard` or clear it to select the standard APK again.
+
 Build the release APK without access to the signing key. Set the version code
 to an integer greater than the previous release's code when building locally.
 
@@ -267,9 +276,10 @@ For CI signing, configure an `android-release` environment restricted to
 `OX_ANDROID_SIGNING_KEY_PASSWORD` secret if the key uses a separate password.
 Set `OX_ANDROID_SIGNING_ALIAS` and `OX_ANDROID_SIGNING_CERT_SHA256` as
 environment variables. Then set the repository variable
-`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the unsigned APK
-from the same run and publishes `mobile-android-arm64-signed` after checking
-the release certificate and alignment. Keep the signing key for future updates.
+`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the single unsigned
+artifact by the producer's artifact ID in the same run and publishes
+`mobile-android-arm64-signed` after checking the release certificate and
+alignment. Keep the signing key for future updates.
 
 ## Opt-in Android Firebase pilot
 
