@@ -56,12 +56,22 @@ again** after reconnecting if an update could not reach the host.
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
+6. Open **Settings → Running processes** to see the host's live sessions.
+   **End** ends an idle session and its idle workers. Transcript history is
+   kept. The host refuses a session that started work, and the screen then
+   shows the host's own list. A running turn, the warm draft process, an
+   OpenCode route and a Codex process serving several sessions offer no end.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
 dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
+
+**Settings → Paired devices** lists the devices paired with this host, marks
+this phone, revokes another device, and approves or declines a device waiting
+in an open pairing window.
+
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
 ## Sign in to ChatGPT from the phone
@@ -80,6 +90,25 @@ Remote access**, or on a headless host run `ox host devices` and then
 the ChatGPT account's security settings or workspace permissions. Claude,
 Antigravity and a general terminal are later changes.
 
+## Providers on the host
+
+**Host settings → Providers** reads the host's provider registry through the
+same signed, allowlisted settings request as OX Desktop and the web settings
+page. It lists each provider's safe projected name, endpoint, protocol, key
+environment variable and static models; a value the host marks private stays on
+the host and is not shown.
+
+The form adds one custom endpoint and one static model through the typed,
+revision-checked `Edit` request. Required fields are the provider ID, API
+endpoint and upstream model ID. The endpoint must be HTTPS, or HTTP on a
+loopback host. The key environment variable is a name such as
+`OPENROUTER_API_KEY`, never the key value: the phone does not accept, store or
+show a key value. A duplicate provider ID, a validation error from the host and
+a registry that changed on the host are reported before the list is reloaded.
+Adding a provider keeps model discovery off, so OX uses only the static model
+listed. Editing, removing, presets, connection testing and discovery remain in
+the browser settings page.
+
 ## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
@@ -87,10 +116,24 @@ prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
 builds an app bundle with the extension in a separate output directory and
-links the app-side ActivityKit bridge and its C shim into the app binary. The
-standard app binary contains none of those symbols, and no host code calls them
-yet. See its [README](live-activity/README.md) and
+links the app-side ActivityKit bridge and its C shim into the app binary. That
+build also enables the Rust `live-activity` Cargo feature, which adds one
+explicit **Show lock-screen status** control to an open conversation. The
+control tracks only that conversation from the replica's active turn and
+matching pending ask, is never saved, and starts nothing by itself. The
+standard app binary and Android build contain none of those symbols or control.
+See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
+
+## Provider API keys
+
+Provider keys are entered in a native password field. iOS uses a secure UIKit
+alert with an ASCII keyboard and disables autocorrection, spell checking, and
+AutoFill. Android uses a password dialog and asks the keyboard to skip
+suggestions and personalized learning. **Save key** sends the value to the
+selected host in a signed settings request. **Cancel** clears the field. The
+phone does not keep saved keys or ask the host to return them.
+On iPhone, the masked prompt stays open while you switch to a password manager.
 
 ## Run on Android
 
@@ -144,6 +187,99 @@ desktop/ox-mobile/sign-android-apk.sh \
 The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
+
+## Opt-in Android Firebase pilot
+
+The normal Android build above stays config-free. A separately configured
+pilot can additionally package the official Firebase Messaging SDK for a
+Firebase Android app with package `dev.ox.mobile`. The project JSON is never
+part of the checkout or git; pass it by absolute path from outside the repo:
+
+```sh
+export OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json
+desktop/ox-mobile/build-android-fcm.sh x86_64-linux-android
+```
+
+The script first rebuilds the normal APK with `build-android.sh`, so the
+no-config path still has to work, then assembles
+`desktop/ox-mobile/target/x86_64-linux-android/OXMobile-fcm-debug.apk`. It
+keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
+targetSdk 36, the keyboard inset adapter,
+`extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
+the selected ABI is packaged.
+
+The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
+Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
+`com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
+`FirebaseMessaging.register()`/`unregister()` and
+`FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0
+artifacts expose only `getToken()`/`onNewToken()`. Caches live under
+`desktop/ox-mobile/target/`, not `/tmp`. A relative
+`OX_ANDROID_FCM_CACHE` or `OX_ANDROID_FCM_GRADLE_USER_HOME` is created and
+resolved to one absolute directory before Gradle, `TMPDIR` or
+`GRADLE_OPTS` see it, the way `build-android.sh` resolves `CARGO_TARGET_DIR`.
+
+Gradle itself is not pinned to a version number. An installed `gradle` is
+probed first: it is used when a configure pass over the whole
+`:app:assembleDebug` task graph succeeds. Otherwise the script reads
+`https://services.gradle.org/versions/all`, Gradle's own release metadata, and
+takes the newest official stable release of each minor line (`9.5`, `8.14`,
+...) that Gradle reports as built at least 24 hours earlier. Every managed run
+reads that small metadata file, so an earlier choice never hides a newer
+release indefinitely.
+
+Two more gates apply before a new archive is downloaded. The download URL must
+be the official gradle.org HTTPS distribution whose file name names that exact
+release, and the HTTP `Last-Modified` of the final response after the official
+redirects must also be at least 24 hours old. Gradle's published `.sha256`
+next to the archive then decides whether it is unpacked: it must match both the
+archive and the metadata's checksum. The unpacked release is probed with the
+same full task graph. A release that cannot configure the pinned Android Gradle
+Plugin is reported with its probe log, and the newest release of the next older
+line is used instead. When the pinned AGP is not in the recognized table, at
+most `OX_ANDROID_FCM_GRADLE_LINES` lines are tried in one run (six by default);
+a recognized range is already bounded. The plugin is never upgraded to chase
+Gradle.
+
+That is the compatibility rule: the newest Gradle that can configure Android
+Gradle Plugin 8.13.2, not the newest Gradle that exists. One candidate per
+minor line is enough because a patch release of a line keeps its API surface;
+a line whose newest stable patch cannot configure the plugin is treated as
+incompatible as a whole. The pinned AGP's published compatibility table gives
+its minimum Gradle (`8.13` for AGP 8.13), and Gradle's upgrade guide records
+that Gradle 9.6 removed an internal API Android Gradle Plugin 8.x uses and
+names Gradle 9.5 as the last line for it, so lines outside that range are not
+downloaded first. The dry-run probe still decides, and an unrecognized AGP
+falls back to probing the newest releases.
+
+A verified download stays cached under `target/fcm/gradle`, next to a
+`.ox-verified` digest inside the unpacked tree, so later and offline runs
+reuse it. The release a probe accepted is recorded under a digest of the
+plugin and pilot build files: it skips the probe only while it is still one of
+the currently eligible releases for those same files. Nothing records a
+rejection, so a transient network or cache problem never becomes a lasting
+blacklist. When the metadata cannot be read, the accepted release and then the
+verified distributions already in the cache are tried. A checksum
+disagreement stops the build instead of falling back, and a corrupted archive
+never removes a verified installation: only a verified unpack replaces this
+version's directory, and the previous one is kept beside it until the
+replacement is in place. `check-android-fcm.sh` exercises the selection rules
+against local metadata fixtures (release candidates, milestones, nightlies,
+broken releases, missing build times, foreign or multi-line URLs, the pinned
+AGP's range, the minimum age, the `Last-Modified` age gate, missing or
+malformed checksums and relative cache roots), so the rules are covered
+without a network or Gradle.
+
+This slice packages the SDK only. It adds no token or tap bridge, no Java
+service, no deployment and no live Firebase call during the build or checks.
+The pilot's debug manifest disables automatic Messaging registration, so
+launching it does not contact Firebase; a later change must opt in explicitly.
+
+`desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
+rejects checked-in project JSON, service-account keys and signing keys, checks
+the pinned versions and verifies with synthetic fixtures that the guard accepts
+only a `dev.ox.mobile` app configuration outside the checkout. Gradle resolves
+the pinned artifacts from `google()` and `mavenCentral()` on first use.
 
 ## Run in vphone-linux
 
@@ -215,8 +351,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and the rest of the phone web
-app settings are outside this first remote-session build.
+Terminal access, push, background approvals, and settings other than paired
+devices are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
