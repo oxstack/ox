@@ -17,10 +17,10 @@ use crate::{
     turn_review, updates,
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    list, prelude::FluentBuilder, px, relative,
 };
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
@@ -4473,7 +4473,9 @@ impl Mobile {
                             .child("From this turn's transcript patch."),
                     );
                 }
-                let (mut block, more) = self.patch_block(&patches, shown, cx);
+                let page = patch_page(&patches, shown);
+                let more = page.more;
+                let mut block = Self::patch_block(page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -4520,14 +4522,8 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(&self, patches: &[&FileChange], offset: usize, cx: &App) -> (gpui::Div, bool) {
-        let page = file_change::page(
-            patches.iter().map(|patch| patch.diff.as_ref()),
-            offset,
-            file_change::PAGE_LINES,
-        );
-        let more = page.more;
-        let block = column()
+    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
+        column()
             .gap_1()
             .p_2()
             .rounded_md()
@@ -4547,12 +4543,11 @@ impl Mobile {
                 } else {
                     row
                 }
-            }));
-        (block, more)
+            }))
     }
 
-    /// A read-only view of the changed files already projected for the turn the
-    /// person opened. It never reads a path, runs a command, copies or persists.
+    /// A review of the changed files already projected for the turn the
+    /// person opened. Copy is local and requires an explicit tap.
     fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = scroll("turn-review");
         let Some(state) = self.turn_review.as_ref() else {
@@ -4653,9 +4648,45 @@ impl Mobile {
                 .into_iter()
                 .filter(|patch| file_change::has_text(patch.diff.as_ref()))
                 .collect();
-            let (mut block, more) = self.patch_block(&patches, offset, cx);
+            let page = patch_page(&patches, offset);
+            let more = page.more;
+            let copy = page
+                .plain()
+                .zip(self.client.as_ref())
+                .map(|(text, client)| {
+                    let binding = state.binding.clone();
+                    let pairing = client.local_pairing_id().to_owned();
+                    let path = path.to_owned();
+                    button(
+                        SharedString::from(format!("review-copy-{index}-{offset}")),
+                        if state.page_copied() {
+                            "Copied"
+                        } else {
+                            "Copy page"
+                        },
+                    )
+                    .accessibility_label(if state.page_copied() {
+                        format!("Page copied for {label}. Copy again")
+                    } else {
+                        format!("Copy visible patch page for {label}")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app
+                            .current_review_page(&binding, &pairing, &path, offset)
+                            .as_deref()
+                            == Some(text.as_str())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.mark_page_copied();
+                            }
+                            cx.notify();
+                        }
+                    }))
+                });
             let controls = div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
                 .child(
@@ -4664,6 +4695,7 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
+                .children(copy)
                 .children(
                     [
                         (
@@ -4691,11 +4723,42 @@ impl Mobile {
                         }))
                     }),
                 );
-            block = block.child(controls);
+            let block = column().child(controls).child(Self::patch_block(page, cx));
             view = view.child(block);
         }
         view
     }
+
+    fn current_review_page(
+        &self,
+        binding: &turn_review::Binding,
+        pairing: &str,
+        path: &str,
+        offset: usize,
+    ) -> Option<String> {
+        let state = self.turn_review.as_ref()?;
+        let client = self.client.as_ref()?;
+        if self.screen != Screen::TurnReview
+            || client.local_pairing_id() != pairing
+            || !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
+            || !state.matches_page(binding, path, offset)
+        {
+            return None;
+        }
+        let transcript = self.store()?.transcript(self.owner()?)?;
+        let files = turn_review::changed_files(&transcript.reviews, &binding.turn)?;
+        let (_, mut patches) = files.into_iter().find(|(file, _)| *file == path)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        patch_page(&patches, offset).plain()
+    }
+}
+
+fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
+    file_change::page(
+        patches.iter().map(|patch| patch.diff.as_ref()),
+        offset,
+        file_change::PAGE_LINES,
+    )
 }
 
 fn patch_pending(status: &str) -> bool {
