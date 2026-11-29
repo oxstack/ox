@@ -87,6 +87,7 @@ enum Screen {
     Sessions,
     Conversation,
     TurnReview,
+    FindTranscript,
     Terminal,
     Handoff,
     MoveDestinations,
@@ -327,6 +328,10 @@ pub(crate) struct Mobile {
     list_owner: Option<String>,
     list_len: usize,
     list_prepended: usize,
+    find_input: Entity<InputState>,
+    find_owner: Option<crate::session_usage::Binding>,
+    find_limit: usize,
+
     busy: bool,
     error: Option<String>,
     /// Set only when stored pairing data cannot be decoded. A temporary
@@ -402,7 +407,16 @@ impl Mobile {
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded messages"));
         let mut subscriptions = vec![
+            cx.subscribe_in(&find_input, window, |app, _, event, _, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    app.find_limit = crate::transcript_find::RESULTS_PER_PAGE;
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
@@ -586,6 +600,9 @@ impl Mobile {
             list_owner: None,
             list_len: 0,
             list_prepended: 0,
+            find_input,
+            find_owner: None,
+            find_limit: crate::transcript_find::RESULTS_PER_PAGE,
             busy: false,
             error: None,
             unreadable_storage: false,
@@ -1213,6 +1230,13 @@ impl Mobile {
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
+        let returning_from_find =
+            self.screen == Screen::FindTranscript && screen == Screen::Conversation;
+        if self.screen == Screen::FindTranscript && screen != Screen::FindTranscript {
+            self.find_owner = None;
+            self.find_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -1289,7 +1313,7 @@ impl Mobile {
         self.screen = screen;
         self.error = None;
         self.notice = None;
-        if returning_to_conversation || returning_from_linked_workers {
+        if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
         }
         if screen != Screen::Usage {
@@ -3172,6 +3196,7 @@ impl Render for Mobile {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Model => ("Conversation model", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
+            Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
@@ -3246,6 +3271,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
+            Screen::FindTranscript => self.find_transcript_screen(cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
@@ -4690,6 +4716,14 @@ impl Mobile {
                     )
                 },
             )
+            .when(
+                transcript.is_some_and(|transcript| !transcript.is_empty()),
+                |view| {
+                    view.child(button("find-transcript", "Find in conversation").on_click(
+                        cx.listener(|app, _, window, cx| app.open_find_transcript(window, cx)),
+                    ))
+                },
+            )
             .when_some(older, |view, thread| {
                 view.child(button("older", "Load older messages").on_click(cx.listener(
                     move |app, _, window, cx| {
@@ -4911,6 +4945,113 @@ impl Mobile {
             .max_h(relative(0.5))
             .overflow_y_scroll()
             .child(pane.flex_shrink_0())
+    }
+
+    fn find_binding(&self) -> Option<crate::session_usage::Binding> {
+        Some(crate::session_usage::Binding::new(
+            self.client.as_ref()?.local_pairing_id().to_owned(),
+            self.scope.clone()?,
+            self.owner()?.to_owned(),
+        ))
+    }
+
+    fn open_find_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Conversation {
+            return;
+        }
+        let Some(binding) = self.find_binding() else {
+            return;
+        };
+        self.interrupt_tap();
+        self.find_owner = Some(binding);
+        self.navigate(Screen::FindTranscript, window, cx);
+        self.find_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn find_transcript_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::transcript_find::{RESULTS_PER_PAGE, matches, query};
+
+        let view = column().flex_1();
+        let mut rows = scroll("transcript-results");
+        let Some(binding) = self
+            .find_owner
+            .as_ref()
+            .filter(|binding| self.find_binding().as_ref() == Some(binding))
+        else {
+            return view.child("This conversation changed. Go back and open Find again.");
+        };
+        let Some(transcript) = self
+            .store()
+            .and_then(|store| store.transcript(binding.thread()))
+        else {
+            return view.child("The transcript is unavailable.");
+        };
+        let view = view.child(keyboard_on_tap(
+            Input::new(&self.find_input),
+            self.find_input.read(cx).focus_handle(cx),
+        ));
+        let needle = query(self.find_input.read(cx).value().as_ref());
+        if needle.is_empty() {
+            return view;
+        }
+        let mut results = matches(transcript, &needle).peekable();
+        if results.peek().is_none() {
+            return view.child("No matches in loaded messages.");
+        }
+        for found in results.by_ref().take(self.find_limit) {
+            let key = found.key.clone();
+            let binding = binding.clone();
+            let text = format!("{} · {}", found.label, found.preview);
+            rows = rows.child(
+                Button::new(SharedString::from(format!(
+                    "transcript-result-{}",
+                    found.index
+                )))
+                .min_h(px(44.))
+                .h_auto()
+                .py_2()
+                .accessibility_label(text.clone())
+                .child(div().w_full().min_w_0().child(text))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    let current = app.find_binding();
+                    if app.screen != Screen::FindTranscript
+                        || current.as_ref() != Some(&binding)
+                        || app.find_owner.as_ref() != Some(&binding)
+                    {
+                        return;
+                    }
+                    let needle = query(app.find_input.read(cx).value().as_ref());
+                    let index = app
+                        .store()
+                        .and_then(|store| store.transcript(binding.thread()))
+                        .and_then(|current| {
+                            matches(current, &needle)
+                                .find(|item| item.key == &key)
+                                .map(|item| item.index)
+                        });
+                    let Some(index) = index else { return };
+                    app.navigate(Screen::Conversation, window, cx);
+                    app.list.scroll_to(gpui::ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })),
+            );
+        }
+        if results.next().is_some() {
+            rows = rows.child(
+                button("more-transcript-results", "Show older matches").on_click(cx.listener(
+                    |app, _, _, cx| {
+                        if app.screen == Screen::FindTranscript {
+                            app.find_limit = app.find_limit.saturating_add(RESULTS_PER_PAGE);
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
+        }
+        view.child(rows)
     }
 
     fn message_row(
