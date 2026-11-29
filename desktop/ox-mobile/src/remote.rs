@@ -71,12 +71,12 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     }))
 }
 
-/// Open the reviewed host shell for `project` on this paired host.
+/// Open the reviewed terminal for this paired host.
 ///
 /// The host still authorizes the terminal, shows its explicit command review and
 /// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.
-pub(crate) fn operator(client: PairedClient, project: PathBuf) -> io::Result<Operator> {
-    client::runtime()?.block_on(client.operator(OpenTerminal::Shell { project }))
+pub(crate) fn operator(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
+    client::runtime()?.block_on(client.operator(request))
 }
 
 pub(crate) struct Directory {

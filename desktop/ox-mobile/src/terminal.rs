@@ -1,4 +1,4 @@
-//! The reviewed host shell, shown as a live terminal screen.
+//! The reviewed host shell or native session, shown as a live terminal screen.
 //!
 //! This view only speaks the typed operator protocol the paired client already
 //! opens for the web phone. The host authorizes the terminal, shows its explicit
@@ -18,7 +18,7 @@ use gpui_component::{
 use ox_desk_core::host_protocol::Scope;
 use ox_host_web::{
     client::{Operator, PairedClient},
-    terminal_protocol::Event,
+    terminal_protocol::{Event, OpenTerminal},
 };
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -39,13 +39,13 @@ struct Review {
     cwd: PathBuf,
 }
 
-/// One reviewed shell on the paired host, bound to the project the phone chose.
+/// One reviewed terminal on the paired host, bound to the selected target.
 ///
 /// Dropping this view cancels its receive task and drops the operator socket,
 /// which is how the host learns to reap the process after back or disconnect.
 pub(crate) struct Terminal {
     client: PairedClient,
-    project: PathBuf,
+    request: OpenTerminal,
     context: String,
     command: Entity<InputState>,
     operator: Option<Arc<Operator>>,
@@ -65,11 +65,17 @@ impl Terminal {
     pub(crate) fn new(
         client: PairedClient,
         scope: Scope,
+        thread: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let project = scope.project.clone();
         let context = format!("{} · {}", scope.project.display(), scope.route.label());
+        let request = match thread {
+            Some(thread) => OpenTerminal::NativeSession { scope, thread },
+            None => OpenTerminal::Shell {
+                project: scope.project,
+            },
+        };
         let command = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Command")
@@ -94,7 +100,7 @@ impl Terminal {
             );
         let mut terminal = Self {
             client,
-            project,
+            request,
             context,
             command,
             operator: None,
@@ -113,7 +119,14 @@ impl Terminal {
         terminal
     }
 
-    /// Open (or re-open) the operator socket for this host and project.
+    pub(crate) fn title(&self) -> &'static str {
+        match self.request {
+            OpenTerminal::NativeSession { .. } => "Session terminal",
+            _ => "Host terminal",
+        }
+    }
+
+    /// Open (or re-open) the operator socket for the exact reviewed target.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = None;
         self.pump = None;
@@ -126,7 +139,7 @@ impl Terminal {
         self.phase = Phase::Connecting;
         self.follow = true;
         let client = self.client.clone();
-        let project = self.project.clone();
+        let request = self.request.clone();
         let executor = cx.background_executor().clone();
         #[cfg(target_os = "ios")]
         let authentication = crate::device_auth::required_for_terminal()
@@ -147,7 +160,7 @@ impl Terminal {
                 }
             }
             let result = executor
-                .spawn(async move { remote::operator(client, project) })
+                .spawn(async move { remote::operator(client, request) })
                 .await;
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)
