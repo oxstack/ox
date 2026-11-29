@@ -214,7 +214,7 @@ class ShimOrderingContractTests(unittest.TestCase):
 class ExtensionInfoTests(unittest.TestCase):
     """Exercise the generated plist locally, without Swift or an SDK."""
 
-    def run_extension_info(self, app_info, template=None):
+    def run_extension_info(self, app_info, template=None, platform="simulator"):
         template = template or ROOT / "Support/OXLiveActivityWidget-Info.plist"
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -222,8 +222,11 @@ class ExtensionInfoTests(unittest.TestCase):
         app_path = directory / "App-Info.plist"
         output = directory / "Widget-Info.plist"
         app_path.write_bytes(plistlib.dumps(app_info))
+        platform_arguments = [] if platform is None else ["--platform", platform]
         result = subprocess.run(
-            [sys.executable, str(EXTENSION_INFO), str(app_path), str(template), str(output)],
+            [sys.executable, str(EXTENSION_INFO)]
+            + platform_arguments
+            + [str(app_path), str(template), str(output)],
             capture_output=True,
             text=True,
         )
@@ -250,6 +253,10 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertEqual(info["CFBundleVersion"], "7")
         self.assertEqual(info["CFBundlePackageType"], "XPC!")
         self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneSimulator"])
+        self.assertEqual(
+            plistlib.loads(app_path.read_bytes())["CFBundleSupportedPlatforms"],
+            ["iPhoneSimulator"],
+        )
         self.assertEqual(info["MinimumOSVersion"], "17.0")
         self.assertEqual(
             info["NSExtension"]["NSExtensionPointIdentifier"],
@@ -293,6 +300,87 @@ class ExtensionInfoTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("WidgetKit extension", result.stderr)
         self.assertFalse(output.exists())
+
+    def test_device_platform_is_stated_in_both_plists(self):
+        result, output, app_path = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "42",
+                "MinimumOSVersion": "17.0",
+            },
+            platform="device",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneOS"])
+        self.assertEqual(
+            plistlib.loads(app_path.read_bytes())["CFBundleSupportedPlatforms"],
+            ["iPhoneOS"],
+        )
+        # The device package keeps the derived identity and versions.
+        self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.1.0")
+        self.assertEqual(info["CFBundleVersion"], "42")
+        self.assertIs(plistlib.loads(app_path.read_bytes())["NSSupportsLiveActivities"], True)
+
+    def test_platform_is_required_and_validated(self):
+        app_info = {
+            "CFBundleIdentifier": "dev.ox.mobile",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "1",
+        }
+        for platform in (None, "iphoneos"):
+            with self.subTest(platform=platform):
+                result, output, _ = self.run_extension_info(app_info, platform=platform)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--platform", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_generated_plists_are_exact_for_simulator_and_device(self):
+        app_info = {
+            "CFBundleIdentifier": "dev.ox.mobile",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleVersion": "42",
+            "MinimumOSVersion": "17.0",
+        }
+        for platform, supported in (
+            ("simulator", "iPhoneSimulator"),
+            ("device", "iPhoneOS"),
+        ):
+            with self.subTest(platform=platform):
+                result, output, app_path = self.run_extension_info(
+                    app_info, platform=platform
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    plistlib.loads(output.read_bytes()),
+                    {
+                        "CFBundleDisplayName": "OX Live Activity",
+                        "CFBundleExecutable": "OXLiveActivityWidget",
+                        "CFBundleIdentifier": "dev.ox.mobile.LiveActivityWidget",
+                        "CFBundleName": "OXLiveActivityWidget",
+                        "CFBundlePackageType": "XPC!",
+                        "CFBundleShortVersionString": "0.1.0",
+                        "CFBundleSupportedPlatforms": [supported],
+                        "CFBundleVersion": "42",
+                        "MinimumOSVersion": "17.0",
+                        "NSExtension": {
+                            "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+                        },
+                    },
+                )
+                self.assertEqual(
+                    plistlib.loads(app_path.read_bytes()),
+                    {
+                        "CFBundleIdentifier": "dev.ox.mobile",
+                        "CFBundleShortVersionString": "0.1.0",
+                        "CFBundleSupportedPlatforms": [supported],
+                        "CFBundleVersion": "42",
+                        "MinimumOSVersion": "17.0",
+                        "NSSupportsLiveActivities": True,
+                    },
+                )
 
 
 class AppBinaryLinkTests(unittest.TestCase):
@@ -338,7 +426,7 @@ class AppBinaryLinkTests(unittest.TestCase):
             self.assertIn(f"-Xlinker -u -Xlinker _{symbol}", block)
 
     def test_opt_in_app_is_linked_by_the_swift_driver(self):
-        marker = 'xcrun --sdk iphonesimulator swiftc -target "$triple"'
+        marker = 'xcrun --sdk "$platform" swiftc -target "$triple"'
         self.assertIn(marker, self.build)
         swift_link = self.build[self.build.index(marker) :]
         swift_link = swift_link[: swift_link.index("else")]
@@ -354,6 +442,55 @@ class AppBinaryLinkTests(unittest.TestCase):
         default_link = self.build[self.build.index(marker) :]
         default_link = default_link[: default_link.index('-o "$binary"')]
         self.assertNotIn("app_bridge", default_link)
+
+
+class DevicePackageWiringTests(unittest.TestCase):
+    """The opt-in path builds an unsigned arm64 device bundle as well."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+
+    def live_activity_section(self):
+        return self.build[self.build.index('live_activity="${OX_LIVE_ACTIVITY:-0}"') :]
+
+    def test_swift_steps_use_the_selected_sdk_and_the_target_triple(self):
+        section = self.live_activity_section()
+        # No Swift step may pin the simulator SDK or its suffix any more.
+        self.assertEqual(section.count("xcrun --sdk iphonesimulator swiftc"), 0)
+        self.assertEqual(section.count('xcrun --sdk "$platform" swiftc'), 5)
+        self.assertIn('swift_target="$triple"', section)
+        self.assertNotIn("-simulator\"", section)
+
+    def test_opt_in_runs_on_darwin_for_device_and_simulator(self):
+        start = self.build.index('live_activity="${OX_LIVE_ACTIVITY:-0}"')
+        block = self.build[start : self.build.index("\nesac\n", start)]
+        self.assertIn('if [[ "$(uname)" != Darwin ]]', block)
+        self.assertNotIn("iphonesimulator", block)
+
+    def test_extension_plist_platform_follows_the_target(self):
+        self.assertIn("  iphoneos) plist_platform=device ;;", self.build)
+        self.assertIn("  iphonesimulator) plist_platform=simulator ;;", self.build)
+        self.assertIn(
+            "python3 live-activity/scripts/extension-info.py --platform "
+            '"$plist_platform"',
+            self.build,
+        )
+
+    def test_live_activity_output_is_isolated_per_target(self):
+        self.assertIn('out="$CARGO_TARGET_DIR/$target"', self.build)
+        self.assertIn('app="$out/live-activity/OXGPUIProbe.app"', self.build)
+        self.assertIn('modules="$out/live-activity/modules"', self.build)
+
+    def test_only_the_simulator_bundle_is_ad_hoc_signed(self):
+        guard = (
+            'if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then'
+        )
+        # The Keychain entitlements step uses the same guard earlier; the
+        # signing block is the last one.
+        start = self.build.rindex(guard)
+        block = self.build[start : self.build.index("\nfi\n", start)]
+        self.assertEqual(block.count("codesign --force --sign -"), 2)
+        self.assertEqual(self.build.count("codesign --force --sign -"), 2)
 
 
 class SessionPreviewWiringTests(unittest.TestCase):

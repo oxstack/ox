@@ -140,6 +140,11 @@ explicit **Show lock-screen status** control to an open conversation. The
 control tracks only that conversation from the replica's active turn and
 matching pending ask, is never saved, and starts nothing by itself. The
 standard app binary and Android build contain none of those symbols or control.
+On the same Darwin host, `aarch64-apple-ios` instead of
+`aarch64-apple-ios-sim` writes an unsigned arm64 device package in its own
+output directory; the default device archive, signing, TestFlight delivery and
+APNs paths are unchanged, and the device package cannot be installed or
+uploaded as it is.
 See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 

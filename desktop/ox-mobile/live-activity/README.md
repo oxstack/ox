@@ -1,8 +1,9 @@
 # OX Live Activity prototype (experimental)
 
 This is a narrow, app-local iPhone Live Activity for one running OX session.
-It is an opt-in prototype: nothing here is built by `desktop/ox-mobile/build.sh`,
-`build-testflight.sh`, the mobile workflow or production signing.
+It is an opt-in prototype: the default `desktop/ox-mobile/build.sh` build,
+`build-testflight.sh`, the mobile workflow and production signing do not build
+it. Only `OX_LIVE_ACTIVITY=1` does, into its own output directory.
 
 In the opt-in simulator build, an open conversation has one explicit **Show
 lock-screen status** control. It tracks only that conversation, is never saved,
@@ -178,7 +179,10 @@ ordering and coalescing contract and the generated extension plist. They also
 check that the Rust call site is behind the opt-in Cargo feature, that the
 build enables it only in the `OX_LIVE_ACTIVITY=1` branch, that only a phase and
 a start time cross the C boundary, and that the preview reads the replica's
-active turn and matching ask rather than a local send. They are contract
+active turn and matching ask rather than a local send. The generated plists are
+checked exactly for the simulator and the device platform, from synthetic app
+metadata, so the derived identifier and versions, the WidgetKit extension point
+and `NSSupportsLiveActivities` are fixed for both packages. They are contract
 checks, not a Swift compile or a device test. The Rust preview's pure state
 machine has unit tests in `desktop/ox-mobile/src/live_activity.rs`, run by
 `cargo test`; the dispatcher's runtime ordering is covered by
@@ -194,10 +198,12 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 
 ## What release integration needs
 
-1. **A Swift build target.** The opt-in simulator path now compiles these
-   sources and produces `OXLiveActivityWidget.appex` under `PlugIns/`. A
-   production (device or TestFlight) build still needs the same Swift/Xcode or
-   xtool step. The default `build.sh` and the release paths remain unchanged.
+1. **A Swift build target.** The opt-in path compiles these sources for the
+   simulator and for the arm64 device and produces `OXLiveActivityWidget.appex`
+   under `PlugIns/`. The device package is unsigned and is not a release build;
+   production (device or TestFlight) packaging still needs a signed
+   Swift/Xcode step. The default `build.sh` and the release paths remain
+   unchanged.
 2. **Bundle metadata.** The app needs `NSSupportsLiveActivities`; the
    extension needs `NSExtensionPointIdentifier =
    com.apple.widgetkit-extension` and a bundle identifier prefixed by the app
@@ -205,7 +211,8 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 3. **Signing.** The extension is a separate App ID and needs its own
    provisioning profile, signed with the same identity as the app. TestFlight
    and App Store profiles must include it. Do not change production signing
-   until the extension builds and runs on a device.
+   until the extension builds and runs on a device. The unsigned arm64 package
+   above is not that step.
 4. **Real app state.** The opt-in simulator build maps the replica's active
    turn and matching pending ask to `OXSessionActivityPhase` in
    `src/live_activity.rs` and calls start, update or end only when the absolute
@@ -224,6 +231,8 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 
 - The Swift sources and Swift tests have not been compiled or run on this
   Linux host.
+- The unsigned device package has not been linked or inspected beyond the
+  plist contract checks; it cannot be installed or uploaded as it is.
 - One activity at a time is assumed. The bridge updates the first activity of
   this type and ends any others.
 - There is no push-to-start, no remote update, no action and no tap-through.
@@ -272,3 +281,32 @@ the app-side preview. The standalone fixture still runs the full
 `running -> needs_approval -> ended` cycle without a host. The app binary's
 only runtime path into the shim is the preview control; the standard binary
 links neither the shim nor the Rust feature and has no control.
+
+## Build the unsigned arm64 device package
+
+The same opt-in path also builds the extension for the iPhone arm64 device:
+
+```sh
+OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios
+```
+
+It uses the selected SDK (`xcrun --sdk iphoneos`) and the device triple without
+the simulator suffix (`arm64-apple-ios17.0`) for every Swift compile and link,
+and writes `target/aarch64-apple-ios/live-activity/OXGPUIProbe.app` relative to
+`desktop/ox-mobile` (or under `CARGO_TARGET_DIR`). The Swift modules and static
+libraries live in that target's own `live-activity/modules`, so a device build
+never reuses a simulator archive, and the standard device bundle
+`target/aarch64-apple-ios/OXGPUIProbe.app` that `build-testflight.sh` archives
+is untouched.
+
+This package is unsigned. The device path embeds no entitlements and runs no
+`codesign`: ad hoc signing stays with the simulator bundle alone. The app and
+extension plists declare `CFBundleSupportedPlatforms = ["iPhoneOS"]`, keep the
+app-derived identifier and versions, the WidgetKit extension point and
+`NSSupportsLiveActivities`. It is a package for inspecting and verifying the
+built binaries, not an installable or TestFlight build: production signing
+still needs an identity and a profile for both App IDs.
+
+Device link and on-device behavior have not been run from this Linux host. The
+Swift driver invocation, the static library autolink needs and the resulting
+arm64 Mach-O still need one run on an Apple host.
