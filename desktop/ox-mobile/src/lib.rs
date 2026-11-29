@@ -20,6 +20,10 @@ mod probe;
 #[cfg(target_os = "android")]
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_key_prompt;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod provider_keys;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;

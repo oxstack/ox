@@ -7,6 +7,7 @@ use crate::ios_qr as qr;
 use crate::{
     catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
+    provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, Session},
     running, updates,
 };
@@ -59,6 +60,7 @@ enum Screen {
     Updates,
     Running,
     InputTest,
+    ProviderKeys,
 }
 
 #[cfg(target_os = "ios")]
@@ -98,6 +100,7 @@ pub(crate) struct Mobile {
     handoff: Option<HandoffForm>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
+    provider_keys: Option<Entity<ProviderKeys>>,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
     #[cfg(target_os = "ios")]
@@ -252,6 +255,7 @@ impl Mobile {
             handoff: None,
             #[cfg(target_os = "android")]
             composer,
+            provider_keys: None,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
             #[cfg(target_os = "ios")]
@@ -504,6 +508,9 @@ impl Mobile {
                 self.busy = false;
             }
             self.catalog.stop();
+        }
+        if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
+            self.provider_keys = None;
         }
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
@@ -1290,6 +1297,7 @@ impl Mobile {
                         app.directory.routes.clear();
                         app.folders = None;
                         app.browsing_unavailable = false;
+                        app.provider_keys = None;
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
@@ -1341,6 +1349,7 @@ impl Render for Mobile {
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
+            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
         };
         let header = div()
             .flex()
@@ -1382,6 +1391,10 @@ impl Render for Mobile {
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::ProviderKeys => self
+                .provider_keys
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
@@ -1433,6 +1446,14 @@ impl Mobile {
         self.probe_text.clear();
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
+        self.navigate(Screen::ProviderKeys, window, cx);
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1781,6 +1802,11 @@ impl Mobile {
                     .danger()
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+            )
+            .child(
+                button("provider-keys", "Provider API keys")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
             .child(
                 button("settings-input-test", "Input test")
