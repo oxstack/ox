@@ -7,6 +7,7 @@ use crate::ios_qr as qr;
 use crate::{
     catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
+    providers::Providers,
     remote::{self, Directory, Folders, Session},
     running, updates,
 };
@@ -52,6 +53,7 @@ enum Screen {
     Settings,
     Updates,
     Running,
+    Providers,
     InputTest,
 }
 
@@ -104,6 +106,7 @@ pub(crate) struct Mobile {
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
+    providers: Option<Entity<Providers>>,
     _subscriptions: Vec<Subscription>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
@@ -247,6 +250,7 @@ impl Mobile {
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
+            providers: None,
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
@@ -496,6 +500,11 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        // The provider screen holds the paired client it was opened for.
+        // Leaving it drops the wait and the form.
+        if self.screen == Screen::Providers && screen != Screen::Providers {
+            self.providers = None;
+        }
         self.screen = screen;
         self.error = None;
         if returning_to_conversation {
@@ -608,6 +617,7 @@ impl Mobile {
         self.client = Some(client);
         self.updates.reset();
         self.running.reset();
+        self.providers = None;
         self.folders = None;
         self.browsing_unavailable = false;
         // A new pairing has a different host; an open handoff form is stale.
@@ -1243,6 +1253,7 @@ impl Mobile {
                         app.client = None;
                         app.updates.reset();
                         app.running.reset();
+                        app.providers = None;
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -1308,6 +1319,7 @@ impl Render for Mobile {
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1344,6 +1356,10 @@ impl Render for Mobile {
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Providers => self
+                .providers
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -1397,6 +1413,14 @@ impl Mobile {
         self.probe_text.clear();
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.providers = Some(cx.new(|cx| Providers::new(client, window, cx)));
+        self.navigate(Screen::Providers, window, cx);
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1716,6 +1740,11 @@ impl Mobile {
                         running::refresh(app, window, cx);
                     },
                 )),
+            )
+            .child(
+                button("host-providers", "Providers")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
             )
             .child(
                 button("forget-pairing", "Remove paired host")
