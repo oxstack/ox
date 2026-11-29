@@ -4849,7 +4849,10 @@ impl Mobile {
             .client
             .as_ref()
             .map(|client| client.local_pairing_id().to_owned());
-        let settings = scroll("host-settings")
+        // Keep the full controls column taller than the viewport when it needs
+        // to scroll, so flexible account cards cannot shrink under later rows.
+        let settings = column()
+            .flex_shrink_0()
             .child(self.origin.clone())
             .child(
                 button("host-terminal", "Host terminal")
@@ -5040,7 +5043,7 @@ impl Mobile {
                     );
                 })),
         );
-        settings
+        scroll("host-settings").child(settings)
     }
 
     #[cfg(target_os = "ios")]
