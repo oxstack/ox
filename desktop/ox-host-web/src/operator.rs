@@ -64,7 +64,9 @@ enum Preset {
     AntigravityLogin,
     NativeSession,
 }
-use crate::terminal_protocol::{Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, size_allowed};
+use crate::terminal_protocol::{
+    Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, claude_login_url, size_allowed,
+};
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     matches!(
         timeout(
@@ -91,6 +93,13 @@ fn google_login_url(line: &str) -> bool {
                 && url.password().is_none()
                 && url.fragment().is_none()
         })
+}
+
+/// The stock Claude Code login prints the page on its own line, or after a
+/// short "visit:" prefix. Capture the complete line so terminal wrapping
+/// cannot hand the phone a truncated OAuth address.
+fn claude_login_line(line: &str) -> bool {
+    claude_login_url(line).is_some()
 }
 
 async fn project(app: &App, requested: Option<&Path>) -> Option<PathBuf> {
@@ -149,8 +158,11 @@ async fn operator(app: App, id: String, mut ws: WebSocket) {
         return;
     };
     let mut lease = None;
-    let login_matcher = matches!(request.preset, Preset::AntigravityLogin)
-        .then(|| Box::new(google_login_url) as ox_pty::LineMatcher);
+    let login_matcher = match request.preset {
+        Preset::AntigravityLogin => Some(Box::new(google_login_url) as ox_pty::LineMatcher),
+        Preset::ClaudeLogin => Some(Box::new(claude_login_line) as ox_pty::LineMatcher),
+        _ => None,
+    };
     let (cwd, mut cmd) = match request.preset {
         Preset::NativeSession => {
             let (Some(scope), Some(thread), None) =
