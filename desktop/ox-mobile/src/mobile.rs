@@ -4582,6 +4582,7 @@ impl Mobile {
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if !locked && app.screen != Screen::Projects {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.navigate(Screen::Projects, window, cx);
                         }
                     })),
@@ -4596,6 +4597,7 @@ impl Mobile {
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if !locked && app.screen != Screen::Catalog {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.open_catalog(window, cx);
                         }
                     })),
@@ -4610,6 +4612,7 @@ impl Mobile {
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if !locked && app.screen != Screen::Settings {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.interrupt_tap();
                             app.navigate(Screen::Settings, window, cx);
                             app.refresh_sign_in_status(window, cx);
                         }
