@@ -1,0 +1,468 @@
+//! The host's provider registry on the phone.
+//!
+//! This screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
+//! the web settings page. It shows only safe, projected values and adds one
+//! custom endpoint with one static model through the signed typed `Edit`
+//! request. It never accepts, stores or shows an API key value, imports no raw
+//! document, edits no permission and contacts no endpoint: the host validates
+//! and applies the change.
+use crate::{
+    keyboard_on_tap,
+    mobile::keyboard,
+    provider_setup::{self, ModelView, NewProvider, ProviderView, WIRE_CHOICES},
+};
+use gpui::{
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+};
+use ox_desk_core::settings_protocol::{
+    self as protocol,
+    model::{Outcome, Snapshot},
+};
+use ox_host_web::client::{self, PairedClient};
+use std::io;
+
+pub(crate) struct Providers {
+    client: PairedClient,
+    rows: Vec<ProviderView>,
+    revision: String,
+    registry_readable: bool,
+    /// True after the first successful snapshot. The add form stays hidden
+    /// until then, so a save always runs against a known revision and list.
+    loaded: bool,
+    message: Option<Message>,
+    busy: bool,
+    request: Option<Task<()>>,
+    id: Entity<InputState>,
+    name: Entity<InputState>,
+    base_url: Entity<InputState>,
+    env_key: Entity<InputState>,
+    model_id: Entity<InputState>,
+    model_name: Entity<InputState>,
+    context_window: Entity<InputState>,
+    wire: &'static str,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct Message {
+    success: bool,
+    text: SharedString,
+}
+
+impl Message {
+    fn success(text: impl Into<SharedString>) -> Self {
+        Self {
+            success: true,
+            text: text.into(),
+        }
+    }
+
+    fn error(text: impl Into<SharedString>) -> Self {
+        Self {
+            success: false,
+            text: text.into(),
+        }
+    }
+}
+
+impl Providers {
+    pub(crate) fn new(client: PairedClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let id = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. local_gateway"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Shown in OX"));
+        let base_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://models.example.test/v1"));
+        let env_key = cx.new(|cx| InputState::new(window, cx).placeholder("PROVIDER_API_KEY"));
+        let model_id = cx.new(|cx| InputState::new(window, cx).placeholder("upstream model ID"));
+        let model_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional display name"));
+        let context_window =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional, e.g. 131072"));
+        let subscriptions = [
+            &id,
+            &name,
+            &base_url,
+            &env_key,
+            &model_id,
+            &model_name,
+            &context_window,
+        ]
+        .into_iter()
+        .map(|field| {
+            cx.subscribe_in(field, window, |_, _, event, _, cx| {
+                keyboard(event);
+                cx.notify();
+            })
+        })
+        .collect();
+        let mut view = Self {
+            client,
+            rows: Vec::new(),
+            revision: String::new(),
+            registry_readable: true,
+            loaded: false,
+            message: None,
+            busy: false,
+            request: None,
+            id,
+            name,
+            base_url,
+            env_key,
+            model_id,
+            model_name,
+            context_window,
+            wire: "responses",
+            _subscriptions: subscriptions,
+        };
+        view.load(window, cx);
+        view
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime()?;
+            let request =
+                serde_json::to_value(protocol::Request::ReadRows).map_err(io::Error::other)?;
+            let reply = runtime.block_on(client.settings(request))?;
+            serde_json::from_value::<Snapshot>(reply).map_err(|_| {
+                io::Error::other("The host returned an unsupported settings response.")
+            })
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        this.revision.clone_from(&snapshot.revisions.registry);
+                        this.registry_readable = snapshot.registry.is_some();
+                        this.rows = provider_setup::providers(&snapshot);
+                        this.loaded = true;
+                        if !snapshot.issues.is_empty() {
+                            this.message = Some(Message::error(snapshot.issues.join(" ")));
+                        }
+                    }
+                    Err(error) => this.message = Some(Message::error(error.to_string())),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let add = NewProvider {
+            id: self.id.read(cx).value().to_string(),
+            name: self.name.read(cx).value().to_string(),
+            base_url: self.base_url.read(cx).value().to_string(),
+            wire_api: self.wire.to_owned(),
+            env_key: self.env_key.read(cx).value().to_string(),
+            model_id: self.model_id.read(cx).value().to_string(),
+            model_name: self.model_name.read(cx).value().to_string(),
+            context_window: self.context_window.read(cx).value().to_string(),
+        };
+        let request = match provider_setup::add_provider(&self.revision, &self.rows, &add) {
+            Ok(request) => request,
+            Err(message) => {
+                self.message = Some(Message::error(message));
+                cx.notify();
+                return;
+            }
+        };
+        let label = add.id.trim().to_owned();
+        let client = self.client.clone();
+        self.busy = true;
+        self.message = None;
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime()?;
+            let request = serde_json::to_value(request).map_err(io::Error::other)?;
+            let reply = runtime.block_on(client.settings(request))?;
+            serde_json::from_value::<Outcome>(reply).map_err(|_| {
+                io::Error::other("The host returned an unsupported settings response.")
+            })
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(Outcome::Applied) => {
+                        this.message =
+                            Some(Message::success(format!("Added provider {label} on the host.")));
+                        this.clear_form(window, cx);
+                        this.load(window, cx);
+                    }
+                    Ok(Outcome::ChangedOnDisk { .. }) => {
+                        this.message = Some(Message::error(
+                            "Settings changed on the host. Review the refreshed list before saving again.",
+                        ));
+                        this.load(window, cx);
+                    }
+                    Err(error) => {
+                        this.message = Some(Message::error(error.to_string()));
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wire = "responses";
+        for field in [
+            &self.id,
+            &self.name,
+            &self.base_url,
+            &self.env_key,
+            &self.model_id,
+            &self.model_name,
+            &self.context_window,
+        ] {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let required = !self.id.read(cx).value().trim().is_empty()
+            && !self.base_url.read(cx).value().trim().is_empty()
+            && !self.model_id.read(cx).value().trim().is_empty();
+        let mut protocols = div().flex().gap_2();
+        for (index, wire) in WIRE_CHOICES.into_iter().enumerate() {
+            let selected = self.wire == wire;
+            protocols = protocols.child(
+                button(("provider-wire", index), wire_label(wire))
+                    .selected(selected)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wire = wire;
+                        cx.notify();
+                    })),
+            );
+        }
+        column()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(section("Add one provider and static model", cx))
+            .child(field("Provider ID (required)", &self.id, busy, cx))
+            .child(field("Display name", &self.name, busy, cx))
+            .child(field("API endpoint (required)", &self.base_url, busy, cx))
+            .child(hint(
+                "HTTPS, or HTTP on a loopback host such as 127.0.0.1 or localhost.",
+                cx,
+            ))
+            .child(section("Protocol", cx))
+            .child(protocols)
+            .child(field(
+                "Key environment variable (optional)",
+                &self.env_key,
+                busy,
+                cx,
+            ))
+            .child(hint(
+                "Enter a variable name such as OPENROUTER_API_KEY. The key value stays on the host and is never sent from this screen.",
+                cx,
+            ))
+            .child(section("Static model", cx))
+            .child(field("Upstream model ID (required)", &self.model_id, busy, cx))
+            .child(field("Model display name", &self.model_name, busy, cx))
+            .child(field(
+                "Context window (optional)",
+                &self.context_window,
+                busy,
+                cx,
+            ))
+            .child(
+                button(
+                    "save-provider",
+                    if busy {
+                        "Saving…"
+                    } else {
+                        "Save provider on this host"
+                    },
+                )
+                .primary()
+                .disabled(busy || !required)
+                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+            )
+            .child(hint(
+                "The host validates this edit. Model discovery stays off, so OX uses only the static model above.",
+                cx,
+            ))
+    }
+}
+
+fn wire_label(wire: &str) -> &'static str {
+    match wire {
+        "responses" => "Responses",
+        "chat_completions" => "Chat completions",
+        "anthropic_messages" => "Anthropic messages",
+        _ => "Other",
+    }
+}
+
+impl Render for Providers {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.busy;
+        let mut view = scroll("providers")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Endpoint settings stay on this host. This screen never accepts, stores or shows an API key value, and it never contacts the endpoint."),
+            )
+            .when_some(self.message.as_ref(), |view, message| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(if message.success {
+                            cx.theme().success
+                        } else {
+                            cx.theme().danger
+                        })
+                        .child(message.text.clone()),
+                )
+            })
+            .child(
+                button(
+                    "refresh-providers",
+                    if busy { "Loading…" } else { "Refresh" },
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
+            );
+        if !self.loaded {
+            return view;
+        }
+        if !self.registry_readable {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child("The host could not read its provider registry. Correct it on the host, then refresh."),
+            );
+        }
+        if self.rows.is_empty() && !busy {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No providers are configured on this host yet."),
+            );
+        }
+        for provider in &self.rows {
+            view = view.child(card(provider, cx));
+        }
+        view.child(self.form(busy, cx))
+    }
+}
+
+fn card(provider: &ProviderView, cx: &Context<Providers>) -> gpui::Div {
+    let title = provider.name.clone().unwrap_or_else(|| provider.id.clone());
+    let endpoint = provider
+        .base_url
+        .clone()
+        .unwrap_or_else(|| "private value retained on the host".to_owned());
+    let wire = provider.wire_api.as_deref().unwrap_or("responses");
+    let env_key = provider
+        .env_key
+        .as_deref()
+        .map(|name| format!("Key environment variable: {name}"))
+        .unwrap_or_else(|| "No key environment variable".to_owned());
+    let models = if provider.models.is_empty() {
+        "No static models listed".to_owned()
+    } else {
+        provider
+            .models
+            .iter()
+            .map(model_label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut card = column()
+        .p_2()
+        .rounded_md()
+        .bg(cx.theme().secondary)
+        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(hint(format!("ID: {}", provider.id), cx))
+        .child(hint(format!("Endpoint: {endpoint}"), cx))
+        .child(hint(format!("Protocol: {wire}"), cx))
+        .child(hint(env_key, cx))
+        .child(hint(format!("Models: {models}"), cx));
+    if provider.has_private {
+        card = card.child(hint("Some values stay private on the host.", cx));
+    }
+    card
+}
+
+fn model_label(model: &ModelView) -> String {
+    let mut label = match (&model.name, &model.id) {
+        (Some(name), Some(id)) => format!("{name} ({id})"),
+        (Some(name), None) => format!("{name} (private ID)"),
+        (None, Some(id)) => id.clone(),
+        (None, None) => "private model".to_owned(),
+    };
+    if let Some(window) = model.context_window {
+        label.push_str(&format!(" · {window} tokens"));
+    }
+    label
+}
+
+fn field(
+    label: &'static str,
+    input: &Entity<InputState>,
+    busy: bool,
+    cx: &mut Context<Providers>,
+) -> gpui::Div {
+    let focus = input.read(cx).focus_handle(cx);
+    column()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(keyboard_on_tap(Input::new(input).disabled(busy), focus))
+}
+
+fn section(title: &'static str, cx: &Context<Providers>) -> gpui::Div {
+    div()
+        .mt_2()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(title)
+}
+
+fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+fn column() -> gpui::Div {
+    div().flex().flex_col().min_h_0().gap_2()
+}
+
+fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    column().id(id).flex_1().overflow_y_scroll()
+}
+
+fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).label(label).h(px(44.))
+}
