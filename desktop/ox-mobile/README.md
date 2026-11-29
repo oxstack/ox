@@ -92,6 +92,12 @@ text size.
 
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
+Type `@` to list files the host found in the open project and tap one to
+insert its path. On iPhone the list follows the UIKit caret through the
+whole draft, so a mention in the middle of a message works the same as on
+Android; the token is replaced in place and the text after it is kept. A tap
+only changes the draft; it never sends, reads the file or acts on another
+conversation.
 
 ## Sign in to ChatGPT from the phone
 
