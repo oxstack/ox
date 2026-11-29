@@ -79,6 +79,19 @@ fn inbox_evicts_the_oldest_tap_only_when_every_event_is_a_tap() {
 }
 
 #[test]
+fn enrollment_events_leave_cold_launch_taps_waiting_for_navigation() {
+    let mut inbox = Inbox::new();
+    let approval_ref = ApprovalRef::parse("AbCdEfGhIjKlMnOpQrSt").unwrap();
+    inbox.push(PushEvent::Tap(ApprovalTap {
+        approval_ref: approval_ref.clone(),
+    }));
+    inbox.push(PushEvent::Activated);
+    assert_eq!(inbox.drain_controls(), [PushEvent::Activated]);
+    assert!(inbox.drain_controls().is_empty());
+    assert_eq!(inbox.drain_taps(), [ApprovalTap { approval_ref }]);
+}
+
+#[test]
 fn inbox_discards_an_incoming_non_tap_when_it_is_full_of_taps() {
     let mut inbox = Inbox::new();
     for index in 0..MAX_PENDING_EVENTS {
