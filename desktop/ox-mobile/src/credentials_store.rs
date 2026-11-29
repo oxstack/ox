@@ -519,12 +519,13 @@ pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
 /// deterministic local reason.
 ///
 /// Callers hold the storage lock. The envelope is re-read and decoded here, so
-/// a record that changed since startup is preserved unless its active pairing
-/// still names `pairing` and that credential has `identity` and a local defect. Only that entry is
-/// removed; other pairings and unknown fields stay in the format. The rewritten
-/// envelope must be durable before the removal is reported, and a stale legacy
-/// record is cleaned up best-effort. Unreadable bytes are left for [`reset`].
-/// Returns whether the damaged pairing was removed.
+/// a record that changed since startup is preserved unless `pairing` still
+/// names the active credential with `identity` and a local defect. If the
+/// pairing is already absent, a previous attempt may have made the removal
+/// visible before the directory was synced. Rewrite the current envelope
+/// durably in either case, then clean up a stale legacy record best-effort.
+/// Unreadable bytes are left for [`reset`]. Returns whether the removal is
+/// confirmed.
 pub(crate) fn discard_damaged_active(
     storage: &mut impl Storage,
     pairing: &str,
@@ -536,19 +537,19 @@ pub(crate) fn discard_damaged_active(
     let Ok(mut envelope) = Envelope::decode(&bytes) else {
         return Ok(false);
     };
-    if envelope.active_pairing() != Some(pairing) {
-        return Ok(false);
+    check_pairing(pairing).map_err(io::Error::other)?;
+    if let Some(value) = envelope.credential(pairing) {
+        if envelope.active_pairing() != Some(pairing) {
+            return Ok(false);
+        }
+        let Ok(credential) = serde_json::from_value::<Credential>(value.clone()) else {
+            return Ok(false);
+        };
+        if credential.identity() != identity || credential.local_corruption().is_none() {
+            return Ok(false);
+        }
+        envelope.remove(pairing).map_err(io::Error::other)?;
     }
-    let Some(value) = envelope.credential(pairing) else {
-        return Ok(false);
-    };
-    let Ok(credential) = serde_json::from_value::<Credential>(value.clone()) else {
-        return Ok(false);
-    };
-    if credential.identity() != identity || credential.local_corruption().is_none() {
-        return Ok(false);
-    }
-    envelope.remove(pairing).map_err(io::Error::other)?;
     persist(storage, &envelope)?;
     // An envelope exists, so a legacy record is stale and never authoritative.
     retry_legacy_delete(storage);
@@ -1645,5 +1646,35 @@ mod tests {
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 0);
         assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn discard_damaged_active_can_finish_a_visible_removal() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let other = healthy(B, "other-token");
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![
+                    json!({ "pairing": one, "credential": broken.clone() }),
+                    json!({ "pairing": two, "credential": other.clone() }),
+                ],
+            )),
+            legacy(),
+        );
+        storage.visible_write = true;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).is_err());
+        let visible = storage.envelope.clone();
+        assert!(storage.legacy.is_some());
+
+        storage.visible_write = false;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.order, ["write", "write", "delete_legacy"]);
+        assert_eq!(storage.envelope, visible);
+        let saved = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(saved.active_pairing(), Some(two.as_str()));
+        assert_eq!(saved.credential(&two), Some(&other));
+        assert!(saved.credential(&one).is_none());
     }
 }
