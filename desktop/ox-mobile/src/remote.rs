@@ -61,6 +61,9 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
+    /// The host's own signed name, when it sent one. The phone shows this
+    /// instead of an address.
+    pub host_name: Option<String>,
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
@@ -115,6 +118,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .map(|entry| entry.path)
                             .collect(),
                         routes: directory.routes,
+                        host_name: link.directory.host_name.clone(),
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
@@ -169,6 +173,53 @@ pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
     }
 }
 
+/// The request id for the one move-destination inventory this phone asks for.
+/// The host echoes it, so a frame answering another request is not taken as
+/// this answer.
+const MOVE_DESTINATIONS_REQUEST: &str = "mobile-move-destinations";
+
+/// The authenticated `Client::WorkerHosts` inventory the browser's move
+/// controls read. It is a read: the host answers with the same rows the
+/// desktop picker uses, and this phone sends no move or grant change.
+pub(crate) fn move_destinations(
+    client: PairedClient,
+    project: PathBuf,
+) -> io::Result<serde_json::Value> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "worker_placement") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::move_destinations::OLDER_HOST,
+        ));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::WorkerHosts {
+            id: MOVE_DESTINATIONS_REQUEST.into(),
+            project,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorkerReply { id, result, error } if id == MOVE_DESTINATIONS_REQUEST => {
+                if let Some(error) = error {
+                    return Err(io::Error::other(error));
+                }
+                return result
+                    .ok_or_else(|| io::Error::other("The host did not return move destinations."));
+            }
+            Server::Error { id, message }
+                if id
+                    .as_deref()
+                    .is_none_or(|id| id == MOVE_DESTINATIONS_REQUEST) =>
+            {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Link {
     fn open(client: &PairedClient) -> io::Result<Self> {
         let runtime = client::runtime()?;
@@ -183,13 +234,18 @@ impl Link {
                 capabilities,
                 projects,
                 routes,
+                host,
                 ..
             } if ox_desk_core::host_protocol::supported(version) => Ok(Self {
                 socket,
                 input,
                 caps: capabilities,
                 version,
-                directory: Directory { projects, routes },
+                directory: Directory {
+                    projects,
+                    routes,
+                    host_name: host.and_then(|host| host.name),
+                },
             }),
             Server::Error { message, .. } => Err(io::Error::other(message)),
             _ => Err(io::Error::other(
@@ -201,6 +257,10 @@ impl Link {
 
 pub(crate) struct Session {
     pub store: Store,
+    /// The host-wide capabilities this subscription's Hello listed. The
+    /// destination review reads `session_moves` from here, as the browser
+    /// reads it from its own Hello.
+    pub caps: Vec<String>,
     socket: UnixStream,
 }
 
@@ -240,6 +300,7 @@ pub(crate) fn subscribe(
         .send(LinkEvent::Host(Box::new(first)))
         .map_err(io::Error::other)?;
     let client_id = getrandom::u64().map_err(io::Error::other)?;
+    let caps = link.caps.clone();
     let store = ReplicaTransport {
         request_prefix: format!("mobile-{client_id:016x}"),
         native_commands: true,
@@ -251,6 +312,7 @@ pub(crate) fn subscribe(
     Ok((
         Session {
             store,
+            caps,
             socket: close,
         },
         incoming,

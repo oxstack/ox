@@ -149,8 +149,12 @@ impl Store {
         self.remote().is_some()
     }
     pub fn can_move_session(&self, id: &str) -> bool {
+        self.has_capability(id, "move_session")
+    }
+    /// Whether the host granted this session the named capability.
+    pub fn has_capability(&self, id: &str, capability: &str) -> bool {
         self.remote()
-            .is_some_and(|remote| remote.can(id, "move_session"))
+            .is_some_and(|remote| remote.can(id, capability))
     }
     pub(crate) fn remote(&self) -> Option<&Remote> {
         if let Link::Host(r) = &self.link {

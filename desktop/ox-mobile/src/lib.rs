@@ -6,6 +6,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod destination_review;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(target_os = "ios")]
@@ -14,6 +16,8 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod move_destinations;
 mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
