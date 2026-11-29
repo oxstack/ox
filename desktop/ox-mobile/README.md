@@ -56,15 +56,11 @@ again** after reconnecting if an update could not reach the host.
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
-7. Open **Settings → Running processes** to see the host's live sessions.
+6. Open **Settings → Running processes** to see the host's live sessions.
    **End** ends an idle session and its idle workers. Transcript history is
    kept. The host refuses a session that started work, and the screen then
    shows the host's own list. A running turn, the warm draft process, an
    OpenCode route and a Codex process serving several sessions offer no end.
-
-**Permissions** changes the open session’s mode or sets the next conversation’s
-mode when the host offers it. The picker uses the modes the host offers for the
-session and respects inherited worker limits and the host’s starting policy.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
@@ -126,6 +122,12 @@ a registry that changed on the host are reported before the list is reloaded.
 Adding a provider keeps model discovery off, so OX uses only the static model
 listed. Editing, removing, presets, connection testing and discovery remain in
 the browser settings page.
+
+## Session permissions
+
+**Permissions** changes the open session’s mode or sets the next conversation’s
+mode when the host offers it. The picker uses the modes the host offers for the
+session and respects inherited worker limits and the host’s starting policy.
 
 ## Live Activity prototype (experimental, opt-in)
 
