@@ -1277,7 +1277,6 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
-                        app.details.reset(window, cx);
                         app.catalog.stop();
                         app.client = None;
                         app.account = Account::default();
@@ -1300,6 +1299,7 @@ impl Mobile {
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
+                        app.details.reset(window, cx);
                         app.browsing_unavailable = false;
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
