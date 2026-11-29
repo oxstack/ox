@@ -114,7 +114,11 @@ fi
 # Objective-C code calls them yet; this slice adds the code and its symbols,
 # not a runtime call site.
 app_bridge_link_flags=()
+activity_link_flags=()
 if [[ "$live_activity" == 1 ]]; then
+  if [[ "$platform" == iphoneos ]]; then
+    activity_link_flags=(-Xlinker -no_adhoc_codesign)
+  fi
   modules="$out/live-activity/modules"
   # The Swift target is the same triple the Objective-C and Rust steps use: the
   # simulator keeps its -simulator suffix, the arm64 device build has none. The
@@ -161,6 +165,7 @@ if [[ "$(uname)" == Darwin ]]; then
       "${objects[@]}" -Xlinker -force_load -Xlinker "$archive" -Xlinker -dead_strip \
       "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
       ${app_bridge_link_flags[@]+"${app_bridge_link_flags[@]}"} \
+      ${activity_link_flags[@]+"${activity_link_flags[@]}"} \
       ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
   else
     "$compiler" -target "$triple" -isysroot "$SDKROOT" \
@@ -184,6 +189,7 @@ if [[ "$live_activity" == 1 ]]; then
     "$app/Info.plist" live-activity/Support/OXLiveActivityWidget-Info.plist \
     "$extension/Info.plist"
   xcrun --sdk "$platform" swiftc "${flags[@]}" -emit-executable -module-name OXLiveActivityWidget \
+    ${activity_link_flags[@]+"${activity_link_flags[@]}"} \
     -lOXSessionActivity -o "$extension/OXLiveActivityWidget" \
     live-activity/Sources/OXLiveActivityWidget/*.swift
 fi
