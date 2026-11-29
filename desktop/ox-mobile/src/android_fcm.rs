@@ -29,6 +29,7 @@
 
 #![allow(dead_code)] // The settings UI that consumes this API is a follow-up.
 
+use crate::approval_routing::TapHint;
 use std::{
     collections::VecDeque,
     fmt,
@@ -105,7 +106,7 @@ impl fmt::Debug for RegistrationId {
 
 /// A canonical 43-character base64url approval reference from a typed intent.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApprovalRef(String);
+pub struct ApprovalRef(String, TapHint);
 
 impl ApprovalRef {
     pub fn parse(value: &str) -> Option<Self> {
@@ -125,11 +126,24 @@ impl ApprovalRef {
         // 32 bytes but re-encodes differently.
         CANONICAL_REF_TAILS
             .contains(&bytes[APPROVAL_REF_LEN - 1])
-            .then(|| Self(value.to_owned()))
+            .then(|| Self(value.to_owned(), TapHint::Legacy))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn pairing_hint(&self) -> &TapHint {
+        &self.1
+    }
+
+    fn from_intent(values: &[String]) -> Option<Self> {
+        match values {
+            [reference] => Self::parse(reference),
+            [reference, hint] => Self::parse(reference)
+                .map(|reference| Self(reference.0, TapHint::present(Some(hint)))),
+            _ => None,
+        }
     }
 }
 
@@ -595,14 +609,11 @@ mod android {
     /// canonical 43-character ref, then deduplicates a bounded store. A launch
     /// is an untrusted hint: nothing here approves, denies or routes anything.
     pub fn capture_launch_intent() {
-        let Ok(refs) = approval_refs_from_launch_intent() else {
+        let Ok(values) = approval_fields_from_launch_intent() else {
             return;
         };
-        let mut hub = hub();
-        for value in refs {
-            if let Some(reference) = ApprovalRef::parse(&value) {
-                hub.publish(Event::ApprovalRef(reference));
-            }
+        if let Some(reference) = ApprovalRef::from_intent(&values) {
+            hub().publish(Event::ApprovalRef(reference));
         }
     }
 
@@ -678,7 +689,7 @@ mod android {
         })
     }
 
-    fn approval_refs_from_launch_intent() -> Result<Vec<String>, String> {
+    fn approval_fields_from_launch_intent() -> Result<Vec<String>, String> {
         gpui_mobile::android::jni::with_env(|env| {
             let activity = gpui_mobile::android::jni::activity(env)?;
             let class =
@@ -700,17 +711,18 @@ mod android {
             }
             let array = unsafe { JObjectArray::<JObject>::from_raw(env, value.as_raw()) };
             let len = array.len(env).map_err(|error| error.to_string())?;
-            let mut refs = Vec::with_capacity(len);
+            if len > 2 {
+                return Ok(Vec::new());
+            }
+            let mut fields = Vec::with_capacity(len);
             for index in 0..len {
                 let item = array
                     .get_element(env, index)
                     .map_err(|error| error.to_string())?;
                 let value = gpui_mobile::android::jni::get_string(env, &item);
-                if !value.is_empty() {
-                    refs.push(value);
-                }
+                fields.push(value);
             }
-            Ok(refs)
+            Ok(fields)
         })
     }
 
@@ -826,6 +838,20 @@ mod tests {
 
     fn reference(seed: u8) -> ApprovalRef {
         ApprovalRef::parse(&canonical_ref(seed)).expect("valid fixture ref")
+    }
+
+    #[test]
+    fn typed_intent_keeps_a_malformed_hint_distinct_from_a_legacy_tap() {
+        let reference = canonical_ref(0);
+        let hint = canonical_ref(1);
+        let legacy = ApprovalRef::from_intent(&[reference.clone()]).unwrap();
+        let invalid = ApprovalRef::from_intent(&[reference.clone(), String::new()]).unwrap();
+        let routed = ApprovalRef::from_intent(&[reference, hint.clone()]).unwrap();
+        assert_eq!(legacy.pairing_hint(), &TapHint::Legacy);
+        assert_eq!(invalid.pairing_hint(), &TapHint::Malformed);
+        assert_eq!(routed.pairing_hint(), &TapHint::present(Some(&hint)));
+        assert_ne!(legacy, routed);
+        assert!(!format!("{routed:?}").contains(&hint));
     }
 
     #[test]

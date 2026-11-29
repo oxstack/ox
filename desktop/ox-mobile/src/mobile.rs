@@ -628,7 +628,12 @@ impl Mobile {
                                 if app.android_tap_booting {
                                     app.pending_android_tap = Some(reference);
                                 } else {
-                                    app.follow_tap(reference.as_str(), window, cx);
+                                    app.follow_tap(
+                                        reference.as_str(),
+                                        reference.pairing_hint(),
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }
                         })
@@ -1735,7 +1740,7 @@ impl Mobile {
         {
             self.bind_android_alerts(window, cx);
             if let Some(reference) = self.pending_android_tap.take() {
-                self.follow_tap(reference.as_str(), window, cx);
+                self.follow_tap(reference.as_str(), reference.pairing_hint(), window, cx);
             }
         }
     }
@@ -3314,22 +3319,39 @@ impl Mobile {
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        self.follow_tap(tap.approval_ref.as_str(), window, cx);
+        self.follow_tap(tap.approval_ref.as_str(), &tap.pairing_hint, window, cx);
     }
 
-    fn follow_tap(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Push carries an opaque reference without a host address. The moved
-        // conversation has not selected a new host for approval alerts.
-        if self.temporary_host {
-            self.notice =
-                Some("Choose the alert’s host in Paired hosts to review pending approvals.".into());
-            cx.notify();
-            return;
+    fn save_alert_routing_hint(&self, hint: Option<crate::approval_routing::PairingHint>) {
+        if let (Some(pairing), Some(client)) = (&self.pairing, &self.client) {
+            let _ = crate::credentials::save_routing_hint(pairing, client.local_pairing_id(), hint);
         }
+    }
+
+    fn follow_tap(
+        &mut self,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::approval_routing::TapHint;
+
         let Some(client) = self.client.clone().filter(|_| self.screen != Screen::Pair) else {
             return;
         };
         let pairing = client.local_pairing_id().to_owned();
+        let allowed = !self.temporary_host
+            && (!matches!(hint, TapHint::Routed(_)) || self.approval_alerts_enabled())
+            && self.pairing.as_ref().is_some_and(|saved| {
+                crate::credentials::accepts_approval_tap(saved, &pairing, hint).unwrap_or(false)
+            });
+        if !allowed {
+            self.interrupt_tap();
+            self.tap.warn(tap::Notice::ChoosePairedHost);
+            cx.notify();
+            return;
+        }
         let generation = self.tap.begin(reference, &pairing);
         // A newer tap cancels the lookup of the older one.
         drop(self.tap_task.take());
@@ -3343,9 +3365,66 @@ impl Mobile {
             return;
         }
         let reference = reference.to_owned();
+        if let TapHint::Routed(expected) = hint {
+            let expected = expected.clone();
+            let checking_client = client.clone();
+            let check = cx.background_spawn(async move {
+                host_client::runtime()?
+                    .block_on(crate::approval_routing::read_status(&checking_client))
+            });
+            self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let status = check.await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if !app.tap.bound_to(generation, &pairing) || !app.approval_alerts_enabled() {
+                        return;
+                    }
+                    match status {
+                        Ok(reply)
+                            if crate::approval_routing::status_hint(&reply).as_ref()
+                                == Some(&expected) =>
+                        {
+                            let still_saved = app.pairing.as_ref().is_some_and(|saved| {
+                                crate::credentials::accepts_approval_tap(
+                                    saved,
+                                    &pairing,
+                                    &TapHint::Routed(expected),
+                                )
+                                .unwrap_or(false)
+                            });
+                            if still_saved {
+                                app.lookup_tap(client, reference, generation, pairing, window, cx);
+                            } else {
+                                app.tap.settle(generation, tap::Notice::ChoosePairedHost);
+                                cx.notify();
+                            }
+                        }
+                        Ok(_) => {
+                            app.tap.settle(generation, tap::Notice::ChoosePairedHost);
+                            cx.notify();
+                        }
+                        Err(error) => {
+                            app.tap_looked_up(generation, pairing, Err(error), window, cx)
+                        }
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            self.lookup_tap(client, reference, generation, pairing, window, cx);
+        }
+    }
+
+    fn lookup_tap(
+        &mut self,
+        client: PairedClient,
+        reference: String,
+        generation: u64,
+        pairing: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lookup = cx.background_spawn(async move {
-            host_client::runtime()
-                .and_then(|runtime| runtime.block_on(client.lookup_approval(&reference)))
+            host_client::runtime()?.block_on(client.lookup_approval(&reference))
         });
         self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;

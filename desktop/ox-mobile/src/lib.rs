@@ -14,6 +14,7 @@ mod android_alerts;
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
+mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", test))]

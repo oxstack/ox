@@ -123,7 +123,7 @@ grep -Fq 'mod android_alerts;' "$mobile/src/lib.rs" || die "the local alert opt-
 grep -Fq 'android_alerts::initialize' "$mobile/src/lib.rs" || die "the local alert opt-in has no app-private storage"
 alerts="$mobile/src/mobile/android_alerts.rs"
 [[ -f "$alerts" ]] || die "the Android alert settings screen is missing"
-grep -Fq 'native_push_status' "$alerts" || die "the alert screen does not read the signed host status"
+grep -Fq 'approval_routing::read_status' "$alerts" || die "the alert screen does not read the signed host status"
 grep -Fq 'native_push_enable' "$alerts" || die "the alert screen cannot enroll this phone"
 grep -Fq 'native_push_disable' "$alerts" || die "the alert screen cannot revoke this phone"
 grep -Fq '"provider": "fcm"' "$alerts" || die "the alert screen does not enroll the FCM provider"
@@ -209,11 +209,12 @@ if grep -Fq 'CountDownLatch' "$fcm_java/OXNotificationPermission.java"; then
 fi
 grep -Fq 'ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL"' "$fcm_java/OXApprovalIntents.java" || die "the typed approval action is missing"
 grep -Fq 'EXTRA_APPROVAL_REF = "approval_ref"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not approval_ref"
+grep -Fq 'EXTRA_PAIRING_HINT = "pairing_hint"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not pairing_hint"
 if grep -Fq 'dev.ox.mobile.extra.APPROVAL_REF' "$fcm_java/OXApprovalIntents.java"; then
     die "the pilot intent reader still expects the old custom extra"
 fi
-[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 1 ]] ||
-    die "the pilot intent reader must read only the approval_ref extra"
+[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 2 ]] ||
+    die "the pilot intent reader must read only approval_ref and pairing_hint"
 grep -Fq 'REF_LENGTH = 43' "$fcm_java/OXApprovalIntents.java" || die "the intent ref length is not 43"
 grep -Fq 'MAX_STORED = 16' "$fcm_java/OXApprovalIntents.java" || die "the intent ref store is not bounded"
 grep -Fq 'ClassCastException' "$fcm_java/OXApprovalIntents.java" || die "a non-String approval extra must be rejected"

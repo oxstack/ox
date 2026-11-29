@@ -18,6 +18,7 @@
 //! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button, column};
+use crate::approval_routing::{self, PairingHint};
 use crate::{
     android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
@@ -82,18 +83,34 @@ impl EnrollmentCommand {
         matches!(self, Self::Disable)
     }
 
-    async fn run(self, client: PairedClient) -> io::Result<HostStatus> {
-        let reply = client::runtime()?.block_on(client.settings(self.request()))?;
-        match reply["status"].as_str() {
-            Some("not_configured") => Ok(HostStatus::NotConfigured),
-            Some("disabled") => Ok(HostStatus::Disabled),
-            Some("pending") => Ok(HostStatus::Pending),
-            Some("enabled") => Ok(HostStatus::Enabled),
-            _ => Err(io::Error::other(
-                "The host returned an unknown approval alert status.",
-            )),
+    async fn run(self, client: PairedClient) -> io::Result<(HostStatus, Option<PairingHint>)> {
+        let runtime = client::runtime()?;
+        if matches!(self, Self::Status) {
+            return parse_status(runtime.block_on(approval_routing::read_status(&client))?);
         }
+        let (status, _) = parse_status(runtime.block_on(client.settings(self.request()))?)?;
+        if status == HostStatus::Enabled
+            && let Ok(reply) = runtime.block_on(approval_routing::read_status(&client))
+        {
+            return parse_status(reply);
+        }
+        Ok((status, None))
     }
+}
+
+fn parse_status(reply: serde_json::Value) -> io::Result<(HostStatus, Option<PairingHint>)> {
+    let status = match reply["status"].as_str() {
+        Some("not_configured") => HostStatus::NotConfigured,
+        Some("disabled") => HostStatus::Disabled,
+        Some("pending") => HostStatus::Pending,
+        Some("enabled") => HostStatus::Enabled,
+        _ => {
+            return Err(io::Error::other(
+                "The host returned an unknown approval alert status.",
+            ));
+        }
+    };
+    Ok((status, approval_routing::status_hint(&reply)))
 }
 
 #[derive(Default)]
@@ -172,6 +189,10 @@ impl Alerts {
 }
 
 impl Mobile {
+    pub(super) fn approval_alerts_enabled(&self) -> bool {
+        self.alerts.on
+    }
+
     pub(super) fn android_alerts_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alerts = &self.alerts;
         let toggle = if alerts.can_disable() {
@@ -354,6 +375,10 @@ impl Mobile {
             return;
         }
         self.alerts.binding = Some(pairing.clone());
+        if !on {
+            self.interrupt_tap();
+        }
+        self.save_alert_routing_hint(None);
         self.alerts.generation = generation;
         self.alerts.on = on;
         self.alerts.error = None;
@@ -603,7 +628,12 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(status) => {
+                    Ok((status, hint)) => {
+                        if status != HostStatus::Pending {
+                            app.save_alert_routing_hint(
+                                hint.filter(|_| app.approval_alerts_enabled()),
+                            );
+                        }
                         app.alerts.host = Some(status);
                         app.alerts.host_checked = true;
                         app.alerts.error = None;
@@ -618,7 +648,10 @@ impl Mobile {
                         }
                         app.sync_android_alerts(window, cx);
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            app.save_alert_routing_hint(None);
+                        }
                         app.alerts.host_checked = true;
                         app.alerts.error =
                             Some("Could not reach this host's approval alert settings.");
