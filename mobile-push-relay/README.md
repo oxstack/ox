@@ -1,0 +1,372 @@
+# OX Mobile push relay
+
+The approval relay sends a fixed alert to an enrolled phone. The transport sends
+iPhone alerts to APNs and Android alerts through FCM. The durable store keeps
+registrations and queued events for a single-container pilot. Node 22.13 or
+newer runs the local tests.
+
+```sh
+node --test mobile-push-relay/test/*.test.js
+```
+
+## APNs transport
+
+```js
+import { ApnsPushAdapter, createApnsHttp2Transport } from './src/index.js';
+
+const transport = createApnsHttp2Transport();
+const apns = new ApnsPushAdapter({
+  key: apnsPrivateKeyPem,
+  keyId: apnsKeyId,
+  teamId: appleTeamId,
+  topic: 'dev.ox.mobile',
+  transport,
+});
+
+await apns.send({ routingToken, approvalRef, expiresAt });
+transport.close();
+```
+
+An alert carries the fixed text “OX needs your approval” and an opaque
+approval reference. The timeout is bounded by the event expiry. The transport
+reuses an HTTP/2 connection to Apple and uses an ES256 provider token.
+Send results distinguish provider acceptance, invalid device registrations,
+credential failures and transient errors.
+
+Durable enrollment, event deduplication, expiry-aware retries and per-host
+rate limits live in `SqliteRelayStore` below. The deployment pilot still needs
+a dedicated APNs key, an app enabled for push, and a TestFlight provisioning
+profile with the production APNs entitlement. Local tests use throwaway
+credentials and exercise the wire format without calling Apple.
+
+## FCM transport
+
+```js
+import { FcmPushAdapter, createFcmHttpTransport } from './src/index.js';
+
+const fcm = new FcmPushAdapter({
+  projectId: firebaseProjectId,
+  accessTokenProvider: () => getGoogleAccessToken(),
+  transport: createFcmHttpTransport(),
+});
+
+await fcm.send({ routingToken, approvalRef, expiresAt });
+```
+
+The caller supplies a Google OAuth access token for the Firebase Messaging
+scope. The transport uses the fixed FCM HTTP v1 endpoint, refuses redirects,
+and bounds the notification TTL by the event expiry. The relay pilot needs
+a Firebase service account authorized for the installed app.
+
+For Android clients registered with a Firebase Installation ID, configure
+the adapter with `targetField: 'fid'` and pass the installation ID as
+`routingToken`. The default `targetField: 'token'` accepts existing FCM
+registration tokens. Both send a single destination in the
+[FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
+## Durable event storage
+
+`SqliteRelayStore` is the pilot storage implementation. It uses the built-in
+`node:sqlite` module and one SQLite file, so registrations, queued work, leases
+and rate-limit windows survive a process restart. `RelayStore` is the async
+contract a Postgres deployment implements later with the same method
+semantics.
+
+```js
+import { Provider, PushDispatcher, SqliteRelayStore } from './src/index.js';
+
+const store = new SqliteRelayStore({
+  path: '/var/lib/ox-push-relay/relay.sqlite',
+  enqueueLimit: 60,
+  enqueueWindowMs: 60_000,
+});
+
+// hostId is already authenticated by the caller and opaque to the store.
+await store.registerInstallation({
+  hostId,
+  installationId,
+  provider: Provider.APNS,
+  routingToken,
+});
+
+const accepted = await store.enqueueDelivery({
+  hostId,
+  installationId,
+  eventRef: approvalRef,
+  expiresAt,
+});
+
+const dispatcher = new PushDispatcher({
+  store,
+  adapters: { apns, fcm }, // each is an adapter with async send(request)
+});
+
+const result = await dispatcher.dispatchBatch({ limit: 10 });
+
+await store.close();
+```
+
+### Dispatching a batch
+
+`dispatchBatch` claims at most `limit` due deliveries one at a time, handles
+each through the adapter for its provider, and only then claims the next. A
+slow provider call therefore cannot consume the lease time of a later delivery
+in the same batch. It calls `validateLease` immediately before every adapter
+send, so a rotation, revocation, lease expiry or event deadline that landed
+after the claim stops the send.
+
+- `delivered` calls `completeDelivery`.
+- `transient` calls `failDelivery` with the provider's Retry-After when it
+  sent one. The store refuses a retry that would start at or after the event
+  deadline, and `maxAttempts` bounds the retries.
+- `provider_auth` is retryable. APNs drops its cached provider token, so the
+  next bounded attempt signs a fresh one.
+- `invalid_token`, `invalid_request` and `expired` settle that delivery as a
+  permanent failure. The dispatcher does not revoke the registration: the
+  provider answer may be for a token that a rotation already replaced, and
+  revoking then would destroy the newer registration. The phone re-registers
+  when it learns its token is dead.
+
+A throw from an adapter, a lease check or a settlement write is isolated. The
+lease stays outstanding and can be reclaimed after it expires; the aggregate
+result counts it as `errors`. A bad batch request is rejected before any claim
+with `InvalidInputError`; a storage failure while claiming reaches the caller
+as the store's sanitized `StoreError`.
+
+The returned object has `claimed`, `sent`, `delivered`, `retried`, `failed`,
+`expired`, `staleLeases`, `skipped`, `errors` and a `results` array. A result
+item carries only the opaque `deliveryId`, a fixed status word and, for an
+error or skip, a fixed code (`no_adapter`, `unexpected_outcome`,
+`lease_check_failed`, `send_failed`, `settle_failed`). It never carries the
+routing token, the event reference or a provider reason or message.
+
+The other constructor settings are `maxAttempts` (5), `leaseMs` (30 seconds),
+`retryDelayMs` (5 seconds) and an injectable `now` function. Tests move `now`
+forward instead of sleeping.
+
+### What the store keeps
+
+The schema holds the opaque host id, the opaque paired-installation id, the
+provider (`apns` or `fcm`), the provider routing token while the registration
+is active, a registration generation, the opaque event reference, the event
+expiry, delivery state and attempts, and one fixed-window enqueue counter per
+host. It has no column for a prompt, session content, pairing private key or
+approval decision. Unknown input fields are refused, so a caller cannot
+smuggle content through the store API.
+
+The database file contains provider routing tokens. Protect it like any other
+credential store, and do not put it in logs or a shared backup. Errors carry a
+short code only (`open`, `schema`, `closed`); validation errors carry only a
+field name. Neither includes a token, an identifier value or a database path.
+
+Revocation sets the registration to `revoked` and removes its routing token
+from the logical row in the same transaction as the delivery invalidation. A
+revoked registration stores no token, and a new registration for the same
+binding is what stores one again. SQLite can still retain the old bytes in a
+WAL frame, a free page or a backup taken before the revocation, so treat the
+whole file and its backups as credentials until they are destroyed under the
+retention policy below.
+
+### Delivery semantics
+
+Provider delivery is **at-least-once**, not exactly-once. A claim leases a
+delivery for a bounded time. If the relay dies after APNs or FCM accepted the
+alert but before `completeDelivery`, the lease expires and another worker
+claims the same event and sends it again. The unique key
+`(hostId, registrationId, eventRef)` makes enqueue idempotent, so a retried
+enqueue returns the same delivery; it does not make the provider send
+idempotent. The phone must treat a repeated approval reference as the same
+event.
+
+- A delivery is claimed only while its registration is active, its generation
+  is current and its event expiry is still ahead. Expired queued and leased
+  deliveries are settled by the claim transaction and by `expireDeliveries()`.
+- `completeDelivery` and `failDelivery` check the lease deadline inside their
+  write transaction. A worker whose lease ran out, even before another claim
+  reclaimed it, gets `stale_lease`; a completion cannot mark it delivered and
+  a failure cannot retry or settle it. A live lease whose event deadline
+  passed becomes `expired` from either call.
+- A sender re-checks with `validateLease` immediately before it calls APNs or
+  FCM. That covers a rotation, revocation, lease expiry or event expiry that
+  landed after the claim. The check narrows the window; it cannot remove
+  at-least-once redelivery.
+- A new provider token or provider starts a new generation. A revocation uses
+  the same `(hostId, installationId)` binding. Both invalidate every queued and
+  leased delivery for that registration and leave every other host's state
+  untouched. An invalidated delivery stays the record for that event
+  reference; sending it again requires a new event reference.
+- New enqueues consume a fixed window per host. Duplicates, expired events and
+  rejected registrations do not consume a slot. The window is persisted, so a
+  reopen does not reset it, and it is keyed only by host, so one host cannot
+  rate-limit another.
+- `failDelivery` returns a retry to `queued` only while attempts remain and the
+  next attempt starts before the event expiry. The dispatcher settles a
+  permanent token failure for that delivery alone; it does not revoke the
+  registration, because the rejected token may already be an old generation.
+
+For Postgres, implement `RelayStore` with a real transaction around
+`claimDeliveries` (`SELECT … FOR UPDATE SKIP LOCKED`), the same unique key and
+the same invalidation rules, including removing the token on revocation. Its
+`validateLease` joins the registration and checks the current generation. The
+interface is already asynchronous, so callers do not change.
+
+### Retention
+
+Delivery rows are also the enqueue deduplication record: a repeated
+`(hostId, registrationId, eventRef)` returns the same row even after a reopen.
+Terminal rows (`delivered`, `failed`, `expired`, `invalidated`) are therefore
+kept, while delivery rows and their attempt counts accumulate. The store does
+not run a background purge, so the pilot operator chooses the retention.
+
+- Keep a terminal delivery for at least the longest event lifetime plus the
+  client's retry window (a day is a safe starting point). Deleting it earlier
+  lets a very late duplicate enqueue create a new delivery and send the alert
+  again.
+- Thereafter delete terminal rows in a maintenance transaction, oldest first.
+  Delete revoked registrations and their deliveries together; do not delete an
+  `active` registration that a phone still uses. `enqueue_windows` rows can be
+  dropped once their window is older than `enqueueWindowMs`.
+- `VACUUM` after a large purge if the file size matters. It is a physical
+  rewrite, not a substitute for the credential handling above.
+- The schedule is a deployment responsibility. Run it as the same user and
+  against the same file, or not at all while the relay writes. A restore must
+  not resurrect a token that a later revocation removed.
+
+### The single-container pilot
+
+The pilot assumes one relay container with one SQLite file on a dedicated
+volume. The process may be restarted or replaced; do not run two long-lived
+relays against the same file. Startup is safe when several processes open a
+fresh file at the same time: the journal-mode switch is retried and the schema
+version is read under the schema-creation write transaction, so exactly one
+schema is created. That covers a container that starts a supervisor and a
+worker together.
+
+Give the store an existing directory owned by the relay user with mode `0700`
+and mount only that directory as writable. The store creates `relay.sqlite`
+and SQLite's `relay.sqlite-wal` and `relay.sqlite-shm` beside it; it does not
+create a missing parent. Keep the directory off shared volumes and out of
+container images, and back it up only with the same access control as the
+token. A read-only or absent parent fails with `StoreError` code `open`, with
+no path in the message.
+
+## Host HTTP API
+
+`createHostApi` in `src/http/host-api.js` is the request handler the OX host
+calls to register a paired phone, revoke it and enqueue an approval alert. It
+is not a server: the deployment supplies the listener and the store, a
+separate worker claims deliveries and calls APNs or FCM, and this package
+starts no process of its own. Import it directly; it is deliberately not
+re-exported from `src/index.js`.
+
+```js
+import { createServer } from 'node:http';
+import { createHostApi } from './src/http/host-api.js';
+
+const handle = createHostApi({
+  store,
+  // Trusted runtime configuration, one entry per OX host. Generate each value
+  // with generateHostCredential() from ./src/http/host-auth.js and deliver it
+  // to that host out of band.
+  hosts: [
+    { hostId: 'host-…', credentials: [currentCredential, previousCredential] },
+  ],
+  maxBodyBytes: 8 * 1024, // default; may be lowered, never above 64 KiB
+  maxNotificationLifetimeMs: 10 * 60_000, // default upper bound on expiry
+});
+
+// The deployment owns the listener. Tests use an ephemeral loopback port.
+createServer(handle).listen(8080, '127.0.0.1');
+```
+
+### Trust and transport
+
+**TLS is required at the deployment ingress.** The handler writes plain HTTP
+and `createHostApi` creates no socket. Terminate TLS at the ingress in front of
+the relay, never expose the handler on a plaintext port, and keep the relay
+reachable only by the hosts it serves. Plain HTTP is only for a loopback test.
+
+Only an OX host holds a credential. **The OX host pairs and authenticates its
+phones locally and is the only caller of this API.** It decides when a device
+is registered or removed and sends those events here; the relay does not learn
+how a phone proved itself to the host. **There is no phone-to-relay pairing,
+device-token or approval endpoint**, and a phone never talks to this API.
+
+Each credential is 32 random bytes in base64url (43 characters), provisioned
+from trusted runtime configuration. The relay indexes SHA-256 digests of the
+credentials in memory and never keeps the raw values. Several credentials may
+be listed for one host so a new one can be rotated in before the old one is
+retired; a credential listed for two different hosts is a configuration error
+and construction fails. Missing, malformed and unknown credentials all get the
+same `401`. The credential in the request is the only source of the opaque
+host id: a body field named `hostId` is an unknown field and is refused.
+
+### Endpoints
+
+Every request to one of these endpoints needs `Authorization: Bearer
+<credential>` and `Content-Type: application/json` (`charset=utf-8` is
+accepted). Any other path, and any query string, is `404` before the credential
+is read.
+
+| Method | Path | Body | Success |
+| --- | --- | --- | --- |
+| `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` | `200 {"status":"registered"}` |
+| `DELETE` | `/v1/registrations` | `{"installationId"}` | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+
+`provider` is `apns` or `fcm`. `expiresAt` is epoch milliseconds on the relay
+clock; it must be in the future and no further ahead than
+`maxNotificationLifetimeMs`. A repeated `(host, installation, eventRef)` returns
+`duplicate` and is the same delivery, matching the store's at-least-once
+semantics. The lifetime bound keeps a queued alert from outliving the approval
+it points at; a deployment that needs longer-lived approvals raises it on
+purpose.
+
+### Body limits
+
+A body is one flat UTF-8 JSON object with scalar values and exactly the fields
+above. An array, `null`, invalid UTF-8, invalid JSON, a duplicate key, an
+unknown field or a wrong value type is `400 {"error":"bad_request"}`. The
+handler keeps at most `maxBodyBytes` of a request: a larger declared
+`Content-Length` is refused before reading, and a streamed body is answered
+with `413` and its connection closed at the first byte past the bound, without
+waiting for the client to finish sending. Every response is a fixed string
+under 128 bytes.
+
+The bound is on bytes, not on time. An under-limit body that trickles in is
+still a slow request, and this handler adds no timer: the deployment's server
+or TLS ingress must set header and body read timeouts in front of it.
+
+### Responses
+
+Every response carries `Cache-Control: no-store` and
+`Content-Type: application/json; charset=utf-8`. Bodies are fixed statuses and
+never contain a credential, a provider token, a host id, another host's data or
+a value copied from the request.
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| `400` | `{"error":"bad_request"}` | malformed body, field or value |
+| `400` | `{"error":"expired"}` | `expiresAt` has passed |
+| `400` | `{"error":"expiry_too_far"}` | beyond `maxNotificationLifetimeMs` |
+| `401` | `{"error":"unauthorized"}` | missing, malformed or unknown credential |
+| `404` | `{"error":"not_found"}` | unknown path or a query string |
+| `404` | `{"error":"not_registered"}` | this host has no such installation |
+| `405` | `{"error":"method_not_allowed"}` | `Allow` lists the accepted methods |
+| `410` | `{"error":"revoked"}` | the installation was revoked |
+| `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
+| `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
+| `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
+| `500` | `{"error":"internal"}` | unexpected handler failure |
+| `503` | `{"error":"store_unavailable"}` | the store failed or is closed |
+
+`429` carries `Retry-After` in whole seconds, derived from the store's
+`retryAfterMs`. A store error is logged nowhere and reported only as `503`; the
+handler never includes the store's message, a database path or request input.
+The handler logs nothing at all, so a rejected credential and the request that
+carried it are never written down.
+
+- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+
+- [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
+- [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
