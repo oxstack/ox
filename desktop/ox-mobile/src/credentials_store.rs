@@ -19,6 +19,11 @@
 //! A decode failure is reported as [`io::ErrorKind::InvalidData`], separately
 //! from a temporary storage-access failure, so the UI can offer an explicit
 //! [`reset`] only for data this build cannot read.
+//!
+//! A credential that decodes but whose saved software key or cookie cannot be
+//! opened is a narrower case: [`discard_damaged_active`] removes that one
+//! pairing on explicit request, after revalidating its identity under the
+//! storage lock, and leaves every other record in place.
 
 use ox_host_web::client::{Credential, canonical_origin};
 use serde::{Deserialize, Serialize};
@@ -510,16 +515,58 @@ pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Write the envelope that no longer holds the removed pairing and remove the
-/// legacy record, but only after the new envelope is durable. A merely visible
-/// write is a failed removal: the old host could return on the next start.
-fn finish_removal(storage: &mut impl Storage, envelope: &Envelope) -> io::Result<()> {
+/// Remove the active pairing when its saved credential cannot be opened for a
+/// deterministic local reason.
+///
+/// Callers hold the storage lock. The envelope is re-read and decoded here, so
+/// a record that changed since startup is preserved unless its active pairing
+/// still names `pairing` and that credential has `identity` and a local defect. Only that entry is
+/// removed; other pairings and unknown fields stay in the format. The rewritten
+/// envelope must be durable before the removal is reported, and a stale legacy
+/// record is cleaned up best-effort. Unreadable bytes are left for [`reset`].
+/// Returns whether the damaged pairing was removed.
+pub(crate) fn discard_damaged_active(
+    storage: &mut impl Storage,
+    pairing: &str,
+    identity: &str,
+) -> io::Result<bool> {
+    let Some(bytes) = storage.envelope()? else {
+        return Ok(false);
+    };
+    let Ok(mut envelope) = Envelope::decode(&bytes) else {
+        return Ok(false);
+    };
+    if envelope.active_pairing() != Some(pairing) {
+        return Ok(false);
+    }
+    let Some(value) = envelope.credential(pairing) else {
+        return Ok(false);
+    };
+    let Ok(credential) = serde_json::from_value::<Credential>(value.clone()) else {
+        return Ok(false);
+    };
+    if credential.identity() != identity || credential.local_corruption().is_none() {
+        return Ok(false);
+    }
+    envelope.remove(pairing).map_err(io::Error::other)?;
+    persist(storage, &envelope)?;
+    // An envelope exists, so a legacy record is stale and never authoritative.
+    retry_legacy_delete(storage);
+    Ok(true)
+}
+
+fn persist(storage: &mut impl Storage, envelope: &Envelope) -> io::Result<()> {
     let bytes = envelope.encode().map_err(io::Error::other)?;
     if storage.write(&bytes)? != Committed::Durable {
         return Err(io::Error::other(
             "Could not confirm the pairing removal on this phone. Try again.",
         ));
     }
+    Ok(())
+}
+
+fn finish_removal(storage: &mut impl Storage, empty: &Envelope) -> io::Result<()> {
+    persist(storage, empty)?;
     remove_legacy(storage)
 }
 
@@ -566,6 +613,8 @@ mod tests {
     const B: &str = "https://bravo.example.ts.net";
     const TOKEN: &str = "synthetic-token-4f1c";
     const KEY: &str = "c3ludGhldGlj";
+    // A synthetic valid P-256 scalar: 32 bytes of one.
+    const VALID_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
     const EXTRA: &str = "future-metadata-9a2e";
 
     fn id(n: u8) -> String {
@@ -574,6 +623,16 @@ mod tests {
 
     fn cred(origin: &str, token: &str) -> Value {
         json!({ "origin": origin, "key": { "Software": KEY }, "token": token })
+    }
+
+    fn healthy(origin: &str, token: &str) -> Value {
+        json!({ "origin": origin, "key": { "Software": VALID_KEY }, "token": token })
+    }
+
+    fn identity(value: &Value) -> String {
+        serde_json::from_value::<Credential>(value.clone())
+            .unwrap()
+            .identity()
     }
 
     fn entry(pairing: &str, origin: &str, token: &str) -> Value {
@@ -1442,5 +1501,149 @@ mod tests {
         storage.visible_write = false;
         assert!(!reset(&mut storage).unwrap());
         assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn discard_damaged_active_removes_only_the_matching_corrupt_entry() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let original = json!({
+            "version": VERSION,
+            "active": one,
+            "hosts": [
+                { "pairing": one, "credential": broken.clone(), "label": EXTRA },
+                { "pairing": two, "credential": healthy(B, "other-token") },
+            ],
+            "future_envelope_field": EXTRA,
+        });
+        let mut storage = Memory::new(Some(bytes(original.clone())), legacy());
+
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.order, ["write", "delete_legacy"]);
+        assert!(storage.legacy.is_none());
+
+        let after: Value = serde_json::from_slice(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(after["active"], json!(two));
+        assert_eq!(after["hosts"], json!([original["hosts"][1].clone()]));
+        assert_eq!(after["future_envelope_field"], json!(EXTRA));
+    }
+
+    #[test]
+    fn discard_damaged_active_removes_a_malformed_cookie_entry() {
+        let one = id(1);
+        let broken = json!({
+            "origin": A,
+            "key": { "Software": VALID_KEY },
+            "token": "synthetic\ncookie",
+        });
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": broken.clone() })],
+            )),
+            None,
+        );
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn discard_damaged_active_preserves_a_usable_or_unclassified_record() {
+        let one = id(1);
+        let usable = healthy(A, TOKEN);
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": usable.clone() })],
+            )),
+            legacy(),
+        );
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&usable)).unwrap());
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+
+        // A Secure Enclave reference is deliberately never classified: whether
+        // its key is missing is a Keychain answer, not stored-data corruption.
+        #[cfg(target_os = "macos")]
+        {
+            let one = id(1);
+            let enclave = json!({
+                "origin": A,
+                "key": { "Enclave": "c3ludGhldGlj" },
+                "token": TOKEN,
+            });
+            let mut storage = Memory::new(
+                Some(stored(
+                    &one,
+                    vec![json!({ "pairing": one, "credential": enclave.clone() })],
+                )),
+                None,
+            );
+            assert!(!discard_damaged_active(&mut storage, &one, &identity(&enclave)).unwrap());
+            assert_eq!(storage.writes, 0);
+        }
+    }
+
+    #[test]
+    fn discard_damaged_active_preserves_a_record_whose_identity_changed() {
+        let one = id(1);
+        let broken = cred(A, TOKEN);
+        let mut storage = Memory::new(
+            Some(stored(
+                &one,
+                vec![json!({ "pairing": one, "credential": broken.clone() })],
+            )),
+            None,
+        );
+        let stale_identity = identity(&healthy(A, "a-newer-token"));
+        assert!(!discard_damaged_active(&mut storage, &one, &stale_identity).unwrap());
+        assert_eq!(storage.writes, 0);
+
+        // Unreadable bytes are the structural reset's case, not this one.
+        let mut storage = Memory::new(Some(b"not json".to_vec()), None);
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.writes, 0);
+    }
+
+    #[test]
+    fn recovery_of_one_pairing_cannot_remove_another_using_the_same_credential() {
+        let (one, two) = (id(1), id(2));
+        let broken = cred(A, TOKEN);
+        let stored = bytes(json!({
+            "version": VERSION,
+            "active": two,
+            "hosts": [
+                {"pairing": one, "credential": broken.clone()},
+                {"pairing": two, "credential": broken.clone()},
+            ],
+        }));
+        let mut storage = Memory::new(Some(stored.clone()), None);
+        assert!(!discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap());
+        assert_eq!(storage.envelope, Some(stored));
+        assert_eq!(storage.writes, 0);
+    }
+
+    #[test]
+    fn discard_damaged_active_reports_access_and_durability_failures() {
+        let one = id(1);
+        let broken = cred(A, TOKEN);
+        let stored = stored(
+            &one,
+            vec![json!({ "pairing": one, "credential": broken.clone() })],
+        );
+        let mut storage = Memory::new(Some(stored.clone()), legacy());
+        storage.fail_read_envelope = true;
+        let error = discard_damaged_active(&mut storage, &one, &identity(&broken)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(Some(stored), legacy());
+        storage.visible_write = true;
+        assert!(discard_damaged_active(&mut storage, &one, &identity(&broken)).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
     }
 }

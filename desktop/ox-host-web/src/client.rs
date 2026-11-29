@@ -98,6 +98,21 @@ pub struct Credential {
     key: SavedKey,
     token: String,
 }
+
+/// A saved credential defect that is decidable from the stored value alone.
+///
+/// These are the only local failures the phone may treat as permanent: a
+/// software key its own decoder rejects, and a token its own cookie encoder
+/// rejects. A missing Secure Enclave key, a Keychain error, a network answer
+/// and a temporary access failure are deliberately not represented here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalCorruption {
+    /// The saved software signing key is not a valid P-256 signing key.
+    SigningKey,
+    /// The saved device token cannot be sent as an authentication cookie.
+    Cookie,
+}
+
 #[derive(Clone)]
 pub struct PairedClient {
     origin: String,
@@ -202,12 +217,15 @@ impl DeviceKey {
         let saved = SavedKey::Software(B64.encode(key.to_bytes()));
         (Self::Software(key), saved)
     }
+    fn decode_software_key(text: &str) -> Option<SigningKey> {
+        B64.decode(text)
+            .ok()
+            .and_then(|bytes| SigningKey::from_slice(&bytes).ok())
+    }
+
     fn load(saved: &SavedKey) -> io::Result<Self> {
         match saved {
-            SavedKey::Software(text) => B64
-                .decode(text)
-                .ok()
-                .and_then(|v| SigningKey::from_slice(&v).ok())
+            SavedKey::Software(text) => Self::decode_software_key(text)
                 .map(Self::Software)
                 .ok_or_else(|| io::Error::other("Invalid saved device key")),
             #[cfg(target_os = "macos")]
@@ -353,6 +371,32 @@ async fn register_kind(
 impl Credential {
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// A deterministic local defect, if this saved credential has one.
+    ///
+    /// Only the two checks [`PairedClient::new`] performs on local data are
+    /// classified. A Secure Enclave reference is never classified: whether a
+    /// key is missing is a Keychain answer, not a property of the stored
+    /// credential, and platform errors other than a missing key leave the
+    /// outcome unclear.
+    pub fn local_corruption(&self) -> Option<LocalCorruption> {
+        match &self.key {
+            SavedKey::Software(text) => {
+                if DeviceKey::decode_software_key(text).is_none() {
+                    return Some(LocalCorruption::SigningKey);
+                }
+            }
+            // Whether a Secure Enclave key is missing is a Keychain answer,
+            // not a property of the stored bytes.
+            #[cfg(target_os = "macos")]
+            SavedKey::Enclave(_) => {}
+        }
+        let cookie = header::HeaderValue::from_str(&format!("{COOKIE}={}", self.token));
+        if cookie.is_err() {
+            return Some(LocalCorruption::Cookie);
+        }
+        None
     }
 
     /// An opaque, non-secret identifier for this pairing. It scopes private
@@ -869,6 +913,33 @@ impl PairedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn credential(key: &str, token: &str) -> Credential {
+        serde_json::from_value(json!({
+            "origin": "https://build.tail.ts.net",
+            "key": { "Software": key },
+            "token": token,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn local_corruption_classifies_only_local_key_and_cookie_defects() {
+        // One is a valid P-256 scalar; the value itself is synthetic.
+        let valid_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        assert_eq!(
+            credential(valid_key, "synthetic-token").local_corruption(),
+            None
+        );
+        assert_eq!(
+            credential("not-a-signing-key", "synthetic-token").local_corruption(),
+            Some(LocalCorruption::SigningKey)
+        );
+        assert_eq!(
+            credential(valid_key, "synthetic\ncookie").local_corruption(),
+            Some(LocalCorruption::Cookie)
+        );
+    }
 
     #[test]
     fn conflict_is_reported_as_a_stale_snapshot() {

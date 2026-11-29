@@ -365,6 +365,10 @@ pub(crate) struct Mobile {
     /// Set only when stored pairing data cannot be decoded. A temporary
     /// access failure leaves this false, so the reset action is not offered.
     unreadable_storage: bool,
+    /// The active pairing whose saved credential decoded but is damaged.
+    /// Holds the opaque local identity for the locked revalidation; never
+    /// displayed.
+    damaged_pairing: Option<remote::DamagedPairing>,
     notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
@@ -662,6 +666,7 @@ impl Mobile {
             busy: false,
             error: None,
             unreadable_storage: false,
+            damaged_pairing: None,
             notice: None,
             request: None,
             events: None,
@@ -1220,11 +1225,26 @@ impl Mobile {
     }
 
     /// The cached load failed before a screen was shown. Only unreadable bytes
-    /// offer the reset; a temporary access failure keeps the data and shows
-    /// the error alone.
+    /// offer the structural reset, and only a typed local defect offers the
+    /// damaged-pairing removal; a temporary access failure keeps the data and
+    /// shows the error alone.
     fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
-        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.note_load_failure(&error);
         self.failure(error, cx);
+    }
+
+    /// Remember which explicit recovery, if any, this load error allows.
+    fn note_load_failure(&mut self, error: &io::Error) {
+        if let Some(damaged) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<remote::DamagedPairing>())
+        {
+            self.damaged_pairing = Some(damaged.clone());
+            self.unreadable_storage = false;
+        } else {
+            self.damaged_pairing = None;
+            self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        }
     }
 
     /// Explicitly discard stored pairing data this build cannot read, then let
@@ -1268,6 +1288,50 @@ impl Mobile {
                         app.unreadable_storage = false;
                         app.notice =
                             Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Explicitly remove one pairing whose saved device key or session is
+    /// damaged, then let the user pair again. Never runs on its own. The
+    /// identity is revalidated against the stored record under the storage
+    /// lock, so a changed or usable record is preserved.
+    fn reset_damaged_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(damaged) = self.damaged_pairing.clone() else {
+            return;
+        };
+        if self.busy || self.screen != Screen::Pair {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::discard_damaged(damaged) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "Pairing removed from this phone. Revoke the old device on the host, then pair again."
+                                .into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.damaged_pairing = None;
+                        app.open_hosts(window, cx);
+                        app.notice = Some(
+                            "The saved pairing changed or is usable; nothing was removed.".into(),
+                        );
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -1467,7 +1531,7 @@ impl Mobile {
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
-                            app.unreadable_storage = true;
+                            app.note_load_failure(&error);
                         }
                         let error = if matches!(
                             error.kind(),
@@ -1568,6 +1632,7 @@ impl Mobile {
         self.client = Some(client);
         self.pair_back = None;
         self.unreadable_storage = false;
+        self.damaged_pairing = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -3745,6 +3810,20 @@ impl Mobile {
                 )
                 .disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
+        .when(self.damaged_pairing.is_some(), |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again."),
+            )
+            .child(
+                button(
+                    "discard-damaged-pairing",
+                    if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
             )
         })
         .child(
