@@ -15,16 +15,43 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
+/// The saved host list type, re-exported so the screen does not reach into the
+/// private credentials model.
+pub(crate) use crate::credentials_store::PairedHost;
+
+pub(crate) fn cached_client() -> io::Result<Option<(String, String, PairedClient)>> {
     let credential = crate::credentials::load()?;
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     eprintln!("OX Mobile Keychain lookup succeeded");
-    credential.as_ref().map(paired_client).transpose()
+    credential
+        .as_ref()
+        .map(|(pairing, credential)| {
+            paired_client(credential).map(|(origin, client)| (pairing.clone(), origin, client))
+        })
+        .transpose()
 }
 
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
     let origin = credential.origin();
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
+}
+
+/// Every saved pairing with its canonical origin. This reads the phone's
+/// storage only: listing hosts makes no request to a host.
+pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
+    crate::credentials::hosts()
+}
+
+/// Open one saved pairing by its local reference.
+///
+/// The client is built before the choice is recorded, so a saved credential
+/// that cannot be opened leaves the previous active host in place. Only after
+/// the client exists does the phone persist this pairing as its choice.
+pub(crate) fn select(pairing: &str) -> io::Result<(String, PairedClient)> {
+    let credential = crate::credentials::credential(pairing)?;
+    let (origin, client) = paired_client(&credential)?;
+    crate::credentials::activate(pairing)?;
+    Ok((origin, client))
 }
 
 /// Explicitly discard pairing data this build cannot read. Only the Pair
@@ -33,7 +60,7 @@ pub(crate) fn reset() -> io::Result<bool> {
     crate::credentials::reset()
 }
 
-pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient)> {
+pub(crate) fn pair(address: String, code: String) -> io::Result<(String, String, PairedClient)> {
     let runtime = client::runtime()?;
     let credential = if code.trim().is_empty() && !address.contains("#pair=") {
         runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?
@@ -42,20 +69,34 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
         runtime.block_on(client::register_phone(invitation, "OX Mobile"))?
     };
     let (origin, client) = paired_client(&credential)?;
-    if let Err(error) = crate::credentials::save(&credential) {
-        let _ = runtime.block_on(client.revoke_self());
-        let _ = credential.discard_key();
-        return Err(error);
-    }
-    Ok((origin, client))
+    let pairing = match crate::credentials::save(&credential) {
+        Ok(pairing) => pairing,
+        Err(error) => {
+            let _ = runtime.block_on(client.revoke_self());
+            let _ = credential.discard_key();
+            return Err(error);
+        }
+    };
+    Ok((pairing, origin, client))
 }
 
-pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
+/// Remove this phone's saved pairing for one host. Other saved hosts stay in
+/// the envelope. Returns the pairing that is active afterwards, or `None` when
+/// no host remains, and a warning when the host could not be told to revoke
+/// this device.
+pub(crate) fn remove(
+    client: PairedClient,
+    pairing: String,
+) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
-    crate::credentials::clear()?;
-    Ok(revoked.err().map(|_| {
-        "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
-    }))
+    let next = crate::credentials::remove(&pairing)?;
+    Ok((
+        next,
+        revoked.err().map(|_| {
+            "Pairing removed from this phone. Remove the device on the host to revoke it there."
+                .into()
+        }),
+    ))
 }
 
 pub(crate) struct Directory {

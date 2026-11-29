@@ -45,6 +45,13 @@ simulator launch check runs without one.
    installation `install.sh` did not create shows its status and guidance with
    no controls.
 
+**Projects → Paired hosts** lists every host saved on this phone, marks the
+one currently open, and switches to another by its local pairing reference
+without contacting any host. Each host keeps its own pairing and its own
+in-memory drafts. **Add a host** reuses the pair form, and **Remove paired
+host** in host settings removes only the open pairing, returning to the list
+when another host remains.
+
 OX Mobile upgrades its saved pairing on launch. Returning to an older build
 requires pairing again. If the saved record is unreadable, **Reset pairing
 data** clears it from this phone so you can pair again.

@@ -49,20 +49,45 @@ fn storage() -> android::PlatformStorage {
     android::PlatformStorage
 }
 
-pub(crate) fn load() -> io::Result<Option<Credential>> {
+pub(crate) fn load() -> io::Result<Option<(String, Credential)>> {
     let _guard = lock();
     credentials_store::load(&mut storage(), &pairing_id()?)?
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid saved device credential.",
-            )
+        .map(|(pairing, value)| {
+            serde_json::from_value(value)
+                .map(|credential| (pairing, credential))
+                .map_err(|_| invalid_credential())
         })
+        .transpose()
 }
 
-pub(crate) fn save(credential: &Credential) -> io::Result<()> {
+/// Every saved pairing with its canonical origin, as the host list shows it.
+/// This reads the phone's own storage and contacts no host.
+pub(crate) fn hosts() -> io::Result<Vec<credentials_store::PairedHost>> {
+    let _guard = lock();
+    credentials_store::hosts(&mut storage())
+}
+
+/// The credential for one saved pairing. The caller builds a client from it and
+/// only then calls [`activate`], so a pairing that cannot be opened is never
+/// recorded as the phone's choice.
+pub(crate) fn credential(pairing: &str) -> io::Result<Credential> {
+    let _guard = lock();
+    let value = credentials_store::credential(&mut storage(), pairing)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "This paired host is no longer saved on this phone.",
+        )
+    })?;
+    serde_json::from_value(value).map_err(|_| invalid_credential())
+}
+
+/// Make a saved pairing the one the phone opens next.
+pub(crate) fn activate(pairing: &str) -> io::Result<()> {
+    let _guard = lock();
+    credentials_store::activate(&mut storage(), pairing)
+}
+
+pub(crate) fn save(credential: &Credential) -> io::Result<String> {
     let _guard = lock();
     credentials_store::save(
         &mut storage(),
@@ -71,9 +96,18 @@ pub(crate) fn save(credential: &Credential) -> io::Result<()> {
     )
 }
 
-pub(crate) fn clear() -> io::Result<()> {
+/// Remove one saved pairing. Returns the pairing that is active afterwards, or
+/// `None` when no host remains. Other saved hosts are untouched.
+pub(crate) fn remove(pairing: &str) -> io::Result<Option<String>> {
     let _guard = lock();
-    credentials_store::clear(&mut storage())
+    credentials_store::remove(&mut storage(), pairing)
+}
+
+fn invalid_credential() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid saved device credential.",
+    )
 }
 
 /// Explicit recovery for stored data this build cannot read. The Pair screen
