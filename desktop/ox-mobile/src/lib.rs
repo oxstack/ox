@@ -1,11 +1,15 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod catalog;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
 #[cfg(target_os = "ios")]
 mod ios_composer;
+#[cfg(target_os = "ios")]
+mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]

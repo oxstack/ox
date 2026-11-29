@@ -16,6 +16,8 @@
   <string>1</string>
   <key>LSRequiresIPhoneOS</key>
   <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>OX Mobile scans the pairing QR code shown by your OX host.</string>
   <key>MinimumOSVersion</key>
   <string>17.0</string>
   <key>UIApplicationSceneManifest</key>
