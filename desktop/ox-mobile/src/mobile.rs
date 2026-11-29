@@ -27,7 +27,17 @@ use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 #[cfg(target_os = "ios")]
+use crate::{
+    push,
+    tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps},
+};
+#[cfg(target_os = "ios")]
 mod notifications;
+#[cfg(target_os = "ios")]
+use ox_host_web::{
+    approval_ref,
+    client::{self as host_client, ApprovalLookup},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -44,6 +54,14 @@ enum Screen {
 struct ReviewedAsk {
     id: RequestId,
     token: String,
+}
+
+/// The address one tapped approval named on the paired host.
+#[cfg(target_os = "ios")]
+#[derive(Clone)]
+struct TappedApproval {
+    scope: Scope,
+    thread: Option<String>,
 }
 
 pub(crate) struct Mobile {
@@ -76,6 +94,10 @@ pub(crate) struct Mobile {
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
     _notification_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    tap: Taps<TappedApproval>,
+    #[cfg(target_os = "ios")]
+    tap_task: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -156,6 +178,10 @@ impl Mobile {
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
             _notification_events: notification_events,
+            #[cfg(target_os = "ios")]
+            tap: Taps::new(),
+            #[cfg(target_os = "ios")]
+            tap_task: None,
         };
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
@@ -165,7 +191,13 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
-                    Ok(None) => cx.notify(),
+                    Ok(None) => {
+                        // No cached pairing: an alert buffered before launch
+                        // must not be sent to whichever host is paired next.
+                        #[cfg(target_os = "ios")]
+                        app.discard_taps();
+                        cx.notify();
+                    }
                     Err(error) => app.failure(error, cx),
                 }
             });
@@ -210,6 +242,10 @@ impl Mobile {
         if address.trim().is_empty() {
             return;
         }
+        // A fresh pairing is saved inside this request; drop alerts that
+        // arrived for no current host before that can happen.
+        #[cfg(target_os = "ios")]
+        self.discard_taps();
         self.busy = true;
         self.error = None;
         window.blur(cx);
@@ -220,6 +256,11 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok((origin, client)) => {
+                        // Taps buffered while the pairing was in flight
+                        // belong to no host; drop them before this one is
+                        // followed.
+                        #[cfg(target_os = "ios")]
+                        app.discard_taps();
                         app.address
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
@@ -240,12 +281,21 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "ios")]
+        let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
         #[cfg(target_os = "ios")]
-        self.bind_alerts(window, cx);
+        {
+            self.tap.host_changed(&pairing);
+            self.bind_alerts(window, cx);
+        }
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        // A cold-launch tap waits in the push inbox until the pairing and the
+        // host screens exist; this is the first moment it can be followed.
+        #[cfg(target_os = "ios")]
+        self.tapped(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -257,12 +307,14 @@ impl Mobile {
         let task = cx.background_spawn(async move { remote::directory(client) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, _window, cx| {
                 app.busy = false;
                 match result {
                     Ok(directory) => app.directory = directory,
                     Err(error) => app.failure(error, cx),
                 }
+                #[cfg(target_os = "ios")]
+                app.pump_tap(_window, cx);
                 cx.notify();
             });
         }));
@@ -270,9 +322,29 @@ impl Mobile {
     }
 
     fn connect_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(scope, None, window, cx);
+    }
+
+    /// Open one ordinary subscription.
+    ///
+    /// When `tap` is set, the new subscription stays provisional: the host's
+    /// exact scope snapshot is applied to its own store and the tapped ask is
+    /// checked there before the app's session, scope or screen moves. A stale,
+    /// cancelled or expired tap drops that connection and leaves the current
+    /// screen and draft untouched.
+    fn connect(
+        &mut self,
+        scope: Scope,
+        tap: Option<(u64, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        #[cfg(not(target_os = "ios"))]
+        let _ = &tap;
+        let binding = client.local_pairing_id().to_owned();
         self.busy = true;
         self.error = None;
         let subscribing = scope.clone();
@@ -281,14 +353,65 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                // The pairing can be removed while the subscription opens. A
+                // session from the old host must not replace the pairing
+                // screen, and no completion from it may navigate.
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
                 let (mut session, incoming) = match result {
                     Ok(connection) => connection,
-                    Err(error) => return app.failure(error, cx),
+                    Err(error) => {
+                        // A tapped approval that cannot be opened says so
+                        // calmly; it is not a red host error the user caused.
+                        #[cfg(target_os = "ios")]
+                        if let Some((generation, _)) = &tap {
+                            app.tap.settle(*generation, tap::Notice::Unreachable);
+                            app.pump_tap(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        return app.failure(error, cx);
+                    }
                 };
                 let resolved = Scope {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                // The first frame `remote::subscribe` read is queued, not
+                // applied. For a tap, apply this exact scope's snapshot to the
+                // provisional store and compare the live ask before anything
+                // in the app changes.
+                #[cfg(target_os = "ios")]
+                if let Some((generation, thread)) = &tap {
+                    if !app.tap.bound_to(*generation, &binding) {
+                        app.pump_tap(window, cx);
+                        return;
+                    }
+                    let Ok(first) = incoming.try_recv() else {
+                        app.tap.settle(*generation, tap::Notice::Offline);
+                        app.pump_tap(window, cx);
+                        return;
+                    };
+                    let exact = remote::is_scope_snapshot(&first, &resolved);
+                    session.store.drain(vec![first], Instant::now());
+                    if !exact || !app.tap.advance(*generation, TapPhase::Verifying) {
+                        app.tap.settle(*generation, tap::Notice::Unreachable);
+                        app.pump_tap(window, cx);
+                        return;
+                    }
+                    let live = store_in_view_ref(&session.store, thread.as_deref());
+                    if app.tap.confirm(*generation, live.as_deref()) != Some(true) {
+                        // Superseded, cancelled or the ask is gone: drop the
+                        // provisional connection and keep the original screen.
+                        app.pump_tap(window, cx);
+                        return;
+                    }
+                }
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
@@ -308,7 +431,17 @@ impl Mobile {
                 }
                 app.events = None;
                 app.session = Some(session);
-                app.scope = Some(resolved);
+                app.scope = Some(resolved.clone());
+                #[cfg(target_os = "ios")]
+                let tapped = tap.as_ref().map(|(_, thread)| thread.clone());
+                #[cfg(target_os = "ios")]
+                if let Some(thread) = tapped {
+                    app.show_tapped(thread, window, cx);
+                } else if !reconnecting {
+                    app.creating = false;
+                    app.navigate(Screen::Sessions, window, cx);
+                }
+                #[cfg(not(target_os = "ios"))]
                 if !reconnecting {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
@@ -334,6 +467,8 @@ impl Mobile {
                                     app.creating = false;
                                 }
                                 app.refresh_conversation(window, cx);
+                                #[cfg(target_os = "ios")]
+                                app.pump_tap(window, cx);
                                 cx.notify();
                             })
                             .is_err()
@@ -343,6 +478,8 @@ impl Mobile {
                     }
                 }));
                 app.refresh_conversation(window, cx);
+                #[cfg(target_os = "ios")]
+                app.pump_tap(window, cx);
                 cx.notify();
             });
         }));
@@ -480,6 +617,7 @@ impl Mobile {
     }
 
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
             self.navigate(Screen::Conversation, window, cx);
@@ -525,6 +663,7 @@ impl Mobile {
     }
 
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_tap();
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -540,6 +679,9 @@ impl Mobile {
                         #[cfg(target_os = "ios")]
                         {
                             app.notifications = notifications::Notifications::default();
+                            // An explicit unpair removes the tap and any tap
+                            // still waiting in the push inbox.
+                            app.discard_taps();
                         }
                         app.session = None;
                         app.events = None;
@@ -560,6 +702,201 @@ impl Mobile {
         }));
         cx.notify();
     }
+
+    /// The user moved on by their own action; a tap still in flight loses.
+    fn interrupt_tap(&mut self) {
+        #[cfg(target_os = "ios")]
+        {
+            self.tap.cancel();
+            drop(self.tap_task.take());
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Mobile {
+    /// Drop the tap in flight and every tap buffered in the push inbox.
+    fn discard_taps(&mut self) {
+        self.tap.cancel();
+        drop(self.tap_task.take());
+        let _ = push::drain_taps();
+    }
+
+    /// Follow buffered approval taps once the pairing and host UI can take one.
+    ///
+    /// A tap that arrives before a host is paired stays in the bounded push
+    /// inbox: this returns without sending anything.
+    fn tapped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.screen == Screen::Pair {
+            return;
+        }
+        let Some(tap) = push::drain_taps().into_iter().last() else {
+            return;
+        };
+        let reference = tap.approval_ref.as_str().to_owned();
+        let pairing = client.local_pairing_id().to_owned();
+        let generation = self.tap.begin(&reference, &pairing);
+        if !approval_ref::is_ref(&reference) {
+            // The relay only mints `ox.approval_ref` values, but a tap this
+            // app cannot ask about sends no request and opens nothing.
+            let _ = self
+                .tap
+                .resolve(generation, &pairing, tap::Lookup::Malformed);
+            cx.notify();
+            return;
+        }
+        let lookup = cx.background_spawn(async move {
+            host_client::runtime()
+                .and_then(|runtime| runtime.block_on(client.lookup_approval(&reference)))
+        });
+        // A newer tap cancels the lookup of the older one.
+        drop(self.tap_task.take());
+        self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.tap_looked_up(generation, pairing, result, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn tap_looked_up(
+        &mut self,
+        generation: u64,
+        pairing: String,
+        result: io::Result<ApprovalLookup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lookup = match result {
+            Ok(ApprovalLookup::Available { scope, thread }) => {
+                tap::Lookup::Available(TappedApproval { scope, thread })
+            }
+            Ok(ApprovalLookup::Unavailable) => tap::Lookup::Unavailable,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => tap::Lookup::Malformed,
+            Err(_) => tap::Lookup::Offline,
+        };
+        if self.tap.resolve(generation, &pairing, lookup) == TapResolution::Open {
+            self.pump_tap(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Open the current tap's address with one ordinary subscription.
+    ///
+    /// It waits while another host request is in flight, so a tap taken during
+    /// launch does not race the directory load or a route the user chose.
+    fn pump_tap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.screen == Screen::Pair || self.client.is_none() {
+            return;
+        }
+        let Some((generation, target)) = self.tap.target() else {
+            return;
+        };
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        if !self.tap.bound_to(generation, client.local_pairing_id()) {
+            return;
+        }
+        let same_scope = self.scope.as_ref() == Some(&target.scope);
+        let state = self.store().map(Store::state);
+        match self.tap.phase() {
+            // Only a store whose snapshot has been applied can answer for the
+            // live ask. A store that is still connecting waits for its event
+            // drain to call this again.
+            Some(TapPhase::Resolved) if same_scope && state == Some(&Connection::Ready) => {
+                self.open_tap(generation, target, window, cx)
+            }
+            Some(TapPhase::Resolved) if same_scope && state == Some(&Connection::Connecting) => {}
+            Some(TapPhase::Resolved) => {
+                self.subscribe_tap(generation, target, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_tap(
+        &mut self,
+        generation: u64,
+        target: TappedApproval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tap.advance(generation, TapPhase::Verifying) {
+            self.open_tapped(generation, target, window, cx);
+        }
+    }
+
+    fn subscribe_tap(
+        &mut self,
+        generation: u64,
+        target: TappedApproval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tap.advance(generation, TapPhase::Subscribing) {
+            let scope = target.scope;
+            self.connect(scope, Some((generation, target.thread)), window, cx);
+        }
+    }
+
+    /// Show the tapped approval only when the live token hashes to its reference.
+    ///
+    /// The thread's ask is checked before the selection or the composer moves,
+    /// so an expired tap leaves the current screen and draft exactly as they
+    /// were. No decision is sent and no field is filled.
+    fn open_tapped(
+        &mut self,
+        generation: u64,
+        target: TappedApproval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self
+            .store()
+            .and_then(|store| store_in_view_ref(store, target.thread.as_deref()));
+        match self.tap.confirm(generation, live.as_deref()) {
+            Some(true) => self.show_tapped(target.thread, window, cx),
+            _ => cx.notify(),
+        }
+    }
+
+    /// Navigate to an approval already checked against its live token.
+    fn show_tapped(&mut self, thread: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(thread) = thread {
+            self.creating = false;
+            let selected = self
+                .store_mut()
+                .is_some_and(|store| store.dispatch(Action::SelectThread(thread)).is_ok());
+            if !selected {
+                self.tap.warn(tap::Notice::Unreachable);
+                cx.notify();
+                return;
+            }
+        } else {
+            // A YOLO-style ask for a session that does not exist yet is
+            // addressed by its scope alone; it lives on the new-conversation
+            // owner, so no thread is selected.
+            self.creating = true;
+        }
+        self.navigate(Screen::Conversation, window, cx);
+        self.refresh_conversation(window, cx);
+        cx.notify();
+    }
+}
+
+/// The reference of the one ask a conversation would show.
+#[cfg(target_os = "ios")]
+fn store_in_view_ref(store: &Store, thread: Option<&str>) -> Option<String> {
+    let ask = store
+        .asks()
+        .iter()
+        .find(|ask| ask.thread.as_deref() == thread)?;
+    approval_ref::ask_ref(store.command_review_token(&ask.id)?)
 }
 
 fn keyboard(event: &InputEvent) {
@@ -599,9 +936,12 @@ impl Render for Mobile {
             .items_center()
             .gap_1()
             .when_some(back, |header, back| {
-                header.child(button("back", "Back").on_click(
-                    cx.listener(move |app, _, window, cx| app.navigate(back, window, cx)),
-                ))
+                header.child(button("back", "Back").on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        app.interrupt_tap();
+                        app.navigate(back, window, cx);
+                    },
+                )))
             })
             .child(
                 div()
@@ -611,9 +951,12 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(
-                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
-                ))
+                header.child(button("settings", "Settings").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.interrupt_tap();
+                        app.navigate(Screen::Settings, window, cx);
+                    },
+                )))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -635,6 +978,10 @@ impl Render for Mobile {
             let _ = window;
             gpui::Edges::<gpui::Pixels>::default()
         };
+        #[cfg(target_os = "ios")]
+        let tap_notice = self.tap.notice().map(tap::Notice::text);
+        #[cfg(not(target_os = "ios"))]
+        let tap_notice: Option<&'static str> = None;
         let padding = px(12.);
         column()
             .size_full()
@@ -653,12 +1000,21 @@ impl Render for Mobile {
                         .child(error.clone()),
                 )
             })
+            .when_some(tap_notice, |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice),
+                )
+            })
             .child(body)
     }
 }
 
 impl Mobile {
     fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_tap();
         self.before_test = self.screen;
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
@@ -720,6 +1076,7 @@ impl Mobile {
                             .bg(cx.theme().secondary)
                             .child(button(("project", index), label).on_click(cx.listener(
                                 move |app, _, window, cx| {
+                                    app.interrupt_tap();
                                     app.project = Some(project.clone());
                                     app.navigate(Screen::Routes, window, cx);
                                 },
@@ -749,6 +1106,7 @@ impl Mobile {
                         button(("route", index), route.label())
                             .disabled(self.busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
+                                app.interrupt_tap();
                                 if let Some(project) = app.project.clone() {
                                     let scope = Scope {
                                         project,
@@ -789,6 +1147,7 @@ impl Mobile {
                 button("new-conversation", "New conversation")
                     .primary()
                     .on_click(cx.listener(|app, _, window, cx| {
+                        app.interrupt_tap();
                         app.creating = true;
                         app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
@@ -880,6 +1239,7 @@ impl Mobile {
                 )
                 .disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| {
+                    app.interrupt_tap();
                     if let Some(scope) = app.scope.clone() {
                         app.connect_scope(scope, window, cx);
                     }

@@ -214,6 +214,9 @@ impl Mobile {
                 _ => {}
             }
         }
+        // A tap is followed only once the pairing and host screens are ready;
+        // otherwise it stays in the bounded push inbox.
+        self.tapped(window, cx);
         cx.notify();
     }
 

@@ -11,6 +11,9 @@ mod remote;
 
 pub mod push;
 
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod tap;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
