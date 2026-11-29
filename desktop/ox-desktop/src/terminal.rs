@@ -58,17 +58,18 @@ fn open_review(
     let preview = command.preview()?;
     let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
     cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(360.), px(230.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("OX Terminal".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        crate::chrome::window_options(
+            "OX Terminal",
+            bounds,
+            Some(size(px(360.), px(230.))),
+            Some("dev.ox.desktop"),
+        ),
         move |window, cx| {
+            crate::appearance::observe_window(window);
+            crate::chrome::observe_window(window);
             let view = cx.new(|cx| {
+                cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                    .detach();
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 cx.on_release(|s: &mut Panel, cx| {
@@ -312,21 +313,19 @@ impl Render for Panel {
                 .status
                 .clone()
                 .unwrap_or_else(|| self.project.display().to_string());
-            let header = row()
-                .h(px(44.))
-                .flex_shrink_0()
-                .px_3()
-                .gap_2()
-                .bg(rgb(p.nav))
-                .child(div().flex_1().truncate().child(status))
-                .child(button(
-                    p,
-                    "terminal-close",
-                    "Close",
-                    false,
-                    true,
-                    |_, w, _| w.remove_window(),
-                ));
+            let header = crate::chrome::secondary_titlebar(
+                p,
+                "terminal-live-titlebar",
+                status,
+                Some(
+                    button(p, "terminal-close", "Close", false, true, |_, w, _| {
+                        w.remove_window()
+                    })
+                    .into_any_element(),
+                ),
+                window,
+                cx,
+            );
             body = body.child(header).child(
                 col()
                     .id("terminal-grid")
@@ -367,53 +366,69 @@ impl Render for Panel {
         } else {
             let preview = self.preview.clone();
             body = body
-                .overflow_y_scroll()
-                .p_4()
-                .gap_3()
-                .track_focus(&self.focus)
-                .child(div().text_size(p.text(Step::Title)).child(if self.shell {
-                    "Open a local shell"
-                } else {
-                    "Review command"
-                }))
-                .child(small(p, self.project.display().to_string()))
+                .child(crate::chrome::secondary_titlebar(
+                    p,
+                    "terminal-review-titlebar",
+                    "OX Terminal",
+                    None,
+                    window,
+                    cx,
+                ))
                 .child(
-                    div()
-                        .bg(rgb(p.panel))
-                        .p_3()
-                        .font_family(FONT)
-                        .child(self.preview.clone()),
-                )
-                .children(self.status.clone())
-                .child(
-                    row()
-                        .gap_2()
-                        .child(button(
-                            p,
-                            "terminal-run",
-                            if self.shell { "Open shell" } else { "Run" },
-                            true,
-                            self.prepare.is_some(),
-                            cx.listener(|s, _, w, cx| s.run(w, cx)),
-                        ))
-                        .child(button(
-                            p,
-                            "terminal-copy",
-                            "Copy command",
-                            false,
-                            true,
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(preview.clone()))
-                            },
-                        ))
-                        .child(button(
-                            p,
-                            "terminal-cancel",
-                            "Cancel",
-                            false,
-                            true,
-                            |_, w, _| w.remove_window(),
-                        )),
+                    col()
+                        .id("terminal-review-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_4()
+                        .gap_3()
+                        .track_focus(&self.focus)
+                        .child(div().text_size(p.text(Step::Title)).child(if self.shell {
+                            "Open a local shell"
+                        } else {
+                            "Review command"
+                        }))
+                        .child(small(p, self.project.display().to_string()))
+                        .child(
+                            div()
+                                .bg(rgb(p.panel))
+                                .p_3()
+                                .font_family(FONT)
+                                .child(self.preview.clone()),
+                        )
+                        .children(self.status.clone())
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(button(
+                                    p,
+                                    "terminal-run",
+                                    if self.shell { "Open shell" } else { "Run" },
+                                    true,
+                                    self.prepare.is_some(),
+                                    cx.listener(|s, _, w, cx| s.run(w, cx)),
+                                ))
+                                .child(button(
+                                    p,
+                                    "terminal-copy",
+                                    "Copy command",
+                                    false,
+                                    true,
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            preview.clone(),
+                                        ))
+                                    },
+                                ))
+                                .child(button(
+                                    p,
+                                    "terminal-cancel",
+                                    "Cancel",
+                                    false,
+                                    true,
+                                    |_, w, _| w.remove_window(),
+                                )),
+                        ),
                 );
         }
         body
