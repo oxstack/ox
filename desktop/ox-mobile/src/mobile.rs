@@ -6,7 +6,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, keyboard_on_tap, move_status,
+    catalog, handoff, host_connection, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -73,6 +73,7 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
+    Connection,
     ChatGpt,
     Updates,
     Running,
@@ -159,6 +160,7 @@ pub(crate) struct Mobile {
     draft_save: Option<Task<()>>,
     draft_epoch: u64,
     pub(crate) origin: String,
+    pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     directory: Directory,
@@ -327,6 +329,7 @@ impl Mobile {
             draft_save: None,
             draft_epoch: 0,
             origin: String::new(),
+            host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
             directory: Directory {
@@ -731,6 +734,11 @@ impl Mobile {
             // host reaps the process and no terminal output outlives the view.
             self.login = None;
         }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
+        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -883,6 +891,7 @@ impl Mobile {
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
+        self.host_connection.reset();
         self.updates.reset();
         self.running.reset();
         self.folders = None;
@@ -1647,6 +1656,7 @@ impl Mobile {
                         app.clear_drafts();
                         app.catalog.stop();
                         app.client = None;
+                        app.host_connection.reset();
                         app.account = Account::default();
                         app.terminal = None;
                         app.status = None;
@@ -1921,6 +1931,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
@@ -1965,6 +1976,7 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
@@ -2389,6 +2401,14 @@ impl Mobile {
         let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("host-connection", "Host connection").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Connection, window, cx);
+                        host_connection::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(
                 column()
                     .p_2()

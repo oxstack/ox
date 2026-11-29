@@ -12,6 +12,10 @@ mod credentials_store;
 mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_connection;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod host_status;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
