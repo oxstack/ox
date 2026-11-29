@@ -376,6 +376,9 @@ pub(crate) struct Mobile {
     /// Wakes when UIKit reports a new phone appearance.
     #[cfg(target_os = "ios")]
     _appearance_events: Task<()>,
+    /// Wakes when UIKit recognizes a left-edge swipe-back gesture.
+    #[cfg(target_os = "ios")]
+    _edge_back_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
     image_picker: attachment_picker::Picker,
@@ -677,6 +680,20 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(target_os = "ios")]
+        let edge_back_events = {
+            let swipes = arcade::haptics::ios_edge_back::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while swipes.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.handle_edge_back(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         let alert_events = {
             let events = crate::android_fcm::events();
@@ -772,6 +789,8 @@ impl Mobile {
             probe_text: String::new(),
             #[cfg(target_os = "ios")]
             _appearance_events: appearance_events,
+            #[cfg(target_os = "ios")]
+            _edge_back_events: edge_back_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
             image_picker: attachment_picker::Picker::default(),
@@ -4441,6 +4460,85 @@ impl Render for Mobile {
 }
 
 impl Mobile {
+    #[cfg(target_os = "ios")]
+    fn handle_edge_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        // Dismiss open conversation sheets before popping the screen.
+        if self.screen == Screen::Conversation {
+            if self.session_actions.thread().is_some() {
+                self.session_actions.close();
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+            if self.access_picker.belongs_to(self.owner()) {
+                self.access_picker.close();
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.notify();
+                return;
+            }
+        }
+        let Some(back) = self.back_screen(cx) else {
+            return;
+        };
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.interrupt_tap();
+        if self.screen == Screen::Pair {
+            self.leave_pair(window, cx);
+        } else {
+            self.navigate(back, window, cx);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn back_screen(&self, cx: &App) -> Option<Screen> {
+        match self.screen {
+            Screen::Usage
+            | Screen::Model
+            | Screen::FindTranscript
+            | Screen::ProjectMemory
+            | Screen::TurnReview
+            | Screen::WorkerLaunch
+            | Screen::Handoff
+            | Screen::MoveDestinations
+            | Screen::LinkedWorkers => Some(Screen::Conversation),
+            Screen::Pair => self.pair_back,
+            Screen::Appearance => Some(self.appearance_back),
+            Screen::TextSize => Some(self.text_size_back),
+            Screen::EnterKey => Some(self.enter_key_back),
+            Screen::Projects => None,
+            Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
+            Screen::Folders
+            | Screen::Routes
+            | Screen::Catalog
+            | Screen::Sessions
+            | Screen::Settings => Some(Screen::Projects),
+            Screen::Conversation => Some(Screen::Sessions),
+            Screen::Terminal => Some(self.host_terminal_back),
+            Screen::AdvancedConfiguration => self
+                .advanced_configuration
+                .as_ref()
+                .is_none_or(|view| !view.read(cx).editing())
+                .then_some(Screen::Settings),
+            Screen::StarredModels
+            | Screen::WorkerLinks
+            | Screen::Connection
+            | Screen::ChatGpt
+            | Screen::KeyTransfer
+            | Screen::Devices
+            | Screen::Updates
+            | Screen::HostDetails
+            | Screen::Running
+            | Screen::Claude
+            | Screen::Antigravity
+            | Screen::Providers
+            | Screen::ProviderKeys => Some(Screen::Settings),
+            Screen::InputTest => Some(self.before_test),
+        }
+    }
+
     fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         self.before_test = self.screen;
@@ -6761,6 +6859,7 @@ impl Mobile {
         }
         content = content.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
             let review = review.clone();
+            let haptic = arcade::haptics::approval_haptic(&decision.label);
             let label = match &decision.detail {
                 Some(detail) => format!("{}. {detail}", decision.label),
                 None => decision.label.clone(),
@@ -6783,6 +6882,7 @@ impl Mobile {
                             if let Some(review) = &review
                                 && app.review_is_current(review, cx)
                             {
+                                arcade::haptics::trigger(haptic);
                                 app.action(Action::AnswerAsk(review.id.clone(), index), window, cx);
                             }
                         })),
@@ -6847,6 +6947,7 @@ impl Mobile {
                                     .iter()
                                     .map(|field| field.read(cx).value().to_string())
                                     .collect();
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
                                 app.action(
                                     Action::AnswerQuestions(form_review.id.clone(), values),
                                     window,

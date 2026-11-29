@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,6 +65,12 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     dismissKeyboard.cancelsTouchesInView = NO;
     dismissKeyboard.delaysTouchesEnded = NO;
     [container addGestureRecognizer:dismissKeyboard];
+
+    UIScreenEdgePanGestureRecognizer *edgeBack =
+        [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEdgeBack:)];
+    edgeBack.edges = UIRectEdgeLeft;
+    edgeBack.cancelsTouchesInView = NO;
+    [container addGestureRecognizer:edgeBack];
     _composer = composer;
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
@@ -101,6 +108,21 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self->_composer endEditing:NO];
     });
+}
+
+- (void)handleEdgeBack:(UIScreenEdgePanGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    CGPoint translation = [gesture translationInView:gesture.view];
+    CGPoint velocity = [gesture velocityInView:gesture.view];
+    // Require a clear horizontal swipe from the left edge so vertical scrolls
+    // near the bezel never accidentally navigate back.
+    BOOL horizontal = fabs(translation.x) > fabs(translation.y) * 1.2;
+    if (horizontal && (translation.x >= 48.0 || velocity.x >= 350.0)) {
+        [self dismissComposerKeyboard];
+        ox_mobile_edge_back();
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -296,4 +318,48 @@ bool ox_ios_system_is_dark(void) {
 
 bool ox_ios_reduce_motion_enabled(void) {
     return UIAccessibilityIsReduceMotionEnabled();
+}
+
+static void ox_ios_fire_haptic(uint8_t kind) {
+    switch (kind) {
+        case 0: {
+            UIImpactFeedbackGenerator *gen =
+                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [gen impactOccurred];
+            break;
+        }
+        case 1: {
+            UIImpactFeedbackGenerator *gen =
+                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [gen impactOccurred];
+            break;
+        }
+        case 2: {
+            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
+            [gen notificationOccurred:UINotificationFeedbackTypeSuccess];
+            break;
+        }
+        case 3: {
+            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
+            [gen notificationOccurred:UINotificationFeedbackTypeWarning];
+            break;
+        }
+        case 4: {
+            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
+            [gen notificationOccurred:UINotificationFeedbackTypeError];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void ox_ios_haptic(uint8_t kind) {
+    if (NSThread.isMainThread) {
+        ox_ios_fire_haptic(kind);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ox_ios_fire_haptic(kind);
+        });
+    }
 }

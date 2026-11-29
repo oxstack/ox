@@ -186,6 +186,7 @@ impl Render for Runner {
             .id(("ox-arcade-sprite", self.id))
             .child(sprite)
             .on_click(cx.listener(|runner, _, _, cx| {
+                super::haptics::trigger(super::haptics::Haptic::Light);
                 runner.bonus_frames = 16;
                 cx.notify();
             }))

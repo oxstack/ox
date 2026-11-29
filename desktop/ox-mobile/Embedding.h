@@ -62,6 +62,14 @@ void ox_mobile_appearance_changed(void);
 // Whether iOS Reduce Motion is currently enabled in Accessibility settings.
 bool ox_ios_reduce_motion_enabled(void);
 
+// Trigger native iOS haptic feedback (`0=light`, `1=medium`, `2=success`,
+// `3=warning`, `4=error`). Safe to call from any thread.
+void ox_ios_haptic(uint8_t kind);
+
+// The user completed a left-edge swipe-back gesture in UIKit. Rust handles the
+// navigation on its own turn using the same guards as the Back button.
+void ox_mobile_edge_back(void);
+
 // Copy exactly this UTF-8 slice to the system clipboard on the main thread.
 bool ox_ios_copy_patch(const uint8_t *text, size_t length);
 
