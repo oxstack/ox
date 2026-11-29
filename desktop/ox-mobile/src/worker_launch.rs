@@ -30,7 +30,7 @@ pub(crate) fn start(
         Billing::Subscription => None,
     };
     let start = WorkerStart {
-        host: None,
+        host: Some("parent".into()),
         needs: None,
         placement: None,
         parent: parent.to_owned(),
@@ -110,7 +110,8 @@ mod tests {
         assert_eq!(start.route(), route);
         assert_eq!(start.task, "Review the output");
         assert_eq!(start.permission, Some(permission));
-        assert!(start.host.is_none() && start.checkout.is_none());
+        assert_eq!(start.host.as_deref(), Some("parent"));
+        assert!(start.checkout.is_none());
         assert!(!start.yolo_confirmed);
         assert!(
             super::start(

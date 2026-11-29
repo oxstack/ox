@@ -104,13 +104,12 @@ impl Mobile {
         let Submission::Waiting(request) = form.submission.as_ref()? else {
             return None;
         };
-        (self.worker_launch_binding().as_ref() == Some(&form.binding))
-            .then(|| {
-                events
-                    .iter()
-                    .find_map(|event| worker_launch::reply(request, event))
-            })
-            .flatten()
+        // This receiver belongs to the same subscription that sent the
+        // request. Replacement marks pending work unknown before the new
+        // receiver starts, even if another thread now owns the view.
+        events
+            .iter()
+            .find_map(|event| worker_launch::reply(request, event))
     }
 
     pub(super) fn finish_worker(&mut self, reply: worker_launch::Reply) {
