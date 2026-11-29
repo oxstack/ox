@@ -70,6 +70,7 @@ use ox_host_web::{
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 mod memory_view;
+mod worker_launch;
 
 use memory_view::ProjectMemoryState;
 
@@ -89,6 +90,7 @@ enum Screen {
     TurnReview,
     Terminal,
     Handoff,
+    WorkerLaunch,
     MoveDestinations,
     LinkedWorkers,
     Settings,
@@ -243,6 +245,7 @@ pub(crate) struct Mobile {
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
     handoff: Option<HandoffForm>,
+    worker_form: Option<worker_launch::WorkerForm>,
     /// The open read-only destination review and the one request that owns it.
     pub(crate) move_destinations: move_destinations::Review,
     pub(crate) move_review_task: Option<Task<()>>,
@@ -506,6 +509,7 @@ impl Mobile {
             code,
             handoff_request,
             handoff: None,
+            worker_form: None,
             move_destinations: move_destinations::Review::default(),
             move_review_task: None,
             #[cfg(target_os = "android")]
@@ -1710,6 +1714,7 @@ impl Mobile {
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
+                app.worker_connection_replaced();
                 // A destination review belongs to the connection that read it.
                 app.move_destinations.close();
                 app.move_review_task = None;
@@ -1752,12 +1757,16 @@ impl Mobile {
                                             .iter()
                                             .find_map(|event| move_destinations::reply(id, event))
                                     });
+                                let worker_reply = app.worker_reply(&events);
                                 let draft_changed = app.store_mut().is_some_and(|store| {
                                     store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
                                         != 0
                                 });
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = worker_reply {
+                                    app.finish_worker(reply);
                                 }
                                 if let Some(reply) = move_reply {
                                     app.move_destinations.finish(reply);
@@ -3099,6 +3108,7 @@ impl Render for Mobile {
                     .map_or("Host terminal", |terminal| terminal.read(cx).title()),
                 Some(self.host_terminal_back),
             ),
+            Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
             Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
@@ -3160,6 +3170,7 @@ impl Render for Mobile {
                 .host_terminal
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::WorkerLaunch => self.worker_launch_screen(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
             Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
@@ -4533,6 +4544,13 @@ impl Mobile {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(move_progress.detail),
                         ),
+                )
+            })
+            .when(self.can_start_worker(), |view| {
+                view.child(
+                    button("open-worker-launch", "Start worker").on_click(
+                        cx.listener(|app, _, window, cx| app.open_worker_form(window, cx)),
+                    ),
                 )
             })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {

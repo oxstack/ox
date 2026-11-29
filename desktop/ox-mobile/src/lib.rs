@@ -66,6 +66,8 @@ mod storage;
 mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod worker_launch;
 
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod tap;
