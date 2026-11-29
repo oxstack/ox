@@ -46,7 +46,12 @@ again** after reconnecting if an update could not reach the host.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Open **Settings → Host updates**. The card shows the installed version and
+5. Open **Actions** in a conversation to rename, fork or archive the
+   session. The host decides which of them the session offers; a button it
+   would refuse stays visible with the reason. A fork opens as the new
+   conversation, an archive returns every client to its session list, and a
+   message draft is still in the composer when the sheet closes.
+6. Open **Settings → Host updates**. The card shows the installed version and
    the host's own state message. Change the update mode and release channel,
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
@@ -58,6 +63,41 @@ the conversation and input test use a UIKit editor. Tap the transcript to
 dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Claude,
+Antigravity and a general terminal are later changes.
+
+## Providers on the host
+
+**Host settings → Providers** reads the host's provider registry through the
+same signed, allowlisted settings request as OX Desktop and the web settings
+page. It lists each provider's safe projected name, endpoint, protocol, key
+environment variable and static models; a value the host marks private stays on
+the host and is not shown.
+
+The form adds one custom endpoint and one static model through the typed,
+revision-checked `Edit` request. Required fields are the provider ID, API
+endpoint and upstream model ID. The endpoint must be HTTPS, or HTTP on a
+loopback host. The key environment variable is a name such as
+`OPENROUTER_API_KEY`, never the key value: the phone does not accept, store or
+show a key value. A duplicate provider ID, a validation error from the host and
+a registry that changed on the host are reported before the list is reloaded.
+Adding a provider keeps model discovery off, so OX uses only the static model
+listed. Editing, removing, presets, connection testing and discovery remain in
+the browser settings page.
 
 ## Live Activity prototype (experimental, opt-in)
 
