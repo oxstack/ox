@@ -571,6 +571,17 @@ iOS verifies the device owner before each open or reconnect and before
 changing the setting. The host still checks the phone's terminal grant and
 shows its command review. Set up a device passcode in iOS Settings first.
 
+## Send selected keys to another host
+
+Open **Host settings → Review key transfer**. Choose the destination, review
+the key names and scopes that can be copied, and tap **Send selected keys**.
+The originals stay on this host. People with access to the destination’s
+key store can use the copies.
+
+On iPhone, transfer requires Face ID or your device passcode by default. Use
+**Require Face ID or passcode for key transfer** in Host settings to change
+this preference after verifying the device owner.
+
 ## Parity and retirement
 
 [docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web

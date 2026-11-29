@@ -6,6 +6,8 @@ use std::ffi::c_void;
 pub(crate) enum Reason {
     OpenTerminal = 0,
     ChangeTerminalProtection = 1,
+    SendSelectedKeys = 2,
+    ChangeKeyTransferProtection = 3,
 }
 
 #[derive(Clone, Copy)]
@@ -21,7 +23,7 @@ impl Outcome {
         match self {
             Self::Allowed | Self::Cancelled => None,
             Self::Unavailable => {
-                Some("Set a device passcode in iOS Settings to use terminal protection.")
+                Some("Set a device passcode in iOS Settings to use device protection.")
             }
             Self::Denied => Some("Device authentication failed. Try again."),
         }
@@ -31,6 +33,8 @@ impl Outcome {
 unsafe extern "C" {
     fn ox_terminal_auth_required() -> bool;
     fn ox_terminal_auth_set_required(required: bool);
+    fn ox_key_transfer_auth_required() -> bool;
+    fn ox_key_transfer_auth_set_required(required: bool);
     fn ox_device_authenticate(
         reason: i32,
         context: *mut c_void,
@@ -42,8 +46,33 @@ pub(crate) fn required_for_terminal() -> bool {
     unsafe { ox_terminal_auth_required() }
 }
 
-pub(crate) fn set_required_for_terminal(required: bool) {
-    unsafe { ox_terminal_auth_set_required(required) }
+#[derive(Clone, Copy)]
+pub(crate) enum Protection {
+    Terminal,
+    KeyTransfer,
+}
+
+impl Protection {
+    pub(crate) fn required(self) -> bool {
+        match self {
+            Self::Terminal => required_for_terminal(),
+            Self::KeyTransfer => unsafe { ox_key_transfer_auth_required() },
+        }
+    }
+
+    pub(crate) fn set(self, required: bool) {
+        match self {
+            Self::Terminal => unsafe { ox_terminal_auth_set_required(required) },
+            Self::KeyTransfer => unsafe { ox_key_transfer_auth_set_required(required) },
+        }
+    }
+
+    pub(crate) fn change_reason(self) -> Reason {
+        match self {
+            Self::Terminal => Reason::ChangeTerminalProtection,
+            Self::KeyTransfer => Reason::ChangeKeyTransferProtection,
+        }
+    }
 }
 
 pub(crate) fn authenticate(reason: Reason) -> flume::Receiver<Outcome> {

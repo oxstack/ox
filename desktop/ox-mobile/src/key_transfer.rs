@@ -16,10 +16,8 @@
 //! the pairing and revisions copied from the review on screen, and the names
 //! and scopes the user selected from that same review. It never carries a key
 //! value, a document, or any URL other than the reviewed key scope the host
-//! already showed. A device-auth gate before sending is optional and
-//! deliberately left to the #119 follow-up; this screen sends through the same
-//! signed settings request as the browser and adds no authentication path of
-//! its own.
+//! already showed. The iPhone may verify the device owner before dispatching
+//! the signed host request.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 

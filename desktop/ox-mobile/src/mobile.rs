@@ -220,17 +220,23 @@ struct KeyTransferState {
     stale: bool,
     busy: bool,
     sending: bool,
+    authenticating: bool,
     generation: u64,
     request: Option<Task<()>>,
 }
 
 impl KeyTransferState {
+    fn blocked(&self) -> bool {
+        self.busy || self.sending || self.authenticating
+    }
+
     fn cancel(&mut self) {
         self.request = None;
         self.busy = false;
         // Dropping the task abandons a send whose outcome is unknown. It is
         // never replayed; returning to the screen reads a fresh review.
         self.sending = false;
+        self.authenticating = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -351,7 +357,7 @@ pub(crate) struct Mobile {
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
     #[cfg(target_os = "ios")]
-    terminal_protection_request: Option<Task<()>>,
+    device_protection_request: Option<Task<()>>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -599,7 +605,7 @@ impl Mobile {
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
             #[cfg(target_os = "ios")]
-            terminal_protection_request: None,
+            device_protection_request: None,
             creating: false,
             list,
             list_owner: None,
@@ -1254,7 +1260,7 @@ impl Mobile {
         }
         #[cfg(target_os = "ios")]
         if screen != Screen::Settings {
-            self.terminal_protection_request = None;
+            self.device_protection_request = None;
         }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
@@ -3948,37 +3954,55 @@ impl Mobile {
             Switch::new("terminal-protection")
                 .label("Require Face ID or passcode for terminal")
                 .checked(device_auth::required_for_terminal())
-                .disabled(self.terminal_protection_request.is_some())
+                .disabled(self.device_protection_request.is_some())
                 .on_change(cx.listener(|app, required: &bool, window, cx| {
-                    app.change_terminal_protection(*required, window, cx);
+                    app.change_device_protection(
+                        device_auth::Protection::Terminal,
+                        *required,
+                        window,
+                        cx,
+                    );
+                })),
+        );
+        #[cfg(target_os = "ios")]
+        let settings = settings.child(
+            Switch::new("key-transfer-protection")
+                .label("Require Face ID or passcode for key transfer")
+                .checked(device_auth::Protection::KeyTransfer.required())
+                .disabled(self.device_protection_request.is_some())
+                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                    app.change_device_protection(
+                        device_auth::Protection::KeyTransfer,
+                        *required,
+                        window,
+                        cx,
+                    );
                 })),
         );
         settings
     }
 
     #[cfg(target_os = "ios")]
-    fn change_terminal_protection(
+    fn change_device_protection(
         &mut self,
+        protection: device_auth::Protection,
         required: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_protection_request.is_some()
-            || required == device_auth::required_for_terminal()
-        {
+        if self.device_protection_request.is_some() || required == protection.required() {
             return;
         }
         self.error = None;
-        let authentication =
-            device_auth::authenticate(device_auth::Reason::ChangeTerminalProtection);
-        self.terminal_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+        let authentication = device_auth::authenticate(protection.change_reason());
+        self.device_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
             use device_auth::Outcome;
 
             let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
             let _ = this.update_in(cx, |app, _, cx| {
-                app.terminal_protection_request = None;
+                app.device_protection_request = None;
                 if matches!(result, Outcome::Allowed) {
-                    device_auth::set_required_for_terminal(required);
+                    protection.set(required);
                 } else {
                     app.error = result.error().map(str::to_owned);
                 }
@@ -4127,11 +4151,7 @@ impl Mobile {
     /// Ask this exact paired client for its destination list. The list is
     /// metadata only; the host filters out this host itself.
     fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self
-            .client
-            .clone()
-            .filter(|_| !self.key_transfer.busy && !self.key_transfer.sending)
-        else {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.blocked()) else {
             return;
         };
         // A fresh list invalidates the destination chosen from the old one and
@@ -4188,7 +4208,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.key_transfer.busy || self.key_transfer.sending {
+        if self.key_transfer.blocked() {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -4266,7 +4286,7 @@ impl Mobile {
         chosen: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.key_transfer.sending || self.key_transfer.stale {
+        if self.key_transfer.blocked() || self.key_transfer.stale {
             return;
         }
         let Some(review) = self.key_transfer.review.as_ref() else {
@@ -4287,12 +4307,11 @@ impl Mobile {
     /// `send_key_transfer` request, using the destination id, pairing and both
     /// revisions from the review on screen. No key value, document, or URL
     /// other than the reviewed key scope is part of the request.
-    ///
-    /// A device-auth gate is optional and left to the #119 follow-up; this path
-    /// adds no authentication of its own and reaches the host only through
-    /// `PairedClient::settings`.
     fn send_selected_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.key_transfer.sending || self.key_transfer.busy || self.key_transfer.stale {
+        if self.screen != Screen::KeyTransfer
+            || self.key_transfer.blocked()
+            || self.key_transfer.stale
+        {
             return;
         }
         let Some(review) = self.key_transfer.review.clone() else {
@@ -4328,13 +4347,68 @@ impl Mobile {
                     return;
                 }
             };
-        self.key_transfer.sending = true;
         self.key_transfer.send_error = None;
         self.key_transfer.receipt = None;
+        let destination_id = destination.id;
+        #[cfg(target_os = "ios")]
+        if device_auth::Protection::KeyTransfer.required() {
+            let epoch = self.pairing_epoch;
+            let generation = self.key_transfer.generation;
+            let authentication = device_auth::authenticate(device_auth::Reason::SendSelectedKeys);
+            self.key_transfer.authenticating = true;
+            self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+                use device_auth::Outcome;
+
+                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let _ = view.update_in(cx, |app, window, cx| {
+                    if !app.key_transfer_matches(epoch, generation, &destination_id) {
+                        return;
+                    }
+                    app.key_transfer.authenticating = false;
+                    if matches!(result, Outcome::Allowed) {
+                        app.submit_reviewed_key_transfer(
+                            client,
+                            request,
+                            requested,
+                            destination_id,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.key_transfer.send_error = result.error().map(str::to_owned);
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+            return;
+        }
+        self.submit_reviewed_key_transfer(client, request, requested, destination_id, window, cx);
+    }
+
+    fn key_transfer_matches(&self, epoch: u64, generation: u64, destination: &str) -> bool {
+        self.screen == Screen::KeyTransfer
+            && self.pairing_epoch == epoch
+            && self.key_transfer.generation == generation
+            && self
+                .key_transfer
+                .selected
+                .as_ref()
+                .is_some_and(|current| current.id == destination)
+    }
+
+    fn submit_reviewed_key_transfer(
+        &mut self,
+        client: PairedClient,
+        request: key_transfer::Request,
+        requested: usize,
+        destination_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_transfer.sending = true;
         let epoch = self.pairing_epoch;
-        let origin = self.origin.clone();
         let generation = self.key_transfer.generation;
-        let destination_id = destination.id.clone();
         let task = cx.background_spawn(async move {
             client::runtime()?.block_on(send_review(client, request))
         });
@@ -4343,12 +4417,7 @@ impl Mobile {
             let _ = view.update_in(cx, |app, _, cx| {
                 // A reply about another pairing, screen or destination is
                 // dropped. The send itself is never replayed.
-                if app.pairing_epoch != epoch
-                    || app.origin != origin
-                    || app.key_transfer.generation != generation
-                    || app.key_transfer.selected.as_ref().map(|d| d.id.as_str())
-                        != Some(destination_id.as_str())
-                {
+                if !app.key_transfer_matches(epoch, generation, &destination_id) {
                     return;
                 }
                 app.key_transfer.sending = false;
@@ -4371,7 +4440,7 @@ impl Mobile {
         let busy = self.key_transfer.busy;
         let sending = self.key_transfer.sending;
         let stale = self.key_transfer.stale;
-        let blocked = busy || sending;
+        let blocked = self.key_transfer.blocked();
         let mut view = scroll("key-transfer").child(
             div()
                 .text_sm()
@@ -4548,6 +4617,8 @@ impl Mobile {
                         "send-selected-keys",
                         if sending {
                             "Sending…"
+                        } else if self.key_transfer.authenticating {
+                            "Verifying device…"
                         } else {
                             "Send selected keys"
                         },
