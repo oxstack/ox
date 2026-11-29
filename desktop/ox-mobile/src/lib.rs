@@ -11,6 +11,10 @@ pub mod android_fcm;
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "ios", test))]
+mod composer_caret;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -48,6 +52,8 @@ mod remote;
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_usage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
