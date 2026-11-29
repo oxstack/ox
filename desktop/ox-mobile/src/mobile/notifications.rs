@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Notifications {
+    binding: Option<String>,
+    routing_generation: u64,
     intent: Option<Intent>,
     host: Option<HostStatus>,
     authorization: Option<AuthorizationStatus>,
@@ -30,6 +32,15 @@ pub(super) struct Notifications {
 }
 
 impl Notifications {
+    fn for_confirmed_tap(identity: &str, opted_in: bool) -> Option<Self> {
+        opted_in.then(|| Self {
+            binding: Some(identity.into()),
+            intent: Some(Intent::On),
+            host: Some(HostStatus::Enabled),
+            ..Self::default()
+        })
+    }
+
     fn configured(&self) -> bool {
         matches!(
             self.host,
@@ -76,6 +87,10 @@ impl Notifications {
 }
 
 impl Mobile {
+    pub(super) fn approval_alerts_enabled(&self) -> bool {
+        self.notifications.on()
+    }
+
     pub(super) fn notification_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let alerts = &self.notifications;
         let toggle = if alerts.can_disable() {
@@ -129,6 +144,7 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.notifications.binding = Some(client.local_pairing_id().into());
         match Intent::load(&client) {
             Ok(intent) => self.notifications.intent = intent,
             Err(_) => {
@@ -138,6 +154,25 @@ impl Mobile {
             }
         }
         self.check_alerts(window, cx);
+    }
+
+    /// A tap has already checked signed enrollment. Keep the saved opt-in
+    /// bound so later foreground reads and token changes use this pairing.
+    pub(super) fn bind_tapped_alerts(&mut self, identity: &str) {
+        if self
+            .client
+            .as_ref()
+            .is_none_or(|client| client.local_pairing_id() != identity)
+            || (self.notifications.binding.as_deref() == Some(identity) && self.notifications.on())
+        {
+            return;
+        }
+        if let Some(alerts) = Notifications::for_confirmed_tap(
+            identity,
+            matches!(Intent::enabled(identity), Ok(true)),
+        ) {
+            self.notifications = alerts;
+        }
     }
 
     fn set_alerts(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
@@ -154,6 +189,12 @@ impl Mobile {
             return;
         }
         self.notifications.intent = Some(intent);
+        if intent == Intent::Off {
+            self.interrupt_tap();
+        }
+        self.notifications.routing_generation =
+            self.notifications.routing_generation.wrapping_add(1);
+        self.save_alert_routing_hint(None);
         self.notifications.error = None;
         self.notifications.token = None;
         self.notifications.registering = false;
@@ -172,7 +213,9 @@ impl Mobile {
     }
 
     fn check_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.client.is_none() {
+        if self.client.as_ref().is_none_or(|client| {
+            self.notifications.binding.as_deref() != Some(client.local_pairing_id())
+        }) {
             return;
         }
         if self.notifications.busy {
@@ -234,14 +277,20 @@ impl Mobile {
 
     fn got_token(&mut self, token: DeviceToken, window: &mut Window, cx: &mut Context<Self>) {
         self.notifications.registering = false;
-        if self.notifications.on()
-            && self
-                .notifications
-                .authorization
-                .is_some_and(AuthorizationStatus::is_authorized)
-        {
-            self.notifications.token = Some(token);
-            self.sync_alerts(window, cx);
+        if self.notifications.on() {
+            match self.notifications.authorization {
+                Some(status) if status.is_authorized() => {
+                    self.notifications.token = Some(token);
+                    self.sync_alerts(window, cx);
+                }
+                // A token may rotate before the first foreground refresh of
+                // a newly bound tap. Read permission before submitting it.
+                None if self.notifications.host == Some(HostStatus::Enabled) => {
+                    self.notifications.token = Some(token);
+                    push::read_authorization_status();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -309,16 +358,19 @@ impl Mobile {
             return;
         };
         let binding = client.local_pairing_id().to_owned();
+        let epoch = self.pairing_epoch;
+        let routing_generation = self.notifications.routing_generation;
         let disabling = matches!(command, EnrollmentCommand::Disable);
         self.notifications.busy = true;
         let task = cx.background_spawn(async move { command.run(&client) });
         self.notifications.task = Some(cx.spawn_in(window, async move |this, cx| {
             let status = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                if app
-                    .client
-                    .as_ref()
-                    .is_none_or(|client| client.local_pairing_id() != binding)
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
                 {
                     return;
                 }
@@ -327,7 +379,14 @@ impl Mobile {
                     app.refresh_alert_permission();
                 }
                 match status {
-                    Ok(status) => {
+                    Ok((status, hint)) => {
+                        if app.notifications.routing_generation == routing_generation
+                            && status != HostStatus::Pending
+                        {
+                            app.save_alert_routing_hint(
+                                hint.filter(|_| app.approval_alerts_enabled()),
+                            );
+                        }
                         app.notifications.host = Some(status);
                         app.notifications.error = None;
                         if !disabling || app.notifications.disable_requested {
@@ -337,7 +396,12 @@ impl Mobile {
                             app.poll_pending_alerts(window, cx);
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        if app.notifications.routing_generation == routing_generation
+                            && error.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            app.save_alert_routing_hint(None);
+                        }
                         app.notifications.error =
                             Some("Could not reach this host's approval alert settings.");
                         if app.notifications.disable_requested {
@@ -349,5 +413,21 @@ impl Mobile {
             });
         }));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_tap_seeds_only_an_opted_in_alert_controller() {
+        assert!(Notifications::for_confirmed_tap("destination", false).is_none());
+        let alerts = Notifications::for_confirmed_tap("destination", true).unwrap();
+        assert_eq!(alerts.binding.as_deref(), Some("destination"));
+        assert!(alerts.on());
+        assert!(alerts.host == Some(HostStatus::Enabled));
+        assert!(alerts.authorization.is_none());
+        assert!(!alerts.registering && !alerts.busy && !alerts.disable_requested);
     }
 }

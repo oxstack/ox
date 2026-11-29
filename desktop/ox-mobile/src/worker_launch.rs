@@ -2,10 +2,10 @@
 
 use crate::move_destinations::display_name;
 use ox_desk_core::{
-    host_protocol::Server,
+    host_protocol::{HostResources, Server},
     links::LinkEvent,
     modes::{Level, ModeRequest},
-    origin::{WorkerMode, WorkerStart},
+    origin::{WorkerMode, WorkerNeeds, WorkerStart},
     runtime::{Billing, Route, Runtime},
 };
 use serde_json::Value;
@@ -53,11 +53,12 @@ pub(crate) fn start(
     if !routes(configured).any(|offered| offered == route) {
         return Err("Choose a worker route offered by this host.".into());
     }
-    build("parent".into(), parent, route, task, mode, permission)
+    build("parent".into(), None, parent, route, task, mode, permission)
 }
 
 fn build(
     host: String,
+    needs: Option<WorkerNeeds>,
     parent: &str,
     route: &Route,
     task: &str,
@@ -70,7 +71,7 @@ fn build(
     };
     let start = WorkerStart {
         host: Some(host),
-        needs: None,
+        needs,
         placement: None,
         parent: parent.to_owned(),
         runtime: route.runtime,
@@ -91,11 +92,36 @@ fn build(
 pub(crate) const INVENTORY_UNAVAILABLE: &str =
     "Could not check linked worker hosts. Check the connection and try again.";
 
+pub(crate) fn supports_hardware(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|cap| cap == "worker_exact_needs")
+}
+
 pub(crate) struct Destination {
     pub id: Uuid,
     pub name: String,
     pub unavailable: Option<&'static str>,
     pub routes: Vec<Route>,
+    pub resources: Option<HostResources>,
+}
+
+impl Destination {
+    pub(crate) fn matches_hardware(&self, needs: Option<&WorkerNeeds>) -> bool {
+        needs.is_none_or(|needs| {
+            self.resources.as_ref().is_some_and(|resources| {
+                needs
+                    .memory_gb
+                    .is_none_or(|gb| resources.total_memory >= u64::from(gb) * 1_000_000_000)
+                    && needs.cpus.is_none_or(|cpus| {
+                        resources.cpus.is_some_and(|count| count >= cpus as usize)
+                    })
+                    && (!needs.gpu || !resources.gpus.is_empty())
+                    && needs
+                        .os
+                        .as_ref()
+                        .is_none_or(|os| resources.os.eq_ignore_ascii_case(os))
+            })
+        })
+    }
 }
 
 pub(crate) struct Inventory {
@@ -180,6 +206,7 @@ impl Inventory {
                 name: display_name(name),
                 unavailable,
                 routes: eligible,
+                resources: serde_json::from_value(row["host"]["resources"].clone()).ok(),
             });
         }
         destinations.retain(|row| !duplicates.contains(&row.id));
@@ -194,12 +221,22 @@ impl Inventory {
             .iter()
             .find(|row| row.id == id && row.unavailable.is_none())
     }
+
+    pub(crate) fn matching_destination(
+        &self,
+        id: Uuid,
+        needs: Option<&WorkerNeeds>,
+    ) -> Option<&Destination> {
+        self.destination(id)
+            .filter(|row| row.matches_hardware(needs))
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Review {
     request: Option<Uuid>,
     pub result: Option<Result<Inventory, String>>,
+    needs: Option<WorkerNeeds>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -208,9 +245,40 @@ pub(crate) struct Choice {
     pub host: Uuid,
     pub route: Route,
     pub mode: WorkerMode,
+    pub needs: Option<WorkerNeeds>,
 }
 
 impl Review {
+    pub(crate) fn clear_inventory(&mut self) {
+        self.request = None;
+        self.result = None;
+    }
+
+    pub(crate) fn needs(&self) -> Option<&WorkerNeeds> {
+        self.needs.as_ref()
+    }
+
+    pub(crate) fn set_needs(&mut self, mut needs: WorkerNeeds) -> bool {
+        needs.os = needs
+            .os
+            .take()
+            .map(|os| os.trim().to_ascii_lowercase())
+            .filter(|os| !os.is_empty());
+        if needs.validate().is_err() {
+            return false;
+        }
+        let needs = (needs != WorkerNeeds::default()).then_some(needs);
+        if self.needs == needs {
+            return false;
+        }
+        self.needs = needs;
+        // Keep the inventory, but invalidate every control rendered for the previous requirements.
+        if self.snapshot().is_some() {
+            self.request = Some(Uuid::new_v4());
+        }
+        true
+    }
+
     pub(crate) fn begin(&mut self) -> Uuid {
         let id = Uuid::new_v4();
         self.request = Some(id);
@@ -239,17 +307,25 @@ impl Review {
         choice: &Choice,
         parent: &str,
         task: &str,
+        hardware_supported: bool,
     ) -> Result<WorkerStart, String> {
-        if !self
-            .snapshot()
-            .filter(|(id, _)| *id == choice.snapshot)
-            .and_then(|(_, inventory)| inventory.destination(choice.host))
-            .is_some_and(|row| row.routes.contains(&choice.route))
+        if self.needs.is_some() && !hardware_supported {
+            return Err("Update the source host to launch with hardware requirements.".into());
+        }
+        if choice.needs != self.needs
+            || !self
+                .snapshot()
+                .filter(|(id, _)| *id == choice.snapshot)
+                .and_then(|(_, inventory)| {
+                    inventory.matching_destination(choice.host, self.needs())
+                })
+                .is_some_and(|row| row.routes.contains(&choice.route))
         {
             return Err("Check the linked host and choose an available model route.".into());
         }
         build(
             choice.host.to_string(),
+            choice.needs.clone(),
             parent,
             &choice.route,
             task,
@@ -346,6 +422,143 @@ mod tests {
         Inventory::read(json!({"hosts":[{"parent_host":true,"host":{"id":OTHER}}, row]})).unwrap()
     }
 
+    fn resources() -> Value {
+        json!({
+            "os": "Linux", "arch": "x86_64", "gpus": ["fixture GPU"], "cpus": 8,
+            "total_memory": 64_000_000_000u64, "available_memory": 1_000_000u64,
+            "load_one_minute": 20.0, "running_workers": 5,
+        })
+    }
+
+    #[test]
+    fn hardware_matching_uses_installed_capacity_and_each_requested_requirement() {
+        let host = Uuid::parse_str(LINK).unwrap();
+        let needs = WorkerNeeds {
+            memory_gb: Some(64),
+            cpus: Some(8),
+            os: Some("linux".into()),
+            gpu: true,
+        };
+        let mut row = destination();
+        row["host"]["resources"] = resources();
+        assert!(
+            inventory(row.clone())
+                .matching_destination(host, Some(&needs))
+                .is_some()
+        );
+        for (key, value) in [
+            ("total_memory", json!(63_999_999_999u64)),
+            ("cpus", json!(7)),
+            ("cpus", Value::Null),
+            ("os", json!("macos")),
+            ("gpus", json!([])),
+        ] {
+            let mut insufficient = row.clone();
+            insufficient["host"]["resources"][key] = value;
+            assert!(
+                inventory(insufficient)
+                    .matching_destination(host, Some(&needs))
+                    .is_none(),
+                "{key}"
+            );
+        }
+        row["grant"]["may_launch"] = false.into();
+        assert!(
+            inventory(row)
+                .matching_destination(host, Some(&needs))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_telemetry_only_filters_when_requirements_are_active() {
+        let host = Uuid::parse_str(LINK).unwrap();
+        let needs = WorkerNeeds {
+            gpu: true,
+            ..WorkerNeeds::default()
+        };
+        for telemetry in [Value::Null, json!({"os":"linux", "cpus": "eight"})] {
+            let mut row = destination();
+            row["host"]["resources"] = telemetry;
+            let listing = inventory(row);
+            assert!(listing.matching_destination(host, None).is_some());
+            assert!(listing.matching_destination(host, Some(&needs)).is_none());
+        }
+    }
+
+    #[test]
+    fn hardware_changes_invalidate_review_without_reloading_and_bind_an_exact_read_launch() {
+        let legacy = ["worker_placement".into()];
+        let current = ["worker_placement".into(), "worker_exact_needs".into()];
+        assert!(!supports_hardware(&legacy));
+        assert!(supports_hardware(&current));
+        let mut row = destination();
+        row["host"]["resources"] = resources();
+        let mut review = Review::default();
+        let request = review.begin();
+        assert!(review.finish(request, Ok(inventory(row.clone()))));
+        let unfiltered = Choice {
+            snapshot: request,
+            host: Uuid::parse_str(LINK).unwrap(),
+            route: Runtime::Claude.route(Some("build/only".into())),
+            mode: WorkerMode::Session,
+            needs: None,
+        };
+        assert!(
+            review
+                .start(&unfiltered, "parent", "Inspect", false)
+                .unwrap()
+                .needs
+                .is_none()
+        );
+        assert!(review.set_needs(WorkerNeeds {
+            memory_gb: Some(64),
+            cpus: Some(8),
+            gpu: true,
+            os: Some(" Linux ".into())
+        }));
+        assert!(!review.loading());
+        assert!(!review.finish(request, Ok(inventory(row))));
+        assert!(
+            review
+                .start(&unfiltered, "parent", "Inspect", true)
+                .is_err()
+        );
+        let filtered = Choice {
+            snapshot: review.snapshot().unwrap().0,
+            needs: review.needs().cloned(),
+            ..unfiltered.clone()
+        };
+        assert!(review.start(&filtered, "parent", "Inspect", false).is_err());
+        let start = review
+            .start(&filtered, "parent", " Inspect ", true)
+            .unwrap();
+        let wire = serde_json::to_value(start).unwrap();
+        assert_eq!(wire["host"], LINK);
+        assert_eq!(wire["runtime"], "claude");
+        assert_eq!(wire["model"], "build/only");
+        assert_eq!(wire["permission"], "read");
+        assert_eq!(wire["task"], "Inspect");
+        assert_eq!(
+            wire["needs"],
+            json!({"memory_gb":64,"cpus":8,"gpu":true,"os":"linux"})
+        );
+        assert!(review.set_needs(WorkerNeeds::default()));
+        assert!(review.start(&filtered, "parent", "Inspect", true).is_err());
+        assert!(
+            review
+                .start(&unfiltered, "parent", "Inspect", true)
+                .is_err()
+        );
+        let current = Choice {
+            snapshot: review.snapshot().unwrap().0,
+            ..unfiltered
+        };
+        assert!(review.start(&current, "parent", "Inspect", false).is_ok());
+        review.clear_inventory();
+        assert!(review.start(&current, "parent", "Inspect", true).is_err());
+    }
+
     #[test]
     fn an_antigravity_parent_can_review_a_linked_worker_without_a_local_route() {
         let source = Runtime::Antigravity.route(None);
@@ -362,10 +575,11 @@ mod tests {
             host: Uuid::parse_str(LINK).unwrap(),
             route: Runtime::Claude.route(Some("build/only".into())),
             mode: WorkerMode::Session,
+            needs: None,
         };
-        assert!(review.start(&choice, "parent", "Review").is_err());
+        assert!(review.start(&choice, "parent", "Review", false).is_err());
         assert!(review.finish(choice.snapshot, Ok(inventory(destination()))));
-        let start = review.start(&choice, "parent", "Review").unwrap();
+        let start = review.start(&choice, "parent", "Review", false).unwrap();
         assert_eq!(start.host.as_deref(), Some(LINK));
         assert_eq!(start.route(), choice.route);
         assert_eq!(start.permission, Some(ModeRequest::Level(Level::Read)));
@@ -544,15 +758,16 @@ mod tests {
             host: Uuid::parse_str(LINK).unwrap(),
             route: Runtime::Claude.route(Some("build/only".into())),
             mode: WorkerMode::Session,
+            needs: None,
         };
         assert!(
             review
-                .start(&choice, "current-parent", "Check the build")
+                .start(&choice, "current-parent", "Check the build", false)
                 .is_err()
         );
         choice.snapshot = current;
         let start = review
-            .start(&choice, "current-parent", " Check the build ")
+            .start(&choice, "current-parent", " Check the build ", false)
             .unwrap();
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
@@ -582,14 +797,14 @@ mod tests {
         choice.host = Uuid::parse_str(OTHER).unwrap();
         assert!(
             review
-                .start(&choice, "current-parent", "Check the build")
+                .start(&choice, "current-parent", "Check the build", false)
                 .is_err()
         );
         choice.host = Uuid::parse_str(LINK).unwrap();
         choice.route = Runtime::Claude.route(Some("parent/only".into()));
         assert!(
             review
-                .start(&choice, "current-parent", "Check the build")
+                .start(&choice, "current-parent", "Check the build", false)
                 .is_err()
         );
     }

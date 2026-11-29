@@ -45,14 +45,12 @@ fn inbox_stays_bounded_and_prefers_to_drop_other_events() {
         )));
     }
     let approval_ref = ApprovalRef::parse("AbCdEfGhIjKlMnOpQrSt").unwrap();
-    inbox.push(PushEvent::Tap(ApprovalTap {
-        approval_ref: approval_ref.clone(),
-    }));
+    inbox.push(PushEvent::Tap(legacy_tap(approval_ref.clone())));
 
     assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
     assert_eq!(
         inbox.drain_taps(),
-        vec![ApprovalTap { approval_ref }],
+        vec![legacy_tap(approval_ref)],
         "the tap is not evicted by earlier registration events"
     );
     assert_eq!(
@@ -67,7 +65,7 @@ fn inbox_evicts_the_oldest_tap_only_when_every_event_is_a_tap() {
     let mut inbox = Inbox::new();
     for index in 0..=MAX_PENDING_EVENTS {
         let approval_ref = ApprovalRef::parse(&format!("tapTapTapTapTap{index:02}")).unwrap();
-        inbox.push(PushEvent::Tap(ApprovalTap { approval_ref }));
+        inbox.push(PushEvent::Tap(legacy_tap(approval_ref)));
     }
     let taps = inbox.drain_taps();
     assert_eq!(taps.len(), MAX_PENDING_EVENTS);
@@ -82,13 +80,11 @@ fn inbox_evicts_the_oldest_tap_only_when_every_event_is_a_tap() {
 fn enrollment_events_leave_cold_launch_taps_waiting_for_navigation() {
     let mut inbox = Inbox::new();
     let approval_ref = ApprovalRef::parse("AbCdEfGhIjKlMnOpQrSt").unwrap();
-    inbox.push(PushEvent::Tap(ApprovalTap {
-        approval_ref: approval_ref.clone(),
-    }));
+    inbox.push(PushEvent::Tap(legacy_tap(approval_ref.clone())));
     inbox.push(PushEvent::Activated);
     assert_eq!(inbox.drain_controls(), [PushEvent::Activated]);
     assert!(inbox.drain_controls().is_empty());
-    assert_eq!(inbox.drain_taps(), [ApprovalTap { approval_ref }]);
+    assert_eq!(inbox.drain_taps(), [legacy_tap(approval_ref)]);
 }
 
 #[test]
@@ -96,7 +92,7 @@ fn inbox_discards_an_incoming_non_tap_when_it_is_full_of_taps() {
     let mut inbox = Inbox::new();
     for index in 0..MAX_PENDING_EVENTS {
         let approval_ref = ApprovalRef::parse(&format!("keepKeepKeepKeep{index:02}")).unwrap();
-        inbox.push(PushEvent::Tap(ApprovalTap { approval_ref }));
+        inbox.push(PushEvent::Tap(legacy_tap(approval_ref)));
     }
     inbox.push(PushEvent::Registration(RegistrationOutcome::Failed(
         PushError { code: 9 },
@@ -122,20 +118,23 @@ fn debug_output_redacts_tokens_and_approval_refs() {
         previous: first.clone(),
         current: second.clone(),
     });
+    let hint = "AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ";
     let tap = PushEvent::Tap(ApprovalTap {
         approval_ref: approval_ref.clone(),
+        pairing_hint: TapHint::present(Some(hint)),
     });
 
     for formatted in [format!("{rotation:?}"), format!("{tap:?}")] {
         assert!(!formatted.contains(first.as_str()));
         assert!(!formatted.contains(second.as_str()));
         assert!(!formatted.contains(approval_ref.as_str()));
+        assert!(!formatted.contains(hint));
         assert!(formatted.contains("<redacted>"));
     }
 
     let mut state = State::new();
     state.record_token(first.clone());
-    state.record_tap(approval_ref.clone());
+    state.record_tap(legacy_tap(approval_ref.clone()));
     let formatted = format!("{state:?}");
     assert!(!formatted.contains(first.as_str()));
     assert!(!formatted.contains(approval_ref.as_str()));
@@ -327,18 +326,13 @@ fn registration_failure_is_a_typed_event() {
 fn drain_taps_leaves_other_events_in_order() {
     let mut state = State::new();
     let approval_ref = ApprovalRef::parse("AbCdEfGhIjKlMnOpQrSt").unwrap();
-    state.record_tap(approval_ref.clone());
+    state.record_tap(legacy_tap(approval_ref.clone()));
     state.record_registration_failure(PushError { code: 7 });
-    state.record_tap(approval_ref.clone());
+    state.record_tap(legacy_tap(approval_ref.clone()));
 
     assert_eq!(
         state.drain_taps(),
-        vec![
-            ApprovalTap {
-                approval_ref: approval_ref.clone()
-            },
-            ApprovalTap { approval_ref }
-        ]
+        vec![legacy_tap(approval_ref.clone()), legacy_tap(approval_ref)]
     );
     assert_eq!(
         state.drain(),
@@ -355,4 +349,11 @@ fn authorization_options_are_explicit_bits() {
         .union(AuthorizationOptions::BADGE);
     assert_eq!(options.bits(), 0b111);
     assert_eq!(AuthorizationOptions::NONE.bits(), 0);
+}
+
+fn legacy_tap(approval_ref: ApprovalRef) -> ApprovalTap {
+    ApprovalTap {
+        approval_ref,
+        pairing_hint: TapHint::Legacy,
+    }
 }

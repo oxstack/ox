@@ -18,6 +18,7 @@ API_HOST = "api.appstoreconnect.apple.com"
 APP_ROUTE = "/v1/apps"
 BUILD_ROUTE = "/v1/builds"
 BUNDLE_ID = "dev.ox.mobile"
+APP_QUERY = {"filter[bundleId]": BUNDLE_ID, "fields[apps]": "bundleId"}
 MAX_REPLY = 256 * 1024
 PROCESSING_STATES = {"PROCESSING", "FAILED", "INVALID", "VALID"}
 
@@ -57,7 +58,7 @@ def raw_signature(der):
     return result
 
 
-def token(key, key_id, issuer):
+def token(key, key_id, issuer, route, query):
     now = int(time.time())
     header = {"alg": "ES256", "kid": key_id, "typ": "JWT"}
     payload = {
@@ -65,7 +66,9 @@ def token(key, key_id, issuer):
         "iat": now,
         "exp": now + 300,
         "aud": "appstoreconnect-v1",
-        "scope": [f"GET {APP_ROUTE}", f"GET {BUILD_ROUTE}"],
+        # App Store Connect matches filters and field selectors in the scope.
+        # Pagination parameters such as limit are ignored.
+        "scope": [f"GET {route}?{urllib.parse.urlencode(query, safe='[],')}"],
     }
     unsigned = b".".join(
         base64url(json.dumps(part, separators=(",", ":")).encode())
@@ -87,7 +90,7 @@ def get(route, query, bearer):
     # out of other requests, command arguments, and workflow logs.
     connection = http.client.HTTPSConnection(API_HOST, timeout=8)
     try:
-        target = route + "?" + urllib.parse.urlencode(query)
+        target = route + "?" + urllib.parse.urlencode(query | {"limit": "2"})
         connection.request(
             "GET", target,
             headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
@@ -119,11 +122,7 @@ def build_number(ipa):
 
 
 def app_id(bearer):
-    rows = get(
-        APP_ROUTE,
-        {"filter[bundleId]": BUNDLE_ID, "fields[apps]": "bundleId", "limit": "2"},
-        bearer,
-    )
+    rows = get(APP_ROUTE, APP_QUERY, bearer)
     if len(rows) != 1 or rows[0]["attributes"]["bundleId"] != BUNDLE_ID:
         raise ValueError("Could not identify the OX Mobile app")
     application = rows[0]["id"]
@@ -132,17 +131,16 @@ def app_id(bearer):
     return application
 
 
-def processing_state(application, number, bearer):
-    rows = get(
-        BUILD_ROUTE,
-        {
-            "filter[app]": application,
-            "filter[version]": number,
-            "fields[builds]": "version,processingState",
-            "limit": "2",
-        },
-        bearer,
-    )
+def build_query(application, number):
+    return {
+        "filter[app]": application,
+        "filter[version]": number,
+        "fields[builds]": "version,processingState",
+    }
+
+
+def processing_state(number, query, bearer):
+    rows = get(BUILD_ROUTE, query, bearer)
     if not rows:
         return "NOT_VISIBLE"
     if len(rows) != 1 or rows[0]["attributes"]["version"] != number:
@@ -158,13 +156,16 @@ def check(ipa, key, key_id, issuer):
     try:
         number = build_number(ipa)
         stage = "signing the read-only API token"
-        bearer = token(key, key_id, issuer)
+        bearer = token(key, key_id, issuer, APP_ROUTE, APP_QUERY)
         stage = "looking up the OX Mobile app"
         application = app_id(bearer)
+        query = build_query(application, number)
+        stage = "signing the read-only build API token"
+        bearer = token(key, key_id, issuer, BUILD_ROUTE, query)
         stage = "looking up the uploaded build"
         deadline = time.monotonic() + 90
         while True:
-            state = processing_state(application, number, bearer)
+            state = processing_state(number, query, bearer)
             if state in {"FAILED", "INVALID", "VALID"} or time.monotonic() + 15 >= deadline:
                 return number, state
             time.sleep(15)

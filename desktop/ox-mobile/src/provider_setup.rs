@@ -31,6 +31,7 @@ pub(crate) struct ProviderView {
     pub wire_api: Option<String>,
     pub env_key: Option<String>,
     pub models: Vec<ModelView>,
+    pub lossless_input_modalities: bool,
     /// At least one value in this provider is retained on the host.
     pub has_private: bool,
 }
@@ -40,6 +41,59 @@ pub(crate) struct ModelView {
     pub id: Option<String>,
     pub name: Option<String>,
     pub context_window: Option<i64>,
+    pub input_types: ModelInputTypes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputTypes {
+    ProviderDefault,
+    TextOnly,
+    TextAndImages,
+}
+
+impl InputTypes {
+    fn cell(self) -> Option<Cell> {
+        let values = match self {
+            Self::ProviderDefault => return None,
+            Self::TextOnly => &["text"][..],
+            Self::TextAndImages => &["text", "image"][..],
+        };
+        Some(Cell::List(
+            values.iter().map(|value| (*value).into()).collect(),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelInputTypes {
+    Editable(InputTypes),
+    OlderHost,
+    Private,
+    Custom,
+}
+
+impl ModelInputTypes {
+    fn read(lossless: bool, value: Option<&Cell>) -> Self {
+        if !lossless {
+            return Self::OlderHost;
+        }
+        match value {
+            None => Self::Editable(InputTypes::ProviderDefault),
+            Some(Cell::List(values)) if values == &["text"] => Self::Editable(InputTypes::TextOnly),
+            Some(Cell::List(values)) if values == &["text", "image"] => {
+                Self::Editable(InputTypes::TextAndImages)
+            }
+            Some(Cell::Private) => Self::Private,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn choice(self) -> Option<InputTypes> {
+        match self {
+            Self::Editable(choice) => Some(choice),
+            _ => None,
+        }
+    }
 }
 
 /// The values typed into the compact add form.
@@ -168,11 +222,17 @@ pub(crate) fn providers(snapshot: &Snapshot) -> Vec<ProviderView> {
     snapshot
         .registry
         .as_ref()
-        .map(|registry| registry.providers.iter().map(view).collect())
+        .map(|registry| {
+            registry
+                .providers
+                .iter()
+                .map(|provider| view(provider, snapshot.lossless_input_modalities))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn view(provider: &ProviderRow) -> ProviderView {
+fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView {
     let mut has_private = provider
         .fields
         .values()
@@ -189,6 +249,10 @@ fn view(provider: &ProviderRow) -> ProviderView {
                     Some(Cell::Integer(value)) => Some(*value),
                     _ => None,
                 },
+                input_types: ModelInputTypes::read(
+                    lossless_input_modalities,
+                    fields.get(&Key::InputModalities),
+                ),
             }
         })
         .collect();
@@ -199,6 +263,7 @@ fn view(provider: &ProviderRow) -> ProviderView {
         wire_api: text(&provider.fields, Key::WireApi),
         env_key: text(&provider.fields, Key::CredentialEnv),
         models,
+        lossless_input_modalities,
         has_private,
     }
 }
@@ -263,7 +328,7 @@ pub(crate) fn add_provider(
         }
     }
 
-    let model = new_model(&add.model_id, &add.model_name, &add.context_window)?;
+    let model = new_model(&add.model_id, &add.model_name, &add.context_window, None)?;
 
     let mut fields = Changes::new();
     if !add.name.trim().is_empty() {
@@ -302,12 +367,14 @@ pub(crate) fn add_static_model(
     id: &str,
     name: &str,
     context: &str,
+    input_types: Option<InputTypes>,
 ) -> Result<protocol::Request, String> {
     let row = providers
         .iter()
         .find(|row| row.id == provider && !revision.is_empty())
         .ok_or("The provider list changed. Refresh it before adding a model.")?;
-    let model = new_model(id, name, context)?;
+    let input_types = input_types.filter(|_| row.lossless_input_modalities);
+    let model = new_model(id, name, context, input_types)?;
     if row.models.iter().any(|saved| saved.id == model.id) {
         return Err("A static model with that ID is already saved for this provider.".into());
     }
@@ -326,7 +393,12 @@ pub(crate) fn add_static_model(
     })
 }
 
-fn new_model(id: &str, name: &str, context: &str) -> Result<RowEdit, String> {
+fn new_model(
+    id: &str,
+    name: &str,
+    context: &str,
+    input_types: Option<InputTypes>,
+) -> Result<RowEdit, String> {
     let id = id.trim();
     if id.is_empty() {
         return Err("Enter the upstream model ID.".into());
@@ -340,6 +412,9 @@ fn new_model(id: &str, name: &str, context: &str) -> Result<RowEdit, String> {
     if let Some(context) = context_window(context)? {
         fields.insert(Key::ContextWindow, Some(Cell::Integer(context)));
     }
+    if let Some(cell) = input_types.and_then(InputTypes::cell) {
+        fields.insert(Key::InputModalities, Some(cell));
+    }
     Ok(RowEdit {
         original: None,
         id: Some(id.to_owned()),
@@ -347,13 +422,14 @@ fn new_model(id: &str, name: &str, context: &str) -> Result<RowEdit, String> {
     })
 }
 
-/// Update only the chosen static model's visible name and context window.
+/// Patch only the changed fields of the exact saved model.
 pub(crate) fn edit_static_model(
     revision: &str,
     provider: &str,
     original: &ModelView,
     name: &str,
     context: &str,
+    input_types: Option<InputTypes>,
 ) -> Result<protocol::Request, String> {
     let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
         return Err("Select a model with a visible ID.".into());
@@ -368,8 +444,16 @@ pub(crate) fn edit_static_model(
     if context != original.context_window {
         fields.insert(Key::ContextWindow, context.map(Cell::Integer));
     }
+    if let Some(input_types) = input_types
+        && original
+            .input_types
+            .choice()
+            .is_some_and(|before| before != input_types)
+    {
+        fields.insert(Key::InputModalities, input_types.cell());
+    }
     if fields.is_empty() {
-        return Err("Change the model name or context window before saving.".into());
+        return Err("Change a model setting before saving.".into());
     }
     Ok(protocol::Request::Edit {
         revision: revision.to_owned(),
@@ -704,6 +788,7 @@ mod tests {
             " vendor/new ",
             " Display ",
             " 65536 ",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -737,10 +822,11 @@ mod tests {
             (revision, "fixture", "vendor/new", "0"),
             (revision, "fixture", "vendor/new", "1.5"),
         ] {
-            assert!(add_static_model(revision, &rows, provider, id, "", context).is_err());
+            assert!(add_static_model(revision, &rows, provider, id, "", context, None).is_err());
         }
 
-        let minimal = add_static_model(revision, &rows, "fixture", "vendor/new", "", "").unwrap();
+        let minimal =
+            add_static_model(revision, &rows, "fixture", "vendor/new", "", "", None).unwrap();
         let minimal = serde_json::to_value(minimal).unwrap();
         assert_eq!(
             minimal["edit"]["changes"][0]["models"][0]["fields"],
@@ -754,8 +840,17 @@ mod tests {
             id: Some("provider-model".into()),
             name: Some("Before".into()),
             context_window: Some(42000),
+            input_types: ModelInputTypes::Editable(InputTypes::TextAndImages),
         };
-        let request = edit_static_model("r1", "fixture", &original, "After", "42000").unwrap();
+        let request = edit_static_model(
+            "r1",
+            "fixture",
+            &original,
+            "After",
+            "42000",
+            Some(InputTypes::TextAndImages),
+        )
+        .unwrap();
         let protocol::Request::Edit {
             revision,
             edit: Edit::Providers { changes },
@@ -777,8 +872,155 @@ mod tests {
         assert_eq!(model.id, model.original);
         assert_eq!(model.fields.len(), 1);
         assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000").is_err());
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3").is_err());
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000", None).is_err());
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None).is_err());
+    }
+
+    fn input_types_snapshot(input_types: Option<Cell>, lossless: bool) -> Snapshot {
+        let mut snapshot = registry(json!([{
+            "id": "fixture", "fields": {}, "models": [{"id": {"type":"text", "value":"saved"}}]
+        }]));
+        snapshot.lossless_input_modalities = lossless;
+        if let Some(cell) = input_types {
+            snapshot.registry.as_mut().unwrap().providers[0].models[0]
+                .insert(Key::InputModalities, cell);
+        }
+        snapshot
+    }
+
+    fn model_fields(request: protocol::Request) -> Value {
+        serde_json::to_value(request).unwrap()["edit"]["changes"][0]["models"][0]["fields"].clone()
+    }
+
+    #[test]
+    fn unsupported_or_noncanonical_input_types_are_never_replaced_by_mobile() {
+        let legacy = registry(json!([{
+            "id":"fixture", "fields": {}, "models": [
+                {"id":{"type":"text","value":"missing"}},
+                {"id":{"type":"text","value":"lossy-array"},
+                 "input_modalities":{"type":"list","value":["text"]}}
+            ]
+        }]));
+        assert!(!legacy.lossless_input_modalities);
+        let legacy = providers(&legacy);
+        let mut protected: Vec<_> = legacy[0]
+            .models
+            .iter()
+            .cloned()
+            .map(|model| (model, ModelInputTypes::OlderHost))
+            .collect();
+        let lists = [
+            vec![],
+            vec!["image"],
+            vec!["image", "text"],
+            vec!["text", "text", "image"],
+            vec!["text", "image", "future"],
+        ];
+        let cells = lists
+            .into_iter()
+            .map(|values| {
+                (
+                    Cell::List(values.into_iter().map(str::to_owned).collect()),
+                    ModelInputTypes::Custom,
+                )
+            })
+            .chain([
+                (Cell::Private, ModelInputTypes::Private),
+                (Cell::Text("text".into()), ModelInputTypes::Custom),
+            ]);
+        for (cell, expected) in cells {
+            let mut rows = providers(&input_types_snapshot(Some(cell), true));
+            protected.push((rows.remove(0).models.remove(0), expected));
+        }
+        for (model, expected) in protected {
+            assert_eq!(model.input_types, expected);
+            assert!(model.input_types.choice().is_none());
+            for choice in [InputTypes::ProviderDefault, InputTypes::TextOnly] {
+                let request = edit_static_model(
+                    "revision-1",
+                    "fixture",
+                    &model,
+                    "New name",
+                    "",
+                    Some(choice),
+                )
+                .unwrap();
+                assert_eq!(
+                    model_fields(request),
+                    json!({"name":{"type":"text","value":"New name"}})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_input_type_edits_use_a_list_or_explicit_removal() {
+        for (before, after, expected) in [
+            (
+                InputTypes::ProviderDefault,
+                InputTypes::TextOnly,
+                json!({"type":"list","value":["text"]}),
+            ),
+            (
+                InputTypes::TextOnly,
+                InputTypes::TextAndImages,
+                json!({"type":"list","value":["text","image"]}),
+            ),
+            (
+                InputTypes::TextAndImages,
+                InputTypes::ProviderDefault,
+                Value::Null,
+            ),
+        ] {
+            let snapshot = input_types_snapshot(before.cell(), true);
+            let rows = providers(&snapshot);
+            let model = &rows[0].models[0];
+            assert_eq!(model.input_types.choice(), Some(before));
+            let request = edit_static_model(
+                &snapshot.revisions.registry,
+                "fixture",
+                model,
+                "",
+                "",
+                Some(after),
+            )
+            .unwrap();
+            assert_eq!(model_fields(request), json!({"input_modalities":expected}));
+        }
+    }
+
+    #[test]
+    fn new_static_models_only_send_an_explicit_supported_list() {
+        for (lossless, choice, expected) in [
+            (true, InputTypes::ProviderDefault, None),
+            (false, InputTypes::TextAndImages, None),
+            (
+                true,
+                InputTypes::TextOnly,
+                Some(json!({"type":"list","value":["text"]})),
+            ),
+            (
+                true,
+                InputTypes::TextAndImages,
+                Some(json!({"type":"list","value":["text","image"]})),
+            ),
+        ] {
+            let snapshot = input_types_snapshot(None, lossless);
+            let request = add_static_model(
+                &snapshot.revisions.registry,
+                &providers(&snapshot),
+                "fixture",
+                "new",
+                "",
+                "",
+                Some(choice),
+            )
+            .unwrap();
+            assert_eq!(
+                model_fields(request).get("input_modalities"),
+                expected.as_ref()
+            );
+        }
     }
 
     #[test]

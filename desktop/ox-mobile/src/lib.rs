@@ -14,6 +14,7 @@ mod android_alerts;
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
+mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", test))]
@@ -26,6 +27,8 @@ mod credentials;
 mod credentials_store;
 #[cfg(target_os = "ios")]
 mod device_auth;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod device_invitation;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

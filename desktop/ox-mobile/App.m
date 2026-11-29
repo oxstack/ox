@@ -7,6 +7,23 @@
 #import "Composer.h"
 #import "PushBridge.h"
 
+bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
+    if (bytes == NULL || length == 0 || !NSThread.isMainThread) return false;
+    @autoreleasepool {
+        NSString *text = nil;
+        UIPasteboard *pasteboard = nil;
+        @try {
+            text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+            pasteboard = UIPasteboard.generalPasteboard;
+            if (text == nil || pasteboard == nil) return false;
+            pasteboard.string = text;
+            return true;
+        } @catch (__unused NSException *exception) {
+            return false;
+        }
+    }
+}
+
 @interface ProbeViewController : UIViewController
 - (void)startFrames;
 - (void)stopFrames;

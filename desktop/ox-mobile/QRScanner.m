@@ -207,7 +207,7 @@
     });
     OXQRCodeScanCallback callback = _callback;
     _callback = NULL;
-    [self dismissViewControllerAnimated:YES
+    [self dismissViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled()
                              completion:^{
                                  if (callback != NULL) {
                                      NSData *encoded = [payload dataUsingEncoding:NSUTF8StringEncoding];
@@ -250,7 +250,9 @@ static void OXPresentQRCodeScanner(OXQRCodeScanCallback callback) {
     }
     OXQRCodeScannerViewController *scanner =
         [[OXQRCodeScannerViewController alloc] initWithCallback:callback];
-    [top presentViewController:scanner animated:YES completion:nil];
+    [top presentViewController:scanner
+                      animated:!UIAccessibilityIsReduceMotionEnabled()
+                    completion:nil];
 }
 
 void ox_qr_scan_start(OXQRCodeScanCallback callback) {

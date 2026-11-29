@@ -2,6 +2,7 @@
 //! Only the signed host command carries the APNs token.
 
 use super::DeviceToken;
+use crate::approval_routing::{self, PairingHint};
 use ox_host_web::client::{self, PairedClient};
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
@@ -20,6 +21,10 @@ pub(crate) enum Intent {
 }
 
 impl Intent {
+    pub(crate) fn enabled(identity: &str) -> io::Result<bool> {
+        Ok(read_intent(&account(identity), identity)? == Some(Self::On))
+    }
+
     pub(crate) fn load(client: &PairedClient) -> io::Result<Option<Self>> {
         let pairing_id = client.local_pairing_id();
         if let Some(intent) = read_intent(&account(pairing_id), pairing_id)? {
@@ -107,9 +112,15 @@ pub(crate) enum EnrollmentCommand {
 }
 
 impl EnrollmentCommand {
-    pub(crate) fn run(self, client: &PairedClient) -> io::Result<HostStatus> {
+    pub(crate) fn run(
+        self,
+        client: &PairedClient,
+    ) -> io::Result<(HostStatus, Option<PairingHint>)> {
+        let runtime = client::runtime()?;
         let request = match self {
-            Self::Status => json!({"action": "native_push_status"}),
+            Self::Status => {
+                return parse_status(runtime.block_on(approval_routing::read_status(client))?);
+            }
             Self::Enable(token) => json!({
                 "action": "native_push_enable",
                 "provider": "apns",
@@ -117,15 +128,27 @@ impl EnrollmentCommand {
             }),
             Self::Disable => json!({"action": "native_push_disable"}),
         };
-        let response = client::runtime()?.block_on(client.settings(request))?;
-        match response["status"].as_str() {
-            Some("not_configured") => Ok(HostStatus::NotConfigured),
-            Some("disabled") => Ok(HostStatus::Disabled),
-            Some("pending") => Ok(HostStatus::Pending),
-            Some("enabled") => Ok(HostStatus::Enabled),
-            _ => Err(io::Error::other(
-                "The host returned an unknown alert status.",
-            )),
+        let (status, _) = parse_status(runtime.block_on(client.settings(request))?)?;
+        if status == HostStatus::Enabled
+            && let Ok(response) = runtime.block_on(approval_routing::read_status(client))
+        {
+            return parse_status(response);
         }
+        Ok((status, None))
     }
+}
+
+fn parse_status(response: serde_json::Value) -> io::Result<(HostStatus, Option<PairingHint>)> {
+    let status = match response["status"].as_str() {
+        Some("not_configured") => HostStatus::NotConfigured,
+        Some("disabled") => HostStatus::Disabled,
+        Some("pending") => HostStatus::Pending,
+        Some("enabled") => HostStatus::Enabled,
+        _ => {
+            return Err(io::Error::other(
+                "The host returned an unknown alert status.",
+            ));
+        }
+    };
+    Ok((status, approval_routing::status_hint(&response)))
 }

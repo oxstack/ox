@@ -18,6 +18,7 @@
 //! software key or cookie is definitively malformed gets its own explicit
 //! removal, revalidated under the same lock.
 
+use crate::approval_routing::{PairingHint, TapHint};
 use crate::credentials_store::{self, Storage};
 use ox_host_web::client::Credential;
 use std::{
@@ -81,6 +82,30 @@ pub(crate) fn credential(pairing: &str) -> io::Result<Credential> {
         )
     })?;
     serde_json::from_value(value).map_err(|_| invalid_credential())
+}
+
+pub(crate) fn accepts_approval_tap(
+    pairing: &str,
+    identity: &str,
+    hint: &TapHint,
+) -> io::Result<bool> {
+    let _guard = lock();
+    credentials_store::accepts_approval_tap(&mut storage(), pairing, identity, hint)
+}
+
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+pub(crate) fn approval_pairing(hint: &PairingHint) -> io::Result<Option<(String, String)>> {
+    let _guard = lock();
+    credentials_store::approval_pairing(&mut storage(), hint)
+}
+
+pub(crate) fn save_routing_hint(
+    pairing: &str,
+    identity: &str,
+    hint: Option<PairingHint>,
+) -> io::Result<()> {
+    let _guard = lock();
+    credentials_store::save_routing_hint(&mut storage(), pairing, identity, hint)
 }
 
 /// Make a saved pairing the one the phone opens next.

@@ -9,7 +9,9 @@ use crate::provider_setup::ProviderPreset;
 use crate::{
     keyboard_on_tap,
     mobile::keyboard,
-    provider_setup::{self, ModelView, NewProvider, ProviderView, WIRE_CHOICES},
+    provider_setup::{
+        self, InputTypes, ModelInputTypes, ModelView, NewProvider, ProviderView, WIRE_CHOICES,
+    },
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -70,6 +72,7 @@ struct ModelEditor {
     revision: String,
     name: Entity<InputState>,
     context: Entity<InputState>,
+    input_types: Option<InputTypes>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,6 +187,11 @@ impl Providers {
                         this.presets = provider_setup::presets(&snapshot);
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
+                        if !snapshot.lossless_input_modalities
+                            && let Some(editor) = &mut this.model_editor
+                        {
+                            editor.input_types = None;
+                        }
                         this.legacy = snapshot
                             .legacy
                             .map(|value| (value, snapshot.revisions.legacy));
@@ -326,6 +334,12 @@ impl Providers {
             ModelTarget::Existing(_) => None,
             ModelTarget::New(input) => Some(input),
         };
+        let input_types = match &target {
+            ModelTarget::Existing(model) => model.input_types.choice(),
+            ModelTarget::New(_) => row
+                .lossless_input_modalities
+                .then_some(InputTypes::ProviderDefault),
+        };
         let subscriptions = [&name, &context]
             .into_iter()
             .chain(id_input)
@@ -342,6 +356,7 @@ impl Providers {
             revision: revision.to_owned(),
             name,
             context,
+            input_types,
             _subscriptions: subscriptions,
         });
         self.message = None;
@@ -370,6 +385,7 @@ impl Providers {
                     original,
                     name.as_ref(),
                     context.as_ref(),
+                    editor.input_types,
                 ),
                 format!(
                     "Updated {} on the host.",
@@ -386,6 +402,7 @@ impl Providers {
                         id.as_ref(),
                         name.as_ref(),
                         context.as_ref(),
+                        editor.input_types,
                     ),
                     format!("Added {} to {}.", id.trim(), editor.provider),
                 )
@@ -594,6 +611,7 @@ impl Providers {
                 fields_disabled,
                 cx,
             ))
+            .child(self.model_input_types(editor, fields_disabled, cx))
             .child(
                 button("save-static-model", "Save model settings")
                     .primary()
@@ -613,6 +631,55 @@ impl Providers {
                     cx.notify();
                 })),
             )
+    }
+
+    fn model_input_types(
+        &self,
+        editor: &ModelEditor,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let field = column().child(section("Input types", cx));
+        let Some(selected) = editor.input_types else {
+            let message = match &editor.target {
+                ModelTarget::Existing(model) if model.input_types == ModelInputTypes::Private => {
+                    "Input types stay private on the host."
+                }
+                ModelTarget::Existing(model) if model.input_types == ModelInputTypes::Custom => {
+                    "Custom input types are configured on the host."
+                }
+                _ => "Update OX on the host to edit input types.",
+            };
+            return field.child(hint(message, cx));
+        };
+
+        let editor_id = editor.name.entity_id();
+        field.children(
+            [
+                (InputTypes::ProviderDefault, "Provider default"),
+                (InputTypes::TextOnly, "Text only"),
+                (InputTypes::TextAndImages, "Text and images"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (choice, label))| {
+                button(("model-input-types", index), label)
+                    .selected(choice == selected)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.busy
+                            && this.registry_readable
+                            && let Some(editor) = this.model_editor.as_mut()
+                            && editor.name.entity_id() == editor_id
+                            && editor.revision == this.revision
+                            && editor.input_types.is_some()
+                        {
+                            editor.input_types = Some(choice);
+                            cx.notify();
+                        }
+                    }))
+            }),
+        )
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {

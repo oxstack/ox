@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from zipfile import ZipFile
 
 
@@ -46,11 +46,15 @@ class TestFlightProcessingTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
-            head, payload, enc_signature = processing.token(key, "fixture-id", "fixture-team").split(".")
+            head, payload, enc_signature = processing.token(
+                key, "fixture-id", "fixture-team", processing.APP_ROUTE, processing.APP_QUERY
+            ).split(".")
             claims = json.loads(decode(payload))
             self.assertEqual(json.loads(decode(head))["alg"], "ES256")
             self.assertEqual(claims["aud"], "appstoreconnect-v1")
-            self.assertEqual(claims["scope"], ["GET /v1/apps", "GET /v1/builds"])
+            self.assertEqual(
+                claims["scope"], ["GET /v1/apps?filter[bundleId]=dev.ox.mobile&fields[apps]=bundleId"]
+            )
             self.assertEqual(claims["exp"] - claims["iat"], 300)
             raw = decode(enc_signature)
             self.assertEqual(len(raw), 64)
@@ -62,6 +66,14 @@ class TestFlightProcessingTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
+            query = processing.build_query("fixture-app", "200.2")
+            _, payload, _ = processing.token(
+                key, "fixture-id", "fixture-team", processing.BUILD_ROUTE, query
+            ).split(".")
+            self.assertEqual(json.loads(decode(payload))["scope"], [
+                "GET /v1/builds?filter[app]=fixture-app&filter[version]=200.2"
+                "&fields[builds]=version,processingState"
+            ])
 
     def test_reads_build_identity_from_the_signed_archive_layout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -76,30 +88,53 @@ class TestFlightProcessingTests(unittest.TestCase):
             self.assertEqual(processing.build_number(ipa), "200.2")
 
     def test_matches_the_exact_app_and_build_number(self):
+        query = processing.build_query("42", "200.2")
         with patch.object(processing, "get", return_value=[]):
-            self.assertEqual(processing.processing_state("42", "200.2", "fixture"), "NOT_VISIBLE")
+            self.assertEqual(processing.processing_state("200.2", query, "fixture"), "NOT_VISIBLE")
         build = {"attributes": {"version": "200.2", "processingState": "VALID"}}
         with patch.object(processing, "get", return_value=[build]) as get:
-            self.assertEqual(processing.processing_state("42", "200.2", "fixture"), "VALID")
+            self.assertEqual(processing.processing_state("200.2", query, "fixture"), "VALID")
             route, query, _ = get.call_args.args
             self.assertEqual(route, "/v1/builds")
             self.assertEqual(query["filter[app]"], "42")
             self.assertEqual(query["filter[version]"], "200.2")
             with self.assertRaises(ValueError):
-                processing.processing_state("42", "200.3", "fixture")
+                processing.processing_state("200.3", processing.build_query("42", "200.3"), "fixture")
         with patch.object(processing, "get", return_value=[build, build]):
             with self.assertRaises(ValueError):
-                processing.processing_state("42", "200.2", "fixture")
+                processing.processing_state("200.2", query, "fixture")
 
+    def test_each_request_uses_its_own_exact_read_token(self):
+        with (
+            patch.object(processing, "build_number", return_value="200.2"),
+            patch.object(processing, "token", side_effect=["app-token", "build-token"]) as token,
+            patch.object(processing, "get", side_effect=[
+                [{"id": "fixture-app", "attributes": {"bundleId": processing.BUNDLE_ID}}],
+                [{"attributes": {"version": "200.2", "processingState": "VALID"}}],
+            ]) as get,
+        ):
+            self.assertEqual(processing.check("ipa", "key", "id", "issuer"), ("200.2", "VALID"))
+            query = processing.build_query("fixture-app", "200.2")
+            self.assertEqual(token.call_args_list, [
+                call("key", "id", "issuer", processing.APP_ROUTE, processing.APP_QUERY),
+                call("key", "id", "issuer", processing.BUILD_ROUTE, query),
+            ])
+            self.assertEqual(get.call_args_list, [
+                call(processing.APP_ROUTE, processing.APP_QUERY, "app-token"),
+                call(processing.BUILD_ROUTE, query, "build-token"),
+            ])
 
     def test_does_not_follow_a_redirect_with_the_bearer(self):
         with patch.object(processing.http.client, "HTTPSConnection") as connection:
             handle = connection.return_value
             handle.getresponse.return_value.status = 302
             with self.assertRaises(ValueError):
-                processing.get("/v1/apps", {"filter[bundleId]": "dev.ox.mobile"}, "fixture")
+                processing.get(processing.APP_ROUTE, processing.APP_QUERY, "fixture")
             connection.assert_called_once_with("api.appstoreconnect.apple.com", timeout=8)
-            handle.request.assert_called_once()
+            handle.request.assert_called_once_with(
+                "GET", "/v1/apps?filter%5BbundleId%5D=dev.ox.mobile&fields%5Bapps%5D=bundleId&limit=2",
+                headers={"Authorization": "Bearer fixture", "Accept": "application/json"},
+            )
             handle.close.assert_called_once()
 
     def test_reports_only_the_failed_stage_and_http_status(self):
