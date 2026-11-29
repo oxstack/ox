@@ -10,17 +10,22 @@ import java.util.Base64;
 import java.util.List;
 
 /**
- * Captures the typed approval reference from an explicit app launch intent.
+ * Captures the typed approval reference from a cold notification tap.
  *
- * <p>Only the exact action, a String extra and a canonical 43-character
- * base64url value are accepted. Other extras, payloads and notification
- * bodies are ignored. Captured refs are deduplicated in a bounded store so a
- * repeated launch cannot enqueue the same reference twice. There is no
- * approval action here.</p>
+ * <p>The relay's FCM message sets <code>android.notification.click_action</code>
+ * to {@link #ACTION_APPROVAL} and carries the reference in
+ * <code>android.data.approval_ref</code>, which the framework delivers as the
+ * string extra of the same name. Only the exact action, a String extra under
+ * {@link #EXTRA_APPROVAL_REF} and a canonical 43-character base64url value are
+ * accepted. A launch is only a hint: other extras, payloads and notification
+ * bodies are ignored, and nothing here approves, denies, routes or contacts
+ * the host. Captured refs are deduplicated in a bounded store so a repeated
+ * launch cannot enqueue the same reference twice.</p>
  */
 public final class OXApprovalIntents {
     public static final String ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL";
-    public static final String EXTRA_APPROVAL_REF = "dev.ox.mobile.extra.APPROVAL_REF";
+    /** The FCM data key, delivered unchanged as the launch intent's extra. */
+    public static final String EXTRA_APPROVAL_REF = "approval_ref";
 
     static final int REF_LENGTH = 43;
     static final int MAX_STORED = 16;

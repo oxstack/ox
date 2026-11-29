@@ -167,13 +167,19 @@ bounded timeout or Activity destruction, so no worker waits on a prompt that
 may never answer. The prompt runs in a small pilot-only transparent Activity
 because the shared GPUI host does not forward `onRequestPermissionsResult`.
 
-An explicit launch intent with action `dev.ox.mobile.action.APPROVAL` and a
-String extra `dev.ox.mobile.extra.APPROVAL_REF` is captured at app start.
-Only the canonical 43-character base64url spelling of a 32-byte SHA-256 value
-is accepted, matching the host lookup; the pilot keeps a deduplicated 16-entry
-store. Other extras, notification bodies and malformed refs are ignored.
-Nothing acts on an approval, displays a notification or opens host settings,
-and the static checks use synthetic configuration only.
+A cold notification tap whose FCM message sets
+`android.notification.click_action` to `dev.ox.mobile.action.APPROVAL` starts
+the existing exported GPUI activity. The pilot's debug manifest adds only an
+overlay intent filter for that exact action with the `DEFAULT` category; the
+base manifest keeps its launcher filter, the normal no-config APK never sees
+the overlay, and no new exported component is added. The typed
+`android.data.approval_ref` extra is captured at app start. Only a String
+value and the canonical 43-character base64url spelling of a 32-byte SHA-256
+value are accepted, matching the host lookup; the pilot keeps a deduplicated
+16-entry store. Other extras, notification bodies and malformed refs are
+ignored. A launch is an untrusted hint: nothing acts on an approval, displays
+a notification, opens host settings or contacts the host, and the static
+checks use synthetic configuration only.
 
 The pilot's debug manifest disables automatic Messaging registration, so
 launching it does not register with Firebase. A later change must call

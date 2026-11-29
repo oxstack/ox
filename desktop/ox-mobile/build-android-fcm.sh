@@ -534,6 +534,41 @@ grep -Fq "firebase_messaging_installation_id_enabled" <<<"$manifest_tree" || die
 grep -Fq "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" || die "the pilot has no Firebase messaging service callback"
 grep -Fq "dev.ox.mobile.OXNotificationPermissionActivity" <<<"$manifest_tree" || die "the pilot has no notification permission activity"
 grep -Fq "dev.ox.mobile.OXQrScannerActivity" <<<"$manifest_tree" || die "the pilot APK lost the QR scanner activity"
+# The overlay adds the relay's exact click_action to the existing exported GPUI
+# activity, beside the launcher filter the base manifest still owns. The
+# indentation of `aapt2 dump xmltree` shows which filter belongs to which
+# component.
+approval_activity="$(
+    awk '
+        function depth(line) { match(line, /[^ ]/); return RSTART ? RSTART - 1 : 0 }
+        function finish() {
+            if (block ~ /dev\.gpui\.mobile\.GpuiInputActivity/) {
+                if (block ~ /dev\.ox\.mobile\.action\.APPROVAL/) approval = 1
+                if (block ~ /android\.intent\.category\.DEFAULT/) default_category = 1
+                if (block ~ /android\.intent\.action\.MAIN/) launcher_action = 1
+                if (block ~ /android\.intent\.category\.LAUNCHER/) launcher_category = 1
+            }
+            in_block = 0
+        }
+        /^[ ]*E: activity \(/ {
+            if (in_block) finish()
+            in_block = 1
+            block = $0 "\n"
+            block_depth = depth($0)
+            next
+        }
+        in_block {
+            if ($0 ~ /^[ ]*E:/ && depth($0) <= block_depth) { finish(); next }
+            block = block $0 "\n"
+        }
+        END {
+            if (in_block) finish()
+            if (approval && default_category && launcher_action && launcher_category) print "ok"
+        }
+    ' <<<"$manifest_tree"
+)"
+[[ "$approval_activity" == ok ]] ||
+    die "the merged manifest does not attach the approval action and DEFAULT category to the existing GPUI activity alongside its launcher filter"
 grep -Fq "uses-permission: name='android.permission.POST_NOTIFICATIONS'" <<<"$badging" || die "the pilot APK lost the notification permission"
 resources="$("$tools/aapt2" dump resources "$final")"
 grep -Fq "string/google_app_id" <<<"$resources" || die "the pilot APK has no generated Firebase app id"
