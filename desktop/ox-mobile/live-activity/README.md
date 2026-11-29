@@ -10,6 +10,7 @@ The lock-screen and Dynamic Island views show only:
 - `needs_approval`
 - `ended`
 - an optional elapsed timer
+- `Status unavailable` with a clock symbol when the last update is stale
 
 They never show a prompt, transcript item, thread title, host name or
 identifier, command, approval identifier, pairing key or token. Updates come
@@ -67,7 +68,11 @@ generates is never put in the state, displayed or persisted by this prototype.
 - `end()` ends every activity of this type.
 
 It calls `Activity.request(attributes:content:pushType: nil)` and
-`activity.update(...)`. It never reads `pushToken`, never starts an
+`activity.update(...)`. Every non-ended content carries a `staleDate` two
+minutes after the bridge receives it. If no fresh update arrives, the widget
+stops claiming the old phase and shows the neutral stale state instead.
+`end()` keeps `staleDate: nil`, so the final ended state does not go stale.
+It never reads `pushToken`, never starts an
 `Activity.pushType`, and has no action or URL handling.
 
 The existing OX Mobile host is Objective-C and Rust.
@@ -99,10 +104,11 @@ without a host. The in-app buttons exercise the same bridge.
 desktop/ox-mobile/live-activity/scripts/check.sh
 ```
 
-These 11 tests check the generic payload fixture, the stored properties of the
-model, the empty attributes, the app-local bridge policy, the widget's
-`ActivityConfiguration`, both plists, the xtool extension wiring and the C
-header. They are contract checks, not a Swift compile or a device test.
+These 17 tests check the generic payload fixture, the stored properties of the
+model, the empty attributes, the app-local bridge policy, the two-minute stale
+date, the widget's `ActivityConfiguration` and stale presentation, both plists,
+the xtool extension wiring, the C header and the generated extension plist.
+They are contract checks, not a Swift compile or a device test.
 
 ## iPhone build checks
 
@@ -155,3 +161,19 @@ Apple references:
 - [`ActivityAttributes`](https://developer.apple.com/documentation/activitykit/activityattributes)
 - [`ActivityConfiguration`](https://developer.apple.com/documentation/widgetkit/activityconfiguration)
 - [`NSSupportsLiveActivities`](https://developer.apple.com/documentation/bundleresources/information-property-list/nssupportsliveactivities)
+
+## Embed the widget in a simulator build
+
+On an Xcode host with the Rust simulator target installed, run this from the
+repository root.
+
+```sh
+OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+```
+
+The app and its ad-hoc signed extension are under
+`target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app` relative to
+`desktop/ox-mobile`. If set, `CARGO_TARGET_DIR` replaces `target`. The
+separate output leaves the standard simulator and TestFlight bundles available.
+The simulator app bundles the widget. The fixture remains the way to start an
+activity and exercise its transitions.

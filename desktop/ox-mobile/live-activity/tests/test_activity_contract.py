@@ -9,10 +9,14 @@ import datetime
 import json
 import plistlib
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+EXTENSION_INFO = ROOT / "scripts/extension-info.py"
 ALLOWED_PHASES = {"running", "needs_approval", "ended"}
 BANNED_FRAGMENTS = (
     "approval_id",
@@ -109,6 +113,24 @@ class ActivityContractTests(unittest.TestCase):
         for forbidden in ("Button(", "Link(", "widgetURL", ".onOpenURL", "openURL"):
             self.assertNotIn(forbidden, source)
 
+    def test_bridge_marks_live_content_stale_after_two_minutes(self):
+        source = read("Sources/OXSessionLiveActivity/OXSessionLiveActivityBridge.swift")
+        self.assertIn("private static let staleAfter: TimeInterval = 120", source)
+        self.assertIn(
+            "staleDate: Date().addingTimeInterval(Self.staleAfter)",
+            source,
+        )
+        self.assertIn(
+            "ActivityContent(state: OXSessionActivitySnapshot.ended(), staleDate: nil)",
+            source,
+        )
+
+    def test_widget_shows_a_neutral_stale_state(self):
+        source = read("Sources/OXLiveActivityWidget/OXLiveActivityWidget.swift")
+        self.assertIn("context.isStale", source)
+        self.assertIn('"Status unavailable"', source)
+        self.assertIn('"clock"', source)
+
     def test_app_plist_enables_live_activities(self):
         with (ROOT / "Support/OXLiveActivityPrototype-Info.plist").open("rb") as file:
             plist = plistlib.load(file)
@@ -142,6 +164,90 @@ class ActivityContractTests(unittest.TestCase):
             header,
         )
         self.assertIn("void ox_live_activity_end(void);", header)
+
+
+class ExtensionInfoTests(unittest.TestCase):
+    """Exercise the generated plist locally, without Swift or an SDK."""
+
+    def run_extension_info(self, app_info, template=None):
+        template = template or ROOT / "Support/OXLiveActivityWidget-Info.plist"
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        app_path = directory / "App-Info.plist"
+        output = directory / "Widget-Info.plist"
+        app_path.write_bytes(plistlib.dumps(app_info))
+        result = subprocess.run(
+            [sys.executable, str(EXTENSION_INFO), str(app_path), str(template), str(output)],
+            capture_output=True,
+            text=True,
+        )
+        return result, output, app_path
+
+    def test_bundle_id_suffix_and_versions_match_the_app(self):
+        result, output, app_path = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "com.example.ox.gpui-probe",
+                "CFBundleShortVersionString": "0.1",
+                "CFBundleVersion": "7",
+                "MinimumOSVersion": "17.0",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(
+            info["CFBundleIdentifier"],
+            "com.example.ox.gpui-probe.LiveActivityWidget",
+        )
+        self.assertIs(plistlib.loads(app_path.read_bytes())["NSSupportsLiveActivities"], True)
+        self.assertEqual(info["CFBundleExecutable"], "OXLiveActivityWidget")
+        self.assertEqual(info["CFBundleShortVersionString"], "0.1")
+        self.assertEqual(info["CFBundleVersion"], "7")
+        self.assertEqual(info["CFBundlePackageType"], "XPC!")
+        self.assertEqual(info["CFBundleSupportedPlatforms"], ["iPhoneSimulator"])
+        self.assertEqual(info["MinimumOSVersion"], "17.0")
+        self.assertEqual(
+            info["NSExtension"]["NSExtensionPointIdentifier"],
+            "com.apple.widgetkit-extension",
+        )
+
+    def test_release_bundle_id_gets_the_same_unique_suffix(self):
+        result, output, _ = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "0.1.0",
+                "CFBundleVersion": "99",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = plistlib.loads(output.read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "dev.ox.mobile.LiveActivityWidget")
+        self.assertEqual(info["CFBundleVersion"], "99")
+
+    def test_a_missing_app_version_is_refused(self):
+        result, output, _ = self.run_extension_info(
+            {"CFBundleIdentifier": "dev.ox.mobile", "CFBundleVersion": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CFBundleShortVersionString", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_non_widget_template_is_refused(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        template = Path(temporary.name) / "Info.plist"
+        template.write_bytes(plistlib.dumps({"NSExtension": {}}))
+        result, output, _ = self.run_extension_info(
+            {
+                "CFBundleIdentifier": "dev.ox.mobile",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            },
+            template,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("WidgetKit extension", result.stderr)
+        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
