@@ -2,6 +2,9 @@
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+// The multi-host store model is tested here until platform storage uses it.
+#[cfg(test)]
+mod credentials_store;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
