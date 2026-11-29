@@ -1,3 +1,4 @@
+use crate::host_status::ConnectionOverview;
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
@@ -185,6 +186,7 @@ struct Link {
     caps: Vec<String>,
     version: u32,
     directory: Directory,
+    overview: ConnectionOverview,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -236,14 +238,25 @@ impl Link {
                 capabilities,
                 projects,
                 routes,
-                ..
-            } if ox_desk_core::host_protocol::supported(version) => Ok(Self {
-                socket,
-                input,
-                caps: capabilities,
-                version,
-                directory: Directory { projects, routes },
-            }),
+                host,
+            } if ox_desk_core::host_protocol::supported(version) => {
+                let overview = ConnectionOverview::new(
+                    host.as_ref().and_then(|host| host.name.as_deref()),
+                    host.as_ref().map(|host| host.version.as_str()),
+                    version,
+                    host.as_ref()
+                        .and_then(|host| host.resources.as_ref())
+                        .map(|resources| resources.running_workers),
+                );
+                Ok(Self {
+                    socket,
+                    input,
+                    caps: capabilities,
+                    version,
+                    directory: Directory { projects, routes },
+                    overview,
+                })
+            }
             Server::Error { message, .. } => Err(io::Error::other(message)),
             _ => Err(io::Error::other(
                 "This host uses an incompatible OX protocol.",
@@ -255,6 +268,24 @@ impl Link {
 pub(crate) struct Session {
     pub store: Store,
     socket: UnixStream,
+}
+
+/// Whether `event` is the snapshot for exactly this scope.
+///
+/// A fresh scoped subscription is answered with one snapshot holding the
+/// state whose scope is exactly the requested one. A tap checks this before
+/// it trusts the provisional store.
+#[cfg(target_os = "ios")]
+pub(crate) fn is_scope_snapshot(event: &LinkEvent, scope: &Scope) -> bool {
+    matches!(
+        event,
+        LinkEvent::Host(frame)
+            if matches!(
+                frame.as_ref(),
+                Server::Snapshot { scopes, .. }
+                    if scopes.len() == 1 && &scopes[0].scope == scope
+            )
+    )
 }
 
 impl Drop for Session {
@@ -413,4 +444,8 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
         socket: link.socket,
         events,
     })
+}
+
+pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
+    Ok(Link::open(&client)?.overview)
 }
