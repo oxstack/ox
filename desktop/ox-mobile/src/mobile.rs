@@ -1,9 +1,11 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, keyboard_on_tap,
+    catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -33,6 +35,8 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+#[cfg(target_os = "ios")]
+mod notifications;
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,7 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
+    ChatGpt,
     Updates,
     Running,
     InputTest,
@@ -110,6 +115,10 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
+    account: Account,
+    terminal: Option<TerminalAccess>,
+    login: Option<ChatGptLogin>,
+    status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
@@ -132,9 +141,7 @@ pub(crate) struct Mobile {
     events: Option<Task<()>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
-    #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
@@ -143,7 +150,15 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
 }
+
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -201,7 +216,6 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -216,6 +230,20 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -240,6 +268,10 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
+            account: Account::default(),
+            terminal: None,
+            login: None,
+            status: None,
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
@@ -265,14 +297,16 @@ impl Mobile {
             events: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
-            #[cfg(target_os = "ios")]
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -492,6 +526,18 @@ impl Mobile {
         None
     }
 
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
+    }
+
     #[cfg(target_os = "ios")]
     fn current_composer_owner(&self) -> ComposerOwner {
         match self.screen {
@@ -631,6 +677,11 @@ impl Mobile {
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
+        if screen != Screen::ChatGpt {
+            // Leaving the sign-in screen closes its operator socket, so the
+            // host reaps the process and no terminal output outlives the view.
+            self.login = None;
+        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -693,7 +744,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.qr_scanning {
             return;
@@ -705,7 +755,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
         if self.screen != Screen::Pair {
@@ -763,6 +812,8 @@ impl Mobile {
         self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(target_os = "ios")]
+        self.bind_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1398,6 +1449,9 @@ impl Mobile {
                         app.stop_live_activity();
                         app.catalog.stop();
                         app.client = None;
+                        app.account = Account::default();
+                        app.terminal = None;
+                        app.status = None;
                         app.updates.reset();
                         app.running.reset();
                         app.session = None;
@@ -1408,6 +1462,10 @@ impl Mobile {
                         app.question_fields = None;
                         app.question_subscriptions.clear();
                         app.origin.clear();
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                        }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
@@ -1468,6 +1526,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -1490,9 +1549,12 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(
-                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
-                ))
+                header.child(button("settings", "Settings").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Settings, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    },
+                )))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -1504,6 +1566,7 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
@@ -1565,7 +1628,6 @@ impl Mobile {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        #[cfg(target_os = "ios")]
         let form = form
             .child(
                 button(
@@ -1597,8 +1659,6 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        #[cfg(target_os = "android")]
-        let pair = pair.primary();
         form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
@@ -1861,14 +1921,42 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("ChatGPT"),
+                    )
+                    .child(div().text_sm().child(self.chatgpt_status()))
+                    .child(
+                        button("chatgpt-sign-in", "Sign in with ChatGPT")
+                            .primary()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::ChatGpt, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(button("refresh-chatgpt", "Refresh account").on_click(
+                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
+                    )),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
                     updates::refresh(app, window, cx);
                 },
             )))
+            .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -2136,6 +2224,25 @@ impl Mobile {
                 )
             })
             .child(self.connection(cx))
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    column()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(move_progress.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(move_progress.detail),
+                        ),
+                )
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
