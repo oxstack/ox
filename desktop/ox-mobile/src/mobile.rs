@@ -73,6 +73,8 @@ use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 #[cfg(target_os = "ios")]
+mod ios_attachments;
+#[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use ox_host_web::{
@@ -335,6 +337,10 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    image_picker: ios_attachments::Picker,
+    #[cfg(target_os = "ios")]
+    _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
@@ -467,6 +473,20 @@ impl Mobile {
                 while let Ok(event) = events.recv_async().await {
                     if this
                         .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "ios")]
+        let image_picker_events = {
+            let events = ios_attachments::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| app.finish_image_pick(event, cx))
                         .is_err()
                     {
                         break;
@@ -653,6 +673,10 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
+            #[cfg(target_os = "ios")]
+            image_picker: ios_attachments::Picker::default(),
+            #[cfg(target_os = "ios")]
+            _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
@@ -1092,22 +1116,28 @@ impl Mobile {
     fn sync_native_composer(&mut self) {
         let owner = self.current_composer_owner();
         if owner != self.composer_owner {
+            self.image_picker.invalidate();
             self.composer_epoch += 1;
             self.composer_revision = 0;
             self.composer_caret = None;
             self.composer_owner = owner;
         }
-        let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
+        let (visible, conversation, can_submit, running, attachments, text) = match &self
+            .composer_owner
+        {
             ComposerOwner::Conversation(_, owner, _) => {
                 let id = owner.as_deref();
                 let running = id
                     .and_then(|id| self.store()?.transcript(id))
                     .is_some_and(|transcript| transcript.active_turn().is_some());
                 let text = self.store().map_or("", |store| store.draft(id));
-                (true, true, self.can_submit(), running, text)
+                let attachments = self
+                    .store()
+                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                (true, true, self.can_submit(), running, attachments, text)
             }
-            ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
-            ComposerOwner::Hidden => (false, false, false, false, ""),
+            ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Hidden => (false, false, false, false, false, ""),
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
@@ -1125,6 +1155,7 @@ impl Mobile {
                 can_submit,
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
+                attachments,
             },
             text,
             &suggestions,
@@ -1199,11 +1230,14 @@ impl Mobile {
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
-                let has_text = !text.trim().is_empty();
+                let has_input = !text.trim().is_empty()
+                    || self
+                        .store()
+                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
                 self.edit_conversation(text);
                 self.clear_mention_search();
                 self.composer_caret = None;
-                if has_text && self.can_submit() {
+                if has_input && self.can_submit() {
                     self.submit(window, cx);
                 } else {
                     self.schedule_draft_save(window, cx);
@@ -2092,6 +2126,8 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
+                #[cfg(target_os = "ios")]
+                app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2793,6 +2829,8 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
         let draft = store.draft(owner.as_deref());
@@ -5605,7 +5643,11 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: Vec<AnyElement> = Vec::new();
+                let controls: Vec<AnyElement> = self
+                    .attachment_controls(cx)
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .collect();
                 #[cfg(target_os = "android")]
                 let mut controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]

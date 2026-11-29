@@ -17,6 +17,7 @@ live-activity = []
 native-pairing-prototype = []
 
 [dev-dependencies]
+base64 = "0.22"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 # The "Continue in…" form's checks are shared with the phone build and tested
 # on the host, so the core types they use are available to the test target.
@@ -47,6 +48,7 @@ getrandom = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
+base64 = "0.22"
 # The UIKit platform provides input and clipboard access. The optional packages
 # also link protected frameworks such as CoreBluetooth, which OX Mobile never uses.
 gpui-mobile.workspace = true
