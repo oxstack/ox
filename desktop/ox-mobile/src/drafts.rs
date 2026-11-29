@@ -69,7 +69,10 @@ impl DraftStorage {
         Ok(())
     }
 
+    /// Remove the one-file draft store, but only when it records this exact
+    /// pairing identity. A file left by another pairing is not this phone's to
+    /// delete, and a missing file needs no removal.
     pub(crate) fn clear(&self) -> io::Result<()> {
-        conversation_drafts::remove(&self.path)
+        conversation_drafts::remove_if_identity(&self.path, &self.identity).map(|_| ())
     }
 }

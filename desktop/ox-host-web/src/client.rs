@@ -21,6 +21,11 @@ const LIMIT: usize = 64 * 1024 * 1024;
 mod operator;
 pub use operator::Operator;
 
+/// Accepts and normalizes exactly the canonical HTTPS Tailscale origin of an
+/// OX host. Shared with the phone's paired-host store so both sides judge a
+/// stored origin the same way.
+pub use crate::pairing::origin as canonical_origin;
+
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {

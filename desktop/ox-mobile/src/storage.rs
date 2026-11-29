@@ -1,29 +1,20 @@
 //! App-private local storage on the phone. The Android directory is the
 //! activity's UID-private `filesDir`; iOS uses Application Support with data
 //! protection and backup exclusion applied by `DraftStorage.m`.
+//!
+//! The paired-host credentials and the composer drafts share this one
+//! directory. On Android the credentials module owns the initialized path, so
+//! there is a single source for it instead of a second copy that could differ.
 
 use std::{io, path::PathBuf};
 
 #[cfg(target_os = "android")]
-static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "android")]
-pub(crate) fn initialize(directory: Option<PathBuf>) {
-    if let Some(directory) = directory {
-        let _ = DIRECTORY.set(directory);
-    }
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn path(name: &str) -> io::Result<PathBuf> {
-    DIRECTORY
-        .get()
-        .map(|directory| directory.join(name))
-        .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
+pub(crate) fn directory() -> io::Result<PathBuf> {
+    crate::credentials::android::directory().map(PathBuf::from)
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) fn path(name: &str) -> io::Result<PathBuf> {
+pub(crate) fn directory() -> io::Result<PathBuf> {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};
 
     unsafe extern "C" {
@@ -36,7 +27,13 @@ pub(crate) fn path(name: &str) -> io::Result<PathBuf> {
         ));
     }
     let directory = unsafe { CStr::from_ptr(directory) };
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(directory.to_bytes())).join(name))
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        directory.to_bytes(),
+    )))
+}
+
+pub(crate) fn path(name: &str) -> io::Result<PathBuf> {
+    Ok(directory()?.join(name))
 }
 
 #[cfg(target_os = "ios")]

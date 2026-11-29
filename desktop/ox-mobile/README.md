@@ -55,6 +55,10 @@ simulator launch check runs without one.
    installation `install.sh` did not create shows its status and guidance with
    no controls.
 
+OX Mobile upgrades its saved pairing on launch. Returning to an older build
+requires pairing again. If the saved record is unreadable, **Reset pairing
+data** clears it from this phone so you can pair again.
+
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
@@ -68,8 +72,10 @@ Command-Return submits from a hardware keyboard.
 prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
-builds an app bundle with the extension in a separate output directory. See its
-[README](live-activity/README.md) and
+builds an app bundle with the extension in a separate output directory and
+links the app-side ActivityKit bridge and its C shim into the app binary. The
+standard app binary contains none of those symbols, and no host code calls them
+yet. See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
 ## Run on Android

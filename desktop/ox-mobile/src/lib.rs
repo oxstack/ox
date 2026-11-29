@@ -1,11 +1,17 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod drafts;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod handoff;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -14,8 +20,12 @@ mod ios_qr;
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod running;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -72,7 +82,7 @@ fn android_main(app: android_activity::AndroidApp) {
             .with_tag("ox-mobile"),
     );
     jni::install_panic_hook();
-    storage::initialize(app.internal_data_path());
+    credentials::android::initialize(app.internal_data_path());
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())

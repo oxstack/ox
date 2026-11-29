@@ -131,20 +131,7 @@ impl DraftFile {
     /// foreign file is treated as empty: a new pairing never sees another
     /// pairing's text.
     pub fn load(path: &Path, identity: &str) -> io::Result<Self> {
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self::empty(identity));
-            }
-            Err(error) => return Err(error),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Ok(Self::empty(identity));
-        }
-        let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+        let Some(saved) = read_saved(path)? else {
             return Ok(Self::empty(identity));
         };
         if saved.version != VERSION || saved.identity != identity {
@@ -373,12 +360,46 @@ fn marker_is_valid(thread: &str, message: &str) -> bool {
     !thread.is_empty() && !message.is_empty() && message.len() <= MAX_MARKER_BYTES
 }
 
+/// The bounded read shared by `load` and the identity-checked removal. A
+/// missing, oversized or malformed file reads as `None`, exactly as `load`
+/// treats it, so neither operation can act on bytes it did not fully parse.
+fn read_saved(path: &Path) -> io::Result<Option<Saved>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Saved>(&bytes).ok())
+}
+
 pub fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Remove the draft file only when it records exactly `identity`.
+///
+/// A missing, oversized, malformed or foreign file is left untouched: the
+/// caller may only discard text it can prove belongs to the pairing it is
+/// removing. Returns whether a file was removed.
+pub fn remove_if_identity(path: &Path, identity: &str) -> io::Result<bool> {
+    let Some(saved) = read_saved(path)? else {
+        return Ok(false);
+    };
+    if saved.version != VERSION || saved.identity != identity {
+        return Ok(false);
+    }
+    remove(path)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -478,6 +499,37 @@ mod tests {
         remove(&path).unwrap();
         assert!(DraftFile::load(&path, "pairing-a").unwrap().is_empty());
         remove(&path).unwrap();
+    }
+
+    #[test]
+    fn only_the_recorded_identity_can_remove_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.json");
+        let scope = scope("/p", Runtime::Codex, None);
+        save(&path, "pairing-a", &[(scope.clone(), None, "kept")]);
+
+        // A different pairing, a malformed file and a missing file are each
+        // left alone rather than deleted on a guess.
+        assert!(!remove_if_identity(&path, "pairing-b").unwrap());
+        assert_eq!(
+            DraftFile::load(&path, "pairing-a")
+                .unwrap()
+                .for_scope(&scope)
+                .map(|draft| draft.text)
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+
+        fs::write(&path, b"not a draft file").unwrap();
+        assert!(!remove_if_identity(&path, "pairing-a").unwrap());
+        assert!(path.exists());
+
+        fs::remove_file(&path).unwrap();
+        assert!(!remove_if_identity(&path, "pairing-a").unwrap());
+
+        save(&path, "pairing-a", &[(scope, None, "kept")]);
+        assert!(remove_if_identity(&path, "pairing-a").unwrap());
+        assert!(!path.exists());
     }
 
     #[test]

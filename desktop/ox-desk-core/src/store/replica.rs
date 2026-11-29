@@ -268,6 +268,13 @@ impl Store {
         Ok(id)
     }
     /// Send an action that has no approval token and return its request id.
+    /// Start a handoff on this replica's scoped connection and return the id
+    /// of the signed reply. Other notices on the connection are unrelated.
+    pub fn start_replica_handoff(&self, start: crate::handoff::HandoffStart) -> io::Result<String> {
+        start.validate().map_err(io::Error::other)?;
+        self.forward_id(Action::StartHandoff(start))
+    }
+
     fn forward_id(&self, action: Action) -> io::Result<String> {
         let r = self
             .remote()

@@ -1,6 +1,8 @@
 use flume::Receiver;
 use ox_desk_core::{
-    host_protocol::{Client, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame},
+    host_protocol::{
+        Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
+    },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
     runtime::Route,
@@ -33,6 +35,12 @@ pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient, String
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
     let origin = credential.origin();
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
+}
+
+/// Explicitly discard pairing data this build cannot read. Only the Pair
+/// screen calls this, after a decode failure.
+pub(crate) fn reset() -> io::Result<bool> {
+    crate::credentials::reset()
 }
 
 pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient, String)> {
@@ -135,6 +143,41 @@ struct Link {
     caps: Vec<String>,
     version: u32,
     directory: Directory,
+}
+
+/// The request id for the one process listing this phone asks for. The host
+/// echoes it, so a frame answering another request is not taken as this answer.
+const PROCESSES_REQUEST: &str = "mobile-processes";
+
+/// The host's live processes, read only. The answer is the same `ProcessView`
+/// list the desktop sidebar and the web running page draw. A host that predates
+/// the `processes` capability never answers `ListProcesses`, so say so instead
+/// of waiting out the read timeout.
+pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host does not offer a process list. Update OX on the host, then try again.",
+        ));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::ListProcesses {
+            id: PROCESSES_REQUEST.into(),
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Processes { id, processes } if id == PROCESSES_REQUEST => return Ok(processes),
+            Server::Error { id, message }
+                if id.as_deref().is_none_or(|id| id == PROCESSES_REQUEST) =>
+            {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Link {

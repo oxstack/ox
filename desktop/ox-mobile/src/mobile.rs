@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -5,10 +7,10 @@ use crate::ios_qr as qr;
 use crate::{
     catalog,
     drafts::DraftStorage,
-    keyboard_on_tap,
+    handoff, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
-    updates,
+    running, updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -29,7 +31,7 @@ use ox_desk_core::{
     asks::{choice_selected, toggle_choice},
     changed::Changed,
     host_protocol::Scope,
-    runtime::RequestId,
+    runtime::{RequestId, Route},
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
@@ -52,8 +54,10 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    Handoff,
     Settings,
     Updates,
+    Running,
     InputTest,
 }
 
@@ -71,6 +75,18 @@ struct ReviewedAsk {
     token: String,
 }
 
+/// The open "Continue in…" form. Its source binding is fixed when it opens, so
+/// a selection or host change cannot make it act on another conversation.
+struct HandoffForm {
+    binding: handoff::Binding,
+    route: Option<Route>,
+    request_id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    /// This attempt finished or its delivery could not be confirmed.
+    done: bool,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
@@ -78,6 +94,8 @@ pub(crate) struct Mobile {
     pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
+    handoff_request: Entity<InputState>,
+    handoff: Option<HandoffForm>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     #[cfg(target_os = "ios")]
@@ -99,6 +117,7 @@ pub(crate) struct Mobile {
     draft_epoch: u64,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
+    pub(crate) running: running::Running,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -113,11 +132,13 @@ pub(crate) struct Mobile {
     list_prepended: usize,
     busy: bool,
     error: Option<String>,
+    /// Set only when stored pairing data cannot be decoded. A temporary
+    /// access failure leaves this false, so the reset action is not offered.
+    unreadable_storage: bool,
+    notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
-    #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
@@ -137,6 +158,8 @@ impl Mobile {
                 .placeholder("Pairing code")
                 .masked(true)
         });
+        let handoff_request =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Request for the new session"));
         #[cfg(target_os = "ios")]
         let composer_task = {
             let events = ios_composer::events();
@@ -160,6 +183,13 @@ impl Mobile {
         let subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
+                keyboard(event);
+                // The Start button follows whether a request has been typed.
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             #[cfg(target_os = "android")]
             cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
                 keyboard(event);
@@ -176,7 +206,6 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -198,6 +227,8 @@ impl Mobile {
             catalog,
             address,
             code,
+            handoff_request,
+            handoff: None,
             #[cfg(target_os = "android")]
             composer,
             #[cfg(target_os = "ios")]
@@ -219,6 +250,7 @@ impl Mobile {
             draft_epoch: 0,
             origin: String::new(),
             updates: updates::Updates::default(),
+            running: running::Running::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -236,11 +268,11 @@ impl Mobile {
             list_prepended: 0,
             busy: false,
             error: None,
+            unreadable_storage: false,
+            notice: None,
             request: None,
             events: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
-            #[cfg(target_os = "ios")]
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
@@ -284,7 +316,7 @@ impl Mobile {
                         app.connected(origin, client, identity, window, cx)
                     }
                     Ok(None) => cx.notify(),
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => app.load_failed(error, cx),
                 }
             });
         }));
@@ -313,6 +345,18 @@ impl Mobile {
     fn flush_drafts(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.persist_drafts();
+    }
+
+    /// Drop the pending draft save and remove the draft file only when it
+    /// records the pairing this handle was opened for. A file another pairing
+    /// wrote is left for that pairing, and no scheduled save can rewrite a
+    /// cleared file afterwards.
+    fn clear_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
+        if let Some(storage) = self.draft_storage.take() {
+            let _ = storage.clear();
+        }
     }
 
     fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -495,6 +539,54 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The cached load failed before a screen was shown. Only unreadable bytes
+    /// offer the reset; a temporary access failure keeps the data and shows
+    /// the error alone.
+    fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.failure(error, cx);
+    }
+
+    /// Explicitly discard stored pairing data this build cannot read, then let
+    /// the user pair again. Never runs on its own and needs no confirmation.
+    fn reset_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::reset() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        // Reset discards the stored pairing. Remove the draft
+                        // file only for the pairing this handle knows; with no
+                        // handle there is no identity to prove the file is
+                        // ours, so another pairing's text is left alone.
+                        app.clear_drafts();
+                        app.unreadable_storage = false;
+                        app.notice = Some(
+                            "Unreadable pairing data was reset. Pair with the host again.".into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.unreadable_storage = false;
+                        app.notice =
+                            Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
     }
@@ -510,14 +602,25 @@ impl Mobile {
             }
             self.catalog.stop();
         }
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        // The process list is a snapshot too. A reply for the screen that was
+        // left must not land on the one now showing.
+        if self.screen == Screen::Running && screen != Screen::Running {
+            self.running.cancel();
+        }
         self.screen = screen;
         self.error = None;
+        self.notice = None;
+        if returning_to_conversation {
+            self.refresh_conversation(window, cx);
+        }
         cx.notify();
     }
 
@@ -532,6 +635,7 @@ impl Mobile {
         }
         self.busy = true;
         self.error = None;
+        self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -558,14 +662,18 @@ impl Mobile {
                         );
                         cx.notify();
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            app.unreadable_storage = true;
+                        }
+                        app.failure(error, cx);
+                    }
                 }
             });
         }));
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.qr_scanning {
             return;
@@ -577,7 +685,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
         if self.screen != Screen::Pair {
@@ -624,6 +731,10 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A scheduled save from the previous pairing must not land on the new
+        // one. Invalidate it before the handle can change.
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
         if let Some(previous) = self.draft_storage.take()
             && previous.identity() != identity.as_str()
         {
@@ -633,8 +744,11 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.updates.reset();
+        self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
+        // A new pairing has a different host; an open handoff form is stale.
+        self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
     }
@@ -798,6 +912,9 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                // The subscription this form sent through is gone. Its reply
+                // cannot arrive on the new one, so the form must not act.
+                app.handoff = None;
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting {
@@ -808,16 +925,26 @@ impl Mobile {
                     while let Ok(first) = incoming.recv_async().await {
                         let events = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
-                            .collect();
+                            .collect::<Vec<_>>();
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
+                                let handoff_reply = app
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|form| form.request_id.as_deref())
+                                    .and_then(|id| {
+                                        events.iter().find_map(|event| handoff::reply(id, event))
+                                    });
                                 let draft_changed = app.store_mut().is_some_and(|store| {
                                     store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
                                         != 0
                                 });
+                                if let Some(reply) = handoff_reply {
+                                    app.finish_handoff(reply, window, cx);
+                                }
                                 if app.creating
                                     && was_opening
                                     && app.store().and_then(Store::selected)
@@ -1121,6 +1248,137 @@ impl Mobile {
         }
     }
 
+    /// Open "Continue in…" for the selected conversation. The form records the
+    /// exact scope, thread and paired host it was opened against.
+    fn open_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let Some(thread) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if self.store().is_none() {
+            return;
+        }
+        // Keep a form that still belongs to this conversation, so going back
+        // and returning does not lose a pending request or its typed text.
+        let reusable = self.handoff.as_ref().is_some_and(|form| {
+            !form.done
+                && form
+                    .binding
+                    .is_current(Some(&scope), Some(&thread), &self.origin)
+        });
+        if reusable {
+            self.navigate(Screen::Handoff, window, cx);
+            return;
+        }
+        self.handoff_request
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.handoff = Some(HandoffForm {
+            route: handoff::default_route(&scope, &self.directory.routes),
+            binding: handoff::Binding {
+                scope,
+                thread,
+                origin: self.origin.clone(),
+            },
+            request_id: None,
+            status: None,
+            error: None,
+            done: false,
+        });
+        self.navigate(Screen::Handoff, window, cx);
+    }
+
+    /// Send the typed, host-side `StartHandoff`. The source is the thread the
+    /// form opened on and the destination is one exact configured route; the
+    /// mode stays inherited and YOLO is never confirmed here.
+    fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.handoff.as_ref() else {
+            return;
+        };
+        if form.request_id.is_some() || form.done {
+            return;
+        }
+        let binding = form.binding.clone();
+        let Some(route) = form.route.clone() else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("No model route is available on this host.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin) {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error =
+                    Some("This form belongs to a conversation that is no longer selected. Open Continue in… again.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let request = self.handoff_request.read(cx).value().to_string();
+        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+            Ok(start) => start,
+            Err(error) => {
+                if let Some(form) = self.handoff.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("Reconnect to the host before starting a handoff.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let result = store.start_replica_handoff(start);
+        if let Some(form) = self.handoff.as_mut() {
+            match result {
+                Ok(id) => {
+                    form.request_id = Some(id);
+                    form.status = None;
+                    form.error = None;
+                    window.blur(cx);
+                }
+                Err(error) => form.error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_handoff(
+        &mut self,
+        reply: handoff::Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.handoff.as_mut() else {
+            return;
+        };
+        form.request_id = None;
+        match reply {
+            handoff::Reply::Started(route) => {
+                form.status = Some(format!("Continued in {route}."));
+                form.done = true;
+                self.handoff_request
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            handoff::Reply::Refused(message) => form.error = Some(message),
+            handoff::Reply::Unknown => {
+                form.error = Some(
+                    "The host did not confirm this handoff. Check the session list before trying again."
+                        .into(),
+                );
+                form.done = true;
+            }
+        }
+    }
+
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
@@ -1133,17 +1391,15 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
-                        app.draft_epoch = app.draft_epoch.wrapping_add(1);
-                        app.draft_save = None;
-                        if let Some(storage) = app.draft_storage.take() {
-                            let _ = storage.clear();
-                        }
+                        app.clear_drafts();
                         app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
+                        app.running.reset();
                         app.session = None;
                         app.events = None;
                         app.scope = None;
+                        app.handoff = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
@@ -1197,8 +1453,10 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
+            Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1231,8 +1489,10 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -1275,6 +1535,14 @@ impl Render for Mobile {
                         .child(error.clone()),
                 )
             })
+            .when_some(self.notice.as_ref(), |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice.clone()),
+                )
+            })
             .child(body)
     }
 }
@@ -1292,7 +1560,6 @@ impl Mobile {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        #[cfg(target_os = "ios")]
         let form = form
             .child(
                 button(
@@ -1324,8 +1591,6 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        #[cfg(target_os = "android")]
-        let pair = pair.primary();
         form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
@@ -1341,6 +1606,20 @@ impl Mobile {
                 .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
         )
         .child(pair)
+        .when(self.unreadable_storage, |view| {
+            view.child(
+                div().text_sm().text_color(cx.theme().muted_foreground)
+                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
+            )
+            .child(
+                button(
+                    "reset-pairing",
+                    if self.busy { "Resetting…" } else { "Reset pairing data" },
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+            )
+        })
         .child(
             button("pair-input-test", "Input test")
                 .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
@@ -1597,6 +1876,14 @@ impl Mobile {
                 },
             )))
             .child(
+                button("host-running", "Running processes").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Running, window, cx);
+                        running::refresh(app, window, cx);
+                    },
+                )),
+            )
+            .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
                     .disabled(self.busy)
@@ -1606,6 +1893,136 @@ impl Mobile {
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
             )
+    }
+
+    fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("handoff");
+        let Some(form) = self.handoff.as_ref() else {
+            return view.child("Open Continue in… from a conversation.");
+        };
+        let source = form.binding.scope.route.clone();
+        let current = form
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin);
+        let routes: Vec<Route> = handoff::supported_routes(&self.directory.routes)
+            .cloned()
+            .collect();
+        let title = self
+            .store()
+            .and_then(|store| {
+                store
+                    .threads()
+                    .iter()
+                    .find(|thread| thread.id == form.binding.thread)
+            })
+            .map(|thread| thread.title().to_owned())
+            .unwrap_or_else(|| "this conversation".to_owned());
+        let provider_notice = form
+            .route
+            .as_ref()
+            .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
+        let request = self.handoff_request.read(cx).value().trim().to_owned();
+        let can_start = current
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && form.request_id.is_none()
+            && !form.done
+            && form.route.is_some()
+            && !routes.is_empty()
+            && !request.is_empty();
+
+        let mut view = view
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Starts a new session from {title} on {}.",
+                        source.label()
+                    )),
+            )
+            .when(routes.is_empty(), |view| {
+                view.child("No runtime or model route is configured on this host. Configure one on the host, then refresh projects.")
+            })
+            .children(routes.iter().enumerate().map(|(index, route)| {
+                let chosen = form.route.as_ref() == Some(route);
+                let route = route.clone();
+                button(("handoff-route", index), route.label())
+                    .selected(chosen)
+                    .disabled(form.request_id.is_some() || form.done)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(form) = app.handoff.as_mut() {
+                            if form.request_id.is_some() || form.done {
+                                return;
+                            }
+                            if form.route.as_ref() != Some(&route) {
+                                form.route = Some(route.clone());
+                                form.status = None;
+                                form.error = None;
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .when_some(provider_notice, |view, notice| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Permission mode: inherited from this session."),
+            )
+            .child(keyboard_on_tap(
+                Input::new(&self.handoff_request).disabled(form.request_id.is_some() || form.done),
+                self.handoff_request.read(cx).focus_handle(cx),
+            ));
+        if !current && !form.done {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This form belongs to a conversation that is no longer selected. Open Continue in… again."),
+            );
+        }
+        if let Some(error) = form.error.clone() {
+            view = view.child(div().text_sm().text_color(cx.theme().danger).child(error));
+        }
+        if form.request_id.is_some() {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Waiting for the host to answer…"),
+            );
+        }
+        if let Some(status) = form.status.clone() {
+            view = view.child(div().text_sm().child(status));
+        }
+        view.child(
+            button(
+                "start-handoff",
+                if form.request_id.is_some() {
+                    "Starting…"
+                } else {
+                    "Start"
+                },
+            )
+            .primary()
+            .disabled(!can_start)
+            .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
+        )
+        .when(form.done, |view| {
+            view.child(button("handoff-back", "Back to conversation").on_click(
+                cx.listener(|app, _, window, cx| app.navigate(Screen::Conversation, window, cx)),
+            ))
+        })
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1683,8 +2100,20 @@ impl Mobile {
             .min_h_0()
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_owned()),
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title.to_owned()),
+                    )
+                    .when(owner.is_some() && !self.creating, |row| {
+                        row.child(button("continue-in", "Continue in…").on_click(
+                            cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                        ))
+                    }),
             )
             .when_some(memory_activity, |view, labels| {
                 view.child(
