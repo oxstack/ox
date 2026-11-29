@@ -164,7 +164,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                 if state.request.is_some() {
                     "Creating pairing code…"
                 } else {
-                    "Create one-time pairing code"
+                    "Create pairing code"
                 },
             )
             .disabled(app.devices.busy || state.request.is_some() || state.code.is_some())

@@ -67,6 +67,14 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
         Request::TestProvider { id, revision } => {
             Ok(json!(rows::test_provider(home, &id, &revision).await?))
         }
+        Request::DiscoverProviderModels {
+            id,
+            revision,
+            expected_catalog_endpoint,
+        } => Ok(json!(
+            rows::discover_provider_models(home, &id, &revision, &expected_catalog_endpoint)
+                .await?
+        )),
         Request::EditKey {
             revision,
             name,

@@ -123,6 +123,9 @@ pub struct Snapshot {
     /// keep every visible string in order and other values are private.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lossless_input_modalities: bool,
+    /// Reviewable catalog destinations for the registry revision in this snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_catalog_endpoints: BTreeMap<String, String>,
     pub revisions: Revisions,
     pub registry: Option<Registry>,
     pub favorites: Vec<String>,
@@ -248,8 +251,10 @@ mod tests {
         });
         let snapshot: Snapshot = serde_json::from_value(wire).unwrap();
         assert!(!snapshot.lossless_input_modalities);
+        assert!(snapshot.provider_catalog_endpoints.is_empty());
         let roundtrip = serde_json::to_value(snapshot).unwrap();
         assert!(roundtrip.get("lossless_input_modalities").is_none());
+        assert!(roundtrip.get("provider_catalog_endpoints").is_none());
         assert_eq!(
             roundtrip["registry"]["providers"][0]["models"][0]["input_modalities"],
             json!({"type": "list", "value": ["text"]})

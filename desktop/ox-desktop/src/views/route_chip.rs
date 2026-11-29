@@ -76,7 +76,7 @@ pub(super) fn composer_entries(store: &Store, owner: Option<&str>) -> Vec<model_
             label = format!("{label} · {}", caps.model_display(&current));
         }
         entries.push(model_picker::Entry {
-            id: format!("{}{}", model_picker::PLAN_PREFIX, rt.executable()),
+            id: model_picker::plan_id(rt),
             label,
             note: rt.route(None).label(),
             new_session: !here,
@@ -170,7 +170,7 @@ impl Workbench {
         let current = self.store.as_ref().map(|s| s.profile().route.clone());
         let runtime =
             runtime.unwrap_or_else(|| current.as_ref().map_or(self.route.runtime, |r| r.runtime));
-        if runtime == Runtime::OpenCode {
+        if runtime == Runtime::OpenCode && !id.starts_with(model_picker::PLAN_PREFIX) {
             if self.link.remote().is_none()
                 && let Some(alias) = id.strip_prefix(model_picker::API_PREFIX)
                 && self.store.as_ref().and_then(|store| store.selected()) == owner.as_deref()

@@ -85,12 +85,18 @@ fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8, bonus: bool) -> imp
     .flex_shrink_0()
 }
 
-pub(crate) fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8) -> AnyElement {
+fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> AnyElement {
     match scene {
         Scene::Fire => flame(p, frame).into_any_element(),
         Scene::Loading => ox(p, frame, 2.).into_any_element(),
         _ => {
-            let variant = scene::thinking_variant(seed, uptime());
+            // A redraw for unrelated content must not rotate the still scene.
+            let seconds = if cfg!(target_os = "android") && !motion {
+                0
+            } else {
+                uptime()
+            };
+            let variant = scene::thinking_variant(seed, seconds);
             cabinet(p, scene, variant, frame, false).into_any_element()
         }
     }
@@ -140,6 +146,13 @@ impl Runner {
         self.tick = None;
         cx.notify();
     }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn motion_changed(&mut self, cx: &mut Context<Self>) {
+        self.tick = None;
+        self.bonus_frames = 0;
+        cx.notify();
+    }
 }
 
 impl Render for Runner {
@@ -148,7 +161,9 @@ impl Render for Runner {
         if self.left == Some(0) {
             return div().into_any_element();
         }
-        let motion = p.motion && !super::reduce_motion_enabled();
+        let motion = p.motion;
+        #[cfg(target_os = "ios")]
+        let motion = motion && !super::reduce_motion_enabled();
         let frames = match self.left {
             _ if motion => Some(1),
             Some(left) => Some(u64::from(left)),
@@ -173,11 +188,11 @@ impl Render for Runner {
             }));
         }
         let sprite = if !motion {
-            sprite_for(self.scene, p, self.seed, self.scene.key_frame())
+            sprite_for(self.scene, p, self.seed, self.scene.key_frame(), false)
         } else if self.bonus_frames > 0 {
             cabinet(p, self.scene, 0, self.frame, true).into_any_element()
         } else {
-            sprite_for(self.scene, p, self.seed, self.frame)
+            sprite_for(self.scene, p, self.seed, self.frame, true)
         };
         if self.scene == Scene::Fire || !motion {
             return sprite;

@@ -120,6 +120,15 @@ pub(super) fn permission_note(request: ModeRequest, runtime: Runtime) -> String 
     }
 }
 
+/// What a handoff does when no mode is chosen for it. The host resolves it,
+/// from the settings of the host the new session starts on.
+pub(super) fn handoff_inherit_note(runtime: Runtime) -> String {
+    format!(
+        "Starts in the mode saved for new {} sessions in Settings. With none saved, it uses this session's mode.",
+        runtime.name()
+    )
+}
+
 /// Trims a model alias and treats an empty one as the subscription.
 pub(super) fn model_or_none(model: Option<&str>) -> Option<String> {
     model
@@ -258,7 +267,18 @@ impl Workbench {
         let Some(owner) = store.selected().map(str::to_owned) else {
             return;
         };
-        if store.state() != &Connection::Ready || store.in_terminal(&owner) {
+        // Say why nothing opened. The thread menu hides its item in these states,
+        // but the palette and the model list still ask.
+        let blocked = if store.in_terminal(&owner) {
+            Some("This session is open in a terminal. Finish it there before starting from it.")
+        } else if store.state() != &Connection::Ready {
+            Some("Wait for this session to connect, then try again.")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            self.launch_error = Some(reason.into());
+            cx.notify();
             return;
         }
         // The sheet starts from the route this session is on, not the window's route.
@@ -548,10 +568,16 @@ impl Workbench {
 
     fn permission_row(&self, p: Palette, choice: &Choice, cx: &mut Context<Self>) -> Div {
         let runtime = choice.runtime;
+        // A handoff with no mode chosen follows the saved start mode before the source's.
+        let handoff = matches!(&self.launch, Some(Launch::Handoff(_)));
         let mut chips = row().gap_2().flex_wrap().child(button(
             p,
             "launch-permission-inherit",
-            permission_label(ModeRequest::Inherit, runtime),
+            if handoff {
+                "Default".into()
+            } else {
+                permission_label(ModeRequest::Inherit, runtime)
+            },
             choice.permission == ModeRequest::Inherit,
             true,
             cx.listener(|s, _, _, cx| s.set_launch_permission(ModeRequest::Inherit, cx)),
@@ -582,7 +608,11 @@ impl Workbench {
                 div()
                     .text_size(p.text(Step::Meta))
                     .text_color(rgb(note_color))
-                    .child(permission_note(choice.permission, runtime)),
+                    .child(if choice.permission == ModeRequest::Inherit && handoff {
+                        handoff_inherit_note(runtime)
+                    } else {
+                        permission_note(choice.permission, runtime)
+                    }),
             ),
         )
     }
@@ -680,7 +710,11 @@ impl Workbench {
                     .child(self.model_row(p, &choice, cx));
             }
             Launch::Handoff(draft) => {
-                body = body.child(self.runtime_row(p, &choice, cx));
+                // The request is the one field every handoff needs, so it leads.
+                // Below a long list of destination checkouts it was off screen.
+                body = body
+                    .child(field(p, "Request", Textarea::new(&draft.request)))
+                    .child(self.runtime_row(p, &choice, cx));
                 let targets = self.handoff_destinations(cx);
                 if !targets.is_empty() || draft.destination.is_some() {
                     let mut chips = row().flex_wrap().gap_1().child(button(
@@ -729,7 +763,17 @@ impl Workbench {
                             }),
                         ));
                     }
-                    body = body.child(field(p, "Host", chips));
+                    // A host with many checkouts of this repository must not push
+                    // the model and permission fields out of the sheet.
+                    body = body.child(field(
+                        p,
+                        "Host",
+                        div()
+                            .id("handoff-hosts")
+                            .max_h(px(132.))
+                            .overflow_y_scrollbar()
+                            .child(chips),
+                    ));
                 }
                 body = body.child(self.model_row(p, &choice, cx));
             }
@@ -747,8 +791,7 @@ impl Workbench {
         body = body.child(self.permission_row(p, &choice, cx));
         match launch {
             Launch::Worker(_) => {}
-            Launch::Handoff(draft) => {
-                body = body.child(field(p, "Request", Textarea::new(&draft.request)));
+            Launch::Handoff(_) => {
                 let route = choice.runtime.route(choice.model.clone());
                 if let Some(notice) = self.store.as_ref().and_then(|store| {
                     let source = store.thread_route(Some(&choice.owner));
@@ -758,18 +801,21 @@ impl Workbench {
                 }
             }
         }
-        if let Some(error) = &choice.error {
-            body = body.child(
-                div()
-                    .text_size(p.text(Step::Meta))
-                    .text_color(rgb(p.error))
-                    .child(error.clone()),
-            );
-        }
+        // The reason a start was refused stays beside the button that was pressed.
+        // In the scrolling fields it can sit below the fold, and the button then
+        // looks as if it did nothing.
+        let refusal = div()
+            .id("launch-error")
+            .flex_1()
+            .min_w_0()
+            .text_size(p.text(Step::Meta))
+            .text_color(rgb(p.error))
+            .children(choice.error.clone());
         let footer = row()
             .flex_shrink_0()
-            .justify_end()
+            .items_center()
             .gap_2()
+            .child(refusal)
             .child(toolbar_button(
                 p,
                 "launch-cancel",
@@ -934,6 +980,12 @@ mod tests {
         .unwrap();
         assert_eq!(goal_on_codex.mode, WorkerMode::Goal);
         assert_eq!(goal_on_codex.model.as_deref(), Some("gpt-x"));
+    }
+
+    #[test]
+    fn a_handoff_without_a_chosen_mode_names_the_saved_start_mode() {
+        let note = super::handoff_inherit_note(Runtime::Codex);
+        assert!(note.contains("new Codex sessions") && note.contains("this session's mode"));
     }
 
     #[test]

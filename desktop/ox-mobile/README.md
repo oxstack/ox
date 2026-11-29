@@ -599,8 +599,10 @@ The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
 `APPLE_API_ISSUER_ID` need upload access to OX Mobile. After an accepted upload,
 the release job checks the processing state of that exact build and records it
 in the run summary. Apple can still be processing the build when this check
-ends. After processing, select the build in an internal TestFlight group and
-add your App Store Connect user as a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
+ends. Run **Check existing TestFlight build** from `main` under GitHub Actions
+with the same build number to check it again. After processing, select the
+build in an internal TestFlight group and add your App Store Connect user as
+a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
 
 For the internal Live Activity pilot, register the extension App ID
 `dev.ox.mobile.LiveActivityWidget` and create an App Store Connect provisioning profile

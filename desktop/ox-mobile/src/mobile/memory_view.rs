@@ -11,17 +11,20 @@ use gpui_component::{
 };
 use ox_desk_core::host_protocol::Scope;
 use ox_host_web::client::{self, PairedClient};
-use std::io;
+use project_memory::{EditDraft, EditStatus, EditTarget};
+use std::{collections::HashSet, io};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Request {
+enum Pending {
     Read,
-    Save,
+    Add,
+    Edit,
 }
 
 struct Draft {
     text: Entity<TextareaState>,
     _subscription: Subscription,
+    edit: Option<EditDraft>,
 }
 
 /// Project memory for the conversation that opened it.
@@ -34,7 +37,7 @@ struct Draft {
 pub(super) struct ProjectMemoryState {
     entries: Option<Vec<project_memory::Entry>>,
     error: Option<String>,
-    pending: Option<Request>,
+    pending: Option<Pending>,
     saved: bool,
     draft: Option<Draft>,
     pairing: Option<String>,
@@ -73,11 +76,10 @@ impl ProjectMemoryState {
 async fn project_memory(
     client: PairedClient,
     request: project_memory::Request,
-) -> io::Result<Vec<project_memory::Entry>> {
+) -> io::Result<project_memory::Entries> {
     let request = serde_json::to_value(request).map_err(io::Error::other)?;
     let reply = client.settings(request).await?;
-    let reply: project_memory::Entries = serde_json::from_value(reply).map_err(io::Error::other)?;
-    Ok(reply.entries)
+    serde_json::from_value(reply).map_err(io::Error::other)
 }
 
 impl Mobile {
@@ -95,21 +97,57 @@ impl Mobile {
     }
 
     fn refresh_project_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_project_memory(None, window, cx);
+        if let Some(scope) = &self.scope {
+            self.request_project_memory(
+                project_memory::Request::Read {
+                    project: scope.project.clone(),
+                },
+                window,
+                cx,
+            );
+        }
     }
 
-    fn add_memory_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != Screen::ProjectMemory
-            || self.project_memory.pending.is_some()
-            || self.project_memory.draft.is_some()
-            || self.project_memory.entries.is_none()
-        {
+    fn memory_view_current(&self, generation: u64) -> bool {
+        let state = &self.project_memory;
+        self.screen == Screen::ProjectMemory
+            && state.generation == generation
+            && state.scope.is_some()
+            && self.scope == state.scope
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|client| state.pairing.as_deref() == Some(client.local_pairing_id()))
+    }
+
+    fn open_memory_draft(
+        &mut self,
+        target: Option<EditTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.project_memory;
+        let Some(entries) = state
+            .entries
+            .as_deref()
+            .filter(|_| state.pending.is_none() && state.draft.is_none())
+        else {
+            return;
+        };
+        if target.as_ref().is_some_and(|target| {
+            EditTarget::find(entries, &target.revision.id).as_ref() != Some(target)
+        }) {
             return;
         }
+        let initial = target
+            .as_ref()
+            .map(|target| target.text.clone())
+            .unwrap_or_default();
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 4)
                 .placeholder("Project note")
+                .default_value(initial)
         });
         let subscription = cx.subscribe_in(&text, window, |_, _, event, _, cx| {
             keyboard(event);
@@ -117,32 +155,64 @@ impl Mobile {
                 cx.notify();
             }
         });
-        self.project_memory.draft = Some(Draft {
+        state.draft = Some(Draft {
             text,
             _subscription: subscription,
+            edit: target.map(|base| EditDraft {
+                base,
+                review_required: false,
+            }),
         });
-        self.project_memory.error = None;
-        self.project_memory.saved = false;
+        state.error = None;
+        state.saved = false;
         cx.notify();
     }
 
-    fn save_memory_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = &self.project_memory.draft else {
+    fn save_memory_note(
+        &mut self,
+        expected: Option<&EditTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = &mut self.project_memory;
+        let (Some(draft), Some(entries), Some(scope)) =
+            (&state.draft, state.entries.as_deref(), &state.scope)
+        else {
             return;
         };
-        let text = draft.text.read(cx).value();
-        match ox_desk_core::memory::normalize_text(&text) {
-            Ok(text) => self.request_project_memory(Some(text), window, cx),
-            Err(error) => {
-                self.project_memory.error = Some(error.to_string());
-                cx.notify();
-            }
+        if draft.edit.as_ref().map(|edit| &edit.base) != expected
+            || draft
+                .edit
+                .as_ref()
+                .is_some_and(|edit| !edit.can_save(entries))
+        {
+            return;
         }
+        let text = match ox_desk_core::memory::normalize_text(&draft.text.read(cx).value()) {
+            Ok(text) => text,
+            Err(error) => {
+                state.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let project = scope.project.clone();
+        let request = match expected {
+            Some(target) if text == target.text => return,
+            Some(target) => project_memory::Request::Edit {
+                project,
+                id: target.revision.id.clone(),
+                expected_seq: target.revision.seq,
+                text,
+            },
+            None => project_memory::Request::Add { project, text },
+        };
+        self.request_project_memory(request, window, cx);
     }
 
     fn request_project_memory(
         &mut self,
-        note: Option<String>,
+        request: project_memory::Request,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -162,24 +232,21 @@ impl Mobile {
         else {
             return;
         };
-        let project = scope.project.clone();
-        let (pending, request) = match note {
-            Some(text) => (
-                Request::Save,
-                project_memory::Request::AddProjectMemory { project, text },
-            ),
-            None => (
-                Request::Read,
-                project_memory::Request::ReadProjectMemory { project },
-            ),
+        let (pending, project) = match &request {
+            project_memory::Request::Read { project } => (Pending::Read, project),
+            project_memory::Request::Add { project, .. } => (Pending::Add, project),
+            project_memory::Request::Edit { project, .. } => (Pending::Edit, project),
         };
+        if *project != scope.project {
+            return;
+        }
         self.project_memory.generation = self.project_memory.generation.wrapping_add(1);
         self.project_memory.pending = Some(pending);
         self.project_memory.error = None;
         self.project_memory.saved = false;
         let pairing = client.local_pairing_id().to_owned();
         let generation = self.project_memory.generation;
-        if pending == Request::Save {
+        if pending != Pending::Read {
             window.blur(cx);
         }
         let task = cx.background_spawn(async move {
@@ -202,20 +269,35 @@ impl Mobile {
                     return;
                 }
                 app.project_memory.pending = None;
+                let state = &mut app.project_memory;
+                if pending == Pending::Edit
+                    && !matches!(&result, Ok(reply) if reply.status == Some(EditStatus::Saved))
+                    && let Some(edit) = state.draft.as_mut().and_then(|draft| draft.edit.as_mut())
+                {
+                    edit.review_required = true;
+                }
                 match result {
-                    Ok(entries) => {
-                        app.project_memory.entries = Some(entries);
-                        app.project_memory.error = None;
-                        if pending == Request::Save {
-                            app.project_memory.draft = None;
-                            app.project_memory.saved = true;
+                    Ok(reply) => {
+                        state.entries = Some(reply.entries);
+                        match (pending, reply.status) {
+                            (Pending::Read, None) => {}
+                            (Pending::Add, None) | (Pending::Edit, Some(EditStatus::Saved)) => {
+                                state.draft = None;
+                                state.saved = true;
+                            }
+                            (Pending::Edit, Some(EditStatus::Stale | EditStatus::Unavailable)) => {}
+                            (Pending::Edit, None) => {
+                                state.entries = None;
+                                state.error = Some("The host did not confirm this edit. Refresh to check the note.".into());
+                            }
+                            _ => state.error = Some("The host did not confirm this memory request.".into()),
                         }
                     }
                     Err(error) => {
-                        if pending == Request::Read {
-                            app.project_memory.entries = None;
+                        if pending != Pending::Add {
+                            state.entries = None;
                         }
-                        app.project_memory.error = Some(error.to_string());
+                        state.error = Some(error.to_string());
                     }
                 }
                 cx.notify();
@@ -231,8 +313,10 @@ impl Mobile {
                 |name| name.to_string_lossy().into_owned(),
             )
         });
-        let busy = self.project_memory.pending.is_some();
-        let saving = self.project_memory.pending == Some(Request::Save);
+        let state = &self.project_memory;
+        let generation = state.generation;
+        let busy = state.pending.is_some();
+        let saving = matches!(state.pending, Some(Pending::Add | Pending::Edit));
         let mut view = scroll("project-memory")
             .child(div().text_sm().child(format!(
                 "Saved memory available to {}.",
@@ -247,31 +331,108 @@ impl Mobile {
             .child(
                 button(
                     "refresh-project-memory",
-                    if self.project_memory.pending == Some(Request::Read) {
+                    if state.pending == Some(Pending::Read) {
                         "Refreshing…"
                     } else {
                         "Refresh"
                     },
                 )
-                .disabled(busy || self.project_memory.draft.is_some())
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.refresh_project_memory(window, cx);
+                .disabled(
+                    busy || state
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.edit.is_none()),
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if app.memory_view_current(generation)
+                        && app
+                            .project_memory
+                            .draft
+                            .as_ref()
+                            .is_none_or(|draft| draft.edit.is_some())
+                    {
+                        app.refresh_project_memory(window, cx);
+                    }
                 })),
             );
-        if let Some(draft) = &self.project_memory.draft {
-            let can_save = !busy && !draft.text.read(cx).value().trim().is_empty();
+        if let Some(draft) = &state.draft {
             let focus = draft.text.read(cx).focus_handle(cx);
             let draft_id = draft.text.entity_id();
+            let expected = draft.edit.as_ref().map(|edit| edit.base.clone());
+            let text = draft.text.read(cx).value();
+            let can_save = !busy
+                && !text.trim().is_empty()
+                && draft.edit.as_ref().is_none_or(|edit| {
+                    state
+                        .entries
+                        .as_deref()
+                        .is_some_and(|entries| edit.can_save(entries))
+                        && !ox_desk_core::memory::normalize_text(&text)
+                            .is_ok_and(|normalized| normalized == edit.base.text)
+                });
             view = view
-                .child(
-                    div()
-                        .text_sm()
-                        .child("Save a note for future conversations in this project."),
-                )
+                .child(div().text_sm().child(if draft.edit.is_some() {
+                    "Edit this project note."
+                } else {
+                    "Save a note for future conversations in this project."
+                }))
                 .child(keyboard_on_tap(
                     Textarea::new(&draft.text).disabled(busy),
                     focus,
-                ))
+                ));
+            if let Some(edit) = &draft.edit {
+                match state.entries.as_deref() {
+                    Some(entries) if !edit.can_save(entries) => {
+                        if let Some(latest) = edit.latest(entries) {
+                            view = view.child(
+                                column()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(cx.theme().secondary)
+                                    .child(div().text_sm().child(
+                                        "Review the current host version before saving your draft.",
+                                    ))
+                                    .child(div().text_sm().child(latest.text.clone()))
+                                    .child(
+                                        button("review-latest-memory-note", "Keep my edits")
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                if !app.memory_view_current(generation)
+                                                    || !app.project_memory.editing(draft_id)
+                                                {
+                                                    return;
+                                                }
+                                                let state = &mut app.project_memory;
+                                                if let Some((entries, edit)) =
+                                                    state.entries.as_deref().zip(
+                                                        state
+                                                            .draft
+                                                            .as_mut()
+                                                            .and_then(|draft| draft.edit.as_mut()),
+                                                    )
+                                                {
+                                                    edit.review(entries, latest.clone());
+                                                    state.error = None;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            );
+                        } else {
+                            view = view.child(div().text_sm().child("This note is no longer available to edit here. Your draft is kept."));
+                        }
+                    }
+                    None => {
+                        view = view.child(
+                            div()
+                                .text_sm()
+                                .child("Refresh to check the current note. Your draft is kept."),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            view = view
                 .child(
                     button(
                         "save-memory-note",
@@ -280,8 +441,10 @@ impl Mobile {
                     .primary()
                     .disabled(!can_save)
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.project_memory.editing(draft_id) {
-                            app.save_memory_note(window, cx);
+                        if app.memory_view_current(generation)
+                            && app.project_memory.editing(draft_id)
+                        {
+                            app.save_memory_note(expected.as_ref(), window, cx);
                         }
                     })),
                 )
@@ -289,7 +452,9 @@ impl Mobile {
                     button("cancel-memory-note", "Cancel")
                         .disabled(busy)
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.project_memory.editing(draft_id) {
+                            if app.memory_view_current(generation)
+                                && app.project_memory.editing(draft_id)
+                            {
                                 window.blur(cx);
                                 app.project_memory.draft = None;
                                 app.project_memory.error = None;
@@ -297,11 +462,15 @@ impl Mobile {
                             }
                         })),
                 );
-        } else if self.project_memory.entries.is_some() {
+        } else if state.entries.is_some() {
             view = view.child(
                 button("add-memory-note", "Add note")
                     .disabled(busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.add_memory_note(window, cx))),
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.memory_view_current(generation) {
+                            app.open_memory_draft(None, window, cx);
+                        }
+                    })),
             );
         }
         if self.project_memory.saved {
@@ -320,8 +489,14 @@ impl Mobile {
                 view = view.child(div().text_sm().child("No saved memories here yet."));
             }
             Some(entries) => {
-                view = view.children(entries.iter().map(|entry| {
-                    column()
+                let mut ids = HashSet::new();
+                let duplicates: HashSet<_> = entries
+                    .iter()
+                    .filter_map(|entry| entry.edit.as_ref().map(|revision| revision.id.as_str()))
+                    .filter(|id| !ids.insert(*id))
+                    .collect();
+                view = view.children(entries.iter().enumerate().map(|(index, entry)| {
+                    let mut row = column()
                         .p_2()
                         .rounded_md()
                         .bg(cx.theme().secondary)
@@ -331,7 +506,23 @@ impl Mobile {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(entry.detail()),
-                        )
+                        );
+                    if let Some(target) = entry
+                        .edit_target()
+                        .filter(|target| !duplicates.contains(target.revision.id.as_str()))
+                    {
+                        row = row.child(
+                            button(("edit-memory-note", index), "Edit")
+                                .accessibility_label("Edit project note")
+                                .disabled(busy || state.draft.is_some())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.memory_view_current(generation) {
+                                        app.open_memory_draft(Some(target.clone()), window, cx);
+                                    }
+                                })),
+                        );
+                    }
+                    row
                 }));
             }
             None if busy => {
