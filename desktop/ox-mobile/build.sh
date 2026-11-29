@@ -61,6 +61,13 @@ objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o")
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
+
+# The camera adapter uses AVFoundation in the device and simulator apps.
+qr_object="$out/QRScanner.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c QRScanner.m -o "$qr_object"
+objects+=("$qr_object")
+native_libraries+=(-framework AVFoundation)
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated
@@ -76,6 +83,38 @@ Path(sys.argv[2]).write_bytes(plistlib.dumps({"application-identifier": f"OXMOBI
 PY
   simulator_link_flags=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements")
 fi
+
+# Opt-in only: compile the existing app-side ActivityKit bridge and its C shim
+# as static libraries. Nothing in the default path links these, and no
+# Objective-C code calls them yet; this slice adds the code and its symbols,
+# not a runtime call site.
+app_bridge_link_flags=()
+if [[ "$live_activity" == 1 ]]; then
+  modules="$out/live-activity/modules"
+  swift_target="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator"
+  mkdir -p "$modules/module-cache"
+  flags=(-parse-as-library -swift-version 6 -sdk "$SDKROOT" -target "$swift_target" \
+    -I "$modules" -L "$modules" -module-cache-path "$modules/module-cache")
+  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionActivity \
+    -emit-module-path "$modules/OXSessionActivity.swiftmodule" \
+    -o "$modules/libOXSessionActivity.a" live-activity/Sources/OXSessionActivity/*.swift
+  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionLiveActivity \
+    -emit-module-path "$modules/OXSessionLiveActivity.swiftmodule" \
+    -o "$modules/libOXSessionLiveActivity.a" live-activity/Sources/OXSessionLiveActivity/*.swift
+  # Only the C shim, never the standalone fixture app with its @main entry.
+  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -module-name OXLiveActivityCShim \
+    -o "$modules/libOXLiveActivityCShim.a" \
+    live-activity/Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift
+  app_bridge_link_flags=(
+    -Xlinker -force_load -Xlinker "$modules/libOXLiveActivityCShim.a"
+    -Xlinker -force_load -Xlinker "$modules/libOXSessionLiveActivity.a"
+    -Xlinker -force_load -Xlinker "$modules/libOXSessionActivity.a"
+    -Xlinker -u -Xlinker _ox_live_activity_start
+    -Xlinker -u -Xlinker _ox_live_activity_update
+    -Xlinker -u -Xlinker _ox_live_activity_end
+  )
+fi
+
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c App.m -o "${objects[0]}"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
@@ -83,9 +122,20 @@ fi
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c PushBridge.m -o "${objects[2]}"
 if [[ "$(uname)" == Darwin ]]; then
-  "$compiler" -target "$triple" -isysroot "$SDKROOT" \
-    "${objects[@]}" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
-    ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
+  if [[ "$live_activity" == 1 ]]; then
+    # Link with the Swift driver so the app binary carries the ActivityKit
+    # bridge, the C shim and the Swift runtime they need. -u keeps each shim
+    # entry point through -dead_strip while no Objective-C code calls it.
+    xcrun --sdk iphonesimulator swiftc -target "$triple" -sdk "$SDKROOT" \
+      "${objects[@]}" -Xlinker -force_load -Xlinker "$archive" -Xlinker -dead_strip \
+      "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
+      ${app_bridge_link_flags[@]+"${app_bridge_link_flags[@]}"} \
+      ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
+  else
+    "$compiler" -target "$triple" -isysroot "$SDKROOT" \
+      "${objects[@]}" -Wl,-force_load,"$archive" -Wl,-dead_strip "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
+      ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
+  fi
 else
   sdk_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$SDKROOT/SDKSettings.json")"
   "$OX_SPIKE_DARWIN_LINKER" -arch "$arch" -platform_version "$macho_platform" "$IPHONEOS_DEPLOYMENT_TARGET" "$sdk_version" \
@@ -95,17 +145,10 @@ fi
 cp Info.plist "$app/Info.plist"
 if [[ "$live_activity" == 1 ]]; then
   extension="$app/PlugIns/OXLiveActivityWidget.appex"
-  modules="$out/live-activity/modules"
-  swift_target="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator"
-  mkdir -p "$modules/module-cache" "$extension"
+  mkdir -p "$extension"
   python3 live-activity/scripts/extension-info.py \
     "$app/Info.plist" live-activity/Support/OXLiveActivityWidget-Info.plist \
     "$extension/Info.plist"
-  flags=(-parse-as-library -swift-version 6 -sdk "$SDKROOT" -target "$swift_target" \
-    -I "$modules" -L "$modules" -module-cache-path "$modules/module-cache")
-  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionActivity \
-    -emit-module-path "$modules/OXSessionActivity.swiftmodule" \
-    -o "$modules/libOXSessionActivity.a" live-activity/Sources/OXSessionActivity/*.swift
   xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-executable -module-name OXLiveActivityWidget \
     -lOXSessionActivity -o "$extension/OXLiveActivityWidget" \
     live-activity/Sources/OXLiveActivityWidget/*.swift
