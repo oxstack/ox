@@ -245,6 +245,10 @@ fn failure_statuses_are_typed() {
         Error::NotFound
     );
     assert_eq!(failure(405, None, b""), Error::MethodNotAllowed);
+    assert_eq!(
+        failure(409, None, br#"{"error":"stale"}"#),
+        Error::StaleOperation
+    );
     assert_eq!(failure(410, None, b""), Error::Revoked);
     assert_eq!(failure(413, None, b""), Error::PayloadTooLarge);
     assert_eq!(failure(415, None, b""), Error::UnsupportedMediaType);
@@ -357,6 +361,11 @@ async fn wire_requests_follow_the_relay_contract() {
         {"status": 200, "oversized": true},
         {"status": 400, "body": {"error": "expired"}},
         {"status": 401, "body": {"error": "unauthorized"}},
+        {"status": 200, "body": {"status": "registered", "version": 1}},
+        {"status": 200, "body": {"status": "revoked", "version": 2}},
+        {"status": 409, "body": {"error": "stale"}},
+        {"status": 200, "body": {"status": "registered", "version": 2}},
+        {"status": 200, "body": {"status": "registered"}},
     ]);
     let (mut server, port) = spawn_server(dir.path(), &scenario);
     let ca =
@@ -406,6 +415,31 @@ async fn wire_requests_follow_the_relay_contract() {
     );
     assert_eq!(client.queue(&notification).await, Err(Error::Expired));
     assert_eq!(client.revoke(&id).await, Err(Error::Unauthorized));
+    let mutation_started = unix_ms();
+    assert_eq!(
+        client.register_versioned(&installation(), 0).await,
+        Err(Error::BadRequest)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 1).await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert_eq!(
+        client.revoke_versioned(&id, 2).await,
+        Ok(RevocationStatus::Revoked)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 1).await,
+        Err(Error::StaleOperation)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 3).await,
+        Err(Error::UnexpectedResponse)
+    );
+    assert_eq!(
+        client.register_versioned(&installation(), 3).await,
+        Err(Error::UnexpectedResponse)
+    );
 
     assert!(server.wait().unwrap().success());
 
@@ -414,7 +448,7 @@ async fn wire_requests_follow_the_relay_contract() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records.len(), 10);
+    assert_eq!(records.len(), 15);
     let bearer = format!("Bearer {}", credential());
     for record in &records {
         assert_eq!(record["authorization"], bearer);
@@ -455,4 +489,24 @@ async fn wire_requests_follow_the_relay_contract() {
     assert_eq!(records[6]["method"], "PUT");
     assert_eq!(records[8]["method"], "POST");
     assert_eq!(records[9]["method"], "DELETE");
+    for (index, (method, version)) in [
+        ("PUT", 1),
+        ("DELETE", 2),
+        ("PUT", 1),
+        ("PUT", 3),
+        ("PUT", 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = &records[10 + index];
+        assert_eq!(record["method"], method);
+        assert_eq!(record["path"], "/v1/registrations");
+        let body = record_body(record);
+        assert_eq!(body["installationId"], id_value);
+        assert_eq!(body["version"], version);
+        let expiry = body["operationExpiresAt"].as_i64().unwrap();
+        assert!(expiry >= mutation_started + MUTATION_LIFETIME_MS);
+        assert!(expiry <= unix_ms() + MUTATION_LIFETIME_MS);
+    }
 }

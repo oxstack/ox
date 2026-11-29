@@ -39,7 +39,12 @@ simulator launch check runs without one.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
-5. Type `/` in the composer. A short list above it shows the commands this
+5. Open **Settings → Host updates**. The card shows the installed version and
+   the host's own state message. Change the update mode and release channel,
+   and schedule or cancel an update; the host keeps the update itself. An
+   installation `install.sh` did not create shows its status and guidance with
+   no controls.
+6. Type `/` in the composer. A short list above it shows the commands this
    conversation supports; tapping one fills the draft and still waits for
    Send. Commands that only the host terminal can run are not listed.
 
@@ -50,12 +55,13 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
-## Live Activity prototype (experimental, not built)
+## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
-prototype for a generic lock-screen and Dynamic Island status view. It is not
-part of the current `build.sh`, TestFlight or signing path, and no CI lane
-builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+prototype for a generic lock-screen and Dynamic Island status view. The default
+`build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
+simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
+builds an app bundle with the extension in a separate output directory. See its
 [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
