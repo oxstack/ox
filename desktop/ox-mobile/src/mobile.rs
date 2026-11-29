@@ -2,6 +2,11 @@
 use crate::android_qr as qr;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
+use crate::arcade::{
+    self, Palette, Tone,
+    runner::Runner,
+    scene::{self, Scene},
+};
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -23,14 +28,14 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    prelude::FluentBuilder, px, relative, rgb,
 };
 #[cfg(target_os = "android")]
 use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -494,6 +499,7 @@ pub(crate) struct Mobile {
     alert_installation_cleanup: crate::android_alerts::InstallationCleanup,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
+    arcade_runner: Entity<Runner>,
 }
 
 #[path = "signin.rs"]
@@ -865,6 +871,7 @@ impl Mobile {
             alert_installation_cleanup: crate::android_alerts::InstallationCleanup::default(),
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
+            arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
         };
         #[cfg(target_os = "android")]
         {
@@ -3944,7 +3951,7 @@ fn epoch_seconds() -> f64 {
 }
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(44.))
+    Button::new(id).label(label).h(px(arcade::TOUCH_TARGET))
 }
 
 pub(crate) fn column() -> gpui::Div {
@@ -4032,10 +4039,7 @@ mod ios_appearance {
 fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
     use gpui_mobile::{StatusBarContentStyle, SystemChromeStyle};
 
-    let rgb = Theme::global(cx).background.to_rgb();
-    let color = ((rgb.r * 255.).round() as u32) << 16
-        | ((rgb.g * 255.).round() as u32) << 8
-        | ((rgb.b * 255.).round() as u32);
+    let color = Palette::get(cx).nav;
     gpui_mobile::set_system_chrome(&SystemChromeStyle {
         status_bar_color: Some(color),
         status_bar_style: if dark {
@@ -4189,12 +4193,33 @@ impl Render for Mobile {
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
+        let palette = Palette::get(cx);
+        let activity = match self.screen {
+            Screen::Conversation => self
+                .owner()
+                .and_then(|id| scene::live_for_thread(self.store()?, id)),
+            Screen::Pair => Some((Scene::Loading, 0)),
+            _ if self.busy => Some((Scene::Loading, 0)),
+            _ => None,
+        };
+        if let Some((scene, seed)) = activity {
+            let needs_update = {
+                let current = self.arcade_runner.read(cx);
+                current.scene != scene || current.seed != seed
+            };
+            if needs_update {
+                self.arcade_runner
+                    .update(cx, |runner, cx| runner.set_scene(scene, seed, cx));
+            }
+        }
+        let show_marquee = matches!(self.screen, Screen::Projects)
+            || (self.screen == Screen::Pair && back.is_none());
         let back_locked = self.navigation_locked;
         let header = div()
             .flex()
             .justify_between()
             .items_center()
-            .gap_1()
+            .gap_2()
             .when_some(back, |header, back| {
                 header.child(
                     button("back", "Back")
@@ -4211,11 +4236,17 @@ impl Render for Mobile {
                         })),
                 )
             })
+            .when(show_marquee, |header| {
+                header.child(arcade::marquee(palette, false, true))
+            })
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_lg()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
@@ -4309,54 +4340,100 @@ impl Render for Mobile {
         let tap_notice = self.tap.notice().map(tap::Notice::text);
         #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let tap_notice: Option<&'static str> = None;
-        let header = column()
-            .child(header)
-            .when_some(tap_notice, |root, notice| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
-                )
-            });
         let padding = px(12.);
-        column()
-            .size_full()
-            .pt(insets.top + padding)
+        let header_bar = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .bg(rgb(palette.nav))
+            .border_b_1()
+            .border_color(rgb(palette.line))
+            .pt(insets.top + px(8.))
             .pr(insets.right + padding)
-            .pb(insets.bottom + padding)
+            .pb(px(8.))
             .pl(insets.left + padding)
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(header)
-            .when_some(
-                self.session_actions.feedback().map(str::to_owned),
-                |root, feedback| {
-                    root.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(feedback),
+            .child(header);
+        let activity_strip = activity.filter(|_| self.screen != Screen::Pair).map(|(scene, _)| {
+            let tone = if scene == Scene::Waiting {
+                Tone::Warning
+            } else {
+                Tone::Accent
+            };
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(10.))
+                .px(padding)
+                .py(px(6.))
+                .bg(rgb(palette.panel))
+                .border_b_1()
+                .border_color(rgb(palette.line))
+                .child(self.arcade_runner.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(tone.color(palette)))
+                        .child(scene.label()),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
+            .child(header_bar)
+            .when_some(activity_strip, |root, strip| root.child(strip))
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(padding)
+                    .pr(insets.right + padding)
+                    .pb(insets.bottom + padding)
+                    .pl(insets.left + padding)
+                    .when_some(tap_notice, |root, notice| {
+                        root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                    })
+                    .when_some(
+                        self.session_actions.feedback().map(str::to_owned),
+                        |root, feedback| {
+                            root.child(arcade::banner(
+                                palette,
+                                Tone::Accent,
+                                "SESSION",
+                                feedback,
+                                cx,
+                            ))
+                        },
                     )
-                },
+                    .when_some(self.error.as_ref(), |root, error| {
+                        root.child(arcade::banner(
+                            palette,
+                            Tone::Error,
+                            "ERROR",
+                            error.clone(),
+                            cx,
+                        ))
+                    })
+                    .when_some(self.notice.as_ref(), |root, notice| {
+                        root.child(arcade::banner(
+                            palette,
+                            Tone::Success,
+                            "STATUS",
+                            notice.clone(),
+                            cx,
+                        ))
+                    })
+                    .child(body),
             )
-            .when_some(self.error.as_ref(), |root, error| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                )
-            })
-            .when_some(self.notice.as_ref(), |root, notice| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice.clone()),
-                )
-            })
-            .child(body)
     }
 }
 
@@ -4434,10 +4511,37 @@ impl Mobile {
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = scroll("pair-form").child(
-            "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
-        );
-        let form = form
+        let palette = Palette::get(cx);
+        let hero = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(arcade::marquee(palette, false, false))
+                            .child(self.arcade_runner.clone()),
+                    )
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy { Tone::Warning } else { Tone::Accent },
+                        if self.busy { "CONNECTING" } else { "READY" },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
+                    ),
+            )
             .child(
                 button(
                     "pair-scan",
@@ -4448,18 +4552,9 @@ impl Mobile {
                     },
                 )
                 .primary()
+                .h(px(arcade::PRIMARY_HEIGHT))
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
-            )
-            .child(self.text_size_button(cx))
-            .child(self.appearance_button(cx))
-            .child(self.enter_key_button(cx))
-            .child(
-                div()
-                    .pt_2()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Or pair manually"),
             );
         let pair = button(
             "pair",
@@ -4471,53 +4566,70 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        let form = form.child(keyboard_on_tap(
-            Input::new(&self.address).disabled(self.busy),
-            self.address.read(cx).focus_handle(cx),
-        ))
-        .child(keyboard_on_tap(
-            Input::new(&self.code).disabled(self.busy),
-            self.code.read(cx).focus_handle(cx),
-        ))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
-        )
-        .child(pair)
-        .when(self.unreadable_storage, |view| {
-            view.child(
-                div().text_sm().text_color(cx.theme().muted_foreground)
-                    .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
-            )
+        let manual = arcade::card(palette)
+            .child(keyboard_on_tap(
+                Input::new(&self.address).disabled(self.busy),
+                self.address.read(cx).focus_handle(cx),
+            ))
+            .child(keyboard_on_tap(
+                Input::new(&self.code).disabled(self.busy),
+                self.code.read(cx).focus_handle(cx),
+            ))
             .child(
-                button(
-                    "reset-pairing",
-                    if self.busy { "Resetting…" } else { "Reset pairing data" },
-                )
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
             )
-        })
-        .when(self.damaged_pairing.is_some(), |view| {
-            view.child(
-                div().text_sm().text_color(cx.theme().muted_foreground)
-                    .child("The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again."),
-            )
+            .child(pair);
+        let display = arcade::card(palette)
+            .child(self.text_size_button(cx))
+            .child(self.appearance_button(cx))
+            .child(self.enter_key_button(cx))
             .child(
-                button(
-                    "discard-damaged-pairing",
-                    if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                button("pair-input-test", "Input test")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+            );
+        let form = scroll("pair-form")
+            .child(hero)
+            .when(self.unreadable_storage, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "RECOVERY",
+                    "The pairing data saved on this phone is unreadable. Reset it to pair again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "reset-pairing",
+                        if self.busy { "Resetting…" } else { "Reset pairing data" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
                 )
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
-            )
-        })
-        .child(
-            button("pair-input-test", "Input test")
-                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-        );
+            })
+            .when(self.damaged_pairing.is_some(), |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "RECOVERY",
+                    "The device key or session saved for this pairing is damaged. Remove that pairing and pair with the host again.",
+                    cx,
+                ))
+                .child(
+                    button(
+                        "discard-damaged-pairing",
+                        if self.busy { "Removing…" } else { "Remove damaged pairing" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_damaged_pairing(window, cx))),
+                )
+            })
+            .child(arcade::section_rule(palette, "MANUAL PAIRING", cx))
+            .child(manual)
+            .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
+            .child(display);
         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
         let form = form.child(
             button("native-pairing", "Try Android pairing form")
@@ -4654,26 +4766,28 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Repaints the app, the native surfaces and the system bars for the
-    /// current choice. The theme's base font size is part of the theme load,
-    /// so it is restored here as well.
+    fn resolved_font_px(&self) -> f32 {
+        #[cfg(target_os = "ios")]
+        {
+            self.text_size.base_font_px()
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.text_size.android_font_px(
+                (self.text_size == TextSize::Default)
+                    .then(crate::android_text_scale::font_px)
+                    .flatten(),
+            )
+        }
+    }
+
+    /// Repaints the app, the native surfaces and the system bars in the OX
+    /// Arcade house palette for the current choice.
     fn apply_appearance(&self, cx: &mut Context<Self>) {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
         ios_appearance::apply(self.appearance.ios_style_code());
-        Theme::change(
-            if dark {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            },
-            None,
-            cx,
-        );
-        // Root copies the theme's base font size into the window's rem size
-        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
-        // the app follows this choice.
-        self.apply_text_size(cx);
+        arcade::apply_theme(cx, dark, self.resolved_font_px());
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -4731,17 +4845,9 @@ impl Mobile {
     }
 
     fn apply_text_size(&self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "ios")]
-        let font_size = self.text_size.base_font_px();
-        #[cfg(target_os = "android")]
-        let font_size = self.text_size.android_font_px(
-            (self.text_size == TextSize::Default)
-                .then(crate::android_text_scale::font_px)
-                .flatten(),
-        );
-        let font_size = px(font_size);
-        if cx.theme().font_size != font_size {
-            Theme::update(cx, |theme| theme.font_size = font_size);
+        let font_px = self.resolved_font_px();
+        if cx.theme().font_size != px(font_px) {
+            arcade::apply_font_size(cx, font_px);
             cx.notify();
         }
     }

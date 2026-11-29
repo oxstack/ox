@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod arcade;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod advanced_configuration;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
