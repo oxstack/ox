@@ -96,6 +96,7 @@ enum Screen {
     Handoff,
     WorkerLaunch,
     MoveDestinations,
+    WorkerLinks,
     LinkedWorkers,
     Settings,
     Connection,
@@ -256,6 +257,7 @@ pub(crate) struct Mobile {
     /// The open read-only destination review and the one request that owns it.
     pub(crate) move_destinations: move_destinations::Review,
     pub(crate) move_review_task: Option<Task<()>>,
+    worker_links: Option<Entity<crate::worker_links::WorkerLinks>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     /// The debounced file search for the token under the caret. Dropping it
@@ -566,6 +568,7 @@ impl Mobile {
             worker_form: None,
             move_destinations: move_destinations::Review::default(),
             move_review_task: None,
+            worker_links: None,
             #[cfg(target_os = "android")]
             composer,
             mention_task: None,
@@ -1355,6 +1358,9 @@ impl Mobile {
         }
         if self.screen == Screen::Devices && screen != Screen::Devices {
             self.devices.leave();
+        }
+        if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
+            self.worker_links = None;
         }
         self.screen = screen;
         self.error = None;
@@ -3267,6 +3273,7 @@ impl Render for Mobile {
             Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::WorkerLinks => ("Worker links", Some(Screen::Settings)),
             Screen::LinkedWorkers => ("Workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
@@ -3333,6 +3340,10 @@ impl Render for Mobile {
             Screen::WorkerLaunch => self.worker_launch_screen(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::WorkerLinks => self
+                .worker_links
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
@@ -3439,6 +3450,15 @@ impl Mobile {
         self.probe_text.clear();
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
+    }
+
+    fn open_worker_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.navigate(Screen::WorkerLinks, window, cx);
+        self.worker_links =
+            Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
     }
 
     fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4070,6 +4090,11 @@ impl Mobile {
                         devices::refresh(app, window, cx);
                     },
                 )),
+            )
+            .child(
+                button("worker-links", "Worker links")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
             )
             .children(notification_controls)
             .child(
