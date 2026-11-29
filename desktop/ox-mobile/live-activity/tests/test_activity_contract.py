@@ -356,6 +356,81 @@ class AppBinaryLinkTests(unittest.TestCase):
         self.assertNotIn("app_bridge", default_link)
 
 
+class SessionPreviewWiringTests(unittest.TestCase):
+    """The app-side Rust call site exists only behind an explicit feature."""
+
+    def setUp(self):
+        self.build = (ROOT.parent / "build.sh").read_text(encoding="utf-8")
+        self.cargo = (ROOT.parent / "Cargo.toml").read_text(encoding="utf-8")
+        self.source = (ROOT.parent / "src/live_activity.rs").read_text(encoding="utf-8")
+        self.mobile = (ROOT.parent / "src/mobile.rs").read_text(encoding="utf-8")
+
+    def test_cargo_feature_is_opt_in(self):
+        self.assertIn("[features]", self.cargo)
+        features = self.cargo[self.cargo.index("[features]") :]
+        self.assertIn("live-activity = []", features)
+        self.assertNotIn('default = ["live-activity"]', features)
+
+    def test_build_enables_the_feature_only_in_the_opt_in_branch(self):
+        marker = "features=(--features live-activity)"
+        self.assertIn(marker, self.build)
+        start = self.build.rindex(
+            'if [[ "$live_activity" == 1 ]]; then', 0, self.build.index(marker)
+        )
+        end = self.build.index("\nfi\n", start)
+        self.assertLess(self.build.index(marker), end)
+        cargo_call = self.build.index("cargo rustc")
+        self.assertGreater(cargo_call, self.build.index(marker))
+        self.assertIn('${features[@]+"${features[@]}"}', self.build[cargo_call:])
+
+    def test_rust_call_site_is_feature_gated_and_generic(self):
+        self.assertIn(
+            '#[cfg(all(target_os = "ios", feature = "live-activity"))]',
+            self.source,
+        )
+        start = self.source.index('unsafe extern "C"')
+        end = self.source.index(
+            "}", self.source.index("ox_live_activity_end()", start)
+        ) + 1
+        block = self.source[start:end]
+        self.assertIn("fn ox_live_activity_start(started_at_epoch: f64);", block)
+        self.assertIn(
+            "fn ox_live_activity_update(phase: *const std::ffi::c_char, "
+            "started_at_epoch: f64);",
+            block,
+        )
+        self.assertIn("fn ox_live_activity_end();", block)
+        # The C boundary takes a phase and a start time, nothing else.
+        for fragment in BANNED_FRAGMENTS:
+            self.assertNotIn(fragment, block.lower(), f"the C bridge leaks {fragment}")
+        for phase in ('"running"', '"needs_approval"'):
+            self.assertIn(phase, self.source)
+
+    def test_preview_reads_replica_state_and_is_an_explicit_control(self):
+        start = self.mobile.index("fn live_activity_observation")
+        end = self.mobile.index("\n    }", start)
+        body = self.mobile[start:end]
+        self.assertIn("transcript.active_turn()", body)
+        self.assertIn("ask.thread.as_deref() == Some(thread)", body)
+        self.assertNotIn("sending", body)
+        self.assertIn('"Show lock-screen status"', self.mobile)
+        self.assertIn('"Stop lock-screen status"', self.mobile)
+        self.assertIn("Not saved", self.mobile)
+        self.assertIn("ox_desk_core::links::LinkEvent::Host(_)", self.mobile)
+        self.assertNotIn("live_activity_tick", self.mobile)
+
+
+    def test_new_conversation_ends_the_preview_without_waiting_for_the_host(self):
+        start = self.mobile.index("Some(Command::New) => {")
+        end = self.mobile.index("Some(Command::Resume)", start)
+        branch = self.mobile[start:end]
+        self.assertLess(
+            branch.index("self.stop_live_activity();"),
+            branch.index("self.creating = true;"),
+        )
+        self.assertNotIn("sync_live_activity", branch)
+
+
 class SymbolCheckTests(unittest.TestCase):
     """Exercise the test-only binary symbol checker on tiny C programs."""
 
