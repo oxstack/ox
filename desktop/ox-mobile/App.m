@@ -24,6 +24,16 @@ bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
     }
 }
 
+static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        uint32_t hex = traits.userInterfaceStyle == UIUserInterfaceStyleDark ? darkHex : lightHex;
+        return [UIColor colorWithRed:((hex >> 16) & 0xff) / 255.0
+                               green:((hex >> 8) & 0xff) / 255.0
+                                blue:(hex & 0xff) / 255.0
+                               alpha:1.0];
+    }];
+}
+
 @interface ProbeViewController : UIViewController
 - (void)startFrames;
 - (void)stopFrames;
@@ -38,7 +48,9 @@ bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    // Match OX Arcade `nav` in the safe-area strips so status bar and home
+    // indicator regions blend seamlessly with the cabinet header and composer.
+    self.view.backgroundColor = OXArcadeColor(0x12131f, 0xffffff);
 
     UIView *container = [[UIView alloc] init];
     container.clipsToBounds = YES;
@@ -280,4 +292,8 @@ void ox_ios_set_appearance(int32_t style) {
 // keeps reporting the system setting that the System choice has to follow.
 bool ox_ios_system_is_dark(void) {
     return UIScreen.mainScreen.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+}
+
+bool ox_ios_reduce_motion_enabled(void) {
+    return UIAccessibilityIsReduceMotionEnabled();
 }

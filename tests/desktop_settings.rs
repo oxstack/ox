@@ -496,6 +496,127 @@ fn test_saved_provider_lists_only_its_real_endpoint_once() {
 }
 
 #[test]
+fn reviewed_provider_catalog_lists_only_safe_ids_from_the_unchanged_endpoint() {
+    use std::{
+        io::{BufRead, BufReader, ErrorKind},
+        net::TcpListener,
+    };
+
+    let fixture = Fixture::new();
+    let selected = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}/v1", selected.local_addr().unwrap());
+    let catalog = format!("http://{}/catalog", selected.local_addr().unwrap());
+    let other_base = format!("http://{}/v1", other.local_addr().unwrap());
+    let private_catalog = format!("{other_base}/models?token=fixture-private");
+    let path = fixture.0.join("codeox.toml");
+    let original = format!(
+        r#"[providers.selected]
+base_url = {base:?}
+models_url = {catalog:?}
+env_key = "CATALOG_FIXTURE_KEY"
+discovery = false
+[[providers.selected.models]]
+id = "static-only"
+context_window = 1234
+
+[providers.other]
+base_url = {other_base:?}
+env_key = "OTHER_FIXTURE_KEY"
+
+[providers.private_catalog]
+base_url = {other_base:?}
+models_url = {private_catalog:?}
+env_key = "OTHER_FIXTURE_KEY"
+"#
+    );
+    fs::write(&path, &original).unwrap();
+    let snapshot = row_read(&fixture);
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(
+        snapshot["provider_catalog_endpoints"],
+        json!({"selected":catalog,"other":format!("{other_base}/models")})
+    );
+    assert!(!snapshot.to_string().contains("fixture-private"));
+    let revision = snapshot["revisions"]["registry"].as_str().unwrap();
+    fixture
+        .request(json!({
+            "action":"edit_key", "revision":snapshot["revisions"]["keys"],
+            "name":"CATALOG_FIXTURE_KEY", "scope":base, "value":"fixture-only-credential",
+        }))
+        .unwrap();
+    let keys = fixture.0.join("ox-api-keys.json");
+    let original_keys = fs::read(&keys).unwrap();
+    let env = [("OTHER_FIXTURE_KEY", "fixture-other-key")];
+    let request = |id, revision, expected_catalog_endpoint| {
+        fixture.request_using(
+            json!({
+                "action":"discover_provider_models", "id":id, "revision":revision,
+                "expected_catalog_endpoint":expected_catalog_endpoint,
+            }),
+            &env,
+        )
+    };
+    for (id, revision, expected) in [
+        ("selected", "stale", catalog.as_str()),
+        ("selected", revision, other_base.as_str()),
+        ("private_catalog", revision, private_catalog.as_str()),
+    ] {
+        assert!(
+            request(id, revision, expected)
+                .unwrap_err()
+                .contains("changed")
+        );
+    }
+    for listener in [&selected, &other] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    selected.set_nonblocking(false).unwrap();
+    let acceptor = selected.try_clone().unwrap();
+    let responder = std::thread::spawn(move || {
+        let (socket, _) = acceptor.accept().unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut first = String::new();
+        stream.read_line(&mut first).unwrap();
+        assert!(first.starts_with("GET /catalog "));
+        assert!(
+            (&mut stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .any(|line| line == "authorization: Bearer fixture-only-credential")
+        );
+        let mut models = vec![
+            json!({"id":"vendor/first"}),
+            json!({"id":"vendor/first"}),
+            json!({"id":"sk-hidden-fixture"}),
+            json!({"id":"before-fixture-only-credential"}),
+            json!({"id":"invalid model"}),
+        ];
+        models.extend((0..1030).map(|index| json!({"id":format!("vendor/model-{index}")})));
+        let body = json!({"data":models}).to_string();
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    });
+    let reply = request("selected", revision, &catalog).unwrap();
+    let mut ids = vec!["vendor/first".to_owned()];
+    ids.extend((0..1023).map(|index| format!("vendor/model-{index}")));
+    assert_eq!(reply, json!(ids));
+    responder.join().unwrap();
+    selected.set_nonblocking(true).unwrap();
+    for listener in [&selected, &other] {
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    assert_eq!(fs::read(keys).unwrap(), original_keys);
+}
+
+#[test]
 fn advanced_registry_edits_merge_across_conflicts_and_keep_private_values_in_the_helper() {
     let f = Fixture::new();
     let path = f.0.join("codeox.toml");

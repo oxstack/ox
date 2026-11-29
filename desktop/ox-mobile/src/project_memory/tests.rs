@@ -7,7 +7,7 @@ use serde_json::json;
 #[test]
 fn the_screen_sends_only_the_authenticated_projects_read_request() {
     assert_eq!(
-        serde_json::to_value(Request::ReadProjectMemory {
+        serde_json::to_value(Request::Read {
             project: PathBuf::from("/srv/checkout"),
         })
         .unwrap(),
@@ -18,7 +18,7 @@ fn the_screen_sends_only_the_authenticated_projects_read_request() {
 #[test]
 fn a_note_uses_the_existing_project_memory_request() {
     assert_eq!(
-        serde_json::to_value(Request::AddProjectMemory {
+        serde_json::to_value(Request::Add {
             project: PathBuf::from("/srv/checkout"),
             text: "Run the checks in the staging account.".into(),
         })
@@ -91,6 +91,7 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
         sensitivity: "private".into(),
         pinned: true,
         saved_here: true,
+        edit: None,
     };
     assert_eq!(
         entry.detail(),
@@ -140,4 +141,88 @@ fn a_reply_without_entries_is_not_an_empty_list() {
             .entries
             .is_empty()
     );
+}
+
+fn editable_reply(seq: u64, text: &str) -> serde_json::Value {
+    json!({
+        "entries":[{
+            "text":text, "scope":"project", "kind":"preference", "sensitivity":"private",
+            "pinned":false, "saved_here":true, "edit":{"id":"fixture-note", "seq":seq},
+        }],
+    })
+}
+
+#[test]
+fn edit_sends_the_exact_project_id_revision_and_draft() {
+    let initial: Entries = serde_json::from_value(editable_reply(12, "Host note")).unwrap();
+    let target = EditTarget::find(&initial.entries, "fixture-note").unwrap();
+    assert_eq!(target.text, "Host note");
+    assert_eq!(
+        serde_json::to_value(Request::Edit {
+            project: "/srv/checkout".into(),
+            id: target.revision.id,
+            expected_seq: target.revision.seq,
+            text: "Edited\nproject note".into(),
+        })
+        .unwrap(),
+        json!({"action":"edit_project_memory", "project":"/srv/checkout",
+            "id":"fixture-note", "expected_seq":12, "text":"Edited\nproject note"})
+    );
+}
+
+#[test]
+fn old_private_project_replies_and_ambiguous_rows_have_no_edit_target() {
+    let mut old = editable_reply(12, "Saved note");
+    old["entries"][0].as_object_mut().unwrap().remove("edit");
+    let old: Entries = serde_json::from_value(old).unwrap();
+    assert_eq!(old.status, None);
+    assert!(EditTarget::find(&old.entries, "fixture-note").is_none());
+
+    let valid: Entries = serde_json::from_value(editable_reply(12, "Saved note")).unwrap();
+    let mut duplicate = valid.entries[0].clone();
+    duplicate.scope = "global".into();
+    assert!(EditTarget::find(&[valid.entries[0].clone(), duplicate], "fixture-note").is_none());
+    for (key, value) in [
+        ("scope", json!("host")),
+        ("kind", json!("future_kind")),
+        ("sensitivity", json!("public")),
+        ("saved_here", json!(false)),
+    ] {
+        let mut value_reply = editable_reply(12, "Saved note");
+        value_reply["entries"][0][key] = value;
+        let value_reply: Entries = serde_json::from_value(value_reply).unwrap();
+        assert!(EditTarget::find(&value_reply.entries, "fixture-note").is_none());
+    }
+}
+
+#[test]
+fn stale_edit_requires_review_of_the_exact_latest_visible_revision_and_text() {
+    let base: Entries = serde_json::from_value(editable_reply(12, "Saved note")).unwrap();
+    let mut draft = EditDraft {
+        base: EditTarget::find(&base.entries, "fixture-note").unwrap(),
+        review_required: false,
+    };
+    assert!(draft.can_save(&base.entries));
+
+    let mut stale = editable_reply(14, "Current host note");
+    stale["status"] = "stale".into();
+    let stale: Entries = serde_json::from_value(stale).unwrap();
+    assert_eq!(stale.status, Some(EditStatus::Stale));
+    draft.review_required = true;
+    let reviewed = draft.latest(&stale.entries).unwrap();
+    assert_eq!(reviewed.text, "Current host note");
+    assert!(!draft.can_save(&stale.entries));
+    let changed: Entries = serde_json::from_value(editable_reply(15, "Another host note")).unwrap();
+    draft.review(&changed.entries, reviewed.clone());
+    assert!(!draft.can_save(&changed.entries));
+    draft.review(&stale.entries, reviewed);
+    assert_eq!(draft.base.revision.seq, 14);
+    assert!(draft.can_save(&stale.entries));
+    assert!(!draft.can_save(&changed.entries));
+
+    let gone: Entries =
+        serde_json::from_value(json!({"status":"unavailable", "entries":[]})).unwrap();
+    assert_eq!(gone.status, Some(EditStatus::Unavailable));
+    assert!(draft.latest(&gone.entries).is_none());
+    assert!(!draft.can_save(&gone.entries));
 }

@@ -59,6 +59,9 @@ void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action
 // Rust re-reads it on its own turn, and only acts on the System choice.
 void ox_mobile_appearance_changed(void);
 
+// Whether iOS Reduce Motion is currently enabled in Accessibility settings.
+bool ox_ios_reduce_motion_enabled(void);
+
 // Copy exactly this UTF-8 slice to the system clipboard on the main thread.
 bool ox_ios_copy_patch(const uint8_t *text, size_t length);
 
