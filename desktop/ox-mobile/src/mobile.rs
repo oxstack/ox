@@ -72,6 +72,7 @@ use memory_view::ProjectMemoryState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Usage,
+    Model,
     Pair,
     Appearance,
     TextSize,
@@ -256,6 +257,7 @@ pub(crate) struct Mobile {
     /// reads the live store; this identity keeps a selection change, route
     /// change or unpair from showing another conversation's numbers.
     usage_open: Option<usage::Binding>,
+    model_open: Option<model_picker::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -482,6 +484,7 @@ impl Mobile {
             folders: None,
             details,
             usage_open: None,
+            model_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -1103,6 +1106,12 @@ impl Mobile {
                 self.refresh_conversation(window, cx);
             }
         }
+        if screen != Screen::Model
+            && self.model_open.take().is_some()
+            && screen == Screen::Conversation
+        {
+            self.refresh_conversation(window, cx);
+        }
         if screen == Screen::Settings {
             self.interrupt_tap();
         }
@@ -1563,7 +1572,10 @@ impl Mobile {
                                         })
                                 });
                                 if archived_open
-                                    && matches!(app.screen, Screen::Conversation | Screen::Usage)
+                                    && matches!(
+                                        app.screen,
+                                        Screen::Conversation | Screen::Usage | Screen::Model
+                                    )
                                 {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
@@ -2745,6 +2757,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
+            Screen::Model => ("Conversation model", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
@@ -2802,6 +2815,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
+            Screen::Model => model_picker::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
@@ -3907,7 +3921,20 @@ impl Mobile {
                         })),
                 )
             })
-            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
+            .children(
+                usage::entry(self, cx)
+                    .into_iter()
+                    .chain(model_picker::entry(self, cx))
+                    .reduce(|usage, model| {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(usage)
+                            .child(model)
+                            .into_any_element()
+                    }),
+            )
             .child(self.connection(cx))
             .when(self.scope.is_some() && owner.is_some(), |view| {
                 view.child(button("project-memory", "OX Memory").on_click(
@@ -4713,5 +4740,6 @@ fn excerpt(text: &str) -> String {
 }
 
 mod access_picker;
+mod model_picker;
 mod session_actions;
 mod usage;
