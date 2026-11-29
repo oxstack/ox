@@ -290,6 +290,8 @@ pub(crate) struct Mobile {
     /// This phone's choice, applied to the GPUI theme's base font size.
     text_size: TextSize,
     text_size_back: Screen,
+    #[cfg(target_os = "android")]
+    _text_scale_events: Task<()>,
     enter_key: EnterKey,
     enter_key_back: Screen,
     before_test: Screen,
@@ -457,8 +459,25 @@ impl Mobile {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let enter_key = preferences::load_enter_key();
-        let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
+        #[cfg(target_os = "android")]
+        let text_scale_events = {
+            let changes = crate::android_text_scale::watch();
+            cx.spawn_in(window, async move |app, cx| {
+                while changes.recv_async().await.is_ok() {
+                    if app
+                        .update_in(cx, |app, _, cx| app.sync_android_text_size(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let address_placeholder = "Host address or link";
+        #[cfg(not(target_os = "android"))]
+        let address_placeholder = "Host address or invitation link";
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(address_placeholder));
         let code = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Pairing code")
@@ -635,6 +654,8 @@ impl Mobile {
             appearance_back: Screen::Pair,
             text_size,
             text_size_back: Screen::Pair,
+            #[cfg(target_os = "android")]
+            _text_scale_events: text_scale_events,
             enter_key,
             enter_key_back: Screen::Pair,
             before_test: Screen::Pair,
@@ -795,6 +816,8 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
+                #[cfg(target_os = "android")]
+                app.sync_android_text_size(cx);
                 app.sync_platform_appearance(cx);
             }
         });
@@ -4037,9 +4060,7 @@ impl Mobile {
         // Root copies the theme's base font size into the window's rem size
         // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
         // the app follows this choice.
-        Theme::update(cx, |theme| {
-            theme.font_size = px(self.text_size.base_font_px())
-        });
+        self.apply_text_size(cx);
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -4096,11 +4117,34 @@ impl Mobile {
         cx.notify();
     }
 
+    fn apply_text_size(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let font_size = self.text_size.base_font_px();
+        #[cfg(target_os = "android")]
+        let font_size = self.text_size.android_font_px(
+            (self.text_size == TextSize::Default)
+                .then(crate::android_text_scale::font_px)
+                .flatten(),
+        );
+        let font_size = px(font_size);
+        if cx.theme().font_size != font_size {
+            Theme::update(cx, |theme| theme.font_size = font_size);
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_text_size(&self, cx: &mut Context<Self>) {
+        if self.text_size == TextSize::Default {
+            self.apply_text_size(cx);
+        }
+    }
+
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         let detail = "The message box follows your iPhone's system text size.";
         #[cfg(target_os = "android")]
-        let detail = "This changes text size throughout OX Mobile.";
+        let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
             .child(div().text_sm().child(detail))
             .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
@@ -4118,7 +4162,7 @@ impl Mobile {
             return;
         }
         self.text_size = size;
-        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        self.apply_text_size(cx);
         self.error = preferences::save_text_size(size)
             .err()
             .map(|_| "Could not save text size for the next launch.".into());
