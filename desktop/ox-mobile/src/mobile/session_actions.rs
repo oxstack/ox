@@ -263,7 +263,10 @@ impl Mobile {
         }
         let thread = self.owner()?.to_owned();
         let open = self.session_actions.thread() == Some(thread.as_str());
-        if !open && !Availability::of(self.store()?, &thread).any {
+        if !open
+            && !Availability::of(self.store()?, &thread).any
+            && self.session_terminal_target().is_none()
+        {
             return None;
         }
         let label = if open { "Close" } else { "Actions" };
@@ -332,6 +335,29 @@ impl Mobile {
                         muted,
                         cx.listener(|app, _, window, cx| app.archive_session(window, cx)),
                     ));
+                if let Some((pairing, scope, thread)) = self.session_terminal_target() {
+                    let (pairing, scope, thread) =
+                        (pairing.to_owned(), scope.clone(), thread.to_owned());
+                    card = card.child(
+                        button("session-terminal", "Open session terminal")
+                            .disabled(waiting)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.session_terminal_target()
+                                    == Some((pairing.as_str(), &scope, thread.as_str()))
+                                    && !app.session_actions.has_pending()
+                                    && let Some(client) = app.client.clone()
+                                {
+                                    app.show_terminal(
+                                        client,
+                                        scope.clone(),
+                                        Some(thread.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    );
+                }
                 if waiting {
                     // A user-controlled way out of a request whose answer never
                     // came, without leaving the conversation.

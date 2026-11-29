@@ -9,7 +9,9 @@
 //! Nothing here starts registration, requests permission or reads an intent
 //! at import time. `register`, `unregister`, `request_notification_permission`
 //! and `capture_launch_intent` are the explicit entry points a settings screen
-//! or launch path will call.
+//! or launch path will call. The first three take a monotonic operation id
+//! from [`next_operation`]; Java echoes it in the completion, so a late result
+//! is attributed to the request that actually produced it.
 //!
 //! The hub keeps one bounded inbox as its only event store. Publishing
 //! appends to it and signals a one-slot wake channel; a subscription reads
@@ -18,16 +20,46 @@
 //!
 //! Firebase Messaging 26.0.2 calls `onRegistered(String)` with a Firebase
 //! installation ID. That identifier is not the legacy FCM registration
-//! token, and no legacy token API is used here. The identifier is opaque,
-//! bounded and redacted from `Debug`; it is never logged.
+//! token, and no legacy token API is used here. The explicit registration
+//! path completes `FirebaseMessaging.register()` and then reads
+//! `FirebaseInstallations.getId()` under the same operation. The untagged
+//! service callback is only an [`Event::RegistrationHint`]: it has no
+//! operation and can never mark this phone enrolled. The identifier is
+//! opaque, bounded and redacted from `Debug`; it is never logged.
 
 #![allow(dead_code)] // The settings UI that consumes this API is a follow-up.
 
 use std::{
     collections::VecDeque,
     fmt,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// One monotonic request id allocated before a permission, register or
+/// unregister call crosses the Java boundary.
+///
+/// Java echoes the same number in the completion callback, so a late
+/// completion from an earlier request can never be mistaken for the request
+/// that is active now. Ids are process-wide, so replacing a settings screen
+/// does not restart the sequence.
+static NEXT_OPERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate the next operation id. The first id is 1 and zero is never used.
+pub fn next_operation() -> u64 {
+    loop {
+        // `fetch_add` returns the previous value; adding one makes the first
+        // call return 1. A wrap to zero retries rather than reusing zero.
+        let operation = NEXT_OPERATION
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if operation != 0 {
+            return operation;
+        }
+    }
+}
 
 /// The canonical opaque approval reference length carried by a typed intent.
 pub const APPROVAL_REF_LEN: usize = 43;
@@ -140,12 +172,34 @@ pub struct FcmError {
 }
 
 /// Typed events handed from the Java adapter to the Rust caller.
+///
+/// Every completion that can change enrollment carries the monotonic
+/// operation id of the explicit request that produced it. `RegistrationHint`
+/// is the one exception: it comes from the SDK's untagged service callback
+/// and is never an enrollment authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Registered(RegistrationId),
-    Unregistered,
-    RegistrationFailed(FcmError),
-    NotificationPermission(NotificationPermission),
+    Registered {
+        operation: u64,
+        id: RegistrationId,
+    },
+    Unregistered {
+        operation: u64,
+    },
+    RegistrationFailed {
+        operation: u64,
+        error: FcmError,
+    },
+    NotificationPermission {
+        operation: u64,
+        permission: NotificationPermission,
+    },
+    /// An untagged `FirebaseMessagingService.onRegistered(String)` callback.
+    ///
+    /// The SDK delivers it without the operation that asked for it, so it is
+    /// only a diagnostic or refresh hint. It carries no installation id and
+    /// must never mark this phone enrolled.
+    RegistrationHint,
     ApprovalRef(ApprovalRef),
 }
 
@@ -228,6 +282,25 @@ impl Inbox {
 
     pub(crate) fn drain(&mut self) -> Vec<Event> {
         self.events.drain(..).collect()
+    }
+
+    /// Remove registration, permission, failure and hint events, leaving
+    /// approval refs queued for their own consumer.
+    ///
+    /// The settings screen must never consume a tap as a side effect of
+    /// refreshing enrollment, so a tap stays pending until the tap path asks
+    /// for it.
+    pub(crate) fn drain_controls(&mut self) -> Vec<Event> {
+        let mut controls = Vec::new();
+        let mut refs = VecDeque::with_capacity(self.events.len());
+        for event in self.events.drain(..) {
+            match event {
+                Event::ApprovalRef(_) => refs.push_back(event),
+                other => controls.push(other),
+            }
+        }
+        self.events = refs;
+        controls
     }
 
     #[cfg(test)]
@@ -321,6 +394,20 @@ impl Hub {
             generation,
         }
     }
+
+    fn discard_taps(&mut self) {
+        self.shared
+            .lock()
+            .inbox
+            .events
+            .retain(|event| !matches!(event, Event::ApprovalRef(_)));
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Events {
+    pub(crate) controls: Vec<Event>,
+    pub(crate) tap: Option<ApprovalRef>,
 }
 
 /// The one active event subscription returned by [`Hub::subscribe`].
@@ -336,6 +423,36 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// Drain the single consumer's inbox. Keep every control in order and
+    /// at most the most recent tap.
+    pub async fn recv_events(&self) -> Result<Events, flume::RecvError> {
+        loop {
+            match self.take_events() {
+                Ok(events) if !events.controls.is_empty() || events.tap.is_some() => {
+                    return Ok(events);
+                }
+                Ok(_) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            self.wake.recv_async().await?;
+        }
+    }
+
+    fn take_events(&self) -> Result<Events, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        let mut events = Events::default();
+        while let Some(event) = state.inbox.pop_front() {
+            match event {
+                Event::ApprovalRef(reference) => events.tap = Some(reference),
+                control => events.controls.push(control),
+            }
+        }
+        Ok(events)
+    }
+
     /// Take the oldest retained event, or report that none is waiting.
     pub fn try_recv(&self) -> Result<Event, flume::TryRecvError> {
         self.take()?.ok_or(flume::TryRecvError::Empty)
@@ -366,6 +483,36 @@ impl Subscription {
         }
         Ok(state.inbox.pop_front())
     }
+
+    /// Take every pending non-tap event, leaving approval refs queued.
+    ///
+    /// The enrollment screen uses this so a settings refresh cannot consume a
+    /// notification tap. A replaced subscription reports `Disconnected`.
+    pub fn drain_controls(&self) -> Result<Vec<Event>, flume::TryRecvError> {
+        let mut state = self.shared.lock();
+        if state.generation != self.generation {
+            return Err(flume::TryRecvError::Disconnected);
+        }
+        Ok(state.inbox.drain_controls())
+    }
+
+    /// Wait until at least one non-tap event is pending, then take them all.
+    ///
+    /// Taps stay in the inbox and are not returned. The wake slot is the only
+    /// signal; a wake caused by a tap alone makes one empty pass and then
+    /// waits again, so a pending tap cannot spin the caller.
+    pub async fn recv_controls(&self) -> Result<Vec<Event>, flume::RecvError> {
+        loop {
+            match self.drain_controls() {
+                Ok(events) if !events.is_empty() => return Ok(events),
+                Ok(_) => {}
+                Err(_) => return Err(flume::RecvError::Disconnected),
+            }
+            if self.wake.recv_async().await.is_err() {
+                return Err(flume::RecvError::Disconnected);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -391,17 +538,31 @@ mod android {
         hub().subscribe()
     }
 
-    /// Ask Firebase to register, only because Rust called this.
-    pub fn register() {
-        if call_cloud_method("register").is_err() {
-            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+    pub fn discard_pending_taps() {
+        hub().discard_taps();
+    }
+
+    /// Ask Firebase to register under one explicit operation.
+    ///
+    /// Java completes the Firebase registration Task and then reads
+    /// `FirebaseInstallations.getId()` under the same operation, so the
+    /// installation id Rust receives belongs to this exact request.
+    pub fn register(operation: u64) {
+        if call_cloud_method("register", operation).is_err() {
+            hub().publish(Event::RegistrationFailed {
+                operation,
+                error: FcmError { code: -1 },
+            });
         }
     }
 
-    /// Ask Firebase to unregister, only because Rust called this.
-    pub fn unregister() {
-        if call_cloud_method("unregister").is_err() {
-            hub().publish(Event::RegistrationFailed(FcmError { code: -1 }));
+    /// Ask Firebase to unregister under one explicit operation.
+    pub fn unregister(operation: u64) {
+        if call_cloud_method("unregister", operation).is_err() {
+            hub().publish(Event::RegistrationFailed {
+                operation,
+                error: FcmError { code: -1 },
+            });
         }
     }
 
@@ -413,15 +574,17 @@ mod android {
         }
     }
 
-    /// Ask Java to show the Android 13+ permission prompt once. Java keeps one
-    /// ticket in flight, bounds the wait and reports the result (or `Unknown`
-    /// on timeout or lifecycle cancellation) through `nativeOnResult`, so no
-    /// worker thread waits on an OS prompt that may never answer.
-    pub fn request_notification_permission() {
-        if request_permission().is_err() {
-            hub().publish(Event::NotificationPermission(
-                NotificationPermission::Unknown,
-            ));
+    /// Ask Java to show the Android 13+ permission prompt once under one
+    /// operation. Java keeps one ticket in flight, bounds the wait and reports
+    /// the result (or `Unknown` on timeout or lifecycle cancellation) through
+    /// `nativeOnResult`, so no worker thread waits on an OS prompt that may
+    /// never answer.
+    pub fn request_notification_permission(operation: u64) {
+        if request_permission(operation).is_err() {
+            hub().publish(Event::NotificationPermission {
+                operation,
+                permission: NotificationPermission::Unknown,
+            });
         }
     }
 
@@ -443,22 +606,23 @@ mod android {
         }
     }
 
-    fn call_cloud_method(method: &'static str) -> Result<(), String> {
+    fn call_cloud_method(method: &'static str, operation: u64) -> Result<(), String> {
         gpui_mobile::android::jni::with_env(|env| {
             let class =
                 gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXCloudMessaging")?;
+            let argument = JValue::Long(operation as jni::sys::jlong);
             let result = match method {
                 "register" => env.call_static_method(
                     &class,
                     jni::jni_str!("register"),
-                    jni::jni_sig!("()V"),
-                    &[],
+                    jni::jni_sig!("(J)V"),
+                    &[argument],
                 ),
                 "unregister" => env.call_static_method(
                     &class,
                     jni::jni_str!("unregister"),
-                    jni::jni_sig!("()V"),
-                    &[],
+                    jni::jni_sig!("(J)V"),
+                    &[argument],
                 ),
                 _ => return Err("unknown Cloud Messaging method".into()),
             };
@@ -490,7 +654,7 @@ mod android {
         })
     }
 
-    fn request_permission() -> Result<(), String> {
+    fn request_permission(operation: u64) -> Result<(), String> {
         gpui_mobile::android::jni::with_env(|env| {
             let activity = gpui_mobile::android::jni::activity(env)?;
             let class = gpui_mobile::android::jni::find_app_class(
@@ -500,8 +664,11 @@ mod android {
             env.call_static_method(
                 &class,
                 jni::jni_str!("request"),
-                jni::jni_sig!("(Landroid/app/Activity;)V"),
-                &[JValue::Object(&activity)],
+                jni::jni_sig!("(Landroid/app/Activity;J)V"),
+                &[
+                    JValue::Object(&activity),
+                    JValue::Long(operation as jni::sys::jlong),
+                ],
             )
             .map(|_| ())
             .map_err(|error| {
@@ -551,51 +718,74 @@ mod android {
     pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistered<'local>(
         mut env: EnvUnowned<'local>,
         _class: JClass<'local>,
+        operation: jni::sys::jlong,
         value: JString<'local>,
     ) {
         env.with_env(|env| -> jni::errors::Result<()> {
             if let Ok(value) = value.try_to_string(env)
                 && let Some(registration_id) = RegistrationId::parse(&value)
             {
-                hub().publish(Event::Registered(registration_id));
+                hub().publish(Event::Registered {
+                    operation: operation as u64,
+                    id: registration_id,
+                });
             }
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>();
     }
 
+    /// The SDK's untagged service callback. It carries no operation and is
+    /// published only as a hint, never as an enrollment completion.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationHint(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) {
+        hub().publish(Event::RegistrationHint);
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnUnregistered(
         _env: EnvUnowned<'_>,
         _class: JClass<'_>,
+        operation: jni::sys::jlong,
     ) {
-        hub().publish(Event::Unregistered);
+        hub().publish(Event::Unregistered {
+            operation: operation as u64,
+        });
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_ox_mobile_OXCloudMessagingService_nativeOnRegistrationFailed(
         _env: EnvUnowned<'_>,
         _class: JClass<'_>,
+        operation: jni::sys::jlong,
         code: jni::sys::jint,
     ) {
-        hub().publish(Event::RegistrationFailed(FcmError { code }));
+        hub().publish(Event::RegistrationFailed {
+            operation: operation as u64,
+            error: FcmError { code },
+        });
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult(
         _env: EnvUnowned<'_>,
         _class: JClass<'_>,
+        operation: jni::sys::jlong,
         code: jni::sys::jint,
     ) {
-        hub().publish(Event::NotificationPermission(
-            NotificationPermission::from_code(code),
-        ));
+        hub().publish(Event::NotificationPermission {
+            operation: operation as u64,
+            permission: NotificationPermission::from_code(code),
+        });
     }
 }
 
 #[cfg(target_os = "android")]
 pub use android::{
-    capture_launch_intent, events, notification_permission, register,
+    capture_launch_intent, discard_pending_taps, events, notification_permission, register,
     request_notification_permission, unregister,
 };
 
@@ -692,10 +882,30 @@ mod tests {
         assert!(!formatted.contains(id.as_str()));
         assert!(formatted.contains("<redacted>"));
 
-        let event = Event::Registered(id);
+        let event = Event::Registered { operation: 1, id };
         let formatted = format!("{event:?}");
         assert!(!formatted.contains("fixture-fid-123456"));
         assert!(formatted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn operation_ids_are_monotonic_and_never_zero() {
+        let first = next_operation();
+        let second = next_operation();
+        assert!(first > 0, "zero is never an operation id");
+        assert!(second > first, "operation ids must advance");
+    }
+
+    #[test]
+    fn an_untagged_registration_hint_carries_no_operation_or_id() {
+        let mut inbox = Inbox::new();
+        assert!(inbox.push(Event::RegistrationHint));
+        assert_eq!(inbox.drain_controls(), vec![Event::RegistrationHint]);
+        assert_eq!(
+            inbox.len(),
+            0,
+            "a hint is a settings control event, not a pending tap"
+        );
     }
 
     #[test]
@@ -723,7 +933,10 @@ mod tests {
     fn inbox_stays_bounded_and_keeps_approval_refs() {
         let mut inbox = Inbox::new();
         for _ in 0..MAX_PENDING_EVENTS {
-            assert!(inbox.push(Event::RegistrationFailed(FcmError { code: 1 })));
+            assert!(inbox.push(Event::RegistrationFailed {
+                operation: 1,
+                error: FcmError { code: 1 },
+            }));
         }
         let tap = reference(b'c');
         assert!(inbox.push(Event::ApprovalRef(tap.clone())));
@@ -739,7 +952,10 @@ mod tests {
             inbox.push(Event::ApprovalRef(reference(index as u8)));
         }
         assert!(
-            !inbox.push(Event::RegistrationFailed(FcmError { code: 2 })),
+            !inbox.push(Event::RegistrationFailed {
+                operation: 2,
+                error: FcmError { code: 2 },
+            }),
             "a non-ref event is discarded rather than evicting a ref"
         );
         assert_eq!(inbox.len(), MAX_PENDING_EVENTS);
@@ -770,9 +986,15 @@ mod tests {
     fn a_subscriber_receives_events_buffered_before_it_subscribed() {
         let mut hub = Hub::new();
         let id = RegistrationId::parse("fixture-fid-123456").unwrap();
-        hub.publish(Event::Registered(id.clone()));
+        hub.publish(Event::Registered {
+            operation: 7,
+            id: id.clone(),
+        });
         let receiver = hub.subscribe();
-        assert_eq!(receiver.try_recv(), Ok(Event::Registered(id)));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(Event::Registered { operation: 7, id })
+        );
         assert!(receiver.try_recv().is_err());
     }
 
@@ -781,7 +1003,10 @@ mod tests {
         let mut hub = Hub::new();
         let receiver = hub.subscribe();
         for code in 0..=MAX_PENDING_EVENTS as i32 {
-            hub.publish(Event::RegistrationFailed(FcmError { code }));
+            hub.publish(Event::RegistrationFailed {
+                operation: code as u64,
+                error: FcmError { code },
+            });
         }
 
         let mut received = Vec::new();
@@ -791,14 +1016,20 @@ mod tests {
         assert_eq!(received.len(), MAX_PENDING_EVENTS);
         assert_eq!(
             received.first(),
-            Some(&Event::RegistrationFailed(FcmError { code: 1 })),
+            Some(&Event::RegistrationFailed {
+                operation: 1,
+                error: FcmError { code: 1 },
+            }),
             "the oldest retained event is delivered first"
         );
         assert_eq!(
             received.last(),
-            Some(&Event::RegistrationFailed(FcmError {
-                code: MAX_PENDING_EVENTS as i32
-            })),
+            Some(&Event::RegistrationFailed {
+                operation: MAX_PENDING_EVENTS as u64,
+                error: FcmError {
+                    code: MAX_PENDING_EVENTS as i32
+                },
+            }),
             "the newest event is delivered without a later publish"
         );
     }
@@ -808,7 +1039,10 @@ mod tests {
         let mut hub = Hub::new();
         let receiver = hub.subscribe();
         for code in 0..MAX_PENDING_EVENTS as i32 {
-            hub.publish(Event::RegistrationFailed(FcmError { code }));
+            hub.publish(Event::RegistrationFailed {
+                operation: code as u64,
+                error: FcmError { code },
+            });
         }
         let tap = reference(b'g');
         hub.publish(Event::ApprovalRef(tap.clone()));
@@ -819,12 +1053,112 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_start_drains_the_newest_tap_and_every_control_in_order() {
+        let mut hub = Hub::new();
+        let newest = reference(b'e');
+        let first_control = Event::Unregistered { operation: 1 };
+        let second_control = Event::RegistrationFailed {
+            operation: 2,
+            error: FcmError { code: 9 },
+        };
+        hub.publish(Event::ApprovalRef(reference(b'd')));
+        hub.publish(first_control.clone());
+        hub.publish(Event::ApprovalRef(newest.clone()));
+        hub.publish(second_control.clone());
+
+        let superseded = hub.subscribe();
+        let receiver = hub.subscribe();
+        assert_eq!(
+            superseded.take_events(),
+            Err(flume::TryRecvError::Disconnected)
+        );
+        assert_eq!(
+            receiver.take_events(),
+            Ok(Events {
+                controls: vec![first_control, second_control],
+                tap: Some(newest)
+            })
+        );
+        assert_eq!(receiver.take_events(), Ok(Events::default()));
+    }
+
+    #[test]
+    fn clearing_buffered_taps_keeps_notification_enrollment_controls() {
+        let mut hub = Hub::new();
+        let control = Event::Unregistered { operation: 1 };
+        hub.publish(Event::ApprovalRef(reference(b'd')));
+        hub.publish(control.clone());
+        hub.discard_taps();
+
+        assert_eq!(
+            hub.subscribe().take_events(),
+            Ok(Events {
+                controls: vec![control],
+                tap: None
+            })
+        );
+    }
+
+    #[test]
+    fn drain_controls_leaves_approval_refs_pending_for_their_own_consumer() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let tap = reference(b'c');
+        let id = RegistrationId::parse("fixture-fid-123456").unwrap();
+        hub.publish(Event::ApprovalRef(tap.clone()));
+        hub.publish(Event::Registered {
+            operation: 11,
+            id: id.clone(),
+        });
+
+        assert_eq!(
+            receiver.drain_controls(),
+            Ok(vec![Event::Registered { operation: 11, id }])
+        );
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(Event::ApprovalRef(tap)),
+            "a settings refresh must not consume the pending tap"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn drain_controls_keeps_only_the_newest_refs_when_only_refs_are_pending() {
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        let first = reference(b'd');
+        let second = reference(b'e');
+        hub.publish(Event::ApprovalRef(first.clone()));
+        hub.publish(Event::ApprovalRef(second.clone()));
+
+        assert_eq!(receiver.drain_controls(), Ok(Vec::new()));
+        assert_eq!(receiver.try_recv(), Ok(Event::ApprovalRef(first)));
+        assert_eq!(receiver.try_recv(), Ok(Event::ApprovalRef(second)));
+    }
+
+    #[test]
+    fn a_replaced_subscription_cannot_drain_controls() {
+        let mut hub = Hub::new();
+        let superseded = hub.subscribe();
+        let _replacement = hub.subscribe();
+        hub.publish(Event::Unregistered { operation: 1 });
+        assert_eq!(
+            superseded.drain_controls(),
+            Err(flume::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
     fn replacing_a_subscription_hands_its_buffered_events_to_the_replacement() {
         let mut hub = Hub::new();
-        hub.publish(Event::Unregistered);
+        hub.publish(Event::Unregistered { operation: 1 });
         let superseded = hub.subscribe();
         let id = RegistrationId::parse("fixture-fid-123456").unwrap();
-        hub.publish(Event::Registered(id.clone()));
+        hub.publish(Event::Registered {
+            operation: 2,
+            id: id.clone(),
+        });
 
         let replacement = hub.subscribe();
         assert_eq!(
@@ -836,10 +1170,19 @@ mod tests {
             superseded.try_recv(),
             Err(flume::TryRecvError::Disconnected)
         );
-        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
-        assert_eq!(replacement.try_recv(), Ok(Event::Registered(id)));
+        assert_eq!(
+            replacement.try_recv(),
+            Ok(Event::Unregistered { operation: 1 })
+        );
+        assert_eq!(
+            replacement.try_recv(),
+            Ok(Event::Registered { operation: 2, id })
+        );
 
-        hub.publish(Event::RegistrationFailed(FcmError { code: 9 }));
+        hub.publish(Event::RegistrationFailed {
+            operation: 3,
+            error: FcmError { code: 9 },
+        });
         assert_eq!(
             superseded.try_recv(),
             Err(flume::TryRecvError::Disconnected),
@@ -847,7 +1190,10 @@ mod tests {
         );
         assert_eq!(
             replacement.try_recv(),
-            Ok(Event::RegistrationFailed(FcmError { code: 9 }))
+            Ok(Event::RegistrationFailed {
+                operation: 3,
+                error: FcmError { code: 9 }
+            })
         );
         assert_eq!(replacement.try_recv(), Err(flume::TryRecvError::Empty));
     }
@@ -898,11 +1244,11 @@ mod tests {
         let mut pending = Box::pin(receiver.recv_async());
         assert!(pending.as_mut().poll(&mut context).is_pending());
 
-        hub.publish(Event::Unregistered);
+        hub.publish(Event::Unregistered { operation: 1 });
         assert!(woken.wait(), "publishing did not wake the pending receive");
         assert_eq!(
             pending.as_mut().poll(&mut context),
-            Poll::Ready(Ok(Event::Unregistered))
+            Poll::Ready(Ok(Event::Unregistered { operation: 1 }))
         );
     }
 
@@ -916,7 +1262,7 @@ mod tests {
         let mut pending = Box::pin(superseded.recv_async());
         assert!(pending.as_mut().poll(&mut context).is_pending());
 
-        hub.publish(Event::Unregistered);
+        hub.publish(Event::Unregistered { operation: 1 });
         let replacement = hub.subscribe();
         assert!(
             woken.wait(),
@@ -927,7 +1273,10 @@ mod tests {
             Poll::Ready(Err(flume::RecvError::Disconnected))
         );
         drop(pending);
-        assert_eq!(replacement.try_recv(), Ok(Event::Unregistered));
+        assert_eq!(
+            replacement.try_recv(),
+            Ok(Event::Unregistered { operation: 1 })
+        );
     }
 
     #[test]

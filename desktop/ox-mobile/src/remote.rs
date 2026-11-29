@@ -26,11 +26,17 @@ use std::{
 
 use crate::session_end::{self, Attempt, BulkAttempt, Target};
 
-pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
+pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient, String)>> {
     let credential = crate::credentials::load()?;
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     eprintln!("OX Mobile Keychain lookup succeeded");
-    credential.as_ref().map(paired_client).transpose()
+    credential
+        .as_ref()
+        .map(|credential| {
+            let identity = credential.identity();
+            paired_client(credential).map(|(origin, client)| (origin, client, identity))
+        })
+        .transpose()
 }
 
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
@@ -44,7 +50,7 @@ pub(crate) fn reset() -> io::Result<bool> {
     crate::credentials::reset()
 }
 
-pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient)> {
+pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient, String)> {
     let runtime = client::runtime()?;
     let credential = if code.trim().is_empty() && !address.contains("#pair=") {
         runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?
@@ -52,13 +58,14 @@ pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedC
         let invitation = Invitation::parse(&address, &code)?;
         runtime.block_on(client::register_phone(invitation, "OX Mobile"))?
     };
+    let identity = credential.identity();
     let (origin, client) = paired_client(&credential)?;
     if let Err(error) = crate::credentials::save(&credential) {
         let _ = runtime.block_on(client.revoke_self());
         let _ = credential.discard_key();
         return Err(error);
     }
-    Ok((origin, client))
+    Ok((origin, client, identity))
 }
 
 pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
@@ -71,12 +78,12 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     }))
 }
 
-/// Open the reviewed host shell for `project` on this paired host.
+/// Open the reviewed terminal for this paired host.
 ///
 /// The host still authorizes the terminal, shows its explicit command review and
 /// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.
-pub(crate) fn operator(client: PairedClient, project: PathBuf) -> io::Result<Operator> {
-    client::runtime()?.block_on(client.operator(OpenTerminal::Shell { project }))
+pub(crate) fn operator(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
+    client::runtime()?.block_on(client.operator(request))
 }
 
 pub(crate) struct Directory {
@@ -509,24 +516,6 @@ pub(crate) struct Session {
     /// reads it from its own Hello.
     pub caps: Vec<String>,
     socket: UnixStream,
-}
-
-/// Whether `event` is the snapshot for exactly this scope.
-///
-/// A fresh scoped subscription is answered with one snapshot holding the
-/// state whose scope is exactly the requested one. A tap checks this before
-/// it trusts the provisional store.
-#[cfg(target_os = "ios")]
-pub(crate) fn is_scope_snapshot(event: &LinkEvent, scope: &Scope) -> bool {
-    matches!(
-        event,
-        LinkEvent::Host(frame)
-            if matches!(
-                frame.as_ref(),
-                Server::Snapshot { scopes, .. }
-                    if scopes.len() == 1 && &scopes[0].scope == scope
-            )
-    )
 }
 
 impl Drop for Session {

@@ -13,6 +13,7 @@ pub mod asks;
 pub mod changed;
 pub mod claude;
 pub mod codex;
+pub mod conversation_drafts;
 pub mod desktop_behavior;
 #[cfg(test)]
 #[path = "../../../tests/common/executable.rs"]

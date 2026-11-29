@@ -10,6 +10,7 @@ impl Changed {
     pub const ASK: u32 = 1 << 1;
     pub const CONNECTION: u32 = 1 << 2;
     pub const NOTICE: u32 = 1 << 3;
+    pub const DRAFT: u32 = 1 << 4;
     pub fn mark(&mut self, bits: u32) {
         self.bits |= bits;
     }

@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 /// long. The full values are the numbers beneath it.
 pub(crate) const MAX_LABEL_CHARS: usize = 24;
 
-/// The exact conversation a Usage view belongs to: the pairing, the scope
+/// The exact conversation a screen was opened for: the pairing, the scope
 /// (which carries the route) and the thread. Any of the three changing means
 /// the open view describes something else.
 #[derive(Clone, Debug, PartialEq, Eq)]

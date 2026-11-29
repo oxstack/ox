@@ -97,13 +97,27 @@ pub fn capture_login_url(
         .or_else(|| if has_url { None } else { parse(screen) })
 }
 
-/// The code or redirect URL pasted at the stock Claude prompt, when it is
-/// text a single terminal line can receive. The caller sends it once and
-/// then drops it; this function never stores or reports a value.
-pub fn claude_auth_code(text: &str) -> Option<&str> {
+/// One code or redirect URL pasted at a stock sign-in prompt, when it is text
+/// a single terminal line can receive. The caller sends it once and then
+/// drops it; this function never stores or reports a value.
+fn pasted_sign_in_code(text: &str) -> Option<&str> {
     let code = text.trim();
     (!code.is_empty() && code.len() < MAX_KEY_BYTES && !code.chars().any(char::is_control))
         .then_some(code)
+}
+
+/// The code or redirect URL pasted at the stock Claude prompt.
+pub fn claude_auth_code(text: &str) -> Option<&str> {
+    pasted_sign_in_code(text)
+}
+
+/// The authorization code pasted at the stock `agy acp --login` prompt.
+///
+/// Google's SSH-friendly flow prints the page and then accepts the code on
+/// one terminal line. The phone masks its field, sends the value once and
+/// drops it with the terminal.
+pub fn antigravity_auth_code(text: &str) -> Option<&str> {
+    pasted_sign_in_code(text)
 }
 
 /// The Google sign-in page `agy acp --login` prints as one complete line.
@@ -130,7 +144,7 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {
@@ -456,6 +470,22 @@ Paste code here if prompted > ";
     }
 
     #[test]
+    fn a_pasted_antigravity_code_is_one_printable_line_inside_the_input_bound() {
+        // `agy acp --login` accepts the Google authorization code at its
+        // prompt after the host captured the complete sign-in page.
+        assert_eq!(
+            antigravity_auth_code("  4/fixture-code\n"),
+            Some("4/fixture-code")
+        );
+        assert_eq!(antigravity_auth_code("   "), None);
+        assert_eq!(antigravity_auth_code("one\ntwo"), None);
+        assert_eq!(antigravity_auth_code("code\rvalue"), None);
+        let longest = "x".repeat(MAX_KEY_BYTES - 1);
+        assert_eq!(antigravity_auth_code(&longest), Some(longest.as_str()));
+        assert_eq!(antigravity_auth_code(&"x".repeat(MAX_KEY_BYTES)), None);
+    }
+
+    #[test]
     fn login_presets_are_the_ones_the_host_accepts() {
         for (terminal, preset) in [
             (OpenTerminal::CodexLogin, "codex-login"),
@@ -471,6 +501,13 @@ Paste code here if prompted > ";
             serde_json::to_value(OpenTerminal::login(ox_desk_core::runtime::Runtime::Claude))
                 .unwrap(),
             json!({"preset":"claude-login"})
+        );
+        assert_eq!(
+            serde_json::to_value(OpenTerminal::login(
+                ox_desk_core::runtime::Runtime::Antigravity
+            ))
+            .unwrap(),
+            json!({"preset":"antigravity-login"})
         );
     }
 

@@ -1,14 +1,10 @@
-//! The move destination review, and the one move it can schedule.
+//! Review linked hosts and request a move using the paired host's signed inventory.
 //!
-//! It asks the paired host for the same worker inventory the browser's move
-//! controls read and lists what the source conversation could move to. A tap
-//! on an available host while the conversation runs a turn schedules the same
-//! typed `Action::MoveSession` the browser sends, with `after_turn: true`. It
-//! changes no grant and starts nothing while the screen is opened or
-//! refreshed: until the source host's signed progress names the operation the
-//! screen says only that it is waiting.
+//! An idle conversation offers an immediate move. A running conversation offers
+//! the existing after-turn action. Only signed progress confirms a move.
 
 use crate::{
+    handoff::Binding,
     mobile::{Mobile, button, column, scroll},
     move_destinations, move_status, remote,
 };
@@ -93,10 +89,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .map(move_destinations::display_name)
         .filter(|name| name != "Unnamed host")
         .unwrap_or_else(|| "this host".to_owned());
-    let running = app
-        .store()
-        .and_then(|store| store.transcript(&binding.thread))
-        .is_some_and(|transcript| transcript.active_turn().is_some());
+    let running = source_running(app, &binding.thread);
     let title = app
         .store()
         .and_then(|store| {
@@ -133,13 +126,16 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(move_destinations::SCHEDULE_PROMISE),
+                .child(move_destinations::MOVE_EFFECT),
         )
         .child(
             div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child(move_destinations::running_note(running, &source)),
+                .child(match running {
+                    Some(running) => move_destinations::running_note(running, &source),
+                    None => "Waiting for the source conversation to load.".into(),
+                }),
         );
     if scheduled.is_none() {
         view = view.child(
@@ -238,29 +234,43 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                         .child(message),
                 );
             }
-            let can_schedule = running && current && ready && !moving;
+            let offer = running
+                .filter(|_| current && ready && !moving)
+                .zip(app.client.as_ref().map(|client| client.local_pairing_id()));
             view = view.children(
                 inventory
                     .destinations
                     .iter()
                     .enumerate()
-                    .map(|(index, destination)| card(destination, index, can_schedule, cx)),
+                    .map(|(index, destination)| card(binding, destination, index, offer, cx)),
             );
         }
     }
     view
 }
 
-/// Schedule the move this person just chose. The destination is checked
-/// against the signed inventory the review showed, the review must still
-/// describe the phone's conversation, and the action is written once. If the
-/// connection does not take it, nothing is scheduled and the review may be
-/// tapped again.
-pub(crate) fn schedule(app: &mut Mobile, destination: &str, cx: &mut Context<Mobile>) {
-    let current = app
-        .move_destinations
-        .binding()
-        .is_some_and(|binding| binding.is_current(app.scope.as_ref(), app.owner(), &app.origin));
+fn source_running(app: &Mobile, thread: &str) -> Option<bool> {
+    let store = app.store()?;
+    let transcript = store.transcript(thread)?;
+    (transcript.is_ready() && !store.sending(Some(thread)))
+        .then(|| transcript.active_turn().is_some())
+}
+
+/// Send one explicitly chosen move from the current destination review.
+fn request_move(
+    app: &mut Mobile,
+    reviewed: &Binding,
+    pairing_id: &str,
+    destination: &str,
+    after_turn: bool,
+    cx: &mut Context<Mobile>,
+) {
+    let current = app.move_destinations.binding() == Some(reviewed)
+        && reviewed.is_current(app.scope.as_ref(), app.owner(), &app.origin)
+        && app
+            .client
+            .as_ref()
+            .is_some_and(|client| client.local_pairing_id() == pairing_id);
     let connected = app.client.is_some()
         && app
             .store()
@@ -271,11 +281,8 @@ pub(crate) fn schedule(app: &mut Mobile, destination: &str, cx: &mut Context<Mob
                 Some(move_destinations::ALSO_MOVING)
             } else if !app.can_review_move_destinations() {
                 Some("This host no longer offers a move for this conversation.")
-            } else if !store
-                .transcript(thread)
-                .is_some_and(|transcript| transcript.active_turn().is_some())
-            {
-                Some("The turn finished. A move can be scheduled during a running turn.")
+            } else if source_running(app, thread) != Some(after_turn) {
+                Some("The conversation’s running state changed. Review the updated action before moving.")
             } else {
                 None
             }
@@ -288,7 +295,7 @@ pub(crate) fn schedule(app: &mut Mobile, destination: &str, cx: &mut Context<Mob
     }
     match app
         .move_destinations
-        .schedule(current, connected, destination)
+        .schedule(current, connected, destination, after_turn)
     {
         Ok(session) => {
             // The typed action goes out on the subscription that answered the
@@ -322,12 +329,12 @@ pub(crate) fn schedule(app: &mut Mobile, destination: &str, cx: &mut Context<Mob
 }
 
 /// One destination: the host's own name, whether it can take this move, and
-/// what a move would create there. Only a host that can take it, while a turn
-/// is running and no move is in progress, offers the deliberate schedule.
+/// what a move would create there.
 fn card(
+    binding: &Binding,
     destination: &move_destinations::Destination,
     index: usize,
-    can_schedule: bool,
+    offer: Option<(bool, &str)>,
     cx: &Context<Mobile>,
 ) -> gpui::Div {
     let (status, color) = if destination.available() {
@@ -363,15 +370,20 @@ fn card(
                 .text_color(cx.theme().muted_foreground)
                 .child(destination.detail.clone()),
         );
-    if can_schedule && destination.available() {
+    if let Some((after_turn, pairing_id)) = offer.filter(|_| destination.available()) {
+        let reviewed = binding.clone();
+        let pairing_id = pairing_id.to_owned();
         let id = destination.id.clone();
-        card = card.child(
-            button(
-                ("schedule-move", index),
-                format!("Schedule move to {}", destination.name),
-            )
-            .on_click(cx.listener(move |app, _, _, cx| schedule(app, &id, cx))),
-        );
+        let label = if after_turn {
+            format!("Schedule move to {}", destination.name)
+        } else {
+            format!("Move to {}", destination.name)
+        };
+        card = card.child(button(("request-move", index), label).on_click(cx.listener(
+            move |app, _, _, cx| {
+                request_move(app, &reviewed, &pairing_id, &id, after_turn, cx);
+            },
+        )));
     }
     card
 }
