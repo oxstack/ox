@@ -69,6 +69,13 @@ objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o")
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
+
+# The camera adapter uses AVFoundation in the device and simulator apps.
+qr_object="$out/QRScanner.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c QRScanner.m -o "$qr_object"
+objects+=("$qr_object")
+native_libraries+=(-framework AVFoundation)
 simulator_link_flags=()
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
   # Simulator Keychain reads the app's entitlement section. Use an isolated
