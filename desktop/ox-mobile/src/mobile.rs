@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -72,6 +73,7 @@ enum Screen {
     Connection,
     ChatGpt,
     Updates,
+    HostDetails,
     Running,
     Providers,
     InputTest,
@@ -172,6 +174,7 @@ pub(crate) struct Mobile {
     pub(crate) running: running::Running,
     directory: Directory,
     folders: Option<Folders>,
+    pub(crate) details: host_details::Details,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     scope: Option<Scope>,
@@ -246,7 +249,8 @@ impl Mobile {
                 .auto_grow(2, 5)
                 .placeholder("Message")
         });
-        let subscriptions = vec![
+        let details = host_details::Details::new(window, cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
@@ -269,6 +273,7 @@ impl Mobile {
                 }
             }),
         ];
+        subscriptions.extend(details.subscriptions(window, cx));
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let qr_events = {
@@ -342,6 +347,7 @@ impl Mobile {
                 routes: vec![],
             },
             folders: None,
+            details,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -783,6 +789,9 @@ impl Mobile {
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
+            self.details.cancel();
+        }
         // The process list is a snapshot too. A reply for the screen that was
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
@@ -923,6 +932,7 @@ impl Mobile {
         self.stop_live_activity();
         self.running.reset();
         self.folders = None;
+        self.details.reset(window, cx);
         self.browsing_unavailable = false;
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
@@ -1698,6 +1708,7 @@ impl Mobile {
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
+                        app.details.reset(window, cx);
                         app.browsing_unavailable = false;
                         app.provider_keys = None;
                         app.navigate(Screen::Pair, window, cx);
@@ -1965,6 +1976,7 @@ impl Render for Mobile {
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
+            Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -2012,6 +2024,7 @@ impl Render for Mobile {
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::Providers => self
                 .providers
@@ -2461,6 +2474,12 @@ impl Mobile {
         let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(button("host-details", "Host details").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.navigate(Screen::HostDetails, window, cx);
+                    host_details::refresh(app, window, cx);
+                },
+            )))
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {

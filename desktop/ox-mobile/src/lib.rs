@@ -57,6 +57,9 @@ pub(crate) mod live_activity;
 pub mod push;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, WindowOptions, div,
