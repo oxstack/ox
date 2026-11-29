@@ -70,6 +70,8 @@ mod terminal;
 mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod worker_launch;
 
 #[cfg(any(
     target_os = "ios",
