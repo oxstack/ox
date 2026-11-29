@@ -519,11 +519,15 @@ impl Store {
                         .as_ref()
                         .map_or("another route".into(), |s| s.route.label());
                     self.notice = Some(format!("Continued in {label}."));
-                    if scope.is_some_and(|s| {
+                    let here = scope.as_ref().is_some_and(|s| {
                         s.project == self.profile.project && s.route == self.profile.route
-                    }) && self.catalog_row(&session).is_some()
-                    {
+                    });
+                    if here && self.catalog_row(&session).is_some() {
                         self.select_replica(&session);
+                    } else if let Some(scope) = scope.filter(|_| !session.is_empty()) {
+                        // Another route's window shows the target. This store only
+                        // knows where it is.
+                        self.continued = Some((scope, session));
                     }
                     self.changed.mark(Changed::NOTICE | Changed::THREADS);
                     return Ok(());
@@ -1149,6 +1153,10 @@ mod local_command_tests {
             None,
         ));
         assert_eq!(store.notice(), Some("Continued in OX API · fixture/demo."));
+        // The target is on another route, so the window is told where to open it, once.
+        let (scope, session) = store.take_continued().expect("the target's place");
+        assert_eq!((scope.route, session.as_str()), (target, "t"));
+        assert!(store.take_continued().is_none());
         store.apply(reply(
             serde_json::json!({"status":"waiting_for_operator","job_id":9}),
             None,

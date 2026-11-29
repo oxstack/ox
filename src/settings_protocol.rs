@@ -76,6 +76,11 @@ pub enum Request {
     ProviderModels {
         id: String,
     },
+    DiscoverProviderModels {
+        id: String,
+        revision: String,
+        expected_catalog_endpoint: String,
+    },
     EditKey {
         revision: String,
         name: String,

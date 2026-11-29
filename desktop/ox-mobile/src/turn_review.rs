@@ -2,7 +2,7 @@
 //! file's bounded page is open. The transcript stays the only source of paths
 //! and patch text.
 
-use crate::file_change::{self, PAGE_LINES, Page};
+use crate::file_change::{self, PAGE_LINES, Page, VisibleLine};
 use ox_desk_core::{
     host_protocol::Scope,
     transcript::{item::FileChange, review::Reviews},
@@ -50,12 +50,21 @@ struct OpenFile {
 pub(crate) enum CopyKind {
     Page,
     File,
+    Line,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CopyFeedback {
     Copied(CopyKind),
     Failed,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum LineSelection {
+    #[default]
+    Off,
+    Picking,
+    Selected(VisibleLine),
 }
 
 /// What the review screen is showing. Only one file patch is open at once.
@@ -65,6 +74,7 @@ pub(crate) struct State {
     instance: Uuid,
     open: Option<OpenFile>,
     copy_feedback: Option<CopyFeedback>,
+    line_selection: LineSelection,
 }
 
 impl State {
@@ -74,6 +84,7 @@ impl State {
             instance: Uuid::new_v4(),
             open: None,
             copy_feedback: None,
+            line_selection: LineSelection::Off,
         }
     }
 
@@ -104,6 +115,35 @@ impl State {
         });
     }
 
+    pub(crate) fn picking_line(&self) -> bool {
+        self.line_selection != LineSelection::Off
+    }
+
+    pub(crate) fn toggle_line_selection(&mut self) {
+        if self.open.is_some() {
+            self.line_selection = if self.picking_line() {
+                LineSelection::Off
+            } else {
+                LineSelection::Picking
+            };
+            self.copy_feedback = None;
+        }
+    }
+
+    pub(crate) fn select_line(&mut self, line: VisibleLine) {
+        if self.picking_line() {
+            self.line_selection = LineSelection::Selected(line);
+            self.copy_feedback = None;
+        }
+    }
+
+    pub(crate) fn selected_line(&self, page: &Page) -> Option<&VisibleLine> {
+        let LineSelection::Selected(line) = &self.line_selection else {
+            return None;
+        };
+        (page.visible_line(line.rows.start).as_ref() == Some(line)).then_some(line)
+    }
+
     pub(crate) fn copy_target(
         &self,
         path: &str,
@@ -125,6 +165,7 @@ impl State {
     /// Opening another file closes the previous one.
     pub(crate) fn toggle(&mut self, path: &str) {
         self.copy_feedback = None;
+        self.line_selection = LineSelection::Off;
         if self.open.as_ref().is_some_and(|open| open.path == path) {
             self.open = None;
         } else {
@@ -140,6 +181,9 @@ impl State {
         if let Some(open) = self.open.as_mut().filter(|open| open.path == path) {
             open.offset = offset;
             self.copy_feedback = None;
+            if self.picking_line() {
+                self.line_selection = LineSelection::Picking;
+            }
         }
     }
 }
@@ -354,6 +398,32 @@ mod tests {
         state.toggle("src/b.rs");
         assert!(!state.matches_page(&binding, "src/a.rs", 64));
         assert!(!state.copied(CopyKind::File));
+    }
+
+    #[test]
+    fn selection_requires_its_mode_current_page_bytes_and_open_file() {
+        let mut state = State::new(binding());
+        let original = file_change::page(["+before\n-next\n"], 0, PAGE_LINES);
+        let changed = file_change::page(["+after\n-next\n"], 0, PAGE_LINES);
+        let line = original.visible_line(0).unwrap();
+        state.toggle("src/a.rs");
+        state.select_line(line.clone());
+        assert!(state.selected_line(&original).is_none());
+
+        state.toggle_line_selection();
+        state.select_line(line.clone());
+        assert_eq!(state.selected_line(&original), Some(&line));
+        assert!(state.selected_line(&changed).is_none());
+        state.record_copy(CopyKind::Line, true);
+        assert!(state.copied(CopyKind::Line));
+        assert!(!state.copied(CopyKind::Page));
+
+        state.set_offset("src/a.rs", PAGE_LINES);
+        assert!(state.picking_line());
+        assert!(state.selected_line(&original).is_none());
+        assert!(!state.copied(CopyKind::Line));
+        state.toggle("src/b.rs");
+        assert!(!state.picking_line());
     }
 
     #[test]

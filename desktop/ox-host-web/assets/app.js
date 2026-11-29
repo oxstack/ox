@@ -2607,6 +2607,7 @@ function handoffNotice() {
     $("handoff-mode"),
     $("handoff-runtime").value,
     $("handoff-permission-note"),
+    `Starts in the mode saved for new ${runtimeName($("handoff-runtime").value)} sessions in Settings. With none saved, it uses this session's mode.`,
   );
   $("handoff-grant-row").hidden = $("handoff-mode").value !== "yolo";
 }
@@ -2956,7 +2957,7 @@ const permissionPresets = {
     yolo: ["YOLO", "Antigravity skips its standard permission prompts. Protected actions may still require review."],
   },
 };
-function labelPermissions(select, runtime, note) {
+function labelPermissions(select, runtime, note, inherited = "Uses this session's current permission mode.") {
   const table = permissionPresets[runtime] ?? permissionPresets.codex;
   for (const o of select.options) {
     const mode = table[o.value];
@@ -2965,9 +2966,7 @@ function labelPermissions(select, runtime, note) {
   }
   if (select.selectedOptions[0]?.disabled) select.value = "inherit";
   note.textContent =
-    select.value === "inherit"
-      ? "Uses this session's current permission mode."
-      : (table[select.value]?.[1] ?? "");
+    select.value === "inherit" ? inherited : (table[select.value]?.[1] ?? "");
 }
 function renderWorkerPermission() {
   const yolo = $("worker-permission").value === "yolo";

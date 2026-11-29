@@ -463,7 +463,8 @@ impl Store {
                         );
                     }
                 });
-                let turn = self.claude_turn(owner, &display, &id, completed);
+                let content = matches!(item, Item::AgentMessage { .. } | Item::Reasoning { .. });
+                let turn = self.claude_turn(owner, &display, &id, completed, content);
                 self.transcripts
                     .entry(display.clone())
                     .or_default()
@@ -477,7 +478,7 @@ impl Store {
                 text,
             } => {
                 let display = self.claude_display(owner, scope);
-                let turn = self.claude_turn(owner, &display, &id, false);
+                let turn = self.claude_turn(owner, &display, &id, false, true);
                 let target = match target {
                     wire::DeltaTarget::Text => DeltaTarget::Agent,
                     wire::DeltaTarget::Thinking => DeltaTarget::Summary(0),
@@ -565,7 +566,14 @@ impl Store {
         t.loading = false;
         self.changed.transcript(id);
     }
-    fn claude_turn(&mut self, owner: &str, display: &str, id: &str, completed: bool) -> String {
+    fn claude_turn(
+        &mut self,
+        owner: &str,
+        display: &str,
+        id: &str,
+        completed: bool,
+        content: bool,
+    ) -> String {
         let events = &mut self.claude_mut().sessions.get_mut(owner).unwrap().events;
         if let Some(pending) = events.pending.get_mut(display)
             && let Some(turn) = if completed {
@@ -576,21 +584,34 @@ impl Store {
         {
             return turn;
         }
-        let parent = self
-            .transcripts
-            .get(owner)
-            .and_then(|t| t.active_turn.clone().or_else(|| t.last_finished.clone()));
-        let t = self.transcripts.entry(display.into()).or_default();
-        let turn = t
-            .active_turn
-            .get_or_insert_with(|| {
-                if display == owner {
-                    id.to_owned()
-                } else {
-                    parent.unwrap_or_else(|| id.to_owned())
-                }
-            })
-            .clone();
+        // Child content names the exact parent tool invocation. Text arriving after its
+        // terminal result belongs to that finished turn even during a new parent turn.
+        let turn = if content
+            && display != owner
+            && let Some(result) = self
+                .transcript(display)
+                .filter(|child| child.active_turn().is_none())
+                .and_then(|child| child.last_result.as_ref())
+        {
+            result.turn.clone()
+        } else {
+            let parent = self
+                .transcripts
+                .get(owner)
+                .and_then(|t| t.active_turn.clone().or_else(|| t.last_finished.clone()));
+            self.transcripts
+                .entry(display.into())
+                .or_default()
+                .active_turn
+                .get_or_insert_with(|| {
+                    if display == owner {
+                        id.to_owned()
+                    } else {
+                        parent.unwrap_or_else(|| id.to_owned())
+                    }
+                })
+                .clone()
+        };
         if !completed {
             self.claude_mut()
                 .sessions
@@ -1452,6 +1473,64 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn late_child_content_keeps_its_finished_turn_and_leaves_the_child_idle() {
+        let (mut store, owner, _) = fixture();
+        let mut decoder = wire::Decoder::default();
+        let mut apply = |store: &mut Store, frame| {
+            for event in decoder.decode_value(frame).unwrap() {
+                update(store, &owner, 2, Data::Stock(pipe::Event::Frame(event))).unwrap();
+            }
+        };
+        let mut late = None;
+        for line in include_str!("../../../tests/fixtures/claude-agent.jsonl").lines() {
+            let mut frame: Value = serde_json::from_str(line).unwrap();
+            frame["session_id"] = json!(A);
+            if frame["subtype"] == "init" {
+                frame["cwd"] = json!("/fixture");
+            }
+            if frame["parent_tool_use_id"].is_string() {
+                assert!(late.replace(frame).is_none());
+                continue;
+            }
+            apply(&mut store, frame);
+        }
+        let late = late.unwrap();
+        let child = child_key(&owner, late["parent_tool_use_id"].as_str().unwrap());
+        let finished = store.last_result(&child).unwrap().clone();
+        assert!(!store.thread_busy(&child));
+
+        store.transcripts.get_mut(&owner).unwrap().active_turn = Some("next-parent-turn".into());
+        let late_item = format!("{}:0", late["message"]["id"].as_str().unwrap());
+        apply(&mut store, late.clone());
+        let late_delta = json!({
+            "type": "stream_event",
+            "session_id": A,
+            "parent_tool_use_id": late["parent_tool_use_id"],
+            "api_message_id": "late-child-stream",
+            "event": {"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "Late child text"}}
+        });
+        apply(&mut store, late_delta);
+        assert!(!store.thread_busy(&child));
+        assert_eq!(store.last_result(&child), Some(&finished));
+        let transcript = store.transcript(&child).unwrap();
+        for item in [late_item, "late-child-stream:0".into()] {
+            let key = crate::transcript::ItemKey {
+                turn: finished.turn.clone(),
+                item,
+            };
+            assert!(transcript.entry(&key).is_some());
+        }
+
+        let mut next_child = late;
+        next_child["parent_tool_use_id"] = json!("next-agent-tool");
+        next_child["uuid"] = json!("next-child-message");
+        apply(&mut store, next_child);
+        assert!(store.thread_busy(&child_key(&owner, "next-agent-tool")));
+        assert!(!store.thread_busy(&child));
     }
 
     #[test]

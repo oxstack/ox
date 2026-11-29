@@ -696,6 +696,7 @@ account uses it) and Codex with the access settings in your Codex
 configuration. To start every new session in a fixed mode instead, choose one
 under Settings › Accounts › Agents › **New Claude sessions** or **New Codex
 sessions**. A mode you pick in the composer still applies to that session.
+A session started with **Continue in…** and no chosen mode uses the same setting.
 `ox help subscriptions` lists the sign-in commands. `ox help settings` maps
 providers, accounts and remote access to their labels in OX Desktop and on the
 phone, and names the files and checks behind them.
@@ -948,7 +949,7 @@ In OX Desktop, use **Continue in…** in the command palette or type one of thes
 /handoff antigravity <request>
 ```
 
-On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex and Claude Code can use `read_ox_thread` for remaining source context. The target inherits a supported permission mode from its source unless you choose another with `--mode` or in the sheet. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
+On the phone, use **Continue in…** in the session menu. The new session receives a budgeted selection of the source's messages and most recent visible plan, followed by your request. Codex and Claude Code can use `read_ox_thread` for remaining source context. Unless you choose a mode with `--mode` or in the sheet, the target starts in the mode saved for new sessions of its runtime (Settings › Accounts › Agents), YOLO included, on the host it starts on. With none saved, it inherits a supported permission mode from its source. The source must be idle with no pending requests. OX identifies the receiving provider before sending a conversation to it.
 
 #### Antigravity
 

@@ -830,6 +830,7 @@ fn stock_model_cold_routes() {
 fn claude_workbench_session() {
     use ox_desk_core::{
         actions::Action,
+        host_protocol::SessionOutcome,
         links::LinkEvent,
         runtime::{Access, Runtime},
         store::{Connection, Store},
@@ -1087,6 +1088,7 @@ fn claude_workbench_session() {
         s.transcript(&fork)
             .is_some_and(|t| t.is_ready() && t.len() >= 2)
     });
+    let previous_fork_turn = a.store.last_result(&fork).map(|result| result.turn.clone());
     a.send("SUBAGENT from forked session");
     a.wait("nested Claude worker", |s| {
         s.threads()
@@ -1107,10 +1109,17 @@ fn claude_workbench_session() {
     });
     assert_eq!(a.store.selected(), Some(child.id.as_str()));
     a.act(Action::SelectThread(fork.clone()));
-    a.wait("child task complete", |s| {
-        s.transcript(&child.id)
-            .is_some_and(|t| t.active_turn().is_none())
+    a.wait("fork turn and child task completed", |s| {
+        s.last_result(&fork).is_some_and(|result| {
+            result.outcome == SessionOutcome::Completed
+                && previous_fork_turn.as_deref() != Some(result.turn.as_str())
+        }) && s
+            .last_result(&child.id)
+            .is_some_and(|result| result.outcome == SessionOutcome::Completed)
+            && !s.thread_busy(&fork)
+            && !s.thread_busy(&child.id)
     });
+
     a.act(Action::DraftEdit(Some(fork.clone()), "/terminal".into()));
     a.act(Action::ExecuteCommand(Some(fork.clone())));
     let limit = Instant::now() + Duration::from_secs(10);
@@ -1118,11 +1127,17 @@ fn claude_workbench_session() {
         if let Some(h) = a.store.take_handoff() {
             break h;
         }
-        a.store.apply(
-            a.events
-                .recv_timeout(limit.saturating_duration_since(Instant::now()))
-                .expect("stock process exited before terminal handoff"),
-        );
+        let event = a
+            .events
+            .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Wait for terminal handoff: {error}, state {:?}, last host notice {:?}",
+                    a.store.state(),
+                    a.store.notice(),
+                );
+            });
+        a.store.apply(event);
     };
     assert_eq!(handoff.thread.as_deref(), Some(fork.as_str()));
     assert_eq!(a.store.terminal_session_id(&fork).unwrap().len(), 36);

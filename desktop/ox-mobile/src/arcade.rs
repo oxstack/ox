@@ -187,10 +187,26 @@ pub(crate) fn reduce_motion_enabled() -> bool {
     unsafe { ox_ios_reduce_motion_enabled() }
 }
 
-#[cfg(not(target_os = "ios"))]
-#[allow(dead_code)]
-pub(crate) fn reduce_motion_enabled() -> bool {
-    false
+#[cfg(target_os = "android")]
+fn android_animators_enabled() -> Option<bool> {
+    use gpui_mobile::android::jni::with_env;
+    use jni::{jni_sig, jni_str};
+
+    // Remove animations also sets the system's animator duration scale to zero.
+    with_env(|env| {
+        env.call_static_method(
+            jni_str!("android/animation/ValueAnimator"),
+            jni_str!("areAnimatorsEnabled"),
+            jni_sig!("()Z"),
+            &[],
+        )
+        .and_then(|value| value.z())
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })
+    })
+    .ok()
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -216,12 +232,38 @@ mod gpui_impl {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn refresh_android_motion(cx: &mut App) -> bool {
+        let mut palette = Palette::get(cx);
+        let Some(motion) = android_animators_enabled() else {
+            return false;
+        };
+        if palette.motion == motion {
+            return false;
+        }
+        palette.motion = motion;
+        cx.set_global(palette);
+        true
+    }
+
     /// Apply the OX Arcade house palette across every `gpui_component` token so
     /// every screen, button, input, card, list, and switch shares one cohesive
     /// dark or light arcade visual language.
     pub(crate) fn apply_theme(cx: &mut App, dark: bool, font_size: f32) {
         let mut palette = Palette::house(!dark);
-        palette.motion = !reduce_motion_enabled();
+        #[cfg(target_os = "ios")]
+        {
+            palette.motion = !reduce_motion_enabled();
+        }
+        #[cfg(target_os = "android")]
+        {
+            // Seed motion before the first frame, then retain it across theme changes.
+            palette.motion = cx
+                .try_global::<Palette>()
+                .map(|current| current.motion)
+                .or_else(android_animators_enabled)
+                .unwrap_or(false);
+        }
         Theme::change(
             if dark {
                 ThemeMode::Dark
@@ -755,6 +797,8 @@ mod gpui_impl {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use gpui_impl::refresh_android_motion;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
