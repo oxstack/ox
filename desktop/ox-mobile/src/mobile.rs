@@ -7,7 +7,6 @@ use crate::ios_qr as qr;
 use crate::{
     catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
-    providers::Providers,
     remote::{self, Directory, Folders, Session},
     running, updates,
 };
@@ -89,6 +88,7 @@ pub(crate) struct Mobile {
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
+    providers: Option<Entity<crate::providers::Providers>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
@@ -107,7 +107,6 @@ pub(crate) struct Mobile {
     _composer_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
-    providers: Option<Entity<Providers>>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -241,6 +240,7 @@ impl Mobile {
             before_test: Screen::Pair,
             probe: None,
             catalog,
+            providers: None,
             address,
             code,
             handoff_request,
@@ -259,7 +259,6 @@ impl Mobile {
             _composer_events: composer_task,
             question_fields: None,
             question_subscriptions: Vec::new(),
-            providers: None,
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -503,6 +502,11 @@ impl Mobile {
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
+        // The provider screen holds the paired client it was opened for.
+        // Leaving it drops the wait and the form.
+        if self.screen == Screen::Providers && screen != Screen::Providers {
+            self.providers = None;
+        }
         if screen != Screen::ChatGpt {
             // Leaving the sign-in screen closes its operator socket, so the
             // host reaps the process and no terminal output outlives the view.
@@ -517,11 +521,6 @@ impl Mobile {
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
-        }
-        // The provider screen holds the paired client it was opened for.
-        // Leaving it drops the wait and the form.
-        if self.screen == Screen::Providers && screen != Screen::Providers {
-            self.providers = None;
         }
         self.screen = screen;
         self.error = None;
@@ -635,7 +634,6 @@ impl Mobile {
         self.client = Some(client);
         self.updates.reset();
         self.running.reset();
-        self.providers = None;
         self.folders = None;
         self.browsing_unavailable = false;
         // A new pairing has a different host; an open handoff form is stale.
@@ -1274,7 +1272,6 @@ impl Mobile {
                         app.status = None;
                         app.updates.reset();
                         app.running.reset();
-                        app.providers = None;
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -1439,14 +1436,6 @@ impl Mobile {
         self.probe_text.clear();
         self.probe = Some(cx.new(|cx| Probe::new(window, cx)));
         self.navigate(Screen::InputTest, window, cx);
-    }
-
-    fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.providers = Some(cx.new(|cx| Providers::new(client, window, cx)));
-        self.navigate(Screen::Providers, window, cx);
     }
 
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1743,6 +1732,14 @@ impl Mobile {
                     )),
                 )
             })
+    }
+
+    fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
+        self.navigate(Screen::Providers, window, cx);
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
