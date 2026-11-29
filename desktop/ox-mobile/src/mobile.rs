@@ -1,11 +1,12 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, host_details, keyboard_on_tap, move_status,
+    catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -50,9 +51,9 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
-    HostDetails,
     ChatGpt,
     Updates,
+    HostDetails,
     Running,
     InputTest,
 }
@@ -115,9 +116,9 @@ pub(crate) struct Mobile {
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
-    pub(crate) details: host_details::Details,
     directory: Directory,
     folders: Option<Folders>,
+    pub(crate) details: host_details::Details,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     scope: Option<Scope>,
@@ -269,12 +270,12 @@ impl Mobile {
             origin: String::new(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
-            details,
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
             },
             folders: None,
+            details,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -514,13 +515,13 @@ impl Mobile {
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
+            self.details.cancel();
+        }
         // The process list is a snapshot too. A reply for the screen that was
         // left must not land on the one now showing.
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
-        }
-        if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
-            self.details.cancel();
         }
         self.screen = screen;
         self.error = None;
@@ -634,8 +635,8 @@ impl Mobile {
         self.client = Some(client);
         self.updates.reset();
         self.running.reset();
-        self.details.reset(window, cx);
         self.folders = None;
+        self.details.reset(window, cx);
         self.browsing_unavailable = false;
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
@@ -1266,6 +1267,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.details.reset(window, cx);
                         app.catalog.stop();
                         app.client = None;
                         app.account = Account::default();
@@ -1273,7 +1275,6 @@ impl Mobile {
                         app.status = None;
                         app.updates.reset();
                         app.running.reset();
-                        app.details.reset(window, cx);
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -1337,9 +1338,9 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
-            Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
+            Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -1378,9 +1379,9 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
-            Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
+            Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe

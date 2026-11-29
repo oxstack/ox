@@ -8,8 +8,6 @@ mod catalog;
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-mod host_details;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -30,6 +28,9 @@ mod updates;
 
 #[cfg(target_os = "android")]
 mod android_ime;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
 
 pub mod push;
 
