@@ -77,7 +77,7 @@ if (("${#native_libraries[@]}" == 0)); then
   exit 1
 fi
 
-objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o")
+objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o" "$out/DraftStorage.o")
 archive="$out/debug/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
@@ -155,6 +155,8 @@ fi
   -c Composer.m -o "${objects[1]}"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
   -c PushBridge.m -o "${objects[2]}"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c DraftStorage.m -o "${objects[3]}"
 if [[ "$(uname)" == Darwin ]]; then
   if [[ "$live_activity" == 1 ]]; then
     # Link with the Swift driver so the app binary carries the ActivityKit

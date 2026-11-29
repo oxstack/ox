@@ -35,6 +35,7 @@ use gpui_component::{
 use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
+    changed::Changed,
     host_protocol::Scope,
     origin::{LinkedWorkerSummary, linked_worker_roster},
     runtime::{RequestId, Route},
@@ -50,7 +51,7 @@ use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, file_change};
+use crate::{devices, drafts::DraftStorage, file_change};
 
 #[cfg(target_os = "ios")]
 use crate::{
@@ -245,6 +246,9 @@ pub(crate) struct Mobile {
     login: Option<SubscriptionLogin>,
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
+    draft_storage: Option<DraftStorage>,
+    draft_save: Option<Task<()>>,
+    draft_epoch: u64,
     pub(crate) devices: devices::Devices,
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
@@ -364,7 +368,7 @@ impl Mobile {
                 }
             }),
             #[cfg(target_os = "android")]
-            cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
+            cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
@@ -372,6 +376,7 @@ impl Mobile {
                     if let Some(store) = this.store_mut() {
                         store.edit(owner.as_deref(), value);
                     }
+                    this.schedule_draft_save(window, cx);
                     cx.notify();
                 }
             }),
@@ -493,6 +498,9 @@ impl Mobile {
             login: None,
             status: None,
             client: None,
+            draft_storage: None,
+            draft_save: None,
+            draft_epoch: 0,
             devices: devices::Devices::default(),
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
@@ -607,7 +615,9 @@ impl Mobile {
                     app.discard_taps();
                 }
                 match result {
-                    Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
+                    Ok(Some((origin, client, identity))) => {
+                        app.connected(origin, client, identity, window, cx)
+                    }
                     Ok(None) => cx.notify(),
                     Err(error) => app.load_failed(error, cx),
                 }
@@ -622,6 +632,83 @@ impl Mobile {
 
     fn store_mut(&mut self) -> Option<&mut Store> {
         self.session.as_mut().map(|session| &mut session.store)
+    }
+
+    fn persist_drafts(&self) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
+            return;
+        };
+        let drafts = session.store.unsent_drafts();
+        let restored = session.store.applied_restores();
+        let _ = storage.replace_scope(scope, drafts, restored);
+    }
+
+    fn flush_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.persist_drafts();
+    }
+
+    /// Drop the pending draft save and remove the draft file only when it
+    /// records the pairing this handle was opened for. A file another pairing
+    /// wrote is left for that pairing, and no scheduled save can rewrite a
+    /// cleared file afterwards.
+    fn clear_drafts(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
+        if let Some(storage) = self.draft_storage.take() {
+            let _ = storage.clear();
+        }
+    }
+
+    fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_storage.is_none() {
+            return;
+        }
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        let epoch = self.draft_epoch;
+        self.draft_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update_in(cx, |app, _, _| {
+                if app.draft_epoch == epoch {
+                    app.persist_drafts();
+                }
+            });
+        }));
+    }
+
+    fn restore_persisted_drafts(&self, scope: &Scope, store: &mut Store) {
+        let Some(storage) = &self.draft_storage else {
+            return;
+        };
+        let (drafts, restored) = storage.restore(scope);
+        for draft in drafts {
+            if store.draft(draft.thread()).is_empty() {
+                store.edit(draft.thread(), draft.text().to_owned());
+            }
+        }
+        // Before the first host snapshot is drained, remember which host
+        // restores this pairing already reviewed. Editing or clearing the text
+        // keeps its marker, so the snapshot cannot put the same text back.
+        store.seed_applied_restores(
+            restored
+                .into_iter()
+                .map(|restore| (restore.thread().to_owned(), restore.message().to_owned())),
+        );
+    }
+
+    /// Clear this composer from private storage before a send is queued. A
+    /// crash after the host may have taken the prompt then cannot rehydrate it.
+    /// Draft writes are best effort: if the phone storage refuses this write,
+    /// the send still happens and a relaunch can restore that prompt.
+    fn clear_persisted_draft(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+            return;
+        };
+        let _ = storage.remove(scope, owner);
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -893,6 +980,7 @@ impl Mobile {
                     self.probe_text = text;
                 } else {
                     self.edit_conversation(text.clone());
+                    self.schedule_draft_save(window, cx);
                     // UIKit reports the selection that goes with this text in
                     // the same callback; until it arrives no file row is bound
                     // to this draft. A report already for this exact text is
@@ -945,6 +1033,8 @@ impl Mobile {
                 self.composer_caret = None;
                 if has_text && self.can_submit() {
                     self.submit(window, cx);
+                } else {
+                    self.schedule_draft_save(window, cx);
                 }
             }
             NativeAction::Stop if self.screen == Screen::Conversation => {
@@ -976,7 +1066,7 @@ impl Mobile {
     }
 
     #[cfg(target_os = "ios")]
-    fn continue_new_conversation(&mut self) {
+    fn continue_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Screen::Conversation, ComposerOwner::Conversation(_, None, _)) =
             (self.screen, &self.composer_owner)
         else {
@@ -992,6 +1082,7 @@ impl Mobile {
                 store.edit(Some(&id), next_draft);
             }
         }
+        self.schedule_draft_save(window, cx);
         // This is the same visible conversation. Keep accepting edits already
         // sent by UIKit while the host was assigning its new thread ID.
         self.composer_owner = self.current_composer_owner();
@@ -1027,6 +1118,11 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        // Reset discards the stored pairing. Remove the draft
+                        // file only for the pairing this handle knows; with no
+                        // handle there is no identity to prove the file is
+                        // ours, so another pairing's text is left alone.
+                        app.clear_drafts();
                         app.unreadable_storage = false;
                         app.notice = Some(
                             "Unreadable pairing data was reset. Pair with the host again.".into(),
@@ -1050,6 +1146,9 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.flush_drafts();
+        }
         self.session_actions.navigate();
         self.access_picker.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
@@ -1172,7 +1271,7 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok((origin, client)) => {
+                    Ok((origin, client, identity)) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -1182,7 +1281,7 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(origin, client, window, cx);
+                        app.connected(origin, client, identity, window, cx);
                     }
                     Err(error)
                         if matches!(
@@ -1261,9 +1360,20 @@ impl Mobile {
         &mut self,
         origin: String,
         client: PairedClient,
+        identity: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A scheduled save from the previous pairing must not land on the new
+        // one. Invalidate it before the handle can change.
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.draft_save = None;
+        if let Some(previous) = self.draft_storage.take()
+            && previous.identity() != identity.as_str()
+        {
+            let _ = previous.clear();
+        }
+        self.draft_storage = DraftStorage::open(identity).ok();
         #[cfg(target_os = "ios")]
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
@@ -1380,9 +1490,8 @@ impl Mobile {
     /// Open one ordinary subscription.
     ///
     /// When `tap` is set, the new subscription stays provisional: the host's
-    /// exact scope snapshot is applied to its own store and the tapped ask is
-    /// checked there before the app's session, scope or screen moves. A stale,
-    /// cancelled or expired tap drops that connection and leaves the current
+    /// exact scope snapshot is checked before the app's session, scope or
+    /// screen moves. A stale, cancelled or expired tap leaves the current
     /// screen and draft untouched.
     fn connect(
         &mut self,
@@ -1469,12 +1578,11 @@ impl Mobile {
                         cx,
                     );
                 }
-                // The first frame `remote::subscribe` read is queued, not
-                // applied. For a tap, apply this exact scope's snapshot to the
-                // provisional store and compare the live ask before anything
-                // in the app changes.
+                // A tap verifies the exact live ask before taking any drafts
+                // from the active session. Keep its first snapshot until the
+                // replacement store has those drafts and restore markers.
                 #[cfg(target_os = "ios")]
-                if let Some((generation, thread)) = tap {
+                let tap_snapshot = if let Some((generation, thread)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
                         cx.notify();
@@ -1486,15 +1594,21 @@ impl Mobile {
                         cx.notify();
                         return;
                     };
-                    let exact = remote::is_scope_snapshot(&first, &resolved);
-                    session.store.drain(vec![first], Instant::now());
-                    if !exact || !app.tap.advance(*generation, TapPhase::Verifying) {
+                    let live = match tap::snapshot_reference(&first, &resolved, thread.as_deref()) {
+                        Ok(live) => live,
+                        Err(notice) => {
+                            app.tap.settle(*generation, notice);
+                            app.pump_tap(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if !app.tap.advance(*generation, TapPhase::Verifying) {
                         app.tap.settle(*generation, tap::Notice::Unreachable);
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
                     }
-                    let live = store_in_view_ref(&session.store, thread.as_deref());
                     if app.tap.confirm(*generation, live.as_deref()) != Some(true) {
                         // Superseded, cancelled or the ask is gone: drop the
                         // provisional connection and keep the original screen.
@@ -1502,7 +1616,10 @@ impl Mobile {
                         cx.notify();
                         return;
                     }
-                }
+                    Some(first)
+                } else {
+                    None
+                };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -1512,6 +1629,7 @@ impl Mobile {
                         session.store.recover_from(previous);
                     }
                 } else {
+                    app.flush_drafts();
                     if let Some(previous_scope) = app.scope.clone()
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
@@ -1519,6 +1637,8 @@ impl Mobile {
                     }
                     if let Some(drafts) = app.drafts.remove(&resolved) {
                         session.store.restore_replica_drafts(drafts);
+                    } else {
+                        app.restore_persisted_drafts(&resolved, &mut session.store);
                     }
                     app.question_fields = None;
                     app.question_subscriptions.clear();
@@ -1526,9 +1646,18 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
+                #[cfg(target_os = "ios")]
+                let tap_draft_changed = tap_snapshot.is_some_and(|first| {
+                    session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
+                        != 0
+                });
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                #[cfg(target_os = "ios")]
+                if tap_draft_changed {
+                    app.schedule_draft_save(window, cx);
+                }
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
@@ -1574,9 +1703,10 @@ impl Mobile {
                                             .iter()
                                             .find_map(|event| move_destinations::reply(id, event))
                                     });
-                                if let Some(store) = app.store_mut() {
-                                    store.drain(events, Instant::now());
-                                }
+                                let draft_changed = app.store_mut().is_some_and(|store| {
+                                    store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
+                                        != 0
+                                });
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
                                 }
@@ -1610,7 +1740,10 @@ impl Mobile {
                                 {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
-                                    app.continue_new_conversation();
+                                    app.continue_new_conversation(window, cx);
+                                }
+                                if draft_changed {
+                                    app.flush_drafts();
                                 }
                                 let owner = app.owner().map(str::to_owned);
                                 let scope = app.scope.clone();
@@ -2091,6 +2224,7 @@ impl Mobile {
             input.set_cursor_position(end, window, cx);
         });
         self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
         cx.notify();
     }
 
@@ -2158,6 +2292,7 @@ impl Mobile {
             input.focus_handle(cx).focus(window, cx);
         });
         self.clear_mention_search();
+        self.schedule_draft_save(window, cx);
         cx.notify();
     }
 
@@ -2173,6 +2308,7 @@ impl Mobile {
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
+                self.flush_drafts();
                 self.refresh_conversation(window, cx);
                 cx.notify();
                 return;
@@ -2192,10 +2328,19 @@ impl Mobile {
                 self.open_terminal(window, cx);
                 return;
             }
-            Some(_) => Action::ExecuteCommand(owner),
-            None => Action::Submit(owner),
+            Some(_) => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::ExecuteCommand(owner)
+            }
+            None => {
+                self.clear_persisted_draft(owner.as_deref());
+                Action::Submit(owner)
+            }
         };
-        if self.action(action, window, cx) {
+        let sent = self.action(action, window, cx);
+        // A refused send put the draft back in memory; save it again.
+        self.flush_drafts();
+        if sent {
             self.list.scroll_to_end();
         }
     }
@@ -2400,6 +2545,7 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(warning) => {
+                        app.clear_drafts();
                         app.stop_live_activity();
                         app.catalog.stop();
                         app.client = None;

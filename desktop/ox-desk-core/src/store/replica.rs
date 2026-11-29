@@ -84,6 +84,14 @@ impl Remote {
             .get(id)
             .is_some_and(|c| c.iter().any(|v| v == cap))
     }
+
+    /// An unacknowledged send copied back into the composer on reconnect has
+    /// unknown delivery. An in-flight send still lives outside the composer.
+    pub(super) fn has_restored_unconfirmed(&self, owner: Option<&str>) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
+    }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
@@ -164,6 +172,35 @@ impl Store {
     }
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
+    }
+    /// The host restore identity already applied for each thread, so a phone
+    /// can keep them across a relaunch. Without them the first snapshot of the
+    /// new process puts the same restored text back over what the user typed
+    /// or cleared.
+    pub fn applied_restores(&self) -> Vec<(String, String)> {
+        let Some(remote) = self.remote() else {
+            return vec![];
+        };
+        let mut applied: Vec<_> = remote
+            .restored_seen
+            .iter()
+            .map(|(thread, message)| (thread.clone(), message.clone()))
+            .collect();
+        applied.sort();
+        applied
+    }
+    /// Take the restore identities saved by an earlier process before this
+    /// connection's first snapshot is drained into the store.
+    pub fn seed_applied_restores(&mut self, saved: impl IntoIterator<Item = (String, String)>) {
+        if self.remote().is_none() {
+            return;
+        }
+        let remote = self.remote_mut();
+        for (thread, message) in saved {
+            if !thread.is_empty() && !message.is_empty() {
+                remote.restored_seen.insert(thread, message);
+            }
+        }
     }
     pub fn can_move_session(&self, id: &str) -> bool {
         self.has_capability(id, "move_session")
@@ -535,6 +572,7 @@ impl Store {
                     id.and_then(|id| self.remote_mut().pending.remove(&id))
                 {
                     draft.restore_before(self.drafts.entry(owner).or_default());
+                    self.changed.mark(Changed::DRAFT);
                 }
                 self.notice = Some(message);
                 // An unrelated host error must not cancel the auto-select of the
@@ -642,7 +680,7 @@ impl Store {
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
-                self.changed.mark(Changed::NOTICE);
+                self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 if let Some(o) = &u.owner {
                     self.changed.transcript(o);
                 }
@@ -898,6 +936,10 @@ impl Store {
             self.remote_mut()
                 .restored_seen
                 .insert(id.clone(), message.to_owned());
+            // The identity itself is state the phone has to keep: mark it even
+            // when the host text already matches the composer, or the marker
+            // would be forgotten and the same restore applied again on relaunch.
+            self.changed.mark(Changed::DRAFT | Changed::NOTICE);
             // The host took the send and then lost it: the text is back in its
             // composer, so it comes back here too, before anything typed since.
             let current = self.drafts.entry(Some(id.clone())).or_default();
@@ -908,7 +950,6 @@ impl Store {
                     format!("{text}\n{}", current.text)
                 };
             }
-            self.changed.mark(Changed::NOTICE);
         }
         let r = self.remote_mut();
         r.caps.insert(id.clone(), s.capabilities);
@@ -1737,5 +1778,227 @@ mod local_command_tests {
         // Its own echo (same path) still reconciles.
         fresh.apply_host(echo("/tmp/shot.png")).unwrap();
         assert_eq!(fresh.draft(Some("t00000")), "");
+    }
+
+    #[test]
+    fn only_parked_composer_text_is_offered_for_relaunch() {
+        use std::sync::{Arc, Mutex};
+
+        let sent = Arc::new(Mutex::new(Vec::<(String, Action)>::new()));
+        let log = sent.clone();
+        let mut store = Store::remote_client(profile(), move |action, _| {
+            let mut sent = log.lock().unwrap();
+            let id = format!("a-{}", sent.len());
+            sent.push((id.clone(), action));
+            Ok(id)
+        });
+        let mut rows = page(0, 1);
+        rows[0].capabilities = vec!["send".into()];
+        store.apply_host(snapshot(1, rows)).unwrap();
+        store.select_replica("t00000");
+        store.edit(Some("t00000"), "  keep indentation\n".into());
+        store.edit(None, "new conversation".into());
+        assert_eq!(
+            store.unsent_drafts(),
+            [
+                (None, "new conversation".into()),
+                (Some("t00000".into()), "  keep indentation\n".into()),
+            ]
+        );
+
+        // Once submitted, the text is the transport's pending input, not a draft.
+        store.submit(Some("t00000")).unwrap();
+        assert!(
+            store
+                .unsent_drafts()
+                .iter()
+                .all(|(owner, _)| owner.as_deref() != Some("t00000"))
+        );
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| matches!(action, Action::SendText(..)).then(|| id.clone()))
+            .expect("a send was written");
+        store.edit(Some("t00000"), "follow-up".into());
+        let follow_up = [
+            (None, "new conversation".into()),
+            (Some("t00000".into()), "follow-up".into()),
+        ];
+        assert_eq!(store.unsent_drafts(), follow_up);
+        store.apply_host(Server::Ack { id }).unwrap();
+        assert_eq!(store.unsent_drafts(), follow_up);
+
+        // A rejected send is a draft again and may be restored.
+        store.edit(Some("t00000"), "retry".into());
+        store.submit(Some("t00000")).unwrap();
+        let id = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(id, action)| {
+                matches!(action, Action::SendText(Some(owner), text) if owner == "t00000" && text == "retry")
+                    .then(|| id.clone())
+            })
+            .expect("the retry was written");
+        let changed = store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Error {
+                id: Some(id),
+                message: "The host refused the message".into(),
+            }))],
+            Instant::now(),
+        );
+        assert_ne!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            store
+                .unsent_drafts()
+                .into_iter()
+                .find(|(owner, _)| owner.as_deref() == Some("t00000")),
+            Some((Some("t00000".into()), "retry".into()))
+        );
+    }
+
+    #[test]
+    fn an_unacknowledged_send_stays_in_memory_and_out_of_the_draft_file() {
+        let mut old = store_whose_host_closed_the_socket();
+        let (mut fresh, _) = counting_replica();
+        fresh.recover_from(&mut old);
+        assert_eq!(fresh.draft(Some("t00000")), "do not lose me");
+        assert!(
+            fresh.unsent_drafts().is_empty(),
+            "delivery is unknown, so relaunch must not restore it"
+        );
+    }
+
+    /// A snapshot whose first session carries a host draft restore.
+    fn restored_snapshot(message: &str, text: &str) -> Server {
+        let mut rows = page(0, 1);
+        rows[0].detail["restored_draft"] = serde_json::json!({"message": message, "text": text});
+        snapshot(1, rows)
+    }
+
+    fn drain_one(store: &mut Store, frame: Server) -> Changed {
+        store.drain(vec![LinkEvent::Host(Box::new(frame))], Instant::now())
+    }
+
+    #[test]
+    fn an_edited_restored_draft_is_not_reapplied_after_relaunch() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        assert_eq!(first.draft(Some("t00000")), "host text");
+        assert_eq!(
+            first.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+        first.edit(Some("t00000"), "my edit".into());
+
+        // The next process starts from the saved identity and the saved text.
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.edit(Some("t00000"), "my edit".into());
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(&mut relaunched, restored_snapshot("restore-1", "host text"));
+        assert_eq!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "my edit",
+            "the same host restore is not put back over the edit"
+        );
+    }
+
+    #[test]
+    fn a_cleared_restored_draft_stays_clear_after_relaunch() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        first.edit(Some("t00000"), String::new());
+        assert!(
+            first.unsent_drafts().is_empty(),
+            "nothing typed means nothing to park"
+        );
+        assert_eq!(
+            first.applied_restores(),
+            [("t00000".into(), "restore-1".into())],
+            "the marker alone is still state the phone keeps"
+        );
+
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(&mut relaunched, restored_snapshot("restore-1", "host text"));
+        assert_eq!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "",
+            "the deliberate clear survives even though no text was saved"
+        );
+    }
+
+    #[test]
+    fn a_parked_replica_keeps_a_restore_marker_with_no_text() {
+        let (mut old, _) = counting_replica();
+        old.apply_host(restored_snapshot("restore-1", "host text"))
+            .unwrap();
+        old.edit(Some("t00000"), String::new());
+        let parked = old
+            .take_replica_drafts()
+            .expect("a marker alone is state worth carrying");
+
+        let (mut fresh, _) = counting_replica();
+        fresh.restore_replica_drafts(parked);
+        assert_eq!(fresh.draft(Some("t00000")), "");
+        assert_eq!(
+            fresh.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+    }
+
+    #[test]
+    fn a_genuinely_newer_host_recovery_still_applies() {
+        let (mut first, _) = counting_replica();
+        first
+            .apply_host(restored_snapshot("restore-1", "old text"))
+            .unwrap();
+        first.edit(Some("t00000"), "my edit".into());
+
+        let mut relaunched = Store::remote_client(profile(), |_, _| Ok("n".into()));
+        relaunched.edit(Some("t00000"), "my edit".into());
+        relaunched.seed_applied_restores(first.applied_restores());
+        let changed = drain_one(
+            &mut relaunched,
+            restored_snapshot("restore-2", "new recovery"),
+        );
+        assert_ne!(changed.surfaces() & Changed::DRAFT, 0);
+        assert_eq!(
+            relaunched.draft(Some("t00000")),
+            "new recovery\nmy edit",
+            "a new host identity is a new recovery"
+        );
+        assert_eq!(
+            relaunched.applied_restores(),
+            [("t00000".into(), "restore-2".into())]
+        );
+    }
+
+    #[test]
+    fn a_restore_marker_change_is_saved_even_when_the_text_already_matches() {
+        let (mut store, _) = counting_replica();
+        store.edit(Some("t00000"), "same text".into());
+        let changed = drain_one(&mut store, restored_snapshot("restore-1", "same text"));
+        assert_ne!(
+            changed.surfaces() & Changed::DRAFT,
+            0,
+            "the new identity needs a save even with no text change"
+        );
+        assert_eq!(store.draft(Some("t00000")), "same text");
+        assert_eq!(
+            store.applied_restores(),
+            [("t00000".into(), "restore-1".into())]
+        );
+
+        // The same identity in the next snapshot is not a change.
+        let again = drain_one(&mut store, restored_snapshot("restore-1", "same text"));
+        assert_eq!(again.surfaces() & Changed::DRAFT, 0);
     }
 }

@@ -25,6 +25,8 @@ mod credentials_store;
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -56,6 +58,8 @@ mod running;
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_usage;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]

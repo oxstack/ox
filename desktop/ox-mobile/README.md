@@ -46,6 +46,16 @@ again** after reconnecting if an update could not reach the host.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+   Text typed in a conversation composer is also kept in app-private
+   storage across a relaunch. It is scoped to the current pairing, project,
+   runtime route and thread, restored only as a draft, and cleared when the
+   host is forgotten. Attachments and input whose send has no acknowledgement
+   are not written to that file. The writes are best effort: if private
+   storage refuses a write, sending still works, but a relaunch can restore
+   text the host already received.
+   The file also records which host draft restores were already put in a
+   composer, so a relaunch does not apply the same restore again over text the
+   user edited or deliberately cleared. A newer host recovery still applies.
 5. Open **Actions** in a conversation to rename, fork or archive the
    session. The host decides which of them the session offers; a button it
    would refuse stays visible with the reason. A fork opens as the new
