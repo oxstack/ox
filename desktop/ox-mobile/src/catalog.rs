@@ -189,6 +189,7 @@ impl Catalog {
         if token != self.token {
             return;
         }
+        self.startup = None;
         let watch = match result {
             Ok(watch) => watch,
             Err(error) => {

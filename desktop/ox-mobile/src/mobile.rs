@@ -504,7 +504,7 @@ pub(crate) struct Mobile {
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
     conversation_tools_open: bool,
-    copied_ask_id: Option<String>,
+    copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
 }
 
 #[path = "signin.rs"]
@@ -4494,7 +4494,7 @@ impl Mobile {
         palette: Palette,
         insets: gpui::Edges<gpui::Pixels>,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui::Div> {
         if self.client.is_none()
             || !matches!(
                 self.screen,
@@ -7050,13 +7050,13 @@ impl Mobile {
         if let Some(command) = &ask.command {
             let cmd_text = command.command.clone();
             let ask_id = ask.id.clone();
-            let copied = self.copied_ask_id.as_deref() == Some(ask.id.as_str());
+            let copied = self.copied_ask_id.as_ref() == Some(&ask.id);
             content = content
                 .child(arcade::mono_well(palette, cx).child(command.command.clone()))
                 .child(
                     div().flex().justify_end().child(
                         button(
-                            SharedString::from(format!("copy-ask-command-{}", ask.id)),
+                            "copy-ask-command",
                             if copied { "Copied" } else { "Copy command" },
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
