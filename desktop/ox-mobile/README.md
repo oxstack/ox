@@ -32,8 +32,11 @@ Provider and Brave Search keys are entered in a native password field. iOS uses 
 alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
-selected host in a signed settings request. **Cancel** clears the field. The
-phone does not keep saved keys or ask the host to return them.
+selected host in a signed settings request. **Cancel** clears the field. A row
+with a saved key has **Remove key**, which asks for confirmation on that row
+before deleting the saved key on the host. Removing a saved key never unsets
+an environment key of the same name; the confirmation says so when one remains.
+The phone does not keep saved keys or ask the host to return them.
 On iPhone, the masked prompt stays open while you switch to a password manager.
 
 ## Run on Android
