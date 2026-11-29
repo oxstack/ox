@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod advanced_configuration;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod provider_key_prompt;
 #[cfg(any(target_os = "ios", target_os = "android"))]
