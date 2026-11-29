@@ -30,8 +30,14 @@ mod running;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod tap;
+
 #[cfg(target_os = "android")]
 mod android_ime;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod file_change;
 
 pub mod push;
 
