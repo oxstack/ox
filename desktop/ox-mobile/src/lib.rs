@@ -14,8 +14,6 @@ mod ios_qr;
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
-#[cfg(any(target_os = "ios", target_os = "android", test))]
-mod project_memory;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -27,6 +25,9 @@ mod updates;
 mod android_ime;
 
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{

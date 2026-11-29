@@ -1,7 +1,3 @@
-mod memory_view;
-
-use memory_view::ProjectMemoryState;
-
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -38,6 +34,10 @@ use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
+
+mod memory_view;
+
+use memory_view::ProjectMemoryState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
