@@ -47,10 +47,10 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
-    ProviderKeys,
     Updates,
     Running,
     InputTest,
+    ProviderKeys,
 }
 
 #[cfg(target_os = "ios")]
@@ -454,12 +454,12 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        let returning_to_conversation =
-            self.screen == Screen::Handoff && screen == Screen::Conversation;
-        window.blur(cx);
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
         }
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -1215,7 +1215,6 @@ impl Mobile {
                     Ok(warning) => {
                         app.catalog.stop();
                         app.client = None;
-                        app.provider_keys = None;
                         app.updates.reset();
                         app.running.reset();
                         app.session = None;
@@ -1230,6 +1229,7 @@ impl Mobile {
                         app.directory.routes.clear();
                         app.folders = None;
                         app.browsing_unavailable = false;
+                        app.provider_keys = None;
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
@@ -1277,10 +1277,10 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
-            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
+            Screen::ProviderKeys => ("Provider API keys", Some(Screen::Settings)),
         };
         let header = div()
             .flex()
@@ -1314,14 +1314,14 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
-            Screen::ProviderKeys => self
-                .provider_keys
-                .clone()
-                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::ProviderKeys => self
+                .provider_keys
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
