@@ -1685,6 +1685,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_host_mode_edits_preserve_the_current_policy_on_conflict() {
+        use live::{Req, send, settings_body, start};
+
+        let live = start().await;
+        for (request, expected_status, expected_policy) in [
+            (
+                r#"{"action":"host_mode_policy"}"#,
+                200,
+                Some("follow_interface"),
+            ),
+            (
+                r#"{"action":"host_mode_policy","set":"always_read"}"#,
+                200,
+                Some("always_read"),
+            ),
+            (
+                r#"{"action":"host_mode_policy","before":"always_read","set":"always_write"}"#,
+                200,
+                Some("always_write"),
+            ),
+            (
+                r#"{"action":"host_mode_policy","before":"always_read","set":"always_classifier"}"#,
+                409,
+                None,
+            ),
+            (
+                r#"{"action":"host_mode_policy"}"#,
+                200,
+                Some("always_write"),
+            ),
+        ] {
+            let body = settings_body(&live, &live.id, request);
+            let (status, mut stream) = send(
+                live.addr,
+                Req {
+                    method: "POST",
+                    path: "/api/settings",
+                    cookie: Some(&live.cookie),
+                    body: &body,
+                    ..Req::default()
+                },
+                true,
+            )
+            .await;
+            assert_eq!(status, expected_status);
+            if let Some(policy) = expected_policy {
+                let mut body = String::new();
+                stream.read_to_string(&mut body).await.unwrap();
+                let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply, json!({"policy": policy}));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_push_settings_are_signed_bound_and_carry_only_a_status() {
         use live::{Req, pair_device, send, settings_body, start, write_relay_config};
 

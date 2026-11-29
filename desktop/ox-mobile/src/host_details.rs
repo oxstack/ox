@@ -24,6 +24,8 @@ use ox_host_web::{
 };
 use std::io;
 
+mod policy;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Read,
@@ -31,6 +33,7 @@ enum Request {
 }
 
 pub(crate) struct Details {
+    policy: policy::State,
     /// The host profile this form was filled from. A save sends it as
     /// `Edit::before`, so an edit made on another device is refused by the
     /// host instead of overwriting it.
@@ -57,6 +60,7 @@ impl Details {
         let labels =
             cx.new(|cx| InputState::new(window, cx).placeholder("Labels, separated by commas"));
         Self {
+            policy: policy::State::default(),
             before: None,
             loaded: false,
             name,
@@ -88,6 +92,7 @@ impl Details {
 
     /// Stop waiting for a reply. The next read starts from the host again.
     pub(crate) fn cancel(&mut self) {
+        self.policy.cancel();
         self.request = None;
         self.pending = None;
         self.generation = self.generation.wrapping_add(1);
@@ -139,6 +144,9 @@ fn labels(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    if app.details.policy.needs_initial_read() {
+        policy::read(app, window, cx);
+    }
     let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
     };
@@ -314,6 +322,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     )
                 })
         })
+        .child(policy::controls(app, cx))
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
