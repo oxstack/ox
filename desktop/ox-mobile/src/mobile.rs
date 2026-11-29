@@ -60,8 +60,7 @@ use crate::{devices, drafts::DraftStorage, file_change, preferences::EnterKey};
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
-#[cfg(target_os = "ios")]
-mod ios_attachments;
+mod attachment_picker;
 #[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -285,9 +284,7 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
-    #[cfg(target_os = "ios")]
-    image_picker: ios_attachments::Picker,
-    #[cfg(target_os = "ios")]
+    image_picker: attachment_picker::Picker,
     _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
@@ -413,9 +410,8 @@ impl Mobile {
                 }
             })
         };
-        #[cfg(target_os = "ios")]
         let image_picker_events = {
-            let events = ios_attachments::events();
+            let events = attachment_picker::events();
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(event) = events.recv_async().await {
                     if this
@@ -476,7 +472,10 @@ impl Mobile {
                 ) && this.enter_key == EnterKey::Send
                     && this.screen == Screen::Conversation
                     && this.can_submit()
-                    && !input.read(cx).value().trim().is_empty()
+                    && (!input.read(cx).value().trim().is_empty()
+                        || this
+                            .store()
+                            .is_some_and(|store| !store.draft_images(this.owner()).is_empty()))
                     && input.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     })
@@ -602,9 +601,7 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
-            #[cfg(target_os = "ios")]
-            image_picker: ios_attachments::Picker::default(),
-            #[cfg(target_os = "ios")]
+            image_picker: attachment_picker::Picker::default(),
             _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
@@ -1288,6 +1285,7 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.image_picker.invalidate();
             self.flush_drafts();
         }
         self.session_actions.navigate();
@@ -1855,7 +1853,6 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
-                #[cfg(target_os = "ios")]
                 app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
@@ -2114,6 +2111,9 @@ impl Mobile {
                     self.list.remeasure_items(index..index + 1);
                 }
             }
+        }
+        if owner != self.list_owner {
+            self.image_picker.invalidate();
         }
         self.list_owner = owner.clone();
         self.list_len = len;
@@ -2551,7 +2551,6 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "ios")]
         self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
@@ -4732,8 +4731,10 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
-        let can_send =
-            self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        let can_send = self.can_submit()
+            && store.is_some_and(|store| {
+                !store.draft(owner).trim().is_empty() || !store.draft_images(owner).is_empty()
+            });
         #[cfg(target_os = "android")]
         let suggestions = {
             let input = self.composer.read(cx);
@@ -4936,14 +4937,13 @@ impl Mobile {
             )
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
-                #[cfg(target_os = "ios")]
                 let controls: Vec<AnyElement> = self
                     .attachment_controls(cx)
                     .map(IntoElement::into_any_element)
                     .into_iter()
                     .collect();
                 #[cfg(target_os = "android")]
-                let mut controls: Vec<AnyElement> = Vec::new();
+                let mut controls = controls;
                 #[cfg(target_os = "android")]
                 if !suggestions.is_empty() {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
