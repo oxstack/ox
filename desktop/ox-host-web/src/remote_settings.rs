@@ -27,6 +27,7 @@ pub(super) struct Envelope {
 enum DeviceAction {
     HostModePolicy {
         set: Option<ox_desk_core::host_policy::HostPolicy>,
+        before: Option<ox_desk_core::host_policy::HostPolicy>,
     },
     HostProfile {
         edit: Option<crate::host_profile::Edit>,
@@ -196,9 +197,21 @@ pub(super) async fn settings(
                         .push_preferences(&id, *change)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 )),
-                DeviceAction::HostModePolicy { set } => Some(
-                    json!({"policy":state.mode_policy(*set).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?}),
-                ),
+                DeviceAction::HostModePolicy { set, before } => {
+                    let policy = match (set, before) {
+                        (Some(set), Some(before)) => state.save_mode_policy(*set, *before),
+                        (_, None) => state.mode_policy(*set),
+                        (None, Some(_)) => return Err(StatusCode::BAD_REQUEST),
+                    }
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    })?;
+                    Some(json!({"policy": policy}))
+                }
                 DeviceAction::HostProfile { edit } => {
                     Some(json!(state.host_profile(edit.clone()).map_err(|e| {
                         if e.kind() == std::io::ErrorKind::AlreadyExists {

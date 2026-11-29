@@ -163,7 +163,7 @@ pub(crate) mod android {
         }
     }
 
-    fn directory() -> io::Result<&'static Path> {
+    pub(crate) fn directory() -> io::Result<&'static Path> {
         DIRECTORY
             .get()
             .map(PathBuf::as_path)

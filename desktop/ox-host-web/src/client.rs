@@ -912,6 +912,21 @@ mod tests {
             assert_eq!(Invitation::parse(&link, "").unwrap().origin, origin);
         }
     }
+
+    #[test]
+    fn a_pairing_identity_is_stable_opaque_and_not_shared_with_another_pairing() {
+        let credential = |token: &str| Credential {
+            origin: "https://build.tail.ts.net".into(),
+            key: SavedKey::Software(B64.encode([0u8; 32])),
+            token: token.into(),
+        };
+        let first = credential("secret-token-a");
+        let second = credential("secret-token-b");
+        assert_eq!(first.identity(), first.identity());
+        assert_eq!(first.identity().len(), 32);
+        assert!(!first.identity().contains("secret-token"));
+        assert_ne!(first.identity(), second.identity());
+    }
 }
 
 #[cfg(any(test, feature = "fixture-transport"))]

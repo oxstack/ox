@@ -31,6 +31,7 @@ use std::io;
 pub(crate) struct Providers {
     client: PairedClient,
     rows: Vec<ProviderView>,
+    model_editor: Option<ModelEditor>,
     revision: String,
     registry_readable: bool,
     /// True after the first successful snapshot. The add form stays hidden
@@ -47,6 +48,15 @@ pub(crate) struct Providers {
     model_name: Entity<InputState>,
     context_window: Entity<InputState>,
     wire: &'static str,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct ModelEditor {
+    provider: String,
+    original: ModelView,
+    revision: String,
+    name: Entity<InputState>,
+    context: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -103,6 +113,7 @@ impl Providers {
         let mut view = Self {
             client,
             rows: Vec::new(),
+            model_editor: None,
             revision: String::new(),
             registry_readable: true,
             loaded: false,
@@ -182,7 +193,110 @@ impl Providers {
                 return;
             }
         };
-        let label = add.id.trim().to_owned();
+        let notice = format!("Added provider {} on the host.", add.id.trim());
+        self.save_request(request, notice, false, window, cx);
+    }
+
+    fn begin_edit_model(
+        &mut self,
+        provider: &str,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.registry_readable {
+            return;
+        }
+        let Some(original) = self
+            .rows
+            .iter()
+            .find(|row| row.id == provider)
+            .and_then(|row| {
+                row.models
+                    .iter()
+                    .find(|model| model.id.as_deref() == Some(id))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Model display name"));
+        name.update(cx, |input, cx| {
+            input.set_value(original.name.as_deref().unwrap_or_default(), window, cx);
+        });
+        let context = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 131072"));
+        let tokens = original
+            .context_window
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        context.update(cx, |input, cx| input.set_value(tokens, window, cx));
+        let subscriptions = [&name, &context]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |_, _, event, _, cx| {
+                    keyboard(event);
+                    cx.notify();
+                })
+            })
+            .collect();
+        self.model_editor = Some(ModelEditor {
+            provider: provider.to_owned(),
+            original,
+            revision: self.revision.clone(),
+            name,
+            context,
+            _subscriptions: subscriptions,
+        });
+        self.message = None;
+        window.blur(cx);
+        cx.notify();
+    }
+
+    fn save_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.model_editor.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        if self.revision != editor.revision || !self.registry_readable {
+            self.message = Some(Message::error(
+                "The provider list changed. Open the model again to review the latest settings.",
+            ));
+            cx.notify();
+            return;
+        }
+        let name = editor.name.read(cx).value();
+        let context = editor.context.read(cx).value();
+        let request = match provider_setup::edit_static_model(
+            &editor.revision,
+            &editor.provider,
+            &editor.original,
+            name.as_ref(),
+            context.as_ref(),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.message = Some(Message::error(error));
+                cx.notify();
+                return;
+            }
+        };
+        let label = editor.original.id.as_deref().unwrap_or_default();
+        self.save_request(
+            request,
+            format!("Updated {label} on the host."),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    fn save_request(
+        &mut self,
+        request: protocol::Request,
+        notice: String,
+        editing_model: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         self.busy = true;
         self.message = None;
@@ -200,9 +314,13 @@ impl Providers {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Applied) => {
-                        this.message =
-                            Some(Message::success(format!("Added provider {label} on the host.")));
-                        this.clear_form(window, cx);
+                        this.message = Some(Message::success(notice));
+                        if editing_model {
+                            window.blur(cx);
+                            this.model_editor = None;
+                        } else {
+                            this.clear_form(window, cx);
+                        }
                         this.load(window, cx);
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
@@ -234,6 +352,36 @@ impl Providers {
         ] {
             field.update(cx, |input, cx| input.set_value("", window, cx));
         }
+    }
+
+    fn edit_model_form(&self, editor: &ModelEditor, cx: &mut Context<Self>) -> gpui::Div {
+        let title = format!(
+            "Edit {}",
+            editor.original.id.as_deref().unwrap_or("static model")
+        );
+        column()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(field("Display name", &editor.name, self.busy, cx))
+            .child(field("Context window", &editor.context, self.busy, cx))
+            .child(
+                button("save-static-model", "Save model settings")
+                    .primary()
+                    .disabled(self.busy || self.revision != editor.revision)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
+            )
+            .child(
+                button("cancel-static-model", "Cancel")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.blur(cx);
+                        this.model_editor = None;
+                        this.message = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -364,14 +512,17 @@ impl Render for Providers {
                     .child("No providers are configured on this host yet."),
             );
         }
+        if let Some(editor) = &self.model_editor {
+            return view.child(self.edit_model_form(editor, cx));
+        }
         for provider in &self.rows {
-            view = view.child(card(provider, cx));
+            view = view.child(card(provider, busy, cx));
         }
         view.child(self.form(busy, cx))
     }
 }
 
-fn card(provider: &ProviderView, cx: &Context<Providers>) -> gpui::Div {
+fn card(provider: &ProviderView, busy: bool, cx: &mut Context<Providers>) -> gpui::Div {
     let title = provider.name.clone().unwrap_or_else(|| provider.id.clone());
     let endpoint = provider
         .base_url
@@ -383,16 +534,6 @@ fn card(provider: &ProviderView, cx: &Context<Providers>) -> gpui::Div {
         .as_deref()
         .map(|name| format!("Key environment variable: {name}"))
         .unwrap_or_else(|| "No key environment variable".to_owned());
-    let models = if provider.models.is_empty() {
-        "No static models listed".to_owned()
-    } else {
-        provider
-            .models
-            .iter()
-            .map(model_label)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let mut card = column()
         .p_2()
         .rounded_md()
@@ -401,8 +542,28 @@ fn card(provider: &ProviderView, cx: &Context<Providers>) -> gpui::Div {
         .child(hint(format!("ID: {}", provider.id), cx))
         .child(hint(format!("Endpoint: {endpoint}"), cx))
         .child(hint(format!("Protocol: {wire}"), cx))
-        .child(hint(env_key, cx))
-        .child(hint(format!("Models: {models}"), cx));
+        .child(hint(env_key, cx));
+    if provider.models.is_empty() {
+        card = card.child(hint("No static models listed", cx));
+    }
+    for (index, model) in provider.models.iter().enumerate() {
+        let label = model_label(model);
+        if let Some(id) = model.id.clone().filter(|id| !id.is_empty()) {
+            let provider = provider.id.clone();
+            card = card.child(
+                button(
+                    SharedString::from(format!("edit-static-model-{provider}-{index}")),
+                    format!("Edit {label}"),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.begin_edit_model(&provider, &id, window, cx);
+                })),
+            );
+        } else {
+            card = card.child(hint(label, cx));
+        }
+    }
     if provider.has_private {
         card = card.child(hint("Some values stay private on the host.", cx));
     }

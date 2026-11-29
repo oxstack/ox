@@ -381,6 +381,14 @@ impl State {
         }
         ox_desk_core::host_policy::HostPolicy::read(&self.dir)
     }
+    pub fn save_mode_policy(
+        &self,
+        policy: ox_desk_core::host_policy::HostPolicy,
+        before: ox_desk_core::host_policy::HostPolicy,
+    ) -> io::Result<ox_desk_core::host_policy::HostPolicy> {
+        policy.save_if_current(&self.dir, before)?;
+        Ok(policy)
+    }
     pub fn host_profile(
         &self,
         edit: Option<crate::host_profile::Edit>,

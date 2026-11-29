@@ -164,6 +164,19 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// Whether this is a direct worker of an open conversation in the same
+    /// paired host scope. Native forks, handoffs and linked hosts have their
+    /// own navigation contracts.
+    pub fn is_local_worker_of(&self, scope: &Scope, session: &str) -> bool {
+        !session.is_empty()
+            && self.relation == Relation::Worker
+            && self.linked.is_none()
+            && self.route == scope.route
+            && self.parent.project == scope.project
+            && self.parent.scope.as_ref() == Some(scope)
+            && self.parent.session.as_deref() == Some(session)
+    }
+
     /// The shared worker contract a hosted Claude Write worker starts under, with
     /// the same Bash permissions, sandbox settings and Workflow rule as a standalone worker.
     pub fn claude_contract(
@@ -668,6 +681,43 @@ mod tests {
         // reads as an empty roster instead of a failure.
         assert!(linked_worker_roster(&serde_json::json!(null)).is_empty());
         assert!(linked_worker_roster(&serde_json::json!({"job": 1})).is_empty());
+    }
+
+    #[test]
+    fn local_worker_navigation_requires_an_exact_host_scope_and_parent() {
+        let scope: Scope = serde_json::from_value(serde_json::json!({
+            "project":"/p", "route":{"runtime":"codex","billing":{"api":"m"}}
+        }))
+        .unwrap();
+        let mut stamp: Origin = serde_json::from_value(serde_json::json!({
+            "relation":"worker","parent":{"project":"/p","scope":scope,"session":"parent","runtime":"codex"},
+            "launch":"l","by_operator":false,"runtime":"codex","route":scope.route,
+            "mode":"session","job_id":3,"requested":"read","ceiling":"write","source":null
+        })).unwrap();
+
+        assert!(stamp.is_local_worker_of(&scope, "parent"));
+        assert!(!stamp.is_local_worker_of(&scope, "other"));
+        assert!(!stamp.is_local_worker_of(&scope, ""));
+        let mut other_scope = scope.clone();
+        other_scope.project = "/other".into();
+        assert!(!stamp.is_local_worker_of(&other_scope, "parent"));
+        for relation in [Relation::Fork, Relation::Handoff] {
+            stamp.relation = relation;
+            assert!(!stamp.is_local_worker_of(&scope, "parent"));
+        }
+        stamp.relation = Relation::Worker;
+        stamp.linked = Some(Box::new(LinkedParent {
+            host: "other".into(),
+            device: "fixture".into(),
+            request_id: "1".into(),
+            parent: stamp.parent.clone(),
+            verified_level: Ceiling::Read,
+            link_ceiling: Ceiling::Read,
+        }));
+        assert!(!stamp.is_local_worker_of(&scope, "parent"));
+        stamp.linked = None;
+        stamp.parent.scope = None;
+        assert!(!stamp.is_local_worker_of(&scope, "parent"));
     }
 
     #[test]
