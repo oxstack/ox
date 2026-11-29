@@ -235,8 +235,8 @@ public service discovery point.
 ### Upgrade
 
 1. Back up the state directory (below) before changing the image.
-2. Stop the relay and wait for `docker stop` to return, so the drain and SQLite
-   close have finished:
+2. Stop the relay and wait for the process to exit before replacing the image.
+   A timed-out shutdown can leave the matching WAL beside the database:
 
    ```sh
    docker compose stop relay
