@@ -4,6 +4,7 @@ use crate::android_qr as qr;
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
+use crate::preferences::{self, TextSize};
 use crate::{
     catalog, handoff, host_connection, keyboard_on_tap, move_status,
     probe::Probe,
@@ -20,7 +21,7 @@ use gpui::{
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -59,6 +60,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Pair,
+    TextSize,
     Projects,
     Folders,
     Routes,
@@ -122,6 +124,9 @@ struct HandoffForm {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    /// This phone's choice, applied to the GPUI theme's base font size.
+    text_size: TextSize,
+    text_size_back: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
@@ -200,6 +205,7 @@ use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
         let code = cx.new(|cx| {
@@ -284,6 +290,8 @@ impl Mobile {
         };
         let mut app = Self {
             screen: Screen::Pair,
+            text_size,
+            text_size_back: Screen::Pair,
             before_test: Screen::Pair,
             probe: None,
             catalog,
@@ -374,6 +382,11 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice. Setting it before the first render also
+        // means a large-text user never sees a frame at the default size.
+        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -1741,6 +1754,7 @@ impl Render for Mobile {
 
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
+            Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::Projects => ("Projects", None),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
@@ -1787,6 +1801,7 @@ impl Render for Mobile {
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
+            Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
@@ -1914,6 +1929,7 @@ impl Mobile {
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
             )
+            .child(self.text_size_button(cx))
             .child(
                 div()
                     .pt_2()
@@ -2020,6 +2036,42 @@ impl Mobile {
                             )
                     }),
             )
+    }
+
+    fn text_size_button(&self, cx: &mut Context<Self>) -> Button {
+        button("open-text-size", "Text size").on_click(cx.listener(|app, _, window, cx| {
+            app.text_size_back = app.screen;
+            app.navigate(Screen::TextSize, window, cx);
+        }))
+    }
+
+    fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let detail = "The message box follows your iPhone's system text size.";
+        #[cfg(target_os = "android")]
+        let detail = "This changes text size throughout OX Mobile.";
+        scroll("text-size")
+            .child(div().text_sm().child(detail))
+            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                let selected = self.text_size == size;
+                button(("phone-text-size", index), size.label())
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(size.accessibility_label())
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+            }))
+    }
+
+    fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        if self.text_size == size {
+            return;
+        }
+        self.text_size = size;
+        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        self.error = preferences::save_text_size(size)
+            .err()
+            .map(|_| "Could not save text size for the next launch.".into());
+        cx.notify();
     }
 
     fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2267,6 +2319,7 @@ impl Mobile {
                     .disabled(self.busy)
                     .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
             )
+            .child(self.text_size_button(cx))
             .child(
                 button("provider-keys", "Provider API keys")
                     .disabled(self.busy || self.client.is_none())
