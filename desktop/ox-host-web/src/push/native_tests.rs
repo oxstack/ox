@@ -733,11 +733,15 @@ fn native_watch_is_enabled_by_either_a_browser_or_a_relay() {
 
 #[test]
 fn native_expiry_is_short_and_inside_the_client_lifetime() {
-    let now = epoch_ms();
-    let at = native_expiry(Duration::from_secs(600)).unwrap();
-    assert!(at > now);
-    assert!(at <= now + NATIVE_TTL.as_millis() as i64);
-    // A shorter client bound wins.
-    let at = native_expiry(Duration::from_secs(5)).unwrap();
-    assert!(at <= now + 5_000);
+    for (lifetime, expected) in [
+        (Duration::from_secs(600), NATIVE_TTL),
+        (Duration::from_secs(5), Duration::from_secs(5)),
+    ] {
+        let before = epoch_ms();
+        let expiry = native_expiry(lifetime).unwrap();
+        let after = epoch_ms();
+        let ttl_ms = expected.as_millis() as i64;
+        // The wall clock can advance before native_expiry reads it.
+        assert!((before + ttl_ms..=after + ttl_ms).contains(&expiry));
+    }
 }
