@@ -1,3 +1,4 @@
+use crate::host_status::ConnectionOverview;
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
@@ -22,6 +23,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use crate::session_end::{self, Attempt, Target};
 
 pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
     let credential = crate::credentials::load()?;
@@ -62,20 +65,44 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     }))
 }
 
+/// Open the reviewed host shell for `project` on this paired host.
+///
+/// The host still authorizes the terminal, shows its explicit command review and
+/// owns the PTY. Nothing starts until the returned [`Operator`] is asked to run.
+pub(crate) fn operator(client: PairedClient, project: PathBuf) -> io::Result<Operator> {
+    client::runtime()?.block_on(client.operator(OpenTerminal::Shell { project }))
+}
+
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
 }
 
-/// What the host says about its ChatGPT sign-in and this device's terminal grant.
+/// What the host says about its saved agent accounts and this device's
+/// terminal grant.
 pub(crate) struct SignInStatus {
     /// The host's saved Codex account, from the settings `ReadRows` snapshot.
     pub account: Option<String>,
+    /// Whether the host has a saved Claude account.
+    pub claude: bool,
     /// Why the snapshot could not be read, once the device facts were known.
     pub account_error: Option<String>,
     pub terminal: bool,
     /// This device's ID, as the host names it in `ox host devices`.
     pub device: Option<String>,
+}
+
+/// The saved agent accounts from one settings `ReadRows` snapshot.
+pub(crate) struct Accounts {
+    pub chatgpt: Option<String>,
+    pub claude: bool,
+}
+
+fn accounts(rows: &serde_json::Value) -> Accounts {
+    Accounts {
+        chatgpt: rows["chatgpt_account"].as_str().map(str::to_owned),
+        claude: rows["claude_account"].as_bool().unwrap_or(false),
+    }
 }
 
 pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
@@ -92,12 +119,19 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
         });
         // The grant decides whether the sign-in can start, so an unreadable
         // account snapshot is reported without discarding it.
-        let (account, account_error) = match client.settings(json!({"action":"read_rows"})).await {
-            Ok(rows) => (rows["chatgpt_account"].as_str().map(str::to_owned), None),
-            Err(error) => (None, Some(error.to_string())),
+        let (saved, account_error) = match client.settings(json!({"action":"read_rows"})).await {
+            Ok(rows) => (accounts(&rows), None),
+            Err(error) => (
+                Accounts {
+                    chatgpt: None,
+                    claude: false,
+                },
+                Some(error.to_string()),
+            ),
         };
         Ok(SignInStatus {
-            account,
+            account: saved.chatgpt,
+            claude: saved.claude,
             account_error,
             terminal,
             device,
@@ -105,15 +139,15 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
     })
 }
 
-pub(crate) fn chatgpt_account(client: PairedClient) -> io::Result<Option<String>> {
+pub(crate) fn saved_accounts(client: PairedClient) -> io::Result<Accounts> {
     let runtime = client::runtime()?;
     let rows = runtime.block_on(client.settings(json!({"action":"read_rows"})))?;
-    Ok(rows["chatgpt_account"].as_str().map(str::to_owned))
+    Ok(accounts(&rows))
 }
 
-pub(crate) fn codex_login(client: PairedClient) -> io::Result<Operator> {
+pub(crate) fn login(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
     let runtime = client::runtime()?;
-    runtime.block_on(client.operator(OpenTerminal::CodexLogin))
+    runtime.block_on(client.operator(request))
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
@@ -185,6 +219,7 @@ struct Link {
     caps: Vec<String>,
     version: u32,
     directory: Directory,
+    overview: ConnectionOverview,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -203,6 +238,11 @@ pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
             "This host does not offer a process list. Update OX on the host, then try again.",
         ));
     }
+    processes_on(&mut link)
+}
+
+/// Read the host's processes on an open link.
+fn processes_on(link: &mut Link) -> io::Result<Vec<ProcessView>> {
     write_frame(
         &mut link.socket,
         &Client::ListProcesses {
@@ -222,6 +262,94 @@ pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
     }
 }
 
+/// End one idle session over the same signed paired-device link the listing
+/// uses, then read the host's list again on that link.
+///
+/// The phone sends the typed `Action::EndSession` the web phone sends, after
+/// subscribing to the exact route on this connection, which is what the host's
+/// bridge requires before it forwards an action. The host refuses a busy
+/// thread and one with no live process; nothing here forces either, and the
+/// returned list is the only thing the screen may draw.
+pub(crate) fn end_session(client: PairedClient, target: Target) -> Attempt {
+    let mut link = match Link::open(&client) {
+        Ok(link) => link,
+        Err(error) => {
+            return Attempt {
+                outcome: Err(error),
+                processes: None,
+            };
+        }
+    };
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return Attempt {
+            outcome: Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This host does not offer a process list. Update OX on the host, then try again.",
+            )),
+            processes: None,
+        };
+    }
+    let outcome = match end_thread(&mut link, &target) {
+        Ended::Acknowledged => Ok(()),
+        Ended::Refused(message) => Err(io::Error::other(message)),
+        // The socket is gone, so asking for the list on it would only wait out
+        // the read timeout. The screen asks the host again on a fresh link.
+        Ended::Lost(error) => {
+            return Attempt {
+                outcome: Err(error),
+                processes: None,
+            };
+        }
+    };
+    Attempt {
+        outcome,
+        processes: processes_on(&mut link).ok(),
+    }
+}
+
+/// How one end request ended on this link. A host refusal leaves the link
+/// usable, so the process list can still be read from it.
+enum Ended {
+    Acknowledged,
+    Refused(String),
+    Lost(io::Error),
+}
+
+fn end_thread(link: &mut Link, target: &Target) -> Ended {
+    // The bridge forwards an action only for the scope this connection has
+    // subscribed to. Because the subscribe and the action share one socket,
+    // a refused subscribe arrives first as `Server::Error`, which the reply
+    // matcher returns as the reason.
+    if let Err(error) = write_frame(
+        &mut link.socket,
+        &Client::Subscribe {
+            scope: Some(target.scope.clone()),
+            after: None,
+            terminal: false,
+        },
+    ) {
+        return Ended::Lost(error);
+    }
+    let id = match getrandom::u64() {
+        Ok(nonce) => format!("mobile-end-{nonce:016x}"),
+        Err(error) => return Ended::Lost(io::Error::other(error)),
+    };
+    if let Err(error) = write_frame(&mut link.socket, &target.request(&id)) {
+        return Ended::Lost(error);
+    }
+    loop {
+        let frame = match read_frame(&mut link.input) {
+            Ok(frame) => frame,
+            Err(error) => return Ended::Lost(error),
+        };
+        match session_end::reply(&id, &frame) {
+            session_end::Reply::Done => return Ended::Acknowledged,
+            session_end::Reply::Refused(message) => return Ended::Refused(message),
+            session_end::Reply::Ignored => {}
+        }
+    }
+}
+
 impl Link {
     fn open(client: &PairedClient) -> io::Result<Self> {
         let runtime = client::runtime()?;
@@ -236,14 +364,25 @@ impl Link {
                 capabilities,
                 projects,
                 routes,
-                ..
-            } if ox_desk_core::host_protocol::supported(version) => Ok(Self {
-                socket,
-                input,
-                caps: capabilities,
-                version,
-                directory: Directory { projects, routes },
-            }),
+                host,
+            } if ox_desk_core::host_protocol::supported(version) => {
+                let overview = ConnectionOverview::new(
+                    host.as_ref().and_then(|host| host.name.as_deref()),
+                    host.as_ref().map(|host| host.version.as_str()),
+                    version,
+                    host.as_ref()
+                        .and_then(|host| host.resources.as_ref())
+                        .map(|resources| resources.running_workers),
+                );
+                Ok(Self {
+                    socket,
+                    input,
+                    caps: capabilities,
+                    version,
+                    directory: Directory { projects, routes },
+                    overview,
+                })
+            }
             Server::Error { message, .. } => Err(io::Error::other(message)),
             _ => Err(io::Error::other(
                 "This host uses an incompatible OX protocol.",
@@ -255,6 +394,24 @@ impl Link {
 pub(crate) struct Session {
     pub store: Store,
     socket: UnixStream,
+}
+
+/// Whether `event` is the snapshot for exactly this scope.
+///
+/// A fresh scoped subscription is answered with one snapshot holding the
+/// state whose scope is exactly the requested one. A tap checks this before
+/// it trusts the provisional store.
+#[cfg(target_os = "ios")]
+pub(crate) fn is_scope_snapshot(event: &LinkEvent, scope: &Scope) -> bool {
+    matches!(
+        event,
+        LinkEvent::Host(frame)
+            if matches!(
+                frame.as_ref(),
+                Server::Snapshot { scopes, .. }
+                    if scopes.len() == 1 && &scopes[0].scope == scope
+            )
+    )
 }
 
 impl Drop for Session {
@@ -413,4 +570,8 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
         socket: link.socket,
         events,
     })
+}
+
+pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
+    Ok(Link::open(&client)?.overview)
 }

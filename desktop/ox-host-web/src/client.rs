@@ -122,8 +122,14 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
         };
         io::Error::new(kind, e.without_url())
     })?;
-    match response.status() {
-        s if s.is_success() => Ok(response),
+    status_result(response.status(), denied)?;
+    Ok(response)
+}
+
+/// Preserve the kind of HTTP conflicts for callers that can recover from them.
+fn status_result(status: reqwest::StatusCode, denied: &str) -> io::Result<()> {
+    match status {
+        s if s.is_success() => Ok(()),
         reqwest::StatusCode::BAD_REQUEST => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The OX host did not accept this request.",
@@ -141,6 +147,10 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
         reqwest::StatusCode::FORBIDDEN => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             denied.to_owned(),
+        )),
+        s @ reqwest::StatusCode::CONFLICT => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("OX host returned {s}"),
         )),
         s => Err(io::Error::other(format!("OX host returned {s}"))),
     }
@@ -854,6 +864,20 @@ impl PairedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_is_reported_as_a_stale_snapshot() {
+        let error = status_result(reqwest::StatusCode::CONFLICT, "denied").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn forbidden_keeps_the_callers_denied_message() {
+        let error = status_result(reqwest::StatusCode::FORBIDDEN, "pair again").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "pair again");
+    }
+
     #[test]
     fn manual_pairing_defaults_to_serve_port_and_invites_preserve_their_origin() {
         for address in ["build.tail.ts.net", "https://build.tail.ts.net/"] {
