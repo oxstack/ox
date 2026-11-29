@@ -1,5 +1,3 @@
-mod session_actions;
-
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -2265,3 +2263,5 @@ fn excerpt(text: &str) -> String {
         None => text.to_owned(),
     }
 }
+
+mod session_actions;
