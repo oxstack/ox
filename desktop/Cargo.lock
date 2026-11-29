@@ -5180,6 +5180,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

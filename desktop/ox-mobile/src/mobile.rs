@@ -34,6 +34,7 @@ use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
+    origin::{LinkedWorkerSummary, linked_worker_roster},
     runtime::{RequestId, Route},
     slash::{self, Suggestion},
     store::{Connection, Store, replica::ReplicaDrafts},
@@ -64,6 +65,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    Usage,
     Pair,
     Appearance,
     TextSize,
@@ -77,6 +79,7 @@ enum Screen {
     Terminal,
     Handoff,
     MoveDestinations,
+    LinkedWorkers,
     Settings,
     Connection,
     ChatGpt,
@@ -181,6 +184,7 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
+    access_picker: access_picker::AccessPicker,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -195,10 +199,18 @@ pub(crate) struct Mobile {
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
+    /// The exact conversation the Usage screen was opened for. The screen
+    /// reads the live store; this identity keeps a selection change, route
+    /// change or unpair from showing another conversation's numbers.
+    usage_open: Option<usage::Binding>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
     session: Option<Session>,
+    /// The conversation whose linked-worker list is open. The list itself is
+    /// always read from the live store; this only remembers which thread the
+    /// user opened it for so an authority change can close it.
+    linked_workers_owner: Option<(Scope, String)>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
@@ -385,6 +397,7 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
+            access_picker: access_picker::AccessPicker::default(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -403,10 +416,12 @@ impl Mobile {
             },
             folders: None,
             details,
+            usage_open: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
             session: None,
+            linked_workers_owner: None,
             drafts: HashMap::new(),
             file_patch: None,
             turn_review: None,
@@ -702,7 +717,8 @@ impl Mobile {
                 if self
                     .session_actions
                     .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread)) =>
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner()) =>
             {
                 ComposerOwner::Hidden
             }
@@ -879,12 +895,20 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         self.session_actions.navigate();
+        self.access_picker.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
                 self.busy = false;
             }
             self.catalog.stop();
+        }
+        let returning_from_linked_workers =
+            self.screen == Screen::LinkedWorkers && screen == Screen::Conversation;
+        // The linked-worker list belongs to the conversation in front. Leaving
+        // either surface closes it; opening it again re-reads the active thread.
+        if screen != Screen::LinkedWorkers {
+            self.linked_workers_owner = None;
         }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
@@ -934,8 +958,14 @@ impl Mobile {
         self.screen = screen;
         self.error = None;
         self.notice = None;
-        if returning_to_conversation {
+        if returning_to_conversation || returning_from_linked_workers {
             self.refresh_conversation(window, cx);
+        }
+        if screen != Screen::Usage {
+            let left_usage = self.usage_open.take().is_some();
+            if left_usage && screen == Screen::Conversation {
+                self.refresh_conversation(window, cx);
+            }
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
@@ -1360,11 +1390,22 @@ impl Mobile {
                                     .and_then(|id| {
                                         events.iter().find_map(|event| handoff::reply(id, event))
                                     });
+                                // Only the source host's answer to this move's
+                                // own request settles a scheduled move.
+                                let move_reply =
+                                    app.move_destinations.request_id().and_then(|id| {
+                                        events
+                                            .iter()
+                                            .find_map(|event| move_destinations::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
                                 }
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = move_reply {
+                                    app.move_destinations.finish(reply);
                                 }
                                 // An archived thread leaves every client's list. If it was
                                 // the open conversation, go back to the list the way the
@@ -1376,7 +1417,9 @@ impl Mobile {
                                                 && store.archived_threads().contains(id)
                                         })
                                 });
-                                if archived_open && app.screen == Screen::Conversation {
+                                if archived_open
+                                    && matches!(app.screen, Screen::Conversation | Screen::Usage)
+                                {
                                     let requested = app.session_actions.archive_requested();
                                     app.navigate(Screen::Sessions, window, cx);
                                     app.session_actions.archived(requested);
@@ -1392,6 +1435,15 @@ impl Mobile {
                                     app.creating = false;
                                     #[cfg(target_os = "ios")]
                                     app.continue_new_conversation();
+                                }
+                                let owner = app.owner().map(str::to_owned);
+                                let scope = app.scope.clone();
+                                if let Some(session) = app.session.as_ref() {
+                                    app.access_picker.reconcile(
+                                        &session.store,
+                                        scope.as_ref(),
+                                        owner.as_deref(),
+                                    );
                                 }
                                 app.refresh_conversation(window, cx);
                                 if from_catalog {
@@ -1502,6 +1554,13 @@ impl Mobile {
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner().map(str::to_owned);
+        // The authoritative thread changed under the open list (a different
+        // conversation was selected or the connection was replaced). Close it
+        // rather than keep showing another thread's workers.
+        if self.screen == Screen::LinkedWorkers && !self.linked_workers_current() {
+            self.navigate(Screen::Conversation, window, cx);
+            return;
+        }
         let (len, prepended) = owner
             .as_deref()
             .and_then(|id| self.store()?.transcript(id))
@@ -1746,7 +1805,7 @@ impl Mobile {
     /// The opened conversation may be reviewed for a move only when the host's
     /// signed capabilities say so. This is the same test the browser's move
     /// controls use before they show the move menu.
-    fn can_review_move_destinations(&self) -> bool {
+    pub(crate) fn can_review_move_destinations(&self) -> bool {
         let Some(store) = self.store() else {
             return false;
         };
@@ -2317,6 +2376,7 @@ impl Render for Mobile {
         self.sync_native_composer();
 
         let (title, back) = match self.screen {
+            Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Pair => ("OX Mobile", None),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
@@ -2330,6 +2390,7 @@ impl Render for Mobile {
             Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
+            Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
@@ -2371,6 +2432,7 @@ impl Render for Mobile {
                 )))
             });
         let body: AnyElement = match self.screen {
+            Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
@@ -2387,6 +2449,7 @@ impl Render for Mobile {
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::MoveDestinations => destination_review::screen(self, cx).into_any_element(),
+            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
@@ -3227,10 +3290,87 @@ impl Mobile {
             .into_any_element()
     }
 
+    fn linked_workers_current(&self) -> bool {
+        self.linked_workers_owner
+            .as_ref()
+            .is_some_and(|(scope, thread)| {
+                self.scope.as_ref() == Some(scope) && self.owner() == Some(thread.as_str())
+            })
+    }
+
+    /// The active conversation's linked-worker roster. It comes only from the
+    /// signed `linked_workers` host mark of the thread selected in the store,
+    /// and entries this build cannot decode are skipped.
+    fn linked_workers(&self) -> Vec<LinkedWorkerSummary> {
+        let Some(owner) = self.owner() else {
+            return Vec::new();
+        };
+        self.store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| store.session_mark(owner, "linked_workers"))
+            .map(linked_worker_roster)
+            .unwrap_or_default()
+    }
+
+    /// Read-only list of the work this conversation dispatched to linked hosts.
+    /// It shows a compact title, the existing status label and the route; it
+    /// never exposes phone targets, target scopes, IDs or paths.
+    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("linked-workers");
+        if !self.linked_workers_current() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation changed. Open Linked workers again."),
+            );
+        }
+        if !self
+            .store()
+            .is_some_and(|store| store.state() == &Connection::Ready)
+        {
+            return view.child("Reconnect to the host to see linked workers.");
+        }
+        let workers = self.linked_workers();
+        if workers.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation has no linked workers."),
+            );
+        }
+        view.children(workers.iter().map(|worker| {
+            let title = worker
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Worker");
+            let title = match worker.name.trim() {
+                "" => title.to_owned(),
+                host => format!("{title} on {host}"),
+            };
+            let meta = format!("{} · {}", worker.status_label(), worker.route.label());
+            column()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(meta),
+                )
+        }))
+    }
+
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
+        let linked_count = self.linked_workers().len();
         let title = owner
             .and_then(|id| store?.threads().iter().find(|thread| thread.id == id))
             .map_or(
@@ -3286,6 +3426,9 @@ impl Mobile {
                     .when_some(self.session_actions_button(cx), |row, actions| {
                         row.child(actions)
                     })
+                    .when_some(self.access_picker_button(cx), |row, permissions| {
+                        row.child(permissions)
+                    })
                     .when(owner.is_some() && !self.creating, |row| {
                         row.child(
                             div()
@@ -3308,6 +3451,21 @@ impl Mobile {
                     }),
             )
             .when_some(live_activity, |view, control| view.child(control))
+            .when(linked_count > 0, |view| {
+                view.child(
+                    button("linked-workers", format!("Linked workers ({linked_count})")).on_click(
+                        cx.listener(|app, _, window, cx| {
+                            if let Some((scope, owner)) =
+                                app.scope.clone().zip(app.owner().map(str::to_owned))
+                                && !app.linked_workers().is_empty()
+                            {
+                                app.linked_workers_owner = Some((scope, owner));
+                                app.navigate(Screen::LinkedWorkers, window, cx);
+                            }
+                        }),
+                    ),
+                )
+            })
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()
@@ -3332,6 +3490,7 @@ impl Mobile {
                         })),
                 )
             })
+            .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
@@ -3353,6 +3512,9 @@ impl Mobile {
                 )
             })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.access_picker_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
             .when_some(store.and_then(Store::notice), |view, notice| {
@@ -4122,4 +4284,6 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+mod access_picker;
 mod session_actions;
+mod usage;
