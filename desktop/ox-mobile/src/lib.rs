@@ -14,6 +14,11 @@ mod provider_key_prompt;
 mod provider_keys;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod updates;
+
+#[cfg(target_os = "android")]
+mod android_ime;
 
 pub mod push;
 

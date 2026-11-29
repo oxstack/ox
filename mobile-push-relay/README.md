@@ -82,6 +82,11 @@ the adapter with `targetField: 'fid'` and pass the installation ID as
 registration tokens. Both send a single destination in the
 [FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
 
+The Android alert uses the app's `dev.ox.mobile.action.APPROVAL` intent action
+and carries only the opaque `approval_ref` in its data. The Firebase client
+handles the notification directly so the tap can carry the typed intent. The
+paired host remains responsible for looking up and authorizing the request.
+
 ## Durable event storage
 
 `SqliteRelayStore` is the pilot storage implementation. It uses the built-in
