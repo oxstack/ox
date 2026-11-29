@@ -10,7 +10,7 @@
 //! The phase comes from the replica's authoritative active turn and its
 //! matching pending approval, never from a local "sending" guess.
 //!
-//! Calls are de-duplicated by absolute phase. Fresh host updates can renew a
+//! Calls with the same phase and timer anchor are de-duplicated. Fresh host updates can renew a
 //! confirmed phase once per minute. After two minutes without a renewed phase,
 //! the widget shows its neutral "Status unavailable" presentation.
 
@@ -76,7 +76,7 @@ pub(crate) enum Command {
 pub(crate) struct Preview<K> {
     scope: K,
     thread: String,
-    phase: Option<Phase>,
+    presentation: Option<(Phase, Option<f64>)>,
     run: Option<String>,
     run_started_at: Option<f64>,
     last_sent_at: Option<f64>,
@@ -87,7 +87,7 @@ impl<K: PartialEq> Preview<K> {
         Self {
             scope,
             thread,
-            phase: None,
+            presentation: None,
             run: None,
             run_started_at: None,
             last_sent_at: None,
@@ -105,7 +105,7 @@ impl<K: PartialEq> Preview<K> {
     /// Whether an activity is currently shown, as opposed to only opted in
     /// while the conversation is idle.
     pub(crate) fn is_shown(&self) -> bool {
-        self.phase.is_some()
+        self.presentation.is_some()
     }
 
     /// Turn one authoritative observation into the next C call.
@@ -144,7 +144,7 @@ impl<K: PartialEq> Preview<K> {
     /// End the activity once. Ending an activity that is not shown does
     /// nothing, so leaving and switching away can call this freely.
     pub(crate) fn end(&mut self) -> Option<Command> {
-        self.phase.take()?;
+        self.presentation.take()?;
         self.run = None;
         self.run_started_at = None;
         self.last_sent_at = None;
@@ -155,11 +155,12 @@ impl<K: PartialEq> Preview<K> {
         let refresh = self
             .last_sent_at
             .is_none_or(|last| now - last >= REFRESH_AFTER);
-        if self.phase == Some(phase) && !refresh {
+        let presentation = (phase, started_at);
+        if self.presentation == Some(presentation) && !refresh {
             return None;
         }
-        let first = self.phase.is_none();
-        self.phase = Some(phase);
+        let first = self.presentation.is_none();
+        self.presentation = Some(presentation);
         self.last_sent_at = Some(now);
         if first && phase == Phase::Running {
             Some(Command::Start {
@@ -240,6 +241,20 @@ mod tests {
         );
         assert!(preview.is_shown());
         assert_eq!(preview.observe(running("turn-1"), 1_001.0), None);
+    }
+
+    #[test]
+    fn a_new_running_turn_updates_the_anchor_without_waiting_for_a_refresh() {
+        let mut preview = preview();
+        preview.observe(running("turn-1"), 1_000.0);
+        assert_eq!(
+            preview.observe(running("turn-2"), 1_010.0),
+            Some(Command::Update {
+                phase: Phase::Running,
+                started_at: Some(1_010.0),
+            })
+        );
+        assert_eq!(preview.observe(running("turn-2"), 1_011.0), None);
     }
 
     #[test]
