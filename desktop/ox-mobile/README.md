@@ -552,9 +552,11 @@ The signing environment uses these values with the existing App Store Connect ke
 | `APPLE_IOS_APP_STORE_PROFILE_BASE64` | Base64 App Store Connect provisioning profile for `dev.ox.mobile` using that identity |
 
 The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
-`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After Apple processes
-the build, select it in an internal TestFlight group and add your
-App Store Connect user as a tester.
+`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After an accepted upload,
+the release job checks the processing state of that exact build and records it
+in the run summary. Apple can still be processing the build when this check
+ends. After processing, select the build in an internal TestFlight group and
+add your App Store Connect user as a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
 
 For the approval push pilot, enable Push Notifications for `dev.ox.mobile`
 in Apple Developer and regenerate its App Store Connect provisioning profile.
