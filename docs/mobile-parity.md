@@ -17,7 +17,7 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects the code on `main` at `1fcc21a`. The gates
+The status column reflects the code on `main` at `7e064e4`. The gates
 below track device verification and release evidence.
 
 ### Status words
@@ -71,7 +71,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Input is masked when the host terminal disables echo. Project and session terminal surfaces remain open. |
+| P21 | Host terminal, project terminal and session terminal, with a key bar, masked password input and per-device access. `index.html` `#operator-panel`, `operator.js`, `settings.js` device cards. | native · 3 | `partial` - **Host terminal** opens a reviewed shell on the paired host when the phone has terminal access (#117). Input is masked when the host terminal disables echo. On iPhone, Host settings can require Face ID or passcode before opening a terminal (#119). A dedicated session-terminal entry remains open. |
 | P22 | Grant or revoke terminal access for one paired device. `ox host terminal <device> on / off`; browser shows the grant in Remote access. | native · 4 | `absent`; `host-only` fallback exists in the CLI (`desktop/ox-host/src/main.rs` usage). |
 
 ### 4. Host care
@@ -93,7 +93,7 @@ memory, 6 advanced configuration.
 | P30 | Start a worker: placement host, hardware needs, task, runtime, model, mode and permission; read worker results. `index.html` `#worker-sheet`, `#worker-results`, `app.js` worker handlers. | native · 5 | `partial` - an open mobile conversation shows the linked workers reported for its route and session (#168). Worker launch and result access remain open. |
 | P31 | Continue in another runtime or model with a handoff request. `index.html` `#handoff-form`, `app.js` `handoffRoutes()`. | native · 5 | `present` - **Continue in…** offers supported runtime routes and waits for the paired host to confirm the requested handoff (#169). |
 | P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial` - **Move destinations** shows the paired host’s linked destinations and route and grant eligibility (#179). While a turn is running, **Schedule move to …** requests a move after the turn, then shows the signed progress for that operation (#185). Immediate move, cancel, status refresh, retries and receipt links remain open. |
-| P33 | OX Memory: recent activity, manage project memory, and worker-link memory grants. `index.html` `#memory-activity`, `settings.js` `memory()`, `workerLinks()`. | native · 5 | `partial` - an open conversation shows recent memory activity from the paired host’s session projection (#167). Project memory management and worker-link grants remain open. |
+| P33 | OX Memory: recent activity, manage project memory, and worker-link memory grants. `index.html` `#memory-activity`, `settings.js` `memory()`, `workerLinks()`. | native · 5 | `partial` - an open conversation shows recent memory activity from the paired host’s session projection (#167). **OX Memory** lists the current project’s stored entries (#173). Editing entries and worker-link grants remain open. |
 
 ### 6. Advanced configuration
 
@@ -112,8 +112,8 @@ Issue #95 requires these native capabilities before PWA retirement.
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The OCI relay (#145) supplies APNs and FCM transport and ordered enrollment. The signed host sender (#161) emits an opaque approval reference, which the paired host checks against a live request (#133). The iPhone has enrollment controls (#143) and cold-start tap routing (#147). The opt-in Android Firebase adapter receives approval notices (#149) and captures the opaque reference from a notification launch intent (#156). Android enrollment controls and routing the captured reference to the live request remain open. End-to-end delivery on signed physical devices remains open. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in `OX_LIVE_ACTIVITY=1` simulator build has an explicit per-conversation, app-local preview driven by the replica's active turn and matching pending ask. It is not in the TestFlight build, has no push, and has not run on a device. | G7 |
-| N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in `OX_LIVE_ACTIVITY=1` simulator build has an explicit per-conversation, app-local preview driven by the replica's active turn and matching pending ask. Xcode CI builds and checks an unsigned arm64 iPhone bundle (#191). TestFlight delivery, push and physical-device behavior remain open. | G7 |
+| N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `partial`. iPhone Host settings can require Face ID or passcode before terminal access (#119). Authentication for key transfer remains open. | G7 |
 
 ## Stays elsewhere, with the reason
 
@@ -138,7 +138,7 @@ need a real run before this document can call anything complete.
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. The iOS check now verifies Keychain access. [Simulator check for #113](https://github.com/oxstack/ox/actions/runs/46212337403/job/141188662187) |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds and launches the Android APK. The Android API 36 emulator exercised keyboard typing and dismissal, and a fixture-signed ARM64 release passed signature and 16 KiB alignment checks. Distribution and keyboard, camera, and notifications on a physical Android device remain open. |
 | G6 Approval push and tap-through | The [relay on main passed tests and the non-root OCI runtime check](https://github.com/oxstack/ox/actions/runs/46228148582). The signed host sender and iPhone enrollment controls have merged. Verify relay deployment, production APNs and FCM credentials, delivery, and cold-start tap-through on devices. Include expired and resolved approvals and an offline host. |
-| G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). Verify live session status, signed extension packaging, and Face ID or passcode on a physical iPhone. |
+| G7 Live Activity and biometric gate | The opt-in Live Activity preview follows the selected conversation and passed [iOS 27 simulator verification](https://github.com/oxstack/ox/actions/runs/46238610742). The [unsigned arm64 iPhone package](https://github.com/oxstack/ox/actions/runs/46250744473/job/141308179842) contains the device widget. Verify signed installation, session status, and Face ID or passcode on a physical iPhone. |
 | G8 Accessibility and input on both platforms | The UIKit editor passed simulator launch and input-layout checks for #100. The 320 × 640 API 36 emulator exercised the onscreen keyboard, appearance changes and the largest app text size. VoiceOver, TalkBack, iPhone Dynamic Type, dictation, selection, and hardware keyboard behavior remain open. |
 | G9 A phone-only setup | ChatGPT and Claude Code sign-in, one custom provider with a static model, provider API-key entry, and paired-device management are available in the app. Run the end-to-end setup from a physical phone against a headless host. |
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
