@@ -455,6 +455,7 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_actions.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -465,7 +466,6 @@ impl Mobile {
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
-        self.session_actions.navigate();
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -1372,14 +1372,6 @@ impl Render for Mobile {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(header)
-            .when_some(self.error.as_ref(), |root, error| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                )
-            })
             .when_some(
                 self.session_actions.feedback().map(str::to_owned),
                 |root, feedback| {
@@ -1391,6 +1383,14 @@ impl Render for Mobile {
                     )
                 },
             )
+            .when_some(self.error.as_ref(), |root, error| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+            })
             .child(body)
     }
 }
@@ -1956,9 +1956,6 @@ impl Mobile {
                         ))
                     }),
             )
-            .when_some(self.session_actions_sheet(cx), |view, sheet| {
-                view.child(sheet)
-            })
             .when_some(memory_activity, |view, labels| {
                 view.child(
                     div()
@@ -1984,6 +1981,9 @@ impl Mobile {
                 )
             })
             .child(self.connection(cx))
+            .when_some(self.session_actions_sheet(cx), |view, sheet| {
+                view.child(sheet)
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
