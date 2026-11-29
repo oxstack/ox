@@ -132,6 +132,7 @@ pub struct Snapshot {
     pub api_provider: Option<String>,
     pub chatgpt_account: Option<String>,
     pub claude_account: bool,
+    #[serde(default)]
     pub presets: Vec<(String, ProviderRow)>,
     pub issues: Vec<String>,
     /// Projects whose sessions grant YOLO to their workers and handoffs by default.
