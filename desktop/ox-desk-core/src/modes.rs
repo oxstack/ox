@@ -263,18 +263,27 @@ pub fn resolve_operator(
 /// Resolve an operator's handoff. A named mode is the operator's choice, as in
 /// [`resolve_operator`]. With no mode named, the target starts the way any new
 /// session of its runtime starts for this user: in the saved start mode
-/// (`saved`, already a level of the target runtime) when there is one. Without
-/// a saved start mode it inherits the source's level.
+/// (`saved`, a preset of the target runtime) when there is one. The saved
+/// preset itself starts, so Default stays Default and is not narrowed to the
+/// Plan preset that shares its level. Without a saved start mode, or with one
+/// that is no preset of the target, it inherits the source's level.
 pub fn resolve_handoff(
     source: Option<Level>,
     request: ModeRequest,
-    saved: Option<Level>,
+    saved: Option<Access>,
     target: Runtime,
 ) -> Result<Resolved, String> {
+    let saved = saved.and_then(|access| Some((access, Level::of(target, access)?)));
     match (request, saved) {
-        (ModeRequest::Inherit, Some(level)) => {
-            resolve_operator(source, ModeRequest::Level(level), target)
-        }
+        (ModeRequest::Inherit, Some((access, level))) => Ok(Resolved {
+            level,
+            access,
+            decision: if Some(level) == source {
+                Decision::Inherited
+            } else {
+                Decision::Operator
+            },
+        }),
         _ => resolve_operator(source, request, target),
     }
 }
@@ -297,20 +306,21 @@ mod tests {
         );
         // "Always YOLO" for Codex is the operator's standing choice for new Codex sessions.
         let saved =
-            resolve_handoff(source, ModeRequest::Inherit, Some(Level::Yolo), Codex).unwrap();
+            resolve_handoff(source, ModeRequest::Inherit, Some(Access::Yolo), Codex).unwrap();
         assert_eq!(
             (saved.access, saved.decision),
             (Access::Yolo, Decision::Operator)
         );
         // It also starts a target whose source could not be verified.
-        let unverified = resolve_handoff(None, ModeRequest::Inherit, Some(Level::Write), Codex);
+        let unverified =
+            resolve_handoff(None, ModeRequest::Inherit, Some(Access::Workspace), Codex);
         assert_eq!(unverified.unwrap().access, Access::Workspace);
         assert!(resolve_handoff(None, ModeRequest::Inherit, None, Codex).is_err());
         // A mode named for this handoff wins over the saved one.
         let named = resolve_handoff(
             source,
             ModeRequest::Level(Level::Read),
-            Some(Level::Yolo),
+            Some(Access::Yolo),
             Codex,
         )
         .unwrap();
@@ -319,7 +329,7 @@ mod tests {
         let same = resolve_handoff(
             Some(Level::Write),
             ModeRequest::Inherit,
-            Some(Level::Write),
+            Some(Access::AcceptEdits),
             Claude,
         )
         .unwrap();
@@ -327,6 +337,22 @@ mod tests {
             (same.access, same.decision),
             (Access::AcceptEdits, Decision::Inherited)
         );
+        // The saved preset itself starts: Default is not narrowed to Plan, which
+        // shares its level, even from a source that writes.
+        let default = resolve_handoff(
+            Some(Level::Write),
+            ModeRequest::Inherit,
+            Some(Access::Default),
+            Claude,
+        )
+        .unwrap();
+        assert_eq!(
+            (default.access, default.level, default.decision),
+            (Access::Default, Level::Read, Decision::Operator)
+        );
+        // A preset of another runtime is no saved mode for this one.
+        let foreign = resolve_handoff(source, ModeRequest::Inherit, Some(Access::Plan), Codex);
+        assert_eq!(foreign.unwrap().decision, Decision::Inherited);
     }
 
     #[test]
