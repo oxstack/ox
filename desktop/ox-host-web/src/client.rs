@@ -101,6 +101,7 @@ pub struct Credential {
 #[derive(Clone)]
 pub struct PairedClient {
     origin: String,
+    local_pairing_id: String,
     key: DeviceKey,
     cookie: header::HeaderValue,
     http: Client,
@@ -593,6 +594,7 @@ impl PairedClient {
         let http = http()?;
         Ok(Self {
             origin,
+            local_pairing_id: credential.identity(),
             key,
             cookie,
             http,
@@ -600,6 +602,11 @@ impl PairedClient {
             fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// A local storage key for this credential's per-pairing preferences.
+    pub fn local_pairing_id(&self) -> &str {
+        &self.local_pairing_id
     }
     pub(crate) async fn post(
         &self,

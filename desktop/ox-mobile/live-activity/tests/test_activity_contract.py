@@ -167,6 +167,50 @@ class ActivityContractTests(unittest.TestCase):
         self.assertIn("void ox_live_activity_end(void);", header)
 
 
+class ShimOrderingContractTests(unittest.TestCase):
+    """The C shim serialises start/update/end instead of racing Tasks."""
+
+    SHIM = "Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift"
+    DISPATCHER = "Sources/OXSessionLiveActivity/OXSessionLiveActivityDispatcher.swift"
+
+    def test_update_copies_the_phase_before_submitting(self):
+        source = read(self.SHIM)
+        start = source.index('@_cdecl("ox_live_activity_update")')
+        end = source.index('@_cdecl("ox_live_activity_end")')
+        body = source[start:end]
+        copy = body.index("String(cString: phaseName)")
+        submit = body.index(".submit(")
+        self.assertLess(copy, submit)
+
+    def test_each_c_function_only_submits_to_the_dispatcher(self):
+        source = read(self.SHIM)
+        self.assertNotIn("Task {", source)
+        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 3)
+        for request in (".start(startedAt:", ".update(phase:", ".end)"):
+            self.assertIn(request, source)
+
+    def test_dispatcher_keeps_one_pending_request(self):
+        source = read(self.DISPATCHER)
+        self.assertEqual(source.count("private var pending: Request?"), 1)
+        self.assertIn("pending = request", source)
+        self.assertIn("guard !scheduled else", source)
+        self.assertIn("private var scheduled = false", source)
+
+    def test_dispatcher_awaits_each_request_before_the_next(self):
+        source = read(self.DISPATCHER)
+        self.assertIn("while let request = mailbox.next()", source)
+        self.assertIn("await handler(request)", source)
+
+    def test_requests_preserve_the_c_start_update_end_meaning(self):
+        source = read(self.DISPATCHER)
+        for case in (
+            "case start(startedAt: Date?)",
+            "case update(phase: OXSessionActivityPhase, startedAt: Date?)",
+            "case end",
+        ):
+            self.assertIn(case, source)
+
+
 class ExtensionInfoTests(unittest.TestCase):
     """Exercise the generated plist locally, without Swift or an SDK."""
 
