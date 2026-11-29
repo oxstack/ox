@@ -7,6 +7,11 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[dev-dependencies]
+# The "Continue in…" form's checks are shared with the phone build and tested
+# on the host, so the core types they use are available to the test target.
+ox-desk-core = { path = "../ox-desk-core" }
+
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
 gpui-component.workspace = true

@@ -1,0 +1,237 @@
+//! The native "Continue in…" form's checks, kept apart from the GPUI screen so
+//! they can be tested on the host.
+//!
+//! The form starts the same typed `Action::StartHandoff(HandoffStart)` the
+//! desktop sheet and the web phone send. This first slice is deliberately
+//! narrow: the destination is this host (`host: None`), the mode is the stock
+//! inherited one, and the form never confirms YOLO. The destination is one of
+//! the host's configured routes from the signed directory, never a route the
+//! phone invents.
+
+use ox_desk_core::{
+    handoff::HandoffStart,
+    host_protocol::Scope,
+    modes::ModeRequest,
+    runtime::{Billing, Route, Runtime},
+};
+
+/// The exact source an open form belongs to. A form may only act while the
+/// phone still shows this scope, thread and paired host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Binding {
+    pub scope: Scope,
+    pub thread: String,
+    pub origin: String,
+}
+
+impl Binding {
+    pub(crate) fn is_current(
+        &self,
+        scope: Option<&Scope>,
+        thread: Option<&str>,
+        origin: &str,
+    ) -> bool {
+        origin == self.origin && scope == Some(&self.scope) && thread == Some(self.thread.as_str())
+    }
+}
+
+/// Handoff has no OpenCode target, so the form does not offer its routes.
+pub(crate) fn supported_routes(routes: &[Route]) -> impl Iterator<Item = &Route> {
+    routes
+        .iter()
+        .filter(|route| route.runtime != Runtime::OpenCode)
+}
+
+/// The route the form starts on: the source's own exact route when the host
+/// still configures it, then another route of the same runtime, then the first
+/// supported route.
+pub(crate) fn default_route(scope: &Scope, routes: &[Route]) -> Option<Route> {
+    routes
+        .iter()
+        .find(|route| **route == scope.route && route.runtime != Runtime::OpenCode)
+        .or_else(|| {
+            routes.iter().find(|route| {
+                route.runtime == scope.route.runtime && route.runtime != Runtime::OpenCode
+            })
+        })
+        .or_else(|| supported_routes(routes).next())
+        .cloned()
+}
+
+/// Build the start request from the form. Every field but the request is
+/// fixed by this slice: local host, the chosen configured route, the stock
+/// inherited mode, and no YOLO confirmation.
+pub(crate) fn start(
+    binding: &Binding,
+    route: &Route,
+    routes: &[Route],
+    request: &str,
+) -> Result<HandoffStart, String> {
+    if !routes.iter().any(|configured| configured == route) {
+        return Err(
+            "That model is no longer configured on this host. Choose another route.".into(),
+        );
+    }
+    let start = HandoffStart {
+        host: None,
+        source: binding.thread.clone(),
+        runtime: route.runtime,
+        model: model_of(route),
+        mode: ModeRequest::default(),
+        request: request.trim().to_owned(),
+        yolo_confirmed: false,
+    };
+    start.validate()?;
+    Ok(start)
+}
+
+/// The wire model: an API alias, or none for the runtime's native account.
+fn model_of(route: &Route) -> Option<String> {
+    match &route.billing {
+        Billing::Api(alias) => Some(alias.clone()),
+        Billing::Subscription => None,
+    }
+}
+
+/// The replica store reports a completed handoff with this exact notice and
+/// any other reply is the host's error text. `Store` does not expose the
+/// request id, so this is the only established signal the phone has.
+pub(crate) fn is_success_notice(notice: &str) -> bool {
+    notice.starts_with("Continued in ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scope(runtime: Runtime, alias: Option<&str>) -> Scope {
+        Scope {
+            project: PathBuf::from("/project"),
+            route: runtime.route(alias.map(str::to_owned)),
+        }
+    }
+
+    fn binding(scope: Scope) -> Binding {
+        Binding {
+            scope,
+            thread: "source-thread".into(),
+            origin: "https://host.example".into(),
+        }
+    }
+
+    fn routes() -> Vec<Route> {
+        vec![
+            Runtime::Codex.route(None),
+            Runtime::Claude.route(None),
+            Runtime::Codex.route(Some("openai/gpt-5".into())),
+            Runtime::OpenCode.route(None),
+        ]
+    }
+
+    #[test]
+    fn the_start_is_local_inherited_and_never_confirms_yolo() {
+        let source = scope(Runtime::Claude, None);
+        let route = Runtime::Codex.route(Some("openai/gpt-5".into()));
+        let start = start(&binding(source), &route, &routes(), "  review this  ").unwrap();
+        assert_eq!(start.host, None);
+        assert_eq!(start.source, "source-thread");
+        assert_eq!(start.runtime, Runtime::Codex);
+        assert_eq!(start.model.as_deref(), Some("openai/gpt-5"));
+        assert_eq!(start.mode, ModeRequest::Inherit);
+        assert_eq!(start.request, "review this");
+        assert!(!start.yolo_confirmed);
+    }
+
+    #[test]
+    fn a_subscription_route_has_no_model_alias() {
+        let source = scope(Runtime::Codex, None);
+        let start = start(
+            &binding(source),
+            &Runtime::Claude.route(None),
+            &routes(),
+            "continue",
+        )
+        .unwrap();
+        assert_eq!(start.runtime, Runtime::Claude);
+        assert_eq!(start.model, None);
+        assert_eq!(start.mode, ModeRequest::default());
+        assert!(!start.yolo_confirmed);
+    }
+
+    #[test]
+    fn a_route_the_host_no_longer_configures_is_refused() {
+        let source = scope(Runtime::Codex, None);
+        let stale = Runtime::Claude.route(Some("gone/model".into()));
+        let error = start(&binding(source), &stale, &routes(), "continue").unwrap_err();
+        assert!(error.contains("no longer configured"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_request_is_refused_before_it_reaches_the_host() {
+        let source = scope(Runtime::Codex, None);
+        let error = start(
+            &binding(source),
+            &Runtime::Codex.route(None),
+            &routes(),
+            "   ",
+        )
+        .unwrap_err();
+        assert_eq!(error, "Write the request for the new session.");
+    }
+
+    #[test]
+    fn a_route_that_cannot_hand_off_is_refused() {
+        let source = scope(Runtime::Codex, None);
+        let opencode = Runtime::OpenCode.route(None);
+        let error = start(&binding(source), &opencode, &routes(), "continue").unwrap_err();
+        assert!(error.contains("OpenCode"), "{error}");
+    }
+
+    #[test]
+    fn the_default_route_is_the_exact_source_then_a_supported_route() {
+        let source = scope(Runtime::Claude, None);
+        assert_eq!(
+            default_route(&source, &routes()),
+            Some(Runtime::Claude.route(None))
+        );
+        let stale = scope(Runtime::Codex, Some("gone/model"));
+        assert_eq!(
+            default_route(&stale, &routes()),
+            Some(Runtime::Codex.route(None)),
+            "the same runtime first"
+        );
+        let unconfigured = scope(Runtime::Antigravity, None);
+        assert_eq!(
+            default_route(&unconfigured, &routes()),
+            Some(Runtime::Codex.route(None)),
+            "OpenCode routes are skipped"
+        );
+        assert_eq!(default_route(&source, &[]), None);
+    }
+
+    #[test]
+    fn a_form_only_matches_its_origin_scope_and_thread() {
+        let source = scope(Runtime::Codex, None);
+        let form = binding(source.clone());
+        assert!(form.is_current(Some(&source), Some("source-thread"), "https://host.example"));
+        assert!(!form.is_current(Some(&source), Some("other-thread"), "https://host.example"));
+        assert!(!form.is_current(
+            Some(&scope(Runtime::Claude, None)),
+            Some("source-thread"),
+            "https://host.example"
+        ));
+        assert!(!form.is_current(
+            Some(&source),
+            Some("source-thread"),
+            "https://other.example"
+        ));
+        assert!(!form.is_current(None, Some("source-thread"), "https://host.example"));
+    }
+
+    #[test]
+    fn only_the_stores_handoff_notice_counts_as_success() {
+        assert!(is_success_notice("Continued in Claude subscription."));
+        assert!(!is_success_notice("The source session is running a turn."));
+    }
+}
