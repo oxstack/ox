@@ -33,9 +33,6 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
-#[path = "signin.rs"]
-mod signin;
-use signin::{Account, ChatGptLogin, TerminalAccess};
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +138,10 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
 }
+
+#[path = "signin.rs"]
+mod signin;
+use signin::{Account, ChatGptLogin, TerminalAccess};
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
