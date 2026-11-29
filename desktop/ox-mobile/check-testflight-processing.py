@@ -22,6 +22,15 @@ MAX_REPLY = 256 * 1024
 PROCESSING_STATES = {"PROCESSING", "FAILED", "INVALID", "VALID"}
 
 
+class LookupResponseError(ValueError):
+    def __init__(self, status):
+        self.status = status
+
+
+class VerificationError(ValueError):
+    """A fixed diagnostic safe to display in the release log."""
+
+
 def base64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
@@ -85,7 +94,7 @@ def get(route, query, bearer):
         )
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError("App Store Connect status lookup failed")
+            raise LookupResponseError(response.status)
         reply = response.read(MAX_REPLY + 1)
         if len(reply) > MAX_REPLY:
             raise ValueError("App Store Connect status reply is too large")
@@ -145,26 +154,24 @@ def processing_state(application, number, bearer):
 
 
 def check(ipa, key, key_id, issuer):
-    number = build_number(ipa)
-    bearer = token(key, key_id, issuer)
-    application = app_id(bearer)
-    deadline = time.monotonic() + 90
-    while True:
-        state = processing_state(application, number, bearer)
-        if state in {"FAILED", "INVALID", "VALID"} or time.monotonic() + 15 >= deadline:
-            return number, state
-        time.sleep(15)
-
-
-def timed_out(*_):
-    raise TimeoutError("App Store Connect status check timed out")
-
-
-def main():
-    signal.signal(signal.SIGALRM, timed_out)
-    signal.alarm(110)
+    stage = "reading the signed IPA"
     try:
-        number, state = check(*sys.argv[1:])
+        number = build_number(ipa)
+        stage = "signing the read-only API token"
+        bearer = token(key, key_id, issuer)
+        stage = "looking up the OX Mobile app"
+        application = app_id(bearer)
+        stage = "looking up the uploaded build"
+        deadline = time.monotonic() + 90
+        while True:
+            state = processing_state(application, number, bearer)
+            if state in {"FAILED", "INVALID", "VALID"} or time.monotonic() + 15 >= deadline:
+                return number, state
+            time.sleep(15)
+    except LookupResponseError as error:
+        raise VerificationError(f"{stage} (HTTP {error.status})") from None
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise VerificationError(f"{stage} (timed out)") from None
     except (
         OSError,
         ValueError,
@@ -176,9 +183,25 @@ def main():
         subprocess.SubprocessError,
         http.client.HTTPException,
     ):
-        # Unexpected replies may include account information. Keep every
-        # failure generic and let the preceding step report upload acceptance.
-        print("App Store Connect processing status could not be verified.")
+        # Source exceptions may include local paths, response data, or account
+        # details. The log contains only the fixed stage and safe HTTP status.
+        raise VerificationError(stage) from None
+
+
+def timed_out(*_):
+    raise TimeoutError("App Store Connect status check timed out")
+
+
+def main():
+    if len(sys.argv) != 5:
+        print("App Store Connect processing check requires the signed IPA and API credentials.")
+        return 1
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(110)
+    try:
+        number, state = check(*sys.argv[1:])
+    except VerificationError as error:
+        print(f"App Store Connect processing status could not be verified while {error}.")
         return 1
     finally:
         signal.alarm(0)

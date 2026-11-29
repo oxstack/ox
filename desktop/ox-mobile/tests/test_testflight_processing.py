@@ -1,5 +1,7 @@
 import base64
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import plistlib
@@ -99,3 +101,43 @@ class TestFlightProcessingTests(unittest.TestCase):
             connection.assert_called_once_with("api.appstoreconnect.apple.com", timeout=8)
             handle.request.assert_called_once()
             handle.close.assert_called_once()
+
+    def test_reports_only_the_failed_stage_and_http_status(self):
+        for app_status, build_status, stage in [
+            (403, None, "looking up the OX Mobile app (HTTP 403)"),
+            (None, 400, "looking up the uploaded build (HTTP 400)"),
+        ]:
+            with (
+                self.subTest(stage=stage),
+                patch.object(processing.sys, "argv", ["check", "ipa", "key", "id", "issuer"]),
+                patch.object(processing, "build_number", return_value="200.2"),
+                patch.object(processing, "token", return_value="fixture-private-token"),
+                patch.object(processing, "get") as get,
+                redirect_stdout(StringIO()) as out,
+            ):
+                if app_status:
+                    get.side_effect = processing.LookupResponseError(app_status)
+                else:
+                    get.side_effect = [
+                        [{"id": "fixture-app", "attributes": {"bundleId": processing.BUNDLE_ID}}],
+                        processing.LookupResponseError(build_status),
+                    ]
+                self.assertEqual(processing.main(), 1)
+                self.assertEqual(
+                    out.getvalue(),
+                    f"App Store Connect processing status could not be verified while {stage}.\n",
+                )
+
+    def test_reports_a_fixed_message_for_local_errors_and_timeouts(self):
+        args = ("fixture-path", "fixture-key", "fixture-id", "fixture-issuer")
+        with patch.object(processing, "build_number", side_effect=KeyError("fixture-path")):
+            with self.assertRaisesRegex(processing.VerificationError, "^reading the signed IPA$"):
+                processing.check(*args)
+        with (
+            patch.object(processing, "build_number", return_value="200.2"),
+            patch.object(processing, "token", side_effect=subprocess.TimeoutExpired("fixture-key", 5)),
+            self.assertRaisesRegex(
+                processing.VerificationError, r"^signing the read-only API token \(timed out\)$"
+            ),
+        ):
+            processing.check(*args)
