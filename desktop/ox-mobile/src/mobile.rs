@@ -1,6 +1,5 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
-use crate::devices;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -39,7 +38,7 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
-use crate::file_change;
+use crate::{devices, file_change};
 
 #[cfg(target_os = "ios")]
 mod notifications;
@@ -637,11 +636,11 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
-        self.devices = devices::Devices::default();
         self.updates.reset();
         self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
+        self.devices = devices::Devices::default();
         // A new pairing has a different host; an open handoff form is stale.
         self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
@@ -1775,20 +1774,20 @@ impl Mobile {
                     updates::refresh(app, window, cx);
                 },
             )))
+            .child(
+                button("paired-devices", "Paired devices").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Devices, window, cx);
+                        devices::refresh(app, window, cx);
+                    },
+                )),
+            )
             .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(
                     |app, _, window, cx| {
                         app.navigate(Screen::Running, window, cx);
                         running::refresh(app, window, cx);
-                    },
-                )),
-            )
-            .child(
-                button("paired-devices", "Paired devices").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.navigate(Screen::Devices, window, cx);
-                        devices::refresh(app, window, cx);
                     },
                 )),
             )
