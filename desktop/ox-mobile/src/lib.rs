@@ -179,5 +179,5 @@ fn android_main(app: android_activity::AndroidApp) {
         .run(launch);
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod image_attachments;
