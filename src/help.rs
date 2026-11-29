@@ -238,11 +238,13 @@ Checks and next steps
   ox doctor               Check files, providers and saved accounts. It prints
                           home: and a next: line with the command to run.
   ox doctor --fix         Repair what ox can repair; files are backed up first.
-  ox host pair [--port N] Pair a desktop or phone over your tailnet (default HTTPS port 8443).
+  ox host pair [--port N] Pair a desktop or phone over your tailnet (default HTTPS port 8443);
+                          prints a QR code, address and 12-character code.
   ox host pair --worker-host  Create an invitation for a worker host.
   ox host pair --terminal Include terminal access for the device that pairs.
   ox host pair --for LOGIN Only that Tailscale login may redeem the invitation.
-  ox host pair --window    Wait five minutes for a device on the tailnet to pair, with no code.
+  ox host pair --window    Wait five minutes for any device on the tailnet to pair, with no code.
+  ox host pending          List devices waiting to pair through a window; approve <id> or deny <id>.
   ox host name [NAME]     Show or change the name shown on paired devices.
   ox host policy          Show the host mode policy. Use set POLICY to change it.
   ox host project add DIR  Keep a checkout available on a headless host. Use list or remove DIR to manage it.

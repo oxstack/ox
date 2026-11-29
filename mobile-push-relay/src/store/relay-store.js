@@ -43,6 +43,7 @@ export const EnqueueStatus = Object.freeze({
   RATE_LIMITED: 'rate_limited',
   NOT_REGISTERED: 'not_registered',
   REVOKED: 'revoked',
+  STALE_REGISTRATION: 'stale_registration',
 });
 
 /**
@@ -111,8 +112,23 @@ export class RelayStore {
    * token or provider increments the generation and invalidates outstanding
    * queued and leased deliveries for that registration.
    *
-   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string }} request
-   * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration }>}
+   * A versioned request supplies both `version` (a positive safe integer) and
+   * `operationExpiresAt` (epoch milliseconds). It is applied only if it is
+   * newer than the fence for this binding, or an exact repeat of the recorded
+   * operation; the result carries `version` so the caller can echo it.
+   * `operationExpiresAt` must be strictly after the store clock inside the
+   * write transaction and no more than five minutes ahead.
+   *
+   * Throws `StaleOperationError` for an older version, a same-version request
+   * with a different operation, provider or token, an unversioned request on a
+   * binding that has ever been versioned, and a versioned register on a final
+   * revoked binding. Throws `FenceCapacityError` when the host's bounded fence
+   * set is full and no revoke fence is prunable; that error carries
+   * `retryAfterMs` only when a revoke fence will age out. Neither error
+   * carries an identifier or token.
+   *
+   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, version?: number, operationExpiresAt?: number }} request
+   * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration, version?: number }>}
    */
   async registerInstallation(_request) {
     throw new NotImplementedError('registerInstallation');
@@ -124,8 +140,18 @@ export class RelayStore {
    * the provider routing token from the logical registration row in the same
    * transaction.
    *
-   * @param {{ hostId: string, installationId: string }} request
-   * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration }>}
+   * A versioned revoke follows the same fence rules as a register. It is
+   * final: a versioned register on that binding is refused afterwards. A
+   * versioned revoke of a binding that does not exist records the tombstone
+   * first and reports the same `revoked` success, so a retry is identical and
+   * a delayed older register cannot create the binding. The result carries
+   * `version` when the request was versioned. An active register fence is
+   * never pruned. A revoke fence may be pruned after the operation lifetime
+   * when a revoked registration retains its `ordered` marker and no token.
+   * A tombstone without a registration row remains durable.
+   *
+   * @param {{ hostId: string, installationId: string, version?: number, operationExpiresAt?: number }} request
+   * @returns {Promise<{ status: 'revoked'|'not_found', invalidatedDeliveries: number, registration?: Registration, version?: number }>}
    */
   async revokeInstallation(_request) {
     throw new NotImplementedError('revokeInstallation');
@@ -140,11 +166,14 @@ export class RelayStore {
    * Duplicates and rejected events do not. A delivery whose event has already
    * expired is rejected with `expired`.
    *
-   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number }} request
+   * `registrationVersion`, when supplied, must identify the active ordered
+   * registration. Matching uses the host's confirmed operation version.
+   *
+   * @param {{ hostId: string, installationId: string, eventRef: string, expiresAt: Date|number, registrationVersion?: number }} request
    * @returns {Promise<
    *   | { status: 'queued', delivery: Delivery }
    *   | { status: 'duplicate', delivery: Delivery }
-   *   | { status: 'expired'|'not_registered'|'revoked' }
+   *   | { status: 'expired'|'not_registered'|'revoked'|'stale_registration' }
    *   | { status: 'rate_limited', retryAfterMs: number }
    * >}
    */

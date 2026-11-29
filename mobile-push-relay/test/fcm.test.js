@@ -67,7 +67,11 @@ test('sends fixed copy, the opaque reference and an expiry-bounded ttl', async (
       token: DEVICE_TOKEN,
       notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
       data: { approval_ref: APPROVAL_REF },
-      android: { priority: 'high', ttl: '600s' },
+      android: {
+        priority: 'high',
+        ttl: '600s',
+        notification: { click_action: 'dev.ox.mobile.action.APPROVAL', proxy: 'DENY' },
+      },
     },
   });
   assert.deepEqual(
@@ -77,7 +81,11 @@ test('sends fixed copy, the opaque reference and an expiry-bounded ttl', async (
         token: 'device-token',
         notification: { title: 'OX needs your approval', body: 'Open OX to review this request.' },
         data: { approval_ref: 'ref-value-123456' },
-        android: { priority: 'high', ttl: '5s' },
+        android: {
+          priority: 'high',
+          ttl: '5s',
+          notification: { click_action: 'dev.ox.mobile.action.APPROVAL', proxy: 'DENY' },
+        },
       },
     },
   );
@@ -94,7 +102,11 @@ test('sends a Firebase installation ID as the only FCM destination', async () =>
     fid: installationId,
     notification: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY },
     data: { approval_ref: APPROVAL_REF },
-    android: { priority: 'high', ttl: '600s' },
+    android: {
+      priority: 'high',
+      ttl: '600s',
+      notification: { click_action: 'dev.ox.mobile.action.APPROVAL', proxy: 'DENY' },
+    },
   });
 });
 
