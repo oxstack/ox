@@ -17,8 +17,9 @@ PRs. Map its rows here if the handoff becomes available.
 - The native client and its shared transport are wired through
   `desktop/ox-mobile`.
 
-The status column reflects code at PR #97's `116f512`. Update it as features
-land and record device verification in the gates below.
+The status column reflects the shipped native client from #97 and production
+evidence through #112. Update it as features land and record device
+verification in the gates below.
 
 ### Status words
 
@@ -49,7 +50,7 @@ memory, 6 advanced configuration.
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
 | P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `partial` - projects and routes are listed (`mobile.rs` `projects_screen`, `routes_screen`). The phone cannot browse or add a project, and cannot start in a project the host has not registered. |
 | P8 | Start a new conversation on a route. `index.html` `#create`. | native · 1 | `present` - New conversation in `sessions_screen`, then the shared composer. |
-| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial` - the TestFlight workflow exists here, but it is not on `main` yet, so its `main`-only upload job cannot have run. See gate G1. |
+| P9 | Install the client: Home Screen install today, TestFlight/App Store for native. `index.html` `#pair-install`, `settings.js` `phone()`, `.github/workflows/mobile.yml`. | native · 1 | `partial` - the signed TestFlight upload from `main` succeeded. App Store Connect processing, internal tester access, and device installation still need verification. See G1. |
 
 ### 2. Daily sessions
 
