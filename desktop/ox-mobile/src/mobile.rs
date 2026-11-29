@@ -1,7 +1,7 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 use crate::{
-    catalog, keyboard_on_tap,
+    catalog, host_details, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     updates,
@@ -43,6 +43,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    HostDetails,
     Updates,
     InputTest,
 }
@@ -86,6 +87,7 @@ pub(crate) struct Mobile {
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
+    pub(crate) details: host_details::Details,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -140,7 +142,8 @@ impl Mobile {
                 .auto_grow(2, 5)
                 .placeholder("Message")
         });
-        let subscriptions = vec![
+        let details = host_details::Details::new(window, cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
             #[cfg(target_os = "android")]
@@ -156,6 +159,7 @@ impl Mobile {
                 }
             }),
         ];
+        subscriptions.extend(details.subscriptions(window, cx));
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         let catalog = catalog::Catalog::new(window, cx);
@@ -184,6 +188,7 @@ impl Mobile {
             client: None,
             origin: String::new(),
             updates: updates::Updates::default(),
+            details,
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -403,6 +408,9 @@ impl Mobile {
         if self.screen == Screen::Updates && screen != Screen::Updates {
             self.updates.cancel();
         }
+        if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
+            self.details.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -462,6 +470,7 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.updates.reset();
+        self.details.reset(window, cx);
         self.folders = None;
         self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
@@ -948,6 +957,7 @@ impl Mobile {
                         app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
+                        app.details.reset(window, cx);
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -1005,6 +1015,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
@@ -1039,6 +1050,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
@@ -1357,6 +1369,12 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(button("host-details", "Host details").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.navigate(Screen::HostDetails, window, cx);
+                    host_details::refresh(app, window, cx);
+                },
+            )))
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);

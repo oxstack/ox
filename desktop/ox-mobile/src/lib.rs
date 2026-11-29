@@ -4,6 +4,8 @@
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
