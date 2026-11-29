@@ -72,7 +72,9 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     crate::credentials::clear()?;
     #[cfg(target_os = "ios")]
-    let _ = crate::push::settings::clear_intent();
+    let _ = crate::push::settings::clear_intent(client.local_pairing_id());
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    let _ = crate::android_alerts::Intent::clear(client.local_pairing_id());
     Ok(revoked.err().map(|_| {
         "Pairing removed from this phone. Remove the device on the host to revoke it there.".into()
     }))
