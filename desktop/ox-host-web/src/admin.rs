@@ -118,12 +118,12 @@ pub struct WorkerGrant {
     /// Stable ID of the OX host that redeemed this invitation.
     pub source: String,
     pub may_launch: bool,
-    /// Receiver-side opt-in for `/api/memory/sync`. Links paired before this
-    /// grant existed read as `false`, so memory sync is denied until the
-    /// receiving host grants it explicitly.
+    /// Receiver-side grant for `/api/memory/sync`. New links start with it
+    /// on. A link stored without the field reads as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_sync_memory: bool,
-    /// A destination opt-in tied to this paired key.
+    /// Whether this destination accepts session moves from the source. New
+    /// links start with it on. A link stored without the field reads as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_accept_moves: bool,
     pub ceiling: ox_desk_core::modes::Level,

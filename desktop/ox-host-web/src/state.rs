@@ -764,18 +764,17 @@ impl State {
         }
         let mut grant = crate::admin::WorkerGrant {
             source: source.to_ascii_lowercase(),
-            // Worker launches are the reason a link exists; memory sync is a
-            // separate opt-in the receiving host grants after pairing.
+            // A new link starts with every grant on. The receiving host
+            // turns off what it does not want this source to do.
             may_launch: true,
-            may_sync_memory: false,
-            may_accept_moves: false,
+            may_sync_memory: true,
+            may_accept_moves: true,
             ceiling: ox_desk_core::modes::Level::Yolo,
         };
         // A replacement key keeps restrictions the receiver already set for
         // this source and this Tailscale login, even while the new key is
         // still being persisted. A different login starts from the defaults,
-        // so it can never inherit a grant, such as memory sync, that the
-        // receiver gave to someone else.
+        // so one login's restrictions never narrow another's link.
         for prior in self
             .disk
             .devices
@@ -785,8 +784,8 @@ impl State {
             .filter(|w| w.source == grant.source)
         {
             grant.may_launch &= prior.may_launch;
-            // A replacement key keeps a grant the receiver already made.
-            grant.may_sync_memory |= prior.may_sync_memory;
+            grant.may_sync_memory &= prior.may_sync_memory;
+            grant.may_accept_moves &= prior.may_accept_moves;
             grant.ceiling = grant.ceiling.min(prior.ceiling);
         }
         Some(grant)
@@ -1479,7 +1478,7 @@ mod tests {
             panic!("accepted request");
         };
         let id = s.identity("alice@example.test", &token).unwrap();
-        // The receiver narrows the link and then grants memory sync.
+        // The receiver narrows the link and turns memory sync off.
         s.update(|d| {
             let grant = d
                 .devices
@@ -1490,17 +1489,17 @@ mod tests {
                 .as_mut()
                 .unwrap();
             grant.may_launch = false;
-            grant.may_sync_memory = true;
+            grant.may_sync_memory = false;
             grant.ceiling = Level::Read;
         })
         .unwrap();
         let alice = s.worker_grant_for("alice@example.test", source).unwrap();
-        assert!(!alice.may_launch && alice.may_sync_memory);
+        assert!(!alice.may_launch && !alice.may_sync_memory && alice.may_accept_moves);
         assert_eq!(alice.ceiling, Level::Read);
-        // Another Tailscale login may claim the same source UUID, and must not
-        // inherit a grant given to Alice, least of all memory sync.
+        // Another Tailscale login may claim the same source UUID. It starts
+        // from the defaults instead of Alice's edited link.
         let bob = s.worker_grant_for("bob@example.test", source).unwrap();
-        assert!(bob.may_launch && !bob.may_sync_memory);
+        assert!(bob.may_launch && bob.may_sync_memory && bob.may_accept_moves);
         assert_eq!(bob.ceiling, Level::Yolo);
     }
     #[test]
@@ -1573,20 +1572,20 @@ mod tests {
         let original = state.worker_grant(&id).unwrap().clone();
         assert_eq!(original.ceiling, Level::Yolo);
         assert!(
-            !original.may_sync_memory,
-            "memory sync needs an explicit receiver-side grant"
+            original.may_sync_memory && original.may_accept_moves,
+            "a new link starts with memory sync and session moves on"
         );
         state
-            .edit_worker(&id, &original, true, Level::Yolo, Some(true), None)
+            .edit_worker(&id, &original, true, Level::Yolo, Some(false), None)
             .unwrap();
         let granted = state.worker_grant(&id).unwrap().clone();
-        assert!(granted.may_sync_memory && granted.may_launch);
+        assert!(!granted.may_sync_memory && granted.may_accept_moves && granted.may_launch);
         // `None` leaves the memory grant alone while other access changes.
         state
             .edit_worker(&id, &granted, false, Level::Read, None, None)
             .unwrap();
         let restricted = state.worker_grant(&id).unwrap().clone();
-        assert!(restricted.may_sync_memory && !restricted.may_launch);
+        assert!(!restricted.may_sync_memory && !restricted.may_launch);
         assert!(
             state
                 .edit_worker(&id, &original, true, Level::Yolo, None, None)
