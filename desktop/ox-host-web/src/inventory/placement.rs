@@ -6,6 +6,7 @@ use ox_desk_core::{
 };
 use serde_json::Value;
 use std::cmp::Ordering;
+use uuid::Uuid;
 
 /// Compare pressure relative to the machine's capacity. A busy machine remains eligible.
 fn rank(a: &HostResources, b: &HostResources) -> Ordering {
@@ -55,6 +56,7 @@ pub fn choose(
         .ok_or("Worker host inventory is unavailable.")?;
     let label = selector.strip_prefix("label:");
     let any = selector == "auto";
+    let exact_id = Uuid::parse_str(selector).ok();
     let mut best: Option<(String, HostResources)> = None;
     let mut reasons = Vec::new();
     let mut matches = 0;
@@ -66,7 +68,10 @@ pub fn choose(
             .or(h["name"].as_str())
             .unwrap_or(id);
         let local = row["parent_host"] == true;
-        let selected = if let Some(label) = label {
+        let selected = if let Some(exact_id) = exact_id {
+            // A reviewed host ID cannot be satisfied by another host's name.
+            Uuid::parse_str(id).ok() == Some(exact_id)
+        } else if let Some(label) = label {
             h["labels"].as_array().is_some_and(|ls| {
                 ls.iter()
                     .any(|l| l.as_str().is_some_and(|s| s.eq_ignore_ascii_case(label)))
@@ -167,6 +172,66 @@ mod tests {
             Level::Write,
             false,
         )
+    }
+
+    #[test]
+    fn a_uuid_selector_never_matches_another_hosts_name() {
+        const SELECTED: &str = "663b0fa7-1a00-4c7b-8ab7-30f13cc218a7";
+        const OTHER: &str = "adcc4cda-a06b-4706-a724-6399cbfeaf2e";
+        let needs = WorkerNeeds {
+            memory_gb: Some(64),
+            cpus: Some(8),
+            ..WorkerNeeds::default()
+        };
+        let actual = row(SELECTED, false, 12.0);
+        let mut paired_namesake = row(OTHER, false, 1.0);
+        paired_namesake["paired_name"] = SELECTED.into();
+        let mut live_namesake = row(OTHER, false, 1.0);
+        live_namesake["paired_name"] = "Other host".into();
+        live_namesake["host"]["name"] = SELECTED.into();
+        for namesake in [paired_namesake, live_namesake] {
+            assert!(
+                select(vec![namesake.clone()], SELECTED, needs.clone())
+                    .unwrap_err()
+                    .contains("No known worker host")
+            );
+            for selector in [SELECTED, &SELECTED.to_ascii_uppercase()] {
+                assert_eq!(
+                    select(
+                        vec![namesake.clone(), actual.clone()],
+                        selector,
+                        needs.clone()
+                    )
+                    .unwrap(),
+                    SELECTED
+                );
+            }
+            let mut insufficient = actual.clone();
+            insufficient["host"]["resources"]["total_memory"] = json!(63_999_999_999u64);
+            assert!(
+                select(vec![namesake, insufficient], SELECTED, needs.clone())
+                    .unwrap_err()
+                    .contains("needs 64 GB of total memory")
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_paired_and_live_names_still_select_a_host_with_needs() {
+        const HOST: &str = "663b0fa7-1a00-4c7b-8ab7-30f13cc218a7";
+        let mut host = row(HOST, false, 1.0);
+        host["paired_name"] = "Build Station".into();
+        host["host"]["name"] = "Studio".into();
+        let needs = WorkerNeeds {
+            os: Some("Linux".into()),
+            ..WorkerNeeds::default()
+        };
+        for name in ["build station", "STUDIO"] {
+            assert_eq!(
+                select(vec![host.clone()], name, needs.clone()).unwrap(),
+                HOST
+            );
+        }
     }
 
     #[test]
