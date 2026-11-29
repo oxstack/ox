@@ -51,6 +51,32 @@ scrolling, emoji rendering, and multiline typing with the software
 keyboard. The composer stayed above the system bars and the keyboard
 reopened on tap after dismissal. Live host testing on a phone is pending.
 
+### Build and sign an Android APK for direct distribution
+
+Build the release APK without access to the signing key. Set the version code
+to an integer greater than the previous release's code.
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+```
+
+On the signing machine, set `OX_ANDROID_SIGNING_KEYSTORE`,
+`OX_ANDROID_SIGNING_ALIAS`, `OX_ANDROID_SIGNING_STORE_PASSWORD`, and
+`OX_ANDROID_SIGNING_CERT_SHA256` from your key storage. Set
+`OX_ANDROID_SIGNING_KEY_PASSWORD` if the key uses a separate password. The
+certificate fingerprint is 64 hex characters without colons. Keep the keystore
+and passwords outside the source checkout and build job.
+
+```sh
+desktop/ox-mobile/sign-android-apk.sh \
+  desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.apk OXMobile.apk
+```
+
+The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
+and publishes the signed file only after its certificate matches. This path
+produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
+
 ## Run in vphone-linux
 
 The original `OXGPUIProbe-vphone.ipa` contains the input fixture.
