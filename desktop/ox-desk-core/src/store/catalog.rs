@@ -333,6 +333,7 @@ mod title_tests;
 #[cfg(test)]
 mod keep_tests {
     use super::super::{Connection, Profile, Route, Store, ThreadRow};
+    use crate::actions::Action;
     use crate::codex::{
         frame::{Frame, RequestId},
         history::ThreadPage,
@@ -382,6 +383,45 @@ mod keep_tests {
         s.connected().unwrap();
         assert!(s.queued_open.is_none());
         assert!(s.transcript("early").unwrap().is_loading());
+    }
+
+    #[test]
+    fn late_more_threads_keeps_the_completed_catalog() {
+        let mut s = store();
+        let project = s.profile.project.clone();
+        let reply = |s: &mut Store, id, next_cursor: Option<&str>| {
+            s.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(s.seq),
+                result: Ok(Reply::Threads(ThreadPage {
+                    data: vec![row(id, project.clone(), None)],
+                    next_cursor: next_cursor.map(str::to_owned),
+                })),
+            }));
+        };
+
+        s.connected().unwrap();
+        reply(&mut s, "first", Some("next"));
+        assert!(s.has_more());
+
+        let first_request = s.seq;
+        s.dispatch(Action::MoreThreads).unwrap();
+        assert_eq!(s.seq, first_request + 1);
+        reply(&mut s, "last", None);
+        assert!(!s.has_more());
+
+        let last_request = s.seq;
+        s.dispatch(Action::MoreThreads).unwrap();
+        assert_eq!(s.seq, last_request, "an exhausted catalog needs no request");
+        assert_eq!(s.threads().len(), 2);
+        assert!(s.catalog_row("first").is_some());
+        assert!(s.catalog_row("last").is_some());
+
+        s.dispatch(Action::SearchThreads("filtered".into()))
+            .unwrap();
+        assert_eq!(s.seq, last_request + 1);
+        reply(&mut s, "filtered", None);
+        assert_eq!(s.threads().len(), 1);
+        assert!(s.catalog_row("filtered").is_some());
     }
 
     #[test]
