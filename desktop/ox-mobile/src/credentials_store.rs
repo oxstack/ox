@@ -449,11 +449,27 @@ pub(crate) fn activate(storage: &mut impl Storage, pairing: &str) -> io::Result<
 /// empty, so a legacy record cannot bring a removed host back on the next
 /// start.
 ///
+/// A pairing that is already absent from a stored envelope is a retry, not an
+/// error: the earlier removal may have written its envelope only visibly or
+/// failed to unlink the legacy record. Rewriting that same envelope durably and
+/// cleaning up again finishes the removal without touching another host. With
+/// no stored envelope there is nothing to retry, so neither an envelope nor the
+/// legacy record is created or removed.
+///
 /// The removal is reported only after a durable write, so the phone never says
 /// a host is gone while it would return on the next start.
 pub(crate) fn remove(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<String>> {
-    let mut envelope = stored_envelope(storage)?;
-    envelope.remove(pairing).map_err(io::Error::other)?;
+    let Some(stored) = storage.envelope()? else {
+        return Err(io::Error::other(Error::UnknownPairing));
+    };
+    let mut envelope = Envelope::decode(&stored).map_err(unreadable)?;
+    match envelope.remove(pairing) {
+        Ok(_) => {}
+        // Already gone: only a syntactically valid reference can be the retry
+        // of a removal this build started.
+        Err(Error::UnknownPairing) => check_pairing(pairing).map_err(io::Error::other)?,
+        Err(error) => return Err(io::Error::other(error)),
+    }
     let next = envelope.active_pairing().map(str::to_owned);
     finish_removal(storage, &envelope)?;
     Ok(next)
@@ -1150,16 +1166,47 @@ mod tests {
     }
 
     #[test]
-    fn remove_of_an_unsaved_pairing_writes_nothing() {
+    fn remove_of_an_absent_pairing_rewrites_the_same_envelope() {
         let one = id(1);
         let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
-        assert_eq!(
-            remove(&mut storage, &id(9)).unwrap_err().to_string(),
-            Error::UnknownPairing.to_string()
-        );
-        assert_eq!(storage.writes, 0);
+        // An earlier removal may have run only partly, so an absent valid
+        // reference retries the same envelope instead of failing forever.
+        assert_eq!(remove(&mut storage, &id(9)).unwrap(), Some(one.clone()));
+        assert_eq!(storage.writes, 1);
         let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
         assert_eq!(written.active_pairing(), Some(one.as_str()));
+        assert_eq!(written.credential(&one), Some(&cred(A, TOKEN)));
+
+        // A reference this build could never have saved is still refused and
+        // writes nothing.
+        assert_eq!(
+            remove(&mut storage, "not-a-pairing")
+                .unwrap_err()
+                .to_string(),
+            Error::InvalidPairingId.to_string()
+        );
+        assert_eq!(storage.writes, 1);
+    }
+
+    #[test]
+    fn remove_without_an_envelope_creates_and_removes_nothing() {
+        // No envelope means this build never saved a pairing here, so removal
+        // must not start an envelope or discard the authoritative legacy record.
+        let mut storage = Memory::new(None, legacy());
+        assert_eq!(
+            remove(&mut storage, &id(1)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+        assert!(storage.envelope.is_none());
+
+        let mut empty = Memory::new(None, None);
+        assert_eq!(
+            remove(&mut empty, &id(1)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
+        assert_eq!((empty.writes, empty.deletes), (0, 0));
     }
 
     #[test]
@@ -1189,6 +1236,55 @@ mod tests {
         let mut durable = Memory::new(Some(envelope), legacy());
         assert_eq!(remove(&mut durable, &one).unwrap(), Some(two.clone()));
         assert!(durable.legacy.is_none());
+    }
+
+    #[test]
+    fn remove_after_a_visible_write_retries_the_same_removal() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), legacy());
+        storage.visible_write = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+
+        // The same removal, on the same storage, finishes the durable write and
+        // leaves the other host alone.
+        storage.visible_write = false;
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(two.clone()));
+        assert_eq!(storage.writes, 2);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+    }
+
+    #[test]
+    fn remove_after_a_failed_legacy_unlink_retries_the_same_removal() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&two, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), legacy());
+        storage.fail_delete = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        storage.fail_delete = false;
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(two.clone()));
+        assert_eq!(storage.writes, 2);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
     }
 
     #[test]

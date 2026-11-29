@@ -90,6 +90,10 @@ pub(crate) struct Mobile {
     /// Where the pair screen came from, so adding a host can be abandoned
     /// without losing the host list.
     pair_back: Option<Screen>,
+    /// True while a host switch or pairing request has already been sent and
+    /// its reply is pending. The header Back is held for that wait so the
+    /// screen the reply belongs to cannot be left underneath it.
+    navigation_locked: bool,
     pub(crate) origin: String,
     pub(crate) updates: updates::Updates,
     directory: Directory,
@@ -193,6 +197,7 @@ impl Mobile {
             pairing: None,
             hosts: Vec::new(),
             pair_back: None,
+            navigation_locked: false,
             origin: String::new(),
             updates: updates::Updates::default(),
             directory: Directory {
@@ -470,6 +475,7 @@ impl Mobile {
             return;
         }
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
@@ -478,6 +484,7 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
                     Ok((pairing, origin, client)) => {
                         app.address
@@ -598,6 +605,7 @@ impl Mobile {
             return;
         }
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
@@ -607,6 +615,7 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
                     Ok((origin, client)) => {
                         app.connected(selected.clone(), origin, client, window, cx)
@@ -625,6 +634,23 @@ impl Mobile {
         }
         self.pair_back = Some(Screen::Hosts);
         self.navigate(Screen::Pair, window, cx);
+    }
+
+    /// Back from the pair form. A pairing request already sent holds Back, so
+    /// this only runs once it has finished. Cancelling "Add a host" discards
+    /// what was typed, so the next visit starts blank.
+    fn leave_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        let Some(back) = self.pair_back.take() else {
+            return;
+        };
+        self.address
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.navigate(back, window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1070,15 +1096,26 @@ impl Render for Mobile {
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
+        let back_locked = self.navigation_locked;
         let header = div()
             .flex()
             .justify_between()
             .items_center()
             .gap_1()
             .when_some(back, |header, back| {
-                header.child(button("back", "Back").on_click(
-                    cx.listener(move |app, _, window, cx| app.navigate(back, window, cx)),
-                ))
+                header.child(
+                    button("back", "Back")
+                        // A switch or pairing request is already in flight; its
+                        // reply owns this screen, so Back waits for it.
+                        .disabled(back_locked)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if app.screen == Screen::Pair {
+                                app.leave_pair(window, cx);
+                            } else {
+                                app.navigate(back, window, cx);
+                            }
+                        })),
+                )
             })
             .child(
                 div()
