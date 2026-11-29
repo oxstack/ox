@@ -610,12 +610,16 @@ persistent volume for SQLite. Before accepting registrations, check outbound
 TLS to `api.push.apple.com:443` with HTTP/2 and to `fcm.googleapis.com:443`
 and `oauth2.googleapis.com:443` from the actual relay runtime. Then send a
 test alert to an opted-in signed iPhone and Android installation using the
-dedicated credentials for those builds.
+dedicated credentials for those builds. Test cold-start routing for a live
+approval, a resolved approval, and an offline paired host. [Container setup](CONTAINER.md)
 
-Vercel Functions provide writable scratch space and impose an invocation
-duration limit. Hosting the pilot there would require an external durable
-store and a bounded mechanism for dispatching queued work. Vercel Hobby also
-restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
+Vercel Functions provide per-instance scratch space and impose an invocation
+duration limit. Hosting there would require a shared durable store and a
+dispatcher that wakes within the two-minute event expiry. Hobby cron runs
+at most once a day. [Vercel function storage](https://vercel.com/docs/functions/runtimes#file-system-support) · [Vercel cron limits](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing)
+
+Vercel Hobby is for personal, non-commercial use. Its Git integration
+excludes organization-owned repositories. [Hobby plan](https://vercel.com/docs/plans/hobby) · [Vercel limits](https://vercel.com/docs/limits)
 
 - [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
 - [Host configuration](../docs/mobile-push-relay-host.md)
