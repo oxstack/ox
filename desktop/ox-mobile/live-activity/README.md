@@ -155,3 +155,19 @@ Apple references:
 - [`ActivityAttributes`](https://developer.apple.com/documentation/activitykit/activityattributes)
 - [`ActivityConfiguration`](https://developer.apple.com/documentation/widgetkit/activityconfiguration)
 - [`NSSupportsLiveActivities`](https://developer.apple.com/documentation/bundleresources/information-property-list/nssupportsliveactivities)
+
+## Embed the widget in a simulator build
+
+On an Xcode host with the Rust simulator target installed, run this from the
+repository root.
+
+```sh
+OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+```
+
+The app and its ad-hoc signed extension are under
+`target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app` relative to
+`desktop/ox-mobile`. If set, `CARGO_TARGET_DIR` replaces `target`. The
+separate output leaves the standard simulator and TestFlight bundles available.
+The simulator app bundles the widget. The fixture remains the way to start an
+activity and exercise its transitions.
