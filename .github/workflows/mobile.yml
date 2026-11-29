@@ -77,6 +77,8 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'ndk;29.0.14206865' 'platforms;android-36' 'build-tools;36.0.0' \
             'emulator' 'system-images;android-35;default;x86_64'
+      - name: Run host-side mobile Rust tests
+        run: cargo test --locked --manifest-path desktop/Cargo.toml -p ox-mobile
       - name: Build the debug APK
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
@@ -164,6 +166,7 @@ jobs:
           path: ${{ runner.temp }}/unsigned
       - name: Sign the app
         env:
+          OX_IOS_REQUIRE_PRODUCTION_APNS: ${{ vars.OX_IOS_REQUIRE_PRODUCTION_APNS }}
           APPLE_IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_IOS_DISTRIBUTION_P12_BASE64 }}
           APPLE_IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_IOS_DISTRIBUTION_P12_PASSWORD }}
           APPLE_IOS_APP_STORE_PROFILE_BASE64: ${{ secrets.APPLE_IOS_APP_STORE_PROFILE_BASE64 }}

@@ -31,7 +31,7 @@ android {
         applicationId = "dev.ox.mobile"
         // Keep the normal APK's package, ABI and SDK range.
         minSdk = 28
-        targetSdk = 34
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
 

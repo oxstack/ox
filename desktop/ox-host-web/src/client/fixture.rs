@@ -150,7 +150,9 @@ fn native_desktop() {
         settings(json!({"action":"host_mode_policy","set":"follow_interface"}));
     }
     let (input, events) = rt
-        .block_on(client.terminal(OpenTerminal::Shell { project }))
+        .block_on(client.terminal(OpenTerminal::Shell {
+            project: project.clone(),
+        }))
         .unwrap();
     let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(matches!(next(), Event::Review { .. }));
@@ -162,6 +164,29 @@ fn native_desktop() {
         })
         .unwrap();
     while !matches!(next(), Event::Exit { exit: Some(7) }) {}
+    // The typed session used by the native mobile terminal has the same
+    // review/start boundary and refuses input the host would end the socket on.
+    let operator = rt
+        .block_on(client.operator(OpenTerminal::Shell { project }))
+        .unwrap();
+    assert!(matches!(
+        rt.block_on(operator.next()),
+        Some(Event::Review { .. })
+    ));
+    assert_eq!(
+        operator.keys("exit 0\r").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    operator.run().unwrap();
+    assert!(matches!(
+        rt.block_on(operator.next()),
+        Some(Event::Running { running: true })
+    ));
+    operator.keys("exit 0\r").unwrap();
+    while !matches!(
+        rt.block_on(operator.next()),
+        Some(Event::Exit { exit: Some(0) })
+    ) {}
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
