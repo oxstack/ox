@@ -191,6 +191,8 @@ impl Engine {
             Ok(p) => p,
             Err(e) => reject!(e),
         };
+        // The receiving host's own saved start mode applies, as it does to an incoming move.
+        let saved = self.saved_handoff_start(&packet.start);
         let resolved = if let Some(fixed) = policy.starting_level() {
             let level = match packet.start.mode {
                 modes::ModeRequest::Level(l) => l.min(fixed),
@@ -199,9 +201,10 @@ impl Engine {
             .min(packet.child_ceiling.unwrap_or(Level::Yolo));
             modes::Resolved::new(level, packet.start.runtime, Decision::HostPolicy)
         } else {
-            match modes::resolve_operator(
+            match modes::resolve_handoff(
                 packet.source.source_level,
                 packet.start.mode,
+                saved,
                 packet.start.runtime,
             ) {
                 Ok(v) => v,
@@ -235,9 +238,11 @@ impl Engine {
                     return self.process(&scope, vec![], true);
                 }
                 HostPolicy::YoloAsksEveryTime => approval,
-                _ if packet.start.yolo_confirmed => Some(YoloAllowance::Operator {
-                    device: format!("client-{client}"),
-                }),
+                _ if packet.start.yolo_confirmed || saved.is_some() => {
+                    Some(YoloAllowance::Operator {
+                        device: format!("client-{client}"),
+                    })
+                }
                 _ => reject!(
                     "The source host’s YOLO grant applies only there. Choose YOLO for this host or select a lower mode."
                 ),

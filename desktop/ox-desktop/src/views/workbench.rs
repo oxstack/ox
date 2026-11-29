@@ -114,6 +114,9 @@ pub struct Workbench {
     pub(super) picker_dismissed: Option<std::time::Instant>,
     thread_edit: Option<thread_menu::ThreadEdit>,
     pub(super) launch_request: Option<super::worker_sheet::LaunchKind>,
+    /// The session a handoff on this host was last started from. Its confirmed
+    /// target opens only while that session is still the one on screen.
+    pub(super) handoff_source: Option<String>,
     pub(super) launch: Option<super::worker_sheet::Launch>,
     pub(super) move_picker: Option<super::session_move::Picker>,
     pub(super) launch_picker: Option<(
@@ -317,6 +320,7 @@ impl Workbench {
             route_models,
             picker_dismissed: None,
             launch_request: None,
+            handoff_source: None,
             launch: None,
             move_picker: None,
             launch_picker: None,
@@ -575,6 +579,7 @@ impl Workbench {
                             s.finish_command_discovery(cx);
                             s.finish_pending_row_action(window, cx);
                             s.launch_handoff(cx);
+                            s.open_continued(cx);
                             if disconnected {
                                 s.retry_once(window, cx);
                             }
@@ -881,6 +886,9 @@ impl Workbench {
         {
             stats.stop_ns = ox_desk_core::perf::monotonic_ns();
         }
+        if let DeskAction::StartHandoff(start) = &action {
+            self.handoff_source = Some(start.source.clone());
+        }
         if let Some(store) = &mut self.store {
             self.launch_error = match store.dispatch(action) {
                 Ok(ox_desk_core::actions::Effect::Applied) => None,
@@ -893,6 +901,30 @@ impl Workbench {
             let _ = self.wake.try_send(());
             cx.notify();
         }
+    }
+    /// Open the target of a handoff this host just confirmed. The same-route
+    /// case is selected by the store; a target on another route or model needs
+    /// its own pane.
+    fn open_continued(&mut self, cx: &mut Context<Self>) {
+        let Some((scope, session)) = self.store.as_mut().and_then(Store::take_continued) else {
+            return;
+        };
+        let (Some(source_session), Some(registration)) = (
+            self.handoff_source.take(),
+            self.workspace
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .and_then(|w| w.read(cx).registration(&self.link)),
+        ) else {
+            return;
+        };
+        cx.emit(super::handoff_sheet::HandoffReady {
+            source_session,
+            registration,
+            host: self.link.remote().map(|h| h.id.clone()),
+            scope,
+            session: Some(session),
+        });
     }
     fn launch_handoff(&mut self, cx: &mut Context<Self>) {
         let Some(store) = &mut self.store else { return };

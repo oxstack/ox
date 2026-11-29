@@ -79,17 +79,6 @@ impl Receipt {
         hello_id.and_then(|id| Uuid::parse_str(id).ok()) == Some(self.host)
     }
 
-    /// Accept a single snapshot for the receipt's exact project and route.
-    pub fn snapshot<'a>(&self, frame: &'a Server) -> Option<&'a ScopeState> {
-        let Server::Snapshot { scopes, .. } = frame else {
-            return None;
-        };
-        let [snapshot] = scopes.as_slice() else {
-            return None;
-        };
-        same_scope(&snapshot.scope, &self.scope).then_some(snapshot)
-    }
-
     pub fn has_thread(&self, snapshot: &ScopeState) -> bool {
         let archived = &snapshot.detail["archived"];
         if !archived.is_null()
@@ -127,6 +116,17 @@ impl Receipt {
                     }
             })
     }
+}
+
+/// Accept a single snapshot for the exact project and route to be opened.
+pub(crate) fn scope_snapshot<'a>(frame: &'a Server, scope: &Scope) -> Option<&'a ScopeState> {
+    let Server::Snapshot { scopes, .. } = frame else {
+        return None;
+    };
+    let [snapshot] = scopes.as_slice() else {
+        return None;
+    };
+    same_scope(&snapshot.scope, scope).then_some(snapshot)
 }
 
 pub(crate) fn same_scope(left: &Scope, right: &Scope) -> bool {
@@ -225,19 +225,20 @@ mod tests {
     fn the_verified_scope_snapshot_must_have_one_exact_openable_thread() {
         let receipt = receipt(&mark()).unwrap();
         let state = scope_state(&receipt);
-        assert!(receipt.has_thread(receipt.snapshot(&frame(vec![state.clone()])).unwrap()));
         assert!(
             receipt
-                .snapshot(&frame(vec![state.clone(), state.clone()]))
-                .is_none()
+                .has_thread(scope_snapshot(&frame(vec![state.clone()]), &receipt.scope).unwrap())
+        );
+        assert!(
+            scope_snapshot(&frame(vec![state.clone(), state.clone()]), &receipt.scope).is_none()
         );
 
         let mut wrong_scope = state.clone();
         wrong_scope.scope.project = "/checkout/.".into();
-        assert!(receipt.snapshot(&frame(vec![wrong_scope])).is_none());
+        assert!(scope_snapshot(&frame(vec![wrong_scope]), &receipt.scope).is_none());
         let mut wrong_route = state.clone();
         wrong_route.scope.route = Route::codex_api("provider/model".into());
-        assert!(receipt.snapshot(&frame(vec![wrong_route])).is_none());
+        assert!(scope_snapshot(&frame(vec![wrong_route]), &receipt.scope).is_none());
 
         let mut wrong_id = state.clone();
         wrong_id.sessions[0].detail["row"]["id"] = json!("other-thread");

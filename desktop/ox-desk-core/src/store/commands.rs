@@ -419,6 +419,10 @@ impl Store {
     pub fn take_handoff(&mut self) -> Option<Handoff> {
         self.handoff_ready.take()
     }
+    /// The scope and session of a handoff the host confirmed since the last call.
+    pub fn take_continued(&mut self) -> Option<(crate::host_protocol::Scope, String)> {
+        self.continued.take()
+    }
     pub(crate) fn handoff(&mut self, thread: Option<String>) -> io::Result<()> {
         let command = self.draft(thread.as_deref()).trim().to_owned();
         self.handoff_text(thread, command)
