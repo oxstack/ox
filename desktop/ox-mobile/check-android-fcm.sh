@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Static checks for the opt-in Android Firebase pilot.
+#
+# This needs no network, Gradle or Android SDK. It verifies that the pilot
+# keeps Firebase project JSON out of git, that the normal no-config build and
+# its emulator check are untouched, and that the configuration guard accepts
+# only a plausible google-services.json for dev.ox.mobile.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+die() {
+    printf 'check-android-fcm.sh: %s\n' "$*" >&2
+    exit 1
+}
+
+mobile=desktop/ox-mobile
+pilot="$mobile/android/fcm-pilot"
+
+for script in "$mobile/build-android.sh" "$mobile/build-android-fcm.sh" "$mobile/check-android-fcm.sh"; do
+    [[ -x "$script" ]] || die "$script is not executable"
+done
+bash -n "$mobile/build-android.sh"
+bash -n "$mobile/build-android-fcm.sh"
+bash -n "$mobile/check-android-fcm.sh"
+sh -n "$mobile/android/gpui-mobile-dir.sh"
+
+# Firebase app config and service-account keys stay out of the checkout.
+tracked_app_config="$(git ls-files -- '*.json' | grep -E '(^|/)(google-services|service-account[^/]*)\.json$' || true)"
+[[ -z "$tracked_app_config" ]] || die "Firebase project configuration is tracked: $tracked_app_config"
+working_app_config="$(find . -path ./.git -prune -o -path '*/target' -prune -o -path '*/build' -prune \
+    -o -type f \( -name 'google-services.json' -o -name 'service-account*.json' \) -print)"
+[[ -z "$working_app_config" ]] || die "Firebase project configuration is in the working tree: $working_app_config"
+checked_in_key="$(find . -path ./.git -prune -o -path '*/target' -prune -o -path '*/build' -prune \
+    -o -type f \( -name '*.jks' -o -name '*.keystore' \) -print)"
+[[ -z "$checked_in_key" ]] || die "a signing key is in the checkout: $checked_in_key"
+
+manifest="$mobile/android/AndroidManifest.xml"
+grep -Fq 'package="dev.ox.mobile"' "$manifest" || die "the manifest lost package dev.ox.mobile"
+grep -Fq 'android.permission.CAMERA' "$manifest" || die "the manifest lost the camera permission"
+grep -Fq 'android.hardware.camera.autofocus' "$manifest" || die "the manifest lost the camera features"
+grep -Fq 'android:name="android.app.lib_name" android:value="ox_mobile"' "$manifest" || die "the manifest lost the native library name"
+grep -Fq 'dev.ox.mobile.OXQrScannerActivity' "$manifest" || die "the manifest lost the QR scanner activity"
+if grep -Fiq 'firebase' "$manifest"; then
+    die "the normal manifest must not name Firebase; the pilot merges it from the SDK"
+fi
+
+# The normal no-config build and the emulator check stay in place.
+grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
+grep -Fq 'OXMobile-debug.apk' .github/workflows/mobile.yml || die "the Android emulator install step is missing"
+grep -Fq 'pidof dev.ox.mobile' .github/workflows/mobile.yml || die "the Android launch check is missing"
+grep -Fq 'check-android-fcm.sh' .github/workflows/mobile.yml || die "the Firebase static check is not in Android CI"
+grep -Fq '"$tools/zipalign" -f -P 16 4' "$mobile/build-android.sh" || die "the normal APK lost 16 KiB zip alignment"
+grep -Fq -- '--min-sdk-version 28' "$mobile/build-android.sh" || die "the normal APK lost minSdk 28"
+grep -Fq -- '--target-sdk-version 36' "$mobile/build-android.sh" || die "the normal APK lost targetSdk 36"
+grep -Eq '^[[:space:]]*targetSdk = 36$' "$pilot/app/build.gradle.kts" || die "the pilot and normal APK must target the same Android SDK"
+grep -Fq '"$tools/aapt2" link' "$mobile/build-android.sh" || die "the normal APK lost its aapt2 link step"
+grep -Fq '"$tools/d8"' "$mobile/build-android.sh" || die "the normal APK lost its d8 step"
+
+# The pilot is pinned and has no runtime Kotlin/Java bridge of its own.
+grep -Fq 'com.android.application") version "8.13.2"' "$pilot/build.gradle.kts" || die "AGP is not pinned to 8.13.2"
+grep -Fq 'com.google.gms.google-services") version "4.4.4"' "$pilot/build.gradle.kts" || die "google-services is not pinned to 4.4.4"
+grep -Fq 'com.google.firebase:firebase-messaging:26.0.2' "$pilot/app/build.gradle.kts" || die "Firebase Messaging is not pinned to 26.0.2"
+if grep -Eq 'latest\.(release|integration)' "$pilot"/*.kts "$pilot"/app/*.kts ||
+   grep -Eq ':[^"[:space:]]*\+' "$pilot"/*.kts "$pilot"/app/*.kts; then
+    die "the pilot must not use dynamic dependency versions"
+fi
+grep -Fq 'manifest.srcFile("../../AndroidManifest.xml")' "$pilot/app/build.gradle.kts" || die "the pilot must reuse the normal manifest"
+grep -Fq 'googleServicesJsonFiles.set' "$pilot/app/build.gradle.kts" || die "the pilot must use the explicit app configuration path"
+grep -Fq 'firebase_messaging_auto_init_enabled' "$pilot/app/src/debug/AndroidManifest.xml" || die "automatic Firebase registration must stay off"
+pilot_sources="$(find "$pilot" -path '*/build' -prune -o -path '*/.gradle' -prune \
+    -o -type f \( -name '*.java' -o -name '*.kt' \) -print)"
+if [[ -n "$pilot_sources" ]]; then
+    die "the pilot must not add a Java or Kotlin token bridge"
+fi
+
+# Gradle is discovered from Gradle's own release metadata, verified against
+# the published SHA-256 and probed against this project, instead of being
+# pinned to one archive. Both cache roots are made absolute, with symlinks
+# resolved, before Gradle, TMPDIR or GRADLE_OPTS see them.
+release_tool="$mobile/gradle-release.py"
+[[ -f "$release_tool" ]] || die "$release_tool is missing"
+grep -Fq 'https://services.gradle.org/versions/all' "$mobile/build-android-fcm.sh" ||
+    die "the pilot does not read Gradle's release metadata"
+grep -Fq '"$release_tool" select --now' "$mobile/build-android-fcm.sh" ||
+    die "the pilot does not select a Gradle release from the metadata"
+grep -Fq 'archive_available() {' "$mobile/build-android-fcm.sh" ||
+    die "the pilot does not check the archive's Last-Modified date"
+grep -Fq 'probe_gradle() {' "$mobile/build-android-fcm.sh" ||
+    die "the pilot lost its Gradle capability probe"
+grep -Fq '[[ -n "$previous" && "$version" == "$previous" ]]' "$mobile/build-android-fcm.sh" ||
+    die "the accepted Gradle shortcut is not limited to an eligible release"
+if grep -Eq 'gradle-[0-9][^ ]*-bin\.zip' "$mobile/build-android-fcm.sh"; then
+    die "the pilot hard-codes a Gradle distribution again"
+fi
+cache_line="$(grep -Fx 'cache_root="$(mkdir -p "$cache_root" && cd "$cache_root" && pwd -P)"' \
+    "$mobile/build-android-fcm.sh")" || die "the pilot cache root is not canonicalized"
+grep -Fxq 'gradle_user_home="$(mkdir -p "$gradle_user_home" && cd "$gradle_user_home" && pwd -P)"' \
+    "$mobile/build-android-fcm.sh" || die "the Gradle user home is not canonicalized"
+
+# The release metadata checksum is compared before a cached installation can
+# be used, so a disagreement cannot be hidden behind a working copy.
+published_line="$(grep -Fn 'the Gradle release metadata and the published checksum disagree' \
+    "$mobile/build-android-fcm.sh" | cut -d: -f1 | sed -n '1p')"
+cached_line="$(grep -Fn 'distribution_bin="$target/bin/gradle"' \
+    "$mobile/build-android-fcm.sh" | cut -d: -f1 | sed -n '1p')"
+[[ -n "$published_line" && -n "$cached_line" && "$published_line" -lt "$cached_line" ]] ||
+    die "a cached Gradle installation is used before its published checksum is compared"
+
+# Exercise the configuration guard with synthetic fixtures.
+check_root="$(mktemp -d "${TMPDIR:-/tmp}/ox-android-fcm-check.XXXXXX")"
+trap 'rm -rf "$check_root"' EXIT
+
+# A relative or symlinked cache root is created and resolved to one absolute
+# directory. Run the assignment from the script itself so this test cannot
+# drift from the code the build uses.
+(
+    cd "$check_root"
+    cache_root=relative-cache
+    eval "$cache_line"
+    [[ "$cache_root" == "$(pwd -P)/relative-cache" ]] || exit 1
+    [[ -d "$cache_root" ]] || exit 1
+    mkdir -p "$check_root/symlinked"
+    ln -s "$check_root/symlinked" "$check_root/link"
+    cache_root="$check_root/link/sub"
+    eval "$cache_line"
+    [[ "$cache_root" == "$(cd "$check_root/symlinked" && pwd -P)/sub" ]] || exit 1
+) || die "a relative or symlinked cache root is not made one absolute directory"
+
+# Exercise the Gradle release selection with synthetic metadata: the newest
+# stable release of each minor line, at least 24 hours old, with release
+# candidates, milestones, nightlies, broken releases, missing build times,
+# untrusted URLs and missing or malformed checksums all rejected.
+gradle_now=1800000000
+gradle_fixtures="$mobile/tests/fixtures"
+gradle_metadata="$gradle_fixtures/gradle-versions-all.json"
+selected="$(python3 "$release_tool" select --now "$gradle_now" "$gradle_metadata" \
+    2>"$check_root/select.err")" || die "the Gradle release selection failed on the fixture"
+[[ "$(cut -f1 <<<"$selected")" == $'10.0\n9.2.1\n9.1.0\n8.14.3\n8.9.0\n7.6.4' ]] ||
+    die "the Gradle release selection did not pick the newest eligible stable release per minor line: $(cut -f1 <<<"$selected" | tr '\n' ' ')"
+grep -Fq $'8.14.3\thttps://services.gradle.org/distributions/gradle-8.14.3-bin.zip\tbd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531' \
+    <<<"$selected" || die "the selected Gradle release does not carry its URL and checksum"
+grep -Fq $'7.6.4\thttps://services.gradle.org/distributions/gradle-7.6.4-bin.zip\t-' \
+    <<<"$selected" || die "a release without a metadata checksum must keep the published .sha256 and no digest"
+for reason in 'skipping 9.3.0: younger than the minimum age' \
+              'skipping 9.0.0: marked broken in the release metadata' \
+              'skipping 8.14.4: no usable buildTime in the release metadata' \
+              'skipping 6.9.4: its published checksum is not a SHA-256 digest' \
+              'skipping 5.6.4: its distribution URL is not an official gradle.org https URL'; do
+    grep -Fq "$reason" "$check_root/select.err" || die "the selection did not report: $reason"
+done
+
+# The pinned AGP's published compatibility range narrows the walk: Gradle 9.6
+# removed an internal API AGP 8.x uses, and Gradle 8.13 is AGP 8.13's minimum,
+# so 10.0, 8.9 and 7.6 are not downloaded first.
+agp_selected="$(python3 "$release_tool" select --now "$gradle_now" --agp-version 8.13.2 \
+    "$gradle_metadata" 2>"$check_root/agp.err")" || die "the AGP-filtered selection failed"
+[[ "$(cut -f1 <<<"$agp_selected" | tr '\n' ' ')" == '9.2.1 9.1.0 8.14.3 ' ]] ||
+    die "the AGP compatibility range did not bound the Gradle lines: $(cut -f1 <<<"$agp_selected" | tr '\n' ' ')"
+grep -Fq 'AGP 8.13.2 supports the Gradle lines 8.13 through 9.5; skipping 3 other lines' "$check_root/agp.err" ||
+    die "the selection did not explain a Gradle line outside the AGP range"
+[[ "$(python3 "$release_tool" select --now "$gradle_now" --limit 2 "$gradle_metadata" \
+    2>/dev/null | cut -f1 | tr '\n' ' ')" == '10.0 9.2.1 ' ]] ||
+    die "--limit does not bound the minor lines the build would try"
+[[ "$(python3 "$release_tool" select --now "$gradle_now" --limit 2 --keep-version 8.14.3 \
+    "$gradle_metadata" 2>/dev/null | cut -f1 | tr '\n' ' ')" == '10.0 8.14.3 ' ]] ||
+    die "--limit dropped the release an earlier probe accepted"
+young="$(python3 "$release_tool" select --now "$gradle_now" --min-age-hours 100000 \
+    "$gradle_metadata" 2>/dev/null)" || die "the selection failed for old-enough releases"
+[[ -z "$young" ]] || die "a release below the minimum age was selected: $young"
+if python3 "$release_tool" select --now "$gradle_now" \
+        "$gradle_fixtures/gradle-versions-all-undated.json" >"$check_root/undated.out" 2>"$check_root/undated.err"; then
+    die "the selection accepted release metadata without usable build times"
+fi
+grep -Fq 'usable buildTime' "$check_root/undated.err" || die "the undated-metadata failure is not actionable"
+if python3 "$release_tool" select --now "$gradle_now" "$gradle_fixtures/does-not-exist.json" \
+        >/dev/null 2>&1; then
+    die "the selection accepted missing release metadata"
+fi
+
+# Untrusted download URLs never become candidates: a foreign host, a line
+# break, a file name for another release, a query and plain http all leave
+# the selection empty.
+python3 "$release_tool" select --now "$gradle_now" --agp-version 8.13.2 \
+    "$gradle_fixtures/gradle-versions-all-untrusted.json" \
+    >"$check_root/untrusted.out" 2>"$check_root/untrusted.err" ||
+    die "the untrusted fixture made the selection fail instead of skipping"
+[[ ! -s "$check_root/untrusted.out" ]] || die "an untrusted Gradle URL was selected"
+for reason in 'its distribution URL is not an official gradle.org https URL' \
+              'its distribution URL contains a line break' \
+              'its distribution URL does not name this release'; do
+    grep -Fq "$reason" "$check_root/untrusted.err" || die "the selection did not report: $reason"
+done
+python3 "$release_tool" check-url --url https://services.gradle.org/distributions/gradle-8.14.3-bin.zip \
+    --version 8.14.3 || die "the official distribution URL was refused"
+if python3 "$release_tool" check-url --url https://services.gradle.org/distributions/gradle-8.14.4-bin.zip \
+        --version 8.14.3 2>/dev/null; then
+    die "a distribution URL that names another release was accepted"
+fi
+
+# The archive's own availability is a second, independent 24-hour gate: the
+# HTTP Last-Modified of the final response must be usable and old enough.
+old_date='Wed, 21 Oct 2015 07:28:00 GMT'
+python3 "$release_tool" http-date --now "$gradle_now" --min-age-hours 24 "$old_date" >/dev/null ||
+    die "an old Last-Modified date was refused"
+# gradle_now is 2027-01-15 08:00 UTC, so this is the same day, eight hours old.
+young_date='Fri, 15 Jan 2027 00:00:00 GMT'
+if python3 "$release_tool" http-date --now "$gradle_now" --min-age-hours 24 "$young_date" \
+        >/dev/null 2>"$check_root/young.err"; then
+    die "a Last-Modified younger than 24 hours was accepted"
+fi
+grep -Fq 'younger than the minimum age' "$check_root/young.err" || die "the young-date failure is not actionable"
+for bad in 'not a date' '' $'Wed, 21 Oct 2015 07:28:00 GMT\n'; do
+    if python3 "$release_tool" http-date --now "$gradle_now" --min-age-hours 24 "$bad" >/dev/null 2>&1; then
+        die "an unusable Last-Modified was accepted: $bad"
+    fi
+done
+
+# A probe verdict is filed under a digest of the plugin and build files, so
+# the same files give the same digest and any edit gives another one.
+fingerprint_one="$(python3 "$release_tool" fingerprint --file "$pilot/build.gradle.kts" \
+    --file "$pilot/app/build.gradle.kts")" || die "the build-file fingerprint failed"
+[[ "$fingerprint_one" == "$(python3 "$release_tool" fingerprint --file "$pilot/build.gradle.kts" \
+    --file "$pilot/app/build.gradle.kts")" ]] || die "the build-file fingerprint is not deterministic"
+cp "$pilot/app/build.gradle.kts" "$check_root/app.build.gradle.kts"
+printf '\n// fixture edit\n' >>"$check_root/app.build.gradle.kts"
+[[ "$fingerprint_one" != "$(python3 "$release_tool" fingerprint --file "$pilot/build.gradle.kts" \
+    --file "$check_root/app.build.gradle.kts")" ]] || die "an edited build file kept the probe verdict digest"
+
+# The offline fallback lists what the cache can still verify without a
+# network, newest first: an unpacked installation with its verification
+# record, or an archive with the published .sha256. A pre-release, an
+# unstamped tree and an archive without its checksum are left out.
+digest="$(python3 "$release_tool" sha256 --file "$pilot/build.gradle.kts")"
+mkdir -p "$check_root/cache/gradle-9.2.1/bin" "$check_root/cache/gradle-8.9.0/bin" \
+    "$check_root/cache/gradle-10.0-alpha/bin"
+for version in 9.2.1 8.9.0 10.0-alpha; do
+    printf '#!/bin/sh\nexit 0\n' >"$check_root/cache/gradle-$version/bin/gradle"
+    chmod +x "$check_root/cache/gradle-$version/bin/gradle"
+done
+printf '%s\n' "$digest" >"$check_root/cache/gradle-9.2.1/.ox-verified"
+printf '%s\n' "$digest" >"$check_root/cache/gradle-10.0-alpha/.ox-verified"
+printf 'archive\n' >"$check_root/cache/gradle-8.14.3-bin.zip"
+printf '%s  gradle-8.14.3-bin.zip\n' "$digest" >"$check_root/cache/gradle-8.14.3-bin.zip.sha256"
+printf 'archive\n' >"$check_root/cache/gradle-7.6.4-bin.zip"
+[[ "$(python3 "$release_tool" cached --root "$check_root/cache" | tr '\n' ' ')" == '9.2.1 8.14.3 ' ]] ||
+    die "the cached release listing is not newest first or accepted an unverified tree"
+
+# The distribution checksum decides whether the archive is unpacked:
+# a matching digest and a published .sha256 file are accepted, a modified
+# archive and a malformed digest are refused.
+archive="$check_root/gradle-8.14.3-bin.zip"
+printf 'gradle distribution fixture\n' >"$archive"
+digest="$(python3 "$release_tool" sha256 --file "$archive")"
+printf '%s  gradle-8.14.3-bin.zip\n' "$digest" >"$archive.sha256"
+[[ "$(python3 "$release_tool" parse-checksum --file "$archive.sha256")" == "$digest" ]] ||
+    die "the published .sha256 file was not read"
+python3 "$release_tool" verify --file "$archive" --expected "$digest" ||
+    die "a matching Gradle distribution checksum was refused"
+printf 'tampered\n' >>"$archive"
+if python3 "$release_tool" verify --file "$archive" --expected "$digest" 2>"$check_root/verify.err"; then
+    die "a modified Gradle distribution passed its checksum"
+fi
+grep -Fq 'checksum mismatch' "$check_root/verify.err" || die "the checksum mismatch is not actionable"
+if python3 "$release_tool" verify --file "$archive" --expected 1234 2>/dev/null; then
+    die "a malformed expected checksum was accepted"
+fi
+printf 'no digest here\n' >"$check_root/empty.sha256"
+if python3 "$release_tool" parse-checksum --file "$check_root/empty.sha256" >/dev/null 2>&1; then
+    die "a checksum file without a digest was accepted"
+fi
+
+write_config() {
+    local path=$1 package=${2:-dev.ox.mobile}
+    cat > "$path" <<JSON
+{
+  "project_info": {
+    "project_number": "123456789012",
+    "project_id": "ox-mobile-fcm-fixture",
+    "storage_bucket": "ox-mobile-fcm-fixture.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:123456789012:android:0123456789abcdef",
+        "android_client_info": { "package_name": "$package" }
+      },
+      "oauth_client": [],
+      "api_key": [
+        { "current_key": "AIzaSyDummyFixtureKeyForBuildChecksOnly000" }
+      ],
+      "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+    }
+  ],
+  "configuration_version": "1"
+}
+JSON
+}
+
+valid="$check_root/google-services.json"
+wrong_package="$check_root/wrong-package.json"
+service_account="$check_root/service-account.json"
+inside="$mobile/target/check-inside/google-services.json"
+write_config "$valid"
+write_config "$wrong_package" com.example.other
+printf '{"type":"service_account","project_id":"fixture","private_key":"fixture"}\n' > "$service_account"
+mkdir -p "$(dirname "$inside")"
+write_config "$inside"
+trap 'rm -rf "$check_root" "$(dirname "$inside")"' EXIT
+
+if env -u OX_FIREBASE_GOOGLE_SERVICES_JSON "$mobile/build-android-fcm.sh" --validate-config \
+        >/dev/null 2>"$check_root/missing.err"; then
+    die "the pilot accepted a build without an explicit app configuration"
+fi
+grep -Fq 'OX_FIREBASE_GOOGLE_SERVICES_JSON' "$check_root/missing.err" || die "the missing-config error is not actionable"
+
+valid_out="$(OX_FIREBASE_GOOGLE_SERVICES_JSON="$valid" "$mobile/build-android-fcm.sh" --validate-config)"
+grep -Fq 'project ox-mobile-fcm-fixture' <<<"$valid_out" || die "the valid fixture was not accepted"
+
+if OX_FIREBASE_GOOGLE_SERVICES_JSON="$wrong_package" "$mobile/build-android-fcm.sh" --validate-config \
+        >/dev/null 2>"$check_root/package.err"; then
+    die "the pilot accepted a config for another package"
+fi
+grep -Fq 'no client entry for package dev.ox.mobile' "$check_root/package.err" || die "the wrong-package error is not actionable"
+
+if OX_FIREBASE_GOOGLE_SERVICES_JSON="$service_account" "$mobile/build-android-fcm.sh" --validate-config \
+        >/dev/null 2>"$check_root/account.err"; then
+    die "the pilot accepted a service-account key"
+fi
+grep -Fq 'service-account' "$check_root/account.err" || die "the service-account error is not actionable"
+
+if OX_FIREBASE_GOOGLE_SERVICES_JSON="$inside" "$mobile/build-android-fcm.sh" --validate-config \
+        >/dev/null 2>"$check_root/inside.err"; then
+    die "the pilot accepted an app configuration inside the checkout"
+fi
+grep -Fq 'inside the checkout' "$check_root/inside.err" || die "the in-checkout error is not actionable"
+
+printf 'Android Firebase pilot checks passed.\n'
