@@ -487,6 +487,8 @@ pub(crate) struct Mobile {
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap: Taps<TappedApproval>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    opened_ask: Option<tap::OpenedAsk>,
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap_task: Option<Task<()>>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     recovering_tap_startup: bool,
@@ -859,6 +861,8 @@ impl Mobile {
             _notification_events: notification_events,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap: Taps::new(),
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            opened_ask: None,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap_task: None,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1646,6 +1650,10 @@ impl Mobile {
             self.interrupt_tap();
         }
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            {
+                self.opened_ask = None;
+            }
             self.clear_move_offer();
             self.flush_drafts();
             self.image_picker.invalidate();
@@ -2036,6 +2044,10 @@ impl Mobile {
         self.move_destinations.close();
         self.move_review_task = None;
         self.creating = false;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        {
+            self.opened_ask = None;
+        }
         self.question_fields = None;
         self.question_subscriptions.clear();
         // Host settings, the handoff form and the process list belong to the
@@ -2452,7 +2464,7 @@ impl Mobile {
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let mut target = target;
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                let tap_snapshot = if let Some((generation, thread, destination)) = tap {
+                let (tap_snapshot, exact) = if let Some((generation, thread, destination)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
                         cx.notify();
@@ -2470,10 +2482,14 @@ impl Mobile {
                         return;
                     };
                     let expected_scope = if switching_for_tap { &scope } else { &resolved };
-                    let live = match tap::snapshot_reference(
+                    let Some(reference) = app.tap.reference(*generation) else {
+                        return;
+                    };
+                    let live = match tap::snapshot_ask(
                         &first,
                         expected_scope,
                         thread.as_deref(),
+                        reference,
                         switching_for_tap,
                     ) {
                         Ok(live) => live,
@@ -2490,13 +2506,15 @@ impl Mobile {
                         cx.notify();
                         return;
                     }
-                    if app.tap.confirm(*generation, live.as_deref()) != Some(true) {
+                    let reference = live.as_ref().and_then(tap::OpenAsk::reference);
+                    let confirmed = app.tap.confirm(*generation, reference.as_deref());
+                    let (Some(true), Some(live)) = (confirmed, live) else {
                         // Superseded, cancelled or the ask is gone: drop the
                         // provisional connection and keep the original screen.
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
-                    }
+                    };
                     if let (Some(destination), Some((client, directory))) =
                         (destination, target.take())
                     {
@@ -2516,9 +2534,9 @@ impl Mobile {
                     if let Some(destination) = destination {
                         app.bind_tapped_alerts(&destination.identity);
                     }
-                    Some(first)
+                    (Some(first), Some(live))
                 } else {
-                    None
+                    (None, None)
                 };
                 let (worker_snapshot, target) = if let Some(worker) = worker {
                     let Some(first) = target.and_then(|target| {
@@ -2572,6 +2590,13 @@ impl Mobile {
                         session.store.recover_from(previous);
                     }
                 } else {
+                    #[cfg(any(
+                        target_os = "ios",
+                        all(target_os = "android", feature = "android-fcm")
+                    ))]
+                    {
+                        app.opened_ask = None;
+                    }
                     app.flush_drafts();
                     if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
@@ -2625,8 +2650,8 @@ impl Mobile {
                     app.navigate(Screen::Sessions, window, cx);
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if let Some((_, thread, _)) = tap {
-                    app.show_tapped(thread.clone(), window, cx);
+                if let (Some((_, thread, _)), Some(ask)) = (tap, exact) {
+                    app.show_tapped(thread.clone(), ask, window, cx);
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
                     while let Ok(first) = incoming.recv_async().await {
@@ -2897,6 +2922,21 @@ impl Mobile {
     }
 
     fn refresh_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if let Some(opened) = &mut self.opened_ask
+            && let Some(store) = self.session.as_ref().map(|session| &session.store)
+            && store.state() == &Connection::Ready
+            && opened.reconcile(
+                store,
+                if self.creating {
+                    None
+                } else {
+                    store.selected()
+                },
+            )
+        {
+            self.tap.warn(tap::Notice::NoLongerWaiting);
+        }
         let current = self
             .ask()
             .filter(|ask| !ask.questions.is_empty())
@@ -2958,7 +2998,12 @@ impl Mobile {
 
     fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
         let owner = self.owner();
-        self.store()?
+        let store = self.store()?;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if let Some(opened) = &self.opened_ask {
+            return opened.visible(store, owner);
+        }
+        store
             .asks()
             .iter()
             .find(|ask| ask.thread.as_deref() == owner)
@@ -3344,6 +3389,7 @@ impl Mobile {
         use ox_desk_core::slash::Action as Command;
         let action = match store.parse_command(owner.as_deref(), draft) {
             Some(Command::New) => {
+                self.interrupt_tap();
                 self.stop_live_activity();
                 self.creating = true;
                 if let Some(store) = self.store_mut() {
@@ -3642,6 +3688,7 @@ impl Mobile {
         {
             self.recovering_tap_startup = false;
             self.opening_cross_host_tap = false;
+            self.opened_ask = None;
             self.tap.cancel();
             drop(self.tap_task.take());
         }
@@ -3939,22 +3986,32 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(reference) = self.tap.reference(generation) else {
+            return;
+        };
         let live = self
             .store()
-            .and_then(|store| store_in_view_ref(store, target.thread.as_deref()));
-        match self.tap.confirm(generation, live.as_deref()) {
-            Some(true) => {
+            .and_then(|store| tap::replica_ask(store, target.thread.as_deref(), reference));
+        let reference = live.as_ref().and_then(tap::OpenAsk::reference);
+        match (self.tap.confirm(generation, reference.as_deref()), live) {
+            (Some(true), Some(ask)) => {
                 if let Some(destination) = &target.destination {
                     self.bind_tapped_alerts(&destination.identity);
                 }
-                self.show_tapped(target.thread, window, cx);
+                self.show_tapped(target.thread, ask, window, cx);
             }
             _ => cx.notify(),
         }
     }
 
     /// Navigate to an approval already checked against its live token.
-    fn show_tapped(&mut self, thread: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_tapped(
+        &mut self,
+        thread: Option<String>,
+        ask: tap::OpenAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(thread) = thread {
             self.creating = false;
             let selected = self
@@ -3971,20 +4028,11 @@ impl Mobile {
             // owner, so no thread is selected.
             self.creating = true;
         }
+        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
         self.navigate(Screen::Conversation, window, cx);
         self.refresh_conversation(window, cx);
         cx.notify();
     }
-}
-
-/// The reference of the one ask a conversation would show.
-#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-fn store_in_view_ref(store: &Store, thread: Option<&str>) -> Option<String> {
-    let ask = store
-        .asks()
-        .iter()
-        .find(|ask| ask.thread.as_deref() == thread)?;
-    approval_ref::ask_ref(store.command_review_token(&ask.id)?)
 }
 
 pub(crate) fn keyboard(event: &InputEvent) {
