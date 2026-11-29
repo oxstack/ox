@@ -1,9 +1,11 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, keyboard_on_tap,
+    catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -33,6 +35,8 @@ use ox_desk_core::{
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
+#[cfg(target_os = "ios")]
+mod notifications;
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,9 +126,7 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
-    #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
@@ -133,6 +135,10 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
 }
 
 impl Mobile {
@@ -191,7 +197,6 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -206,6 +211,20 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -254,14 +273,16 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
-            #[cfg(target_os = "ios")]
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -319,6 +340,18 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
     }
 
     #[cfg(target_os = "ios")]
@@ -528,7 +561,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.qr_scanning {
             return;
@@ -540,7 +572,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
         if self.screen != Screen::Pair {
@@ -596,6 +627,8 @@ impl Mobile {
         self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(target_os = "ios")]
+        self.bind_alerts(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1249,6 +1282,10 @@ impl Mobile {
                         app.question_fields = None;
                         app.question_subscriptions.clear();
                         app.origin.clear();
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                        }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
@@ -1408,7 +1445,6 @@ impl Mobile {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        #[cfg(target_os = "ios")]
         let form = form
             .child(
                 button(
@@ -1440,8 +1476,6 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        #[cfg(target_os = "android")]
-        let pair = pair.primary();
         form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),
@@ -1704,6 +1738,10 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "ios")]
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-updates", "Host updates").on_click(cx.listener(
@@ -1712,6 +1750,7 @@ impl Mobile {
                     updates::refresh(app, window, cx);
                 },
             )))
+            .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -1981,6 +2020,25 @@ impl Mobile {
                 )
             })
             .child(self.connection(cx))
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    column()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(move_progress.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(move_progress.detail),
+                        ),
+                )
+            })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
                 view.child(sheet)
             })
