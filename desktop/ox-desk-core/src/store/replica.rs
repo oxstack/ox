@@ -210,6 +210,14 @@ impl Store {
         self.remote()
             .is_some_and(|remote| remote.can(id, capability))
     }
+    /// Whether this host advertised image input for the selected draft.
+    pub fn replica_can_attach_image(&self, id: Option<&str>) -> bool {
+        self.remote().is_some_and(|remote| match id {
+            Some(id) => remote.can(id, "attach_image"),
+            None => remote.scope_caps.iter().any(|cap| cap == "attach_image"),
+        })
+    }
+
     pub(crate) fn remote(&self) -> Option<&Remote> {
         if let Link::Host(r) = &self.link {
             Some(r)
@@ -288,6 +296,21 @@ impl Store {
             .insert(id.clone(), (owner, draft, seen));
         Ok(id)
     }
+    /// Ask the source host to cancel an existing session move.
+    pub fn cancel_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::CancelMove(operation))
+    }
+
+    /// Ask the source host to check an existing session move.
+    pub fn check_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::CheckMove(operation))
+    }
+
+    /// Ask the source host to retry an existing session move.
+    pub fn retry_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::RetryMove(operation))
+    }
+
     /// Send an action that has no approval token and return its request id.
     /// Start a handoff on this replica's scoped connection and return the id
     /// of the signed reply. Other notices on the connection are unrelated.

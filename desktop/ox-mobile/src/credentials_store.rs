@@ -40,6 +40,15 @@ const PAIRING_ID_LEN: usize = 32;
 /// not erased by a downgrade and re-save.
 type Extras = BTreeMap<String, Value>;
 
+/// One saved pairing as the host list shows it: the local reference that
+/// selects it and the canonical origin its credential holds. No key, token or
+/// other metadata leaves the envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairedHost {
+    pub(crate) pairing: String,
+    pub(crate) origin: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
     InvalidJson,
@@ -170,6 +179,20 @@ impl Envelope {
             .map(|entry| &entry.credential)
     }
 
+    /// The host list: each local pairing reference with the canonical origin
+    /// its credential holds. Decoding has already validated both.
+    pub(crate) fn paired_hosts(&self) -> Result<Vec<PairedHost>, Error> {
+        self.hosts
+            .iter()
+            .map(|entry| {
+                Ok(PairedHost {
+                    pairing: entry.pairing.clone(),
+                    origin: credential_origin(&entry.credential)?,
+                })
+            })
+            .collect()
+    }
+
     /// Add a pairing. Its origin comes from the credential; the first pairing
     /// becomes active and later ones leave the user's choice alone.
     pub(crate) fn insert(&mut self, pairing: &str, credential: Value) -> Result<(), Error> {
@@ -242,17 +265,6 @@ impl Envelope {
         }
         self.insert(pairing, credential)?;
         self.activate(pairing)
-    }
-
-    /// Leave the envelope in place but with no hosts. Used by the one-host UI's
-    /// "forget" so no hidden pairing can be selected later.
-    pub(crate) fn clear_hosts(&mut self) {
-        while let Some(pairing) = self.hosts.first().map(|entry| entry.pairing.clone()) {
-            if self.remove(&pairing).is_err() {
-                break;
-            }
-        }
-        self.active = None;
     }
 }
 
@@ -329,7 +341,7 @@ fn retry_legacy_delete(storage: &mut impl Storage) {
 }
 
 /// Startup: fold in a legacy single-host record, then return the active
-/// credential.
+/// pairing reference and its credential.
 ///
 /// A stored envelope is authoritative on its own: it is decoded before the
 /// legacy record is consulted, and an unreadable legacy record cannot fail the
@@ -338,11 +350,14 @@ fn retry_legacy_delete(storage: &mut impl Storage) {
 /// anything is written, so corrupt data is never overwritten. Without an
 /// envelope, a failed write leaves the legacy record in place for the next
 /// start.
-pub(crate) fn load(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<Value>> {
+pub(crate) fn load(
+    storage: &mut impl Storage,
+    pairing: &str,
+) -> io::Result<Option<(String, Value)>> {
     if let Some(bytes) = storage.envelope()? {
         let envelope = Envelope::decode(&bytes).map_err(unreadable)?;
         retry_legacy_delete(storage);
-        return Ok(active_credential(&envelope));
+        return Ok(active_entry(&envelope));
     }
     let legacy = storage.legacy()?;
     let migration = migrate(legacy.as_deref(), pairing).map_err(unreadable)?;
@@ -352,29 +367,76 @@ pub(crate) fn load(storage: &mut impl Storage, pairing: &str) -> io::Result<Opti
             let _ = storage.delete_legacy();
         }
     }
-    Ok(active_credential(&migration.envelope))
+    Ok(active_entry(&migration.envelope))
 }
 
-fn active_credential(envelope: &Envelope) -> Option<Value> {
-    let active = envelope.active_pairing().map(str::to_owned);
-    active.and_then(|pairing| envelope.credential(&pairing).cloned())
+fn active_entry(envelope: &Envelope) -> Option<(String, Value)> {
+    let pairing = envelope.active_pairing()?.to_owned();
+    let credential = envelope.credential(&pairing)?.clone();
+    Some((pairing, credential))
 }
 
-/// Persist a freshly paired credential and make it active.
+/// Decode the stored envelope, or start from an empty one when nothing has
+/// been stored yet. Nothing is written; the caller decides.
+fn stored_envelope(storage: &mut impl Storage) -> io::Result<Envelope> {
+    match storage.envelope()? {
+        Some(bytes) => Envelope::decode(&bytes).map_err(unreadable),
+        None => Ok(Envelope::empty()),
+    }
+}
+
+/// The saved host list. Each entry is the local pairing reference with the
+/// canonical origin its credential holds; key material never leaves the
+/// envelope. This reads only the phone's storage and contacts no host. Startup
+/// [`load`] folds in a legacy record first, so a list after startup is
+/// complete; before that a lone legacy record is not shown.
+pub(crate) fn hosts(storage: &mut impl Storage) -> io::Result<Vec<PairedHost>> {
+    stored_envelope(storage)?
+        .paired_hosts()
+        .map_err(io::Error::other)
+}
+
+/// The credential saved under one local pairing reference, used to open that
+/// host. The caller builds the client before making the pairing active.
+pub(crate) fn credential(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<Value>> {
+    Ok(stored_envelope(storage)?.credential(pairing).cloned())
+}
+
+/// Persist a freshly paired credential and make it active. Returns the pairing
+/// reference that is now active; re-pairing the same origin reuses its entry
+/// and therefore keeps the reference the host list already displays.
 ///
 /// The existing envelope is decoded before anything is written, so an
 /// unreadable envelope is reported and left untouched. A stale legacy record
 /// is deleted only after a durable write; a write that is merely visible is
 /// still a success, so a post-rename fsync failure does not make the caller
 /// revoke the key it just stored.
-pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value) -> io::Result<()> {
-    let mut envelope = match storage.envelope()? {
-        Some(bytes) => Envelope::decode(&bytes).map_err(unreadable)?,
-        None => Envelope::empty(),
-    };
+pub(crate) fn save(
+    storage: &mut impl Storage,
+    pairing: &str,
+    credential: Value,
+) -> io::Result<String> {
+    let mut envelope = stored_envelope(storage)?;
     envelope
         .save_pairing(pairing, credential)
         .map_err(io::Error::other)?;
+    let active = envelope
+        .active_pairing()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other(Error::MissingActive))?;
+    let bytes = envelope.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? == Committed::Durable {
+        retry_legacy_delete(storage);
+    }
+    Ok(active)
+}
+
+/// Make an existing pairing the one the phone opens next. The envelope is
+/// decoded before anything is written, so unreadable data is left untouched,
+/// and a pairing that is not saved is refused rather than recorded.
+pub(crate) fn activate(storage: &mut impl Storage, pairing: &str) -> io::Result<()> {
+    let mut envelope = stored_envelope(storage)?;
+    envelope.activate(pairing).map_err(io::Error::other)?;
     let bytes = envelope.encode().map_err(io::Error::other)?;
     if storage.write(&bytes)? == Committed::Durable {
         retry_legacy_delete(storage);
@@ -382,20 +444,35 @@ pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value)
     Ok(())
 }
 
-/// Forget every pairing while keeping the envelope authoritative.
+/// Remove one pairing and keep every other saved host. Returns the pairing that
+/// is now active, or `None` when no host remains. The envelope stays in place,
+/// empty, so a legacy record cannot bring a removed host back on the next
+/// start.
 ///
-/// The envelope is rewritten empty instead of deleted: without a stored
-/// envelope, a legacy record would be imported again on the next start. An
-/// envelope that cannot be decoded is left untouched, and a legacy record is
-/// removed only after a durable write.
-pub(crate) fn clear(storage: &mut impl Storage) -> io::Result<()> {
-    let mut envelope = match storage.envelope()? {
-        Some(stored) => Envelope::decode(&stored).map_err(unreadable)?,
-        None if storage.legacy()?.is_none() => return Ok(()),
-        None => Envelope::empty(),
+/// A pairing that is already absent from a stored envelope is a retry, not an
+/// error: the earlier removal may have written its envelope only visibly or
+/// failed to unlink the legacy record. Rewriting that same envelope durably and
+/// cleaning up again finishes the removal without touching another host. With
+/// no stored envelope there is nothing to retry, so neither an envelope nor the
+/// legacy record is created or removed.
+///
+/// The removal is reported only after a durable write, so the phone never says
+/// a host is gone while it would return on the next start.
+pub(crate) fn remove(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<String>> {
+    let Some(stored) = storage.envelope()? else {
+        return Err(io::Error::other(Error::UnknownPairing));
     };
-    envelope.clear_hosts();
-    finish_removal(storage, &envelope)
+    let mut envelope = Envelope::decode(&stored).map_err(unreadable)?;
+    match envelope.remove(pairing) {
+        Ok(_) => {}
+        // Already gone: only a syntactically valid reference can be the retry
+        // of a removal this build started.
+        Err(Error::UnknownPairing) => check_pairing(pairing).map_err(io::Error::other)?,
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    let next = envelope.active_pairing().map(str::to_owned);
+    finish_removal(storage, &envelope)?;
+    Ok(next)
 }
 
 /// Explicitly discard stored data this build cannot read.
@@ -433,8 +510,11 @@ pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
     Ok(true)
 }
 
-fn finish_removal(storage: &mut impl Storage, empty: &Envelope) -> io::Result<()> {
-    let bytes = empty.encode().map_err(io::Error::other)?;
+/// Write the envelope that no longer holds the removed pairing and remove the
+/// legacy record, but only after the new envelope is durable. A merely visible
+/// write is a failed removal: the old host could return on the next start.
+fn finish_removal(storage: &mut impl Storage, envelope: &Envelope) -> io::Result<()> {
+    let bytes = envelope.encode().map_err(io::Error::other)?;
     if storage.write(&bytes)? != Committed::Durable {
         return Err(io::Error::other(
             "Could not confirm the pairing removal on this phone. Try again.",
@@ -846,11 +926,18 @@ mod tests {
         Some(bytes(cred(A, TOKEN)))
     }
 
+    fn saved_credential(result: io::Result<Option<(String, Value)>>) -> Option<Value> {
+        result.unwrap().map(|(_, credential)| credential)
+    }
+
     #[test]
     fn load_writes_the_envelope_before_deleting_the_legacy_record() {
         let one = id(1);
         let mut storage = Memory::new(None, legacy());
-        assert_eq!(load(&mut storage, &one).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(
+            load(&mut storage, &one).unwrap(),
+            Some((one.clone(), cred(A, TOKEN)))
+        );
         assert_eq!(storage.order, ["write", "delete_legacy"]);
         assert!(storage.legacy.is_none());
         let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
@@ -883,12 +970,18 @@ mod tests {
         let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
         let mut storage = Memory::new(Some(stored), legacy());
         storage.fail_delete = true;
-        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(
+            saved_credential(load(&mut storage, &id(2))),
+            Some(cred(A, TOKEN))
+        );
         assert!(storage.legacy.is_some());
         assert_eq!(storage.writes, 0);
 
         storage.fail_delete = false;
-        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(
+            saved_credential(load(&mut storage, &id(2))),
+            Some(cred(A, TOKEN))
+        );
         assert!(storage.legacy.is_none());
     }
 
@@ -905,14 +998,14 @@ mod tests {
     fn save_replaces_the_same_origin_and_activates_the_paired_host() {
         let (one, two) = (id(1), id(2));
         let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, "old")])), None);
-        save(&mut storage, &two, cred(A, "new")).unwrap();
+        assert_eq!(save(&mut storage, &two, cred(A, "new")).unwrap(), one);
         let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
         assert_eq!(envelope.active_pairing(), Some(one.as_str()));
         assert_eq!(envelope.credential(&one), Some(&cred(A, "new")));
         assert!(envelope.credential(&two).is_none());
 
         let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
-        save(&mut storage, &two, cred(B, "second")).unwrap();
+        assert_eq!(save(&mut storage, &two, cred(B, "second")).unwrap(), two);
         let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
         assert_eq!(envelope.active_pairing(), Some(two.as_str()));
         assert_eq!(envelope.credential(&one), Some(&cred(A, TOKEN)));
@@ -943,37 +1036,270 @@ mod tests {
     }
 
     #[test]
-    fn clear_writes_an_empty_authoritative_envelope() {
-        let one = id(1);
-        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), legacy());
-        clear(&mut storage).unwrap();
-        assert!(storage.legacy.is_none());
-        assert_eq!(storage.writes, 1);
-        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
-        assert!(envelope.active_pairing().is_none());
-        assert_eq!(load(&mut storage, &id(2)).unwrap(), None);
+    fn hosts_lists_each_canonical_origin_and_never_credentials() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&two, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), None);
+        assert_eq!(
+            hosts(&mut storage).unwrap(),
+            vec![
+                PairedHost {
+                    pairing: one.clone(),
+                    origin: A.into(),
+                },
+                PairedHost {
+                    pairing: two.clone(),
+                    origin: B.into(),
+                },
+            ]
+        );
+        let shown = format!("{:?}", hosts(&mut storage).unwrap());
+        assert!(
+            [TOKEN, KEY, "second"]
+                .iter()
+                .all(|secret| !shown.contains(secret)),
+            "{shown}"
+        );
+
+        // Listing contacts neither storage nor anything else for a mere read.
+        let mut empty = Memory::new(None, None);
+        assert!(hosts(&mut empty).unwrap().is_empty());
+        assert_eq!((empty.writes, empty.deletes), (0, 0));
     }
 
     #[test]
-    fn clear_with_only_a_legacy_record_cannot_be_undone_by_migration() {
-        let mut storage = Memory::new(None, legacy());
-        clear(&mut storage).unwrap();
-        assert!(storage.legacy.is_none());
-        assert_eq!(load(&mut storage, &id(1)).unwrap(), None);
-    }
-
-    #[test]
-    fn clear_refuses_an_unreadable_envelope_and_does_nothing_when_empty() {
+    fn hosts_reports_an_unreadable_envelope_without_writing() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
-        let error = clear(&mut storage).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            hosts(&mut storage).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+    }
+
+    #[test]
+    fn activate_persists_the_chosen_pairing_and_keeps_the_other_hosts() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), None);
+        activate(&mut storage, &two).unwrap();
+        assert_eq!(storage.writes, 1);
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert_eq!(written.credential(&one), Some(&cred(A, TOKEN)));
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+
+        assert_eq!(
+            activate(&mut storage, &id(9)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
+        assert_eq!(storage.writes, 1);
+    }
+
+    #[test]
+    fn activate_refuses_unreadable_storage_and_a_blank_store() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        assert_eq!(
+            activate(&mut storage, &id(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
         assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
-        assert_eq!(storage.writes, 0);
         assert!(storage.legacy.is_some());
 
+        // No envelope means no saved pairing, so a reference is not recorded.
         let mut empty = Memory::new(None, None);
-        clear(&mut empty).unwrap();
+        assert_eq!(
+            activate(&mut empty, &id(1)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
         assert_eq!(empty.writes, 0);
+    }
+
+    #[test]
+    fn credential_reads_only_the_requested_entry() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), None);
+        assert_eq!(
+            credential(&mut storage, &two).unwrap(),
+            Some(cred(B, "second"))
+        );
+        assert_eq!(credential(&mut storage, &id(9)).unwrap(), None);
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+    }
+
+    #[test]
+    fn remove_keeps_the_other_hosts_and_returns_the_new_active() {
+        let (one, two, three) = (id(1), id(2), id(3));
+        let charlie = "https://charlie.example.ts.net";
+        let envelope = stored(
+            &two,
+            vec![
+                entry(&one, A, TOKEN),
+                entry(&two, B, "second"),
+                entry(&three, charlie, "third"),
+            ],
+        );
+        let mut storage = Memory::new(Some(envelope.clone()), None);
+
+        // Removing a host that is not active leaves the active choice alone.
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(two.clone()));
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+
+        let mut storage = Memory::new(Some(envelope), None);
+        assert_eq!(remove(&mut storage, &two).unwrap(), Some(three.clone()));
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(three.as_str()));
+        assert_eq!(written.credential(&one), Some(&cred(A, TOKEN)));
+        assert!(written.credential(&two).is_none());
+
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(three.clone()));
+        assert_eq!(remove(&mut storage, &three).unwrap(), None);
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(written.active_pairing().is_none());
+        assert!(written.hosts.is_empty());
+        assert_eq!(load(&mut storage, &id(9)).unwrap(), None);
+    }
+
+    #[test]
+    fn remove_of_an_absent_pairing_rewrites_the_same_envelope() {
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
+        // An earlier removal may have run only partly, so an absent valid
+        // reference retries the same envelope instead of failing forever.
+        assert_eq!(remove(&mut storage, &id(9)).unwrap(), Some(one.clone()));
+        assert_eq!(storage.writes, 1);
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(one.as_str()));
+        assert_eq!(written.credential(&one), Some(&cred(A, TOKEN)));
+
+        // A reference this build could never have saved is still refused and
+        // writes nothing.
+        assert_eq!(
+            remove(&mut storage, "not-a-pairing")
+                .unwrap_err()
+                .to_string(),
+            Error::InvalidPairingId.to_string()
+        );
+        assert_eq!(storage.writes, 1);
+    }
+
+    #[test]
+    fn remove_without_an_envelope_creates_and_removes_nothing() {
+        // No envelope means this build never saved a pairing here, so removal
+        // must not start an envelope or discard the authoritative legacy record.
+        let mut storage = Memory::new(None, legacy());
+        assert_eq!(
+            remove(&mut storage, &id(1)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert!(storage.legacy.is_some());
+        assert!(storage.envelope.is_none());
+
+        let mut empty = Memory::new(None, None);
+        assert_eq!(
+            remove(&mut empty, &id(1)).unwrap_err().to_string(),
+            Error::UnknownPairing.to_string()
+        );
+        assert_eq!((empty.writes, empty.deletes), (0, 0));
+    }
+
+    #[test]
+    fn remove_refuses_an_unreadable_envelope() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        assert_eq!(
+            remove(&mut storage, &id(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn remove_requires_a_durable_write_before_reporting_success() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), legacy());
+        storage.visible_write = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut durable = Memory::new(Some(envelope), legacy());
+        assert_eq!(remove(&mut durable, &one).unwrap(), Some(two.clone()));
+        assert!(durable.legacy.is_none());
+    }
+
+    #[test]
+    fn remove_after_a_visible_write_retries_the_same_removal() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), legacy());
+        storage.visible_write = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+
+        // The same removal, on the same storage, finishes the durable write and
+        // leaves the other host alone.
+        storage.visible_write = false;
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(two.clone()));
+        assert_eq!(storage.writes, 2);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+    }
+
+    #[test]
+    fn remove_after_a_failed_legacy_unlink_retries_the_same_removal() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&two, vec![entry(&one, A, TOKEN), entry(&two, B, "second")]);
+        let mut storage = Memory::new(Some(envelope), legacy());
+        storage.fail_delete = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        storage.fail_delete = false;
+        assert_eq!(remove(&mut storage, &one).unwrap(), Some(two.clone()));
+        assert_eq!(storage.writes, 2);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert_eq!(written.active_pairing(), Some(two.as_str()));
+        assert!(written.credential(&one).is_none());
+        assert_eq!(written.credential(&two), Some(&cred(B, "second")));
+    }
+
+    #[test]
+    fn removing_the_last_host_reports_failed_legacy_cleanup_and_startup_retries_it() {
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), legacy());
+        storage.fail_delete = true;
+        assert!(remove(&mut storage, &one).is_err());
+        assert!(storage.legacy.is_some());
+        let written = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(written.active_pairing().is_none());
+
+        storage.fail_delete = false;
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), None);
+        assert!(storage.legacy.is_none());
     }
 
     #[test]
@@ -982,26 +1308,29 @@ mod tests {
         let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
         let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
         storage.fail_read_legacy = true;
-        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(
+            saved_credential(load(&mut storage, &id(2))),
+            Some(cred(A, TOKEN))
+        );
         assert_eq!(storage.writes, 0);
         assert_eq!(storage.deletes, 1);
         assert!(storage.legacy.is_none());
     }
 
     #[test]
-    fn save_and_clear_do_not_let_an_unreadable_legacy_record_block_them() {
-        let one = id(1);
-        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+    fn save_and_remove_do_not_let_an_unreadable_legacy_record_block_them() {
+        let (one, two) = (id(1), id(2));
+        let envelope = stored(&one, vec![entry(&one, A, TOKEN), entry(&two, B, "two")]);
 
-        let mut storage = Memory::new(Some(stored.clone()), Some(b"stale legacy".to_vec()));
+        let mut storage = Memory::new(Some(envelope.clone()), Some(b"stale legacy".to_vec()));
         storage.fail_read_legacy = true;
-        save(&mut storage, &id(2), cred(B, "second")).unwrap();
+        save(&mut storage, &id(3), cred(B, "second")).unwrap();
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 1);
 
-        let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
+        let mut storage = Memory::new(Some(envelope), Some(b"stale legacy".to_vec()));
         storage.fail_read_legacy = true;
-        clear(&mut storage).unwrap();
+        assert_eq!(remove(&mut storage, &two).unwrap(), Some(one.clone()));
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 1);
     }
@@ -1033,14 +1362,10 @@ mod tests {
 
         let mut storage = Memory::new(None, legacy());
         storage.visible_write = true;
-        assert_eq!(load(&mut storage, &id(1)).unwrap(), Some(cred(A, TOKEN)));
-        assert_eq!(storage.writes, 1);
-        assert_eq!(storage.deletes, 0);
-        assert!(storage.legacy.is_some());
-
-        let mut storage = Memory::new(None, legacy());
-        storage.visible_write = true;
-        assert!(clear(&mut storage).is_err());
+        assert_eq!(
+            saved_credential(load(&mut storage, &id(1))),
+            Some(cred(A, TOKEN))
+        );
         assert_eq!(storage.writes, 1);
         assert_eq!(storage.deletes, 0);
         assert!(storage.legacy.is_some());
@@ -1116,20 +1441,6 @@ mod tests {
 
         storage.visible_write = false;
         assert!(!reset(&mut storage).unwrap());
-        assert!(storage.legacy.is_none());
-    }
-
-    #[test]
-    fn forget_reports_failed_legacy_cleanup_and_can_retry_it() {
-        let mut storage = Memory::new(None, legacy());
-        storage.fail_delete = true;
-        assert!(clear(&mut storage).is_err());
-        assert!(storage.legacy.is_some());
-        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
-        assert!(envelope.active_pairing().is_none());
-
-        storage.fail_delete = false;
-        clear(&mut storage).unwrap();
         assert!(storage.legacy.is_none());
     }
 }

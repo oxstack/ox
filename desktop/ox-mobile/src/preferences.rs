@@ -1,8 +1,7 @@
 //! Display and input preferences stored on this phone.
 
-/// The app's own text size. The browser offers 12–24 px; the native setting
-/// keeps the existing 16 px default and two larger stops so the control stays
-/// a short, thumb-sized row.
+/// The app's text size choice, with two explicit sizes and a default that
+/// follows the Android system preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TextSize {
     #[default]
@@ -14,7 +13,7 @@ pub(crate) enum TextSize {
 impl TextSize {
     pub(crate) const ALL: [Self; 3] = [Self::Default, Self::Larger, Self::Largest];
 
-    /// Where this choice sits in the browser's 12–24 px range.
+    /// The fixed sizes, including the fallback when Android metrics are unavailable.
     pub(crate) const fn base_font_px(self) -> f32 {
         match self {
             Self::Default => 16.,
@@ -23,8 +22,20 @@ impl TextSize {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn android_font_px(self, system: Option<f32>) -> f32 {
+        if self == Self::Default {
+            system
+                .filter(|size| size.is_finite() && *size > 0.)
+                .unwrap_or(self.base_font_px())
+        } else {
+            self.base_font_px()
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::Default if cfg!(target_os = "android") => "System",
             Self::Default => "Default",
             Self::Larger => "Larger",
             Self::Largest => "Largest",
@@ -34,6 +45,7 @@ impl TextSize {
     /// A label a screen reader can read without seeing the row heading.
     pub(crate) const fn accessibility_label(self) -> &'static str {
         match self {
+            Self::Default if cfg!(target_os = "android") => "System text size",
             Self::Default => "Default text size",
             Self::Larger => "Larger text size",
             Self::Largest => "Largest text size",
@@ -389,6 +401,17 @@ mod tests {
         assert_eq!(TextSize::Default.base_font_px(), 16.);
         assert!(TextSize::Larger.base_font_px() > TextSize::Default.base_font_px());
         assert!(TextSize::Largest.base_font_px() > TextSize::Larger.base_font_px());
+    }
+
+    #[test]
+    fn android_system_text_is_independent_of_explicit_overrides() {
+        assert_eq!(TextSize::Default.android_font_px(Some(27.5)), 27.5);
+        for unavailable in [None, Some(f32::NAN), Some(f32::INFINITY), Some(0.)] {
+            assert_eq!(TextSize::Default.android_font_px(unavailable), 16.);
+        }
+        assert_eq!(TextSize::Larger.android_font_px(Some(27.5)), 20.);
+        assert_eq!(TextSize::Largest.android_font_px(Some(27.5)), 24.);
+        assert_eq!(TextSize::Default.key(), "default");
     }
 
     #[test]
