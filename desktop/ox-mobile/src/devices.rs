@@ -80,6 +80,8 @@ pub(crate) struct Reply {
     #[serde(default)]
     pub devices: Vec<Device>,
     #[serde(default)]
+    pub worker_hosts: Vec<Device>,
+    #[serde(default)]
     pub pending: Vec<Pending>,
     /// The id of the device that asked, so its row can say "This phone".
     #[serde(default, rename = "self")]
@@ -240,18 +242,22 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 )
             })
             .child(section("Paired devices", cx))
-            .when(reply.devices.is_empty(), |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No devices are paired with this host."),
-                )
-            })
+            .when(
+                reply.devices.is_empty() && reply.worker_hosts.is_empty(),
+                |view| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No devices are paired with this host."),
+                    )
+                },
+            )
             .children(
                 reply
                     .devices
                     .iter()
+                    .chain(&reply.worker_hosts)
                     .enumerate()
                     .map(|(index, device)| device_row(index, device, reply.this(device), busy, cx)),
             )
