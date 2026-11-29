@@ -420,16 +420,26 @@ impl Mobile {
             return;
         }
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::reset() });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
                     Ok(true) => {
+                        app.abandon_host(window, cx);
+                        app.drafts.clear();
+                        app.hosts.clear();
+                        app.pairing = None;
+                        app.pair_back = None;
+                        app.client = None;
+                        app.origin.clear();
+                        app.updates.reset();
                         app.unreadable_storage = false;
                         app.notice = Some(
                             "Unreadable pairing data was reset. Pair with the host again.".into(),
@@ -521,6 +531,7 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.pair_back = None;
+        self.unreadable_storage = false;
         self.updates.reset();
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
