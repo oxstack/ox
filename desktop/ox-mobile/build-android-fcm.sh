@@ -188,7 +188,9 @@ export TMPDIR="$gradle_tmp"
 gradle_user_home="${OX_ANDROID_FCM_GRADLE_USER_HOME:-$PWD/target/gradle-user-home}"
 gradle_user_home="$(mkdir -p "$gradle_user_home" && cd "$gradle_user_home" && pwd -P)"
 export GRADLE_USER_HOME="$gradle_user_home"
-export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.io.tmpdir=$gradle_tmp"
+# The Gradle launcher parses GRADLE_OPTS as separate arguments with xargs.
+printf -v gradle_temp_option '%q' "-Djava.io.tmpdir=$gradle_tmp"
+export GRADLE_OPTS="${GRADLE_OPTS:+$GRADLE_OPTS }$gradle_temp_option"
 
 # Rebuild the normal APK first. It proves the no-config path still works and
 # leaves the native library that this variant packages.
