@@ -29,7 +29,30 @@ if [[ "$OX_ANDROID_SIGNING_KEYSTORE" -ef "$output" ]]; then
     exit 2
 fi
 
-tools="$ANDROID_HOME/build-tools/36.0.0"
+tools=
+for candidate in "$ANDROID_HOME"/build-tools/*; do
+    if [[ ! -x "$candidate/aapt2" || ! -x "$candidate/apksigner" ||
+          ! -x "$candidate/zipalign" ]]; then
+        continue
+    fi
+    zip_help="$("$candidate/zipalign" 2>&1 || true)"
+    if [[ "$zip_help" != *'-P <pagesize_kb>'* ]]; then
+        continue
+    fi
+    if ! sign_help="$("$candidate/apksigner" sign --help 2>&1)" ||
+       ! verify_help="$("$candidate/apksigner" verify --help 2>&1)"; then
+        continue
+    fi
+    if [[ "$sign_help" == *'--ks-pass'* && "$sign_help" == *'--v4-signing-enabled'* &&
+          "$verify_help" == *'--print-certs'* ]]; then
+        tools="$candidate"
+    fi
+done
+if [[ -z "$tools" ]]; then
+    echo 'Install Android SDK Build Tools with aapt2, apksigner, and zipalign support for 16 KiB pages.' >&2
+    exit 1
+fi
+
 badging="$("$tools/aapt2" dump badging "$input")"
 if ! grep -q "^package: name='dev\.ox\.mobile' " <<< "$badging" ||
    grep -q '^application-debuggable' <<< "$badging"; then

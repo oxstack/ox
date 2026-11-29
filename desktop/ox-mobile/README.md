@@ -67,6 +67,8 @@ On the signing machine, set `OX_ANDROID_SIGNING_KEYSTORE`,
 `OX_ANDROID_SIGNING_KEY_PASSWORD` if the key uses a separate password. The
 certificate fingerprint is 64 hex characters without colons. Keep the keystore
 and passwords outside the source checkout and build job.
+The signing machine uses an installed Android SDK Build Tools set that supports
+APK signing and 16 KiB alignment.
 
 ```sh
 desktop/ox-mobile/sign-android-apk.sh \
