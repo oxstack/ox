@@ -3056,11 +3056,13 @@ impl Mobile {
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
-        let alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
-        let alert_controls = Some(self.notification_controls(cx).into_any_element());
-        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
-        let alert_controls: Option<AnyElement> = None;
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-details", "Host details").on_click(cx.listener(
@@ -3069,6 +3071,7 @@ impl Mobile {
                     host_details::refresh(app, window, cx);
                 },
             )))
+            .children(android_alert_controls)
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -3123,7 +3126,6 @@ impl Mobile {
                         cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
                     )),
             )
-            .children(alert_controls)
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
@@ -3138,6 +3140,7 @@ impl Mobile {
                     },
                 )),
             )
+            .children(notification_controls)
             .child(
                 button("host-running", "Running processes").on_click(cx.listener(
                     |app, _, window, cx| {
