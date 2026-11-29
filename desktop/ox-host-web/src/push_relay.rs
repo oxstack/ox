@@ -473,6 +473,13 @@ impl Client {
         }
     }
 
+    fn matches_config(&self, config: &Config) -> bool {
+        self.origin == config.origin
+            && self.max_notification_lifetime == config.max_notification_lifetime
+            && self.authorization.as_bytes().strip_prefix(b"Bearer ")
+                == Some(config.credential.0.as_bytes())
+    }
+
     /// The furthest ahead a queued notification may expire. A caller that
     /// wants a short alert lifetime still has to stay inside this bound.
     pub fn max_notification_lifetime(&self) -> Duration {

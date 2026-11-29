@@ -496,16 +496,26 @@ trait QueueRelay: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>>;
 }
 
-impl QueueRelay for push_relay::Client {
+struct ConfiguredQueueRelay {
+    service: Arc<push_relay::service::Service>,
+    client: push_relay::Client,
+}
+
+impl QueueRelay for ConfiguredQueueRelay {
     fn lifetime(&self) -> Duration {
-        self.max_notification_lifetime()
+        self.client.max_notification_lifetime()
     }
 
     fn queue<'a>(
         &'a self,
         notification: &'a Notification,
     ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
-        Box::pin(push_relay::Client::queue(self, notification))
+        Box::pin(async move {
+            if !self.service.still_configured_for(&self.client).await {
+                return Err(push_relay::Error::Transport);
+            }
+            self.client.queue(notification).await
+        })
     }
 }
 
@@ -609,10 +619,9 @@ pub(crate) async fn watch(app: App) {
     let mut cursor = None;
     let mut asks = ActiveAsks::default();
     loop {
-        // Read the optional relay configuration once per connection attempt,
-        // never once per notification. A host without browser subscriptions
-        // still watches when the relay is configured, and a host with neither
-        // keeps its previous idle behaviour.
+        // Bind a relay client to the feed. The sender checks that its
+        // configuration is still current before using that client.
+        // Hosts with neither kind of push keep their idle behaviour.
         let service = app.push_relay.clone();
         let relay = match &service {
             Some(service) => service.relay().await,
@@ -629,10 +638,14 @@ pub(crate) async fn watch(app: App) {
         let (native_tx, native_rx) = mpsc::channel(NATIVE_QUEUE);
         let mut native = None;
         if let (Some(relay), Some(service)) = (relay, service) {
+            let relay = ConfiguredQueueRelay {
+                service: service.clone(),
+                client: relay,
+            };
             tokio::spawn(native_notifications(
                 app.clone(),
                 service,
-                Arc::new(relay) as Arc<dyn QueueRelay>,
+                Arc::new(relay),
                 native_rx,
             ));
             native = Some(native_tx);

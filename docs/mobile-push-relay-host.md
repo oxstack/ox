@@ -78,6 +78,12 @@ relay's existing delivery rather than a second alert. There are no retries: an
 error, a full bounded queue or an answered ask drops that alert. A reconnect
 cancels the asks it can no longer trust and does not replay a snapshot.
 
+When the relay file is removed or its origin or credential changes, an open
+notification feed stops enqueueing with its previous configuration. Restart
+the host after changing the relay file. When moving to a different relay,
+disable enrollment while the old relay is available, then opt in again after
+the restart so the new relay can register the phone.
+
 The host sends the optional `registrationVersion` with the durable generation
 it read immediately before the enqueue. A relay that understands it checks the
 ordered host generation atomically and refuses an alert for a rotated or

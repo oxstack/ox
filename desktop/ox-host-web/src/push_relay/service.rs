@@ -247,6 +247,19 @@ impl Service {
         .flatten()
     }
 
+    /// An open notification feed may outlive the relay file it started with.
+    /// Check the current configuration before using that feed's client.
+    pub(crate) async fn still_configured_for(&self, client: &Client) -> bool {
+        let dir = self.dir.clone();
+        let client = client.clone();
+        tokio::task::spawn_blocking(move || {
+            host_config::load(&dir)
+                .is_ok_and(|config| config.is_some_and(|config| client.matches_config(&config)))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Every device with a durable record, in a token-free form.
     pub(crate) async fn devices(&self) -> Vec<String> {
         self.file(move |store| {
