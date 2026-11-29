@@ -8,6 +8,7 @@ mod credentials;
 mod ios_composer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(any(target_os = "ios", target_os = "android"))]

@@ -1,7 +1,7 @@
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 use crate::{
-    catalog, keyboard_on_tap,
+    catalog, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     updates,
@@ -264,6 +264,18 @@ impl Mobile {
         } else {
             self.store().and_then(Store::selected)
         }
+    }
+
+    /// The host's move mark for exactly the opened conversation. A mark kept
+    /// from a connection that is no longer ready is not current, so it is not
+    /// shown as live.
+    fn move_progress(&self) -> Option<move_status::Progress> {
+        let store = self.store()?;
+        let owner = self.owner()?;
+        move_status::read(
+            store.state() == &Connection::Ready,
+            store.session_mark(owner, "move"),
+        )
     }
 
     #[cfg(target_os = "ios")]
@@ -1444,6 +1456,25 @@ impl Mobile {
                     .child(title.to_owned()),
             )
             .child(self.connection(cx))
+            .when_some(self.move_progress(), |view, move_progress| {
+                view.child(
+                    column()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(move_progress.title()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(move_progress.detail()),
+                        ),
+                )
+            })
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
                     div()
