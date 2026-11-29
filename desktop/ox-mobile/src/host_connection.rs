@@ -116,6 +116,7 @@ fn card(overview: &ConnectionOverview, cx: &Context<Mobile>) -> gpui::Div {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_2()

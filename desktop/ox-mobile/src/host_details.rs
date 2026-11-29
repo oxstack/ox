@@ -331,3 +331,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         })
         .child(policy::controls(app, cx))
 }
+
+fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
+    arcade::section_rule(Palette::get(cx), title.to_ascii_uppercase(), cx)
+}

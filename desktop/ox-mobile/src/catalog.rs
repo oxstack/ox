@@ -335,21 +335,31 @@ impl Catalog {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(8.))
-                                    .child(arcade::cartridge(palette, kind, true))
                                     .child(
-                                        button(("catalog-session", index), row.title.clone())
-                                            .flex_1()
-                                            .disabled(self.pending.is_some())
-                                            .on_click(cx.listener(move |app, _, window, cx| {
-                                                app.open_catalog_row(
-                                                    scope.clone(),
-                                                    id.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .gap(px(8.))
+                                            .child(arcade::cartridge(palette, kind, true))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        row.project, row.route
+                                                    )),
+                                            ),
                                     )
                                     .when(row.waiting, |item| {
                                         item.child(arcade::status_pill(
@@ -361,12 +371,11 @@ impl Catalog {
                                     }),
                             )
                             .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(rgb(palette.muted))
-                                    .child(format!("{} · {}", row.project, row.route)),
+                                button(("catalog-session", index), row.title.clone())
+                                    .disabled(self.pending.is_some())
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.open_catalog_row(scope.clone(), id.clone(), window, cx);
+                                    })),
                             )
                     }));
                 }

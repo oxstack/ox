@@ -167,6 +167,7 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()

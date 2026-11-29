@@ -385,6 +385,7 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_2()
