@@ -4,8 +4,9 @@
 //! every project. Opening a row only selects an existing session: the shared
 //! per-project subscription and its `Store` selection do the rest.
 use crate::{
+    catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
-    mobile::{Mobile, button, keyboard, scroll},
+    mobile::{Mobile, button, column, keyboard, scroll},
     remote::{self, CatalogEvent},
 };
 use gpui::{
@@ -13,7 +14,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     input::{Input, InputState},
 };
 use ox_desk_core::{
@@ -43,6 +44,10 @@ pub(crate) struct Catalog {
     sessions: HashMap<Scope, HashMap<String, SessionView>>,
     archived: HashMap<Scope, HashSet<String>>,
     waiting: HashMap<Scope, HashSet<String>>,
+    /// The chips this catalog was last left on. Both reset with the watch, so
+    /// they describe only the list currently on screen.
+    filter: Filter,
+    sort: Sort,
     search: Entity<InputState>,
     watch: Option<remote::CatalogWatch>,
     startup: Option<Task<()>>,
@@ -71,6 +76,8 @@ impl Catalog {
             sessions: HashMap::new(),
             archived: HashMap::new(),
             waiting: HashMap::new(),
+            filter: Filter::All,
+            sort: Sort::Recent,
             search,
             watch: None,
             startup: None,
@@ -143,6 +150,19 @@ impl Catalog {
         self.sessions.clear();
         self.archived.clear();
         self.waiting.clear();
+        self.filter = Filter::All;
+        self.sort = Sort::Recent;
+    }
+
+    /// Choose a filter chip. The rows are derived on the next frame, so the
+    /// signing and waiting facts behind them stay exactly as the host sent.
+    fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+    }
+
+    /// Choose the sort chip. `Recent` is the list's default order.
+    fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
     }
 
     fn started(
@@ -277,17 +297,18 @@ impl Catalog {
             }
             State::Ready => {
                 let rows = self.rows(cx);
+                // Keep the chips on screen while they are what empties the
+                // list, so the user can switch back.
+                if self.has_sessions() {
+                    view = view.child(self.controls(cx));
+                }
                 if rows.is_empty() {
                     let searching = !self.search.read(cx).value().trim().is_empty();
                     view = view.child(
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(if searching {
-                                "No sessions match this search."
-                            } else {
-                                "No live sessions right now. Start one from a project."
-                            }),
+                            .child(catalog_rows::empty_message(self.filter, searching)),
                     );
                 } else {
                     view = view.child(
@@ -346,6 +367,57 @@ impl Catalog {
         view.into_any_element()
     }
 
+    /// Whether any scope lists a session this screen could draw, ignoring the
+    /// search box and the filter.
+    fn has_sessions(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|(scope, sessions)| sessions.keys().any(|id| !self.archived_id(scope, id)))
+    }
+
+    /// The filter and sort chips. Both rows wrap, so a 320 px screen at the
+    /// largest text size keeps every choice reachable instead of clipping one.
+    fn controls(&self, cx: &mut Context<Mobile>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let pending = self.pending.is_some();
+        let mut filters = div().flex().flex_wrap().gap_2();
+        for (index, filter) in Filter::ALL.into_iter().enumerate() {
+            let selected = self.filter == filter;
+            filters = filters.child(
+                button(("catalog-filter", index), filter.label())
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(filter.accessibility_label())
+                    .disabled(pending)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.catalog.set_filter(filter);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut sorts = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child("Sort"));
+        for (index, sort) in Sort::ALL.into_iter().enumerate() {
+            let selected = self.sort == sort;
+            sorts = sorts.child(
+                button(("catalog-sort", index), sort.label())
+                    .selected(selected)
+                    .toggled(selected)
+                    .accessibility_label(sort.accessibility_label())
+                    .disabled(pending)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.catalog.set_sort(sort);
+                        cx.notify();
+                    })),
+            );
+        }
+        column().child(filters).child(sorts)
+    }
+
     fn rows(&self, cx: &mut Context<Mobile>) -> Vec<Row> {
         let needle = self.search.read(cx).value().trim().to_lowercase();
         let mut rows = Vec::new();
@@ -371,36 +443,26 @@ impl Catalog {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or(project_path);
+                let waiting = self
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|waiting| waiting.contains(id));
                 rows.push(Row {
                     scope: scope.clone(),
                     id: id.clone(),
                     title,
                     project,
                     route: scope.route.label(),
+                    status: session.status.clone(),
                     updated_at: session.updated_at,
-                    waiting: self
-                        .waiting
-                        .get(scope)
-                        .is_some_and(|waiting| waiting.contains(id)),
+                    waiting,
                 });
             }
         }
-        rows.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.title.cmp(&b.title))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        // The filter reads the same signed status and waiting set the row
+        // draws, never anything this screen inferred.
+        rows.retain(|row| self.filter.keeps(&row.status, row.waiting));
+        catalog_rows::order(&mut rows, self.sort);
         rows
     }
-}
-
-struct Row {
-    scope: Scope,
-    id: String,
-    title: String,
-    project: String,
-    route: String,
-    updated_at: i64,
-    waiting: bool,
 }
