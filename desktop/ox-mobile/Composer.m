@@ -8,6 +8,17 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerStop,
 };
 
+// One suggestion row is an array of these fields. A command row has an empty
+// `insert` and no caret. A file row carries the UTF-16 caret Rust computed it
+// for and the caret that belongs after the inserted tag.
+enum {
+    OXComposerRowCommand,
+    OXComposerRowLabel,
+    OXComposerRowInsert,
+    OXComposerRowCaret,
+    OXComposerRowCaretAfter,
+};
+
 @interface OXComposer () <UITextViewDelegate>
 - (void)setAppearanceStyle:(int32_t)style;
 - (void)showWithEpoch:(uint64_t)epoch
@@ -17,7 +28,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
                  text:(NSString *)text
-          suggestions:(NSArray<NSArray<NSString *> *> *)suggestions;
+          suggestions:(NSArray<NSArray *> *)suggestions;
 @end
 
 // OX embeds a single GPUI window and composer on the main thread.
@@ -33,7 +44,11 @@ static __weak OXComposer *composer;
     UIScrollView *_suggestionsScroll;
     UIStackView *_suggestionsStack;
     UIStackView *_content;
-    NSArray<NSArray<NSString *> *> *_suggestions;
+    NSArray<NSArray *> *_suggestions;
+    NSString *_suggestionsText;
+    // The UTF-16 caret the current file rows were built for; NSNotFound when
+    // there are no file rows.
+    NSUInteger _suggestionsCaret;
     NSString *_deliveredText;
     NSLayoutConstraint *_editorHeight;
     NSLayoutConstraint *_suggestionsHeight;
@@ -42,6 +57,7 @@ static __weak OXComposer *composer;
     uint64_t _suggestionsRevision;
     uint64_t _pendingSubmit;
     BOOL _canSubmit;
+    BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 }
@@ -52,6 +68,7 @@ static __weak OXComposer *composer;
     }
     composer = self;
     _deliveredText = @"";
+    _suggestionsCaret = NSNotFound;
     self.hidden = YES;
     self.backgroundColor = UIColor.systemBackgroundColor;
     self.layoutMargins = UIEdgeInsetsMake(4, 12, 8, 12);
@@ -200,7 +217,7 @@ static __weak OXComposer *composer;
     [self updateSuggestions];
 }
 
-- (void)rebuildSuggestions:(NSArray<NSArray<NSString *> *> *)suggestions {
+- (void)rebuildSuggestions:(NSArray<NSArray *> *)suggestions {
     if (_suggestions == suggestions || [_suggestions isEqualToArray:suggestions]) {
         return;
     }
@@ -209,9 +226,14 @@ static __weak OXComposer *composer;
         [_suggestionsStack removeArrangedSubview:row];
         [row removeFromSuperview];
     }
+    _mentionRows = NO;
     for (NSUInteger index = 0; index < suggestions.count; index++) {
-        NSString *command = suggestions[index][0];
-        NSString *label = suggestions[index][1];
+        NSString *command = suggestions[index][OXComposerRowCommand];
+        NSString *label = suggestions[index][OXComposerRowLabel];
+        NSString *insert = suggestions[index][OXComposerRowInsert];
+        if (insert.length) {
+            _mentionRows = YES;
+        }
         UIButtonConfiguration *configuration = [UIButtonConfiguration grayButtonConfiguration];
         configuration.title = command;
         configuration.subtitle = label;
@@ -242,14 +264,30 @@ static __weak OXComposer *composer;
         [row.heightAnchor constraintEqualToConstant:44].active = YES;
         [_suggestionsStack addArrangedSubview:row];
     }
+    // Every file row in one list answers the same caret. A later move makes
+    // the list stale at once, before Rust renders an answer for the new one.
+    _suggestionsCaret = NSNotFound;
+    for (NSArray *row in _suggestions) {
+        NSNumber *caret = row[OXComposerRowCaret];
+        if ([caret isKindOfClass:NSNumber.class]) {
+            _suggestionsCaret = caret.unsignedIntegerValue;
+            break;
+        }
+    }
     [self updateSuggestions];
 }
 
 - (void)updateSuggestions {
     // Composing with marked text owns the editor; a suggestion must never
     // replace the marked range. The list returns when composition ends.
+    // A file row replaces the token the UIKit caret was in when Rust built it,
+    // so the list disappears as soon as the caret moves off that point.
+    NSRange selection = _editor.selectedRange;
+    BOOL mentionCaret = !_mentionRows ||
+        (selection.length == 0 && selection.location == _suggestionsCaret);
     BOOL hidden = _suggestions.count == 0 || _suggestionsRevision != _revision ||
-        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden;
+        _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden ||
+        !mentionCaret;
     _suggestionsScroll.hidden = hidden;
     NSUInteger visible = MIN(_suggestions.count, (NSUInteger)4);
     _suggestionsHeight.constant = hidden || visible == 0 ? 0 : visible * 50 - 6;
@@ -263,15 +301,40 @@ static __weak OXComposer *composer;
     if (index < 0 || index >= (NSInteger)_suggestions.count) {
         return;
     }
-    NSString *command = _suggestions[index][0];
+    NSArray *row = _suggestions[index];
+    NSString *command = row[OXComposerRowCommand];
+    NSString *insert = row[OXComposerRowInsert];
     // Fill the draft and keep the editor ready; submitting stays the person's
     // decision, so no command leaves the phone from this tap.
-    _editor.text = command;
-    _editor.selectedRange = NSMakeRange(command.length, 0);
+    if (insert.length) {
+        // Rust computed this text and both carets for the exact draft it
+        // presented. Anything else (an older text, an edit since, a moved or
+        // non-collapsed caret, or composing text) must not overwrite the
+        // person's edit or replace another token.
+        NSNumber *caret = row[OXComposerRowCaret];
+        NSNumber *caretAfter = row[OXComposerRowCaretAfter];
+        NSRange selection = _editor.selectedRange;
+        if (_suggestionsRevision != _revision ||
+            ![_editor.text isEqualToString:_suggestionsText] ||
+            _editor.markedTextRange != nil ||
+            ![caret isKindOfClass:NSNumber.class] ||
+            ![caretAfter isKindOfClass:NSNumber.class] ||
+            selection.length != 0 ||
+            selection.location != caret.unsignedIntegerValue ||
+            _suggestionsCaret != caret.unsignedIntegerValue) {
+            return;
+        }
+        _editor.text = insert;
+        _editor.selectedRange = NSMakeRange(caretAfter.unsignedIntegerValue, 0);
+    } else {
+        _editor.text = command;
+        _editor.selectedRange = NSMakeRange(command.length, 0);
+    }
     [_editor becomeFirstResponder];
     [self updateActions];
     [self updateEditorHeight];
     [self deliverCommittedText];
+    [self reportSelection];
 }
 
 - (void)showWithEpoch:(uint64_t)epoch
@@ -281,7 +344,7 @@ static __weak OXComposer *composer;
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
                  text:(NSString *)text
-          suggestions:(NSArray<NSArray<NSString *> *> *)suggestions {
+          suggestions:(NSArray<NSArray *> *)suggestions {
     if (_epoch != epoch) {
         if (!visible) {
             [_editor resignFirstResponder];
@@ -292,11 +355,15 @@ static __weak OXComposer *composer;
         _pendingSubmit = 0;
         _deliveredText = text;
         _editor.text = text;
+        // Setting the text programmatically does not call the delegate. Give
+        // Rust the caret UIKit chose so a restored draft can offer mentions.
+        [self reportSelection];
     } else if (revision == _revision && !_editor.markedTextRange && ![_editor.text isEqualToString:text]) {
         // A submitted draft can be cleared or restored by the store. An older
         // render must never overwrite text that UIKit has just delivered.
         _deliveredText = text;
         _editor.text = text;
+        [self reportSelection];
     }
     if (_pendingSubmit && revision >= _pendingSubmit) {
         _pendingSubmit = 0;
@@ -311,6 +378,7 @@ static __weak OXComposer *composer;
     [_send setTitle:running ? @"Steer" : @"Send" forState:UIControlStateNormal];
     if (revision == _revision) {
         _suggestionsRevision = revision;
+        _suggestionsText = [text copy];
         [self rebuildSuggestions:conversation ? suggestions : @[]];
     }
     [self updateActions];
@@ -321,11 +389,16 @@ static __weak OXComposer *composer;
     [self updateActions];
     [self updateEditorHeight];
     [self deliverCommittedText];
+    // UIKit sends the selection that goes with this text right after the
+    // change, but a text change can also leave the caret where it was. Report
+    // both so Rust always has a caret for the draft it just received.
+    [self reportSelection];
 }
 
 - (void)textViewDidChangeSelection:(UITextView *)textView {
     [self updateActions];
     [self deliverCommittedText];
+    [self reportSelection];
 }
 
 - (void)deliverCommittedText {
@@ -333,6 +406,22 @@ static __weak OXComposer *composer;
         _deliveredText = [_editor.text copy];
         [self emit:OXComposerEdit text:_deliveredText];
     }
+}
+
+// The exact draft UIKit shows and its selection, in UTF-16 units. Marked text
+// is composing and owns both; Rust hears about it when composition ends and
+// `textViewDidChange` runs with a plain draft.
+- (void)reportSelection {
+    if (_editor.markedTextRange != nil) {
+        return;
+    }
+    NSData *data = [_editor.text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) {
+        return;
+    }
+    NSRange selection = _editor.selectedRange;
+    ox_mobile_composer_selection(_epoch, _revision, data.bytes, data.length,
+                                 selection.location, selection.length);
 }
 
 - (void)send {
@@ -393,7 +482,7 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
     // Copy every string now: Rust owns the buffers only for this call, and the
     // presentation is applied later on the main queue.
-    NSMutableArray<NSArray<NSString *> *> *rows =
+    NSMutableArray<NSArray *> *rows =
         [NSMutableArray arrayWithCapacity:suggestion_count];
     for (size_t index = 0; index < suggestion_count; index++) {
         NSString *command = [[NSString alloc] initWithBytes:suggestions[index].command
@@ -402,7 +491,15 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
         NSString *label = [[NSString alloc] initWithBytes:suggestions[index].label
                                                    length:suggestions[index].label_len
                                                  encoding:NSUTF8StringEncoding];
-        [rows addObject:@[command ?: @"", label ?: @""]];
+        NSString *insert = [[NSString alloc] initWithBytes:suggestions[index].insert
+                                                   length:suggestions[index].insert_len
+                                                 encoding:NSUTF8StringEncoding];
+        // A file row carries the UTF-16 carets Rust bound it to. A command row
+        // has neither and replaces the whole draft.
+        NSArray *carets = suggestions[index].has_caret
+            ? @[@(suggestions[index].caret), @(suggestions[index].caret_after)]
+            : @[NSNull.null, NSNull.null];
+        [rows addObject:@[command ?: @"", label ?: @"", insert ?: @"", carets[0], carets[1]]];
     }
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{

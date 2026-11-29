@@ -19,6 +19,16 @@ pub fn token(text: &str, caret: usize) -> Option<Range<usize>> {
         .map_or(text.len(), |n| caret + n);
     Some(start..end)
 }
+/// The composer text for one file row: `@path`, quoted when the path contains
+/// whitespace the way the desktop composer inserts it. The host projects the
+/// path relative to the project, so this never names a file outside it.
+pub fn tag(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("@{}", serde_json::json!(path))
+    } else {
+        format!("@{path}")
+    }
+}
 #[derive(Clone, Debug, Deserialize)]
 pub struct FileMatch {
     pub root: PathBuf,
@@ -95,6 +105,11 @@ mod tests {
     fn mention_uses_byte_offsets_and_ignores_email() {
         assert_eq!(token("hi 🌱 @src and", 11), Some(8..12));
         assert_eq!(token("a@b", 3), None);
+    }
+    #[test]
+    fn tags_quote_only_paths_with_whitespace() {
+        assert_eq!(tag("src/lib.rs"), "@src/lib.rs");
+        assert_eq!(tag("my docs/a b.pdf"), "@\"my docs/a b.pdf\"");
     }
     #[test]
     fn mixed_input_retains_native_image_types() {

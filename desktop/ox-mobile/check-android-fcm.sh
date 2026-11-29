@@ -46,6 +46,27 @@ fi
 if grep -Fq 'POST_NOTIFICATIONS' "$manifest"; then
     die "the normal no-config manifest must keep its existing permission set"
 fi
+if grep -Fq 'dev.ox.mobile.action.APPROVAL' "$manifest"; then
+    die "the normal no-config manifest must not carry the pilot approval action"
+fi
+
+# The pilot's debug overlay, and nothing else, adds the relay's exact
+# click_action to the existing exported GPUI activity as an implicit-intent
+# filter. The base manifest keeps the launcher filter, and no new exported
+# component is introduced.
+pilot_manifest="$pilot/app/src/debug/AndroidManifest.xml"
+grep -Fq '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest" ||
+    die "the pilot overlay must extend the existing GPUI activity without changing its export"
+grep -Fq '<action android:name="dev.ox.mobile.action.APPROVAL" />' "$pilot_manifest" ||
+    die "the pilot overlay has no exact approval launch action"
+grep -Fq '<category android:name="android.intent.category.DEFAULT" />' "$pilot_manifest" ||
+    die "the approval launch action cannot resolve as an implicit intent without DEFAULT"
+[[ "$(grep -c '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest")" == 1 ]] ||
+    die "the pilot overlay must extend the existing GPUI activity exactly once"
+if grep -Fq 'android.intent.action.MAIN' "$pilot_manifest" ||
+    grep -Fq 'android.intent.category.LAUNCHER' "$pilot_manifest"; then
+    die "the pilot overlay must leave the launcher filter to the base manifest"
+fi
 
 # The normal no-config build and the emulator check stay in place.
 grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
@@ -142,6 +163,12 @@ if grep -Fq 'CountDownLatch' "$fcm_java/OXNotificationPermission.java"; then
     die "the permission request must not block a worker thread on the OS prompt"
 fi
 grep -Fq 'ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL"' "$fcm_java/OXApprovalIntents.java" || die "the typed approval action is missing"
+grep -Fq 'EXTRA_APPROVAL_REF = "approval_ref"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not approval_ref"
+if grep -Fq 'dev.ox.mobile.extra.APPROVAL_REF' "$fcm_java/OXApprovalIntents.java"; then
+    die "the pilot intent reader still expects the old custom extra"
+fi
+[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 1 ]] ||
+    die "the pilot intent reader must read only the approval_ref extra"
 grep -Fq 'REF_LENGTH = 43' "$fcm_java/OXApprovalIntents.java" || die "the intent ref length is not 43"
 grep -Fq 'MAX_STORED = 16' "$fcm_java/OXApprovalIntents.java" || die "the intent ref store is not bounded"
 grep -Fq 'ClassCastException' "$fcm_java/OXApprovalIntents.java" || die "a non-String approval extra must be rejected"
