@@ -473,7 +473,105 @@ store's message, a database path or request input. The handler logs nothing at
 all, so a rejected credential and the request that carried it are never written
 down.
 
-- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+## Relay service lifecycle
 
+`createRelayService` in `src/service.js` (also exported from `src/index.js`) is
+the composition root for one relay process. It wires the host HTTP API and the
+dispatcher to dependencies the deployment owns, opens one listener and runs one
+dispatch loop:
+
+```js
+import { createRelayService } from './src/index.js';
+
+const service = createRelayService({
+  store, // an open RelayStore; the service never opens or closes it
+  hosts: [{ hostId, credentials: [currentCredential] }],
+  adapters: { apns, fcm },
+});
+
+const { address, family, port } = await service.start();
+// ...
+const { drained } = await service.stop();
+if (drained) await store.close();
+```
+
+The listener defaults to `127.0.0.1` on an ephemeral port (`0`), so tests and a
+local run cannot collide or be reached from another machine. A deployment names
+its private interface and a fixed port. `start()` resolves with the bound
+address; `address()` returns it while the listener is open and `null` before
+start and after stop. `stop()` is idempotent, and a stopped service cannot
+start again; create another one over the same store instead.
+
+### Bounds and the dispatch loop
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `headersTimeoutMs` | 5 s | the client must finish the headers |
+| `requestTimeoutMs` | 10 s | the client must finish the whole request |
+| `keepAliveTimeoutMs` | 5 s | an idle connection is closed |
+| `batchLimit` | 1 | deliveries per `dispatchBatch` |
+| `idleDelayMs` | 500 ms | wait after a claim that found nothing |
+| `minBackoffMs` | 1 s | first wait after a failed batch |
+| `maxBackoffMs` | 30 s | ceiling for the doubling failure wait |
+| `shutdownTimeoutMs` | 15 s | grace period for requests and the active batch |
+
+`headersTimeoutMs` must not exceed `requestTimeoutMs`. Node checks those timeouts
+on an interval; the service sets it to at most one second so a short bound is
+not delayed by Node's 30-second default. Every value is validated before the
+service binds anything.
+
+There is exactly one loop and it awaits each `dispatchBatch` before the next, so
+batches never overlap. A batch of one delivery is the default because the
+dispatcher drains a whole batch after a stop begins; one delivery keeps shutdown
+bounded by one provider call. An empty store sleeps for `idleDelayMs`. A batch
+that throws, or that reports delivery errors or skipped deliveries, doubles its
+wait from `minBackoffMs` up to `maxBackoffMs`; a healthy batch resets it. The
+loop writes no logs and contains every failure: `stats()` reports `state`,
+`batches`, `workerErrors`, `deliveryErrors`, `deliverySkips`, `serverErrors` and
+`inFlight`, all numbers and fixed state words, never an identifier, token or
+error message.
+
+### Stop, ownership and blocked adapters
+
+`stop()` closes the listener, closes idle keep-alive connections, wakes the
+loop, and waits at most `shutdownTimeoutMs` for the current batch. It then waits
+for the listener to close, forcing remaining connections if that also runs past
+the deadline. Closing those connections has a final wait of up to one second.
+It returns `{ drained: true }` when the batch and all active HTTP handlers
+have finished. It returns `{ drained: false }` if either remains active at
+the deadline. When outstanding work settles, `stats().inFlight` turns false.
+
+The service owns only the listener, its timers and the loop. The injected
+`store` and `adapters` stay the caller's: the service never calls `store.close()`
+or an adapter's `close()`. After a timed-out stop, wait for outstanding work
+before closing the store, or let the process exit. An abandoned delivery
+stays leased; the store reclaims it after the lease expires, and delivery is
+at-least-once, so the next worker may send the same approval again. The service
+itself never starts that duplicate batch.
+
+### TLS ingress
+
+The listener writes plain HTTP and must not be exposed. Terminate TLS at an
+ingress in front of the relay, keep the relay reachable only by the OX hosts it
+serves, and do not configure the ingress to log request headers or bodies: the
+host credential travels in `Authorization` and a provider routing token travels
+in a request body. The service starts no socket until `start()` and logs
+nothing at all.
+
+### Pilot hosting
+
+Run one long-lived relay process on a host or in a container with a private
+persistent volume for SQLite. Before accepting registrations, check outbound
+TLS to `api.push.apple.com:443` with HTTP/2 and to `fcm.googleapis.com:443`
+and `oauth2.googleapis.com:443` from the actual relay runtime. Then send a
+test alert to an opted-in signed iPhone and Android installation using the
+dedicated credentials for those builds.
+
+Vercel Functions provide writable scratch space and impose an invocation
+duration limit. Hosting the pilot there would require an external durable
+store and a bounded mechanism for dispatching queued work. Vercel Hobby also
+restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
+
+- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)

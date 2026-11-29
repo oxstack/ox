@@ -10,10 +10,12 @@ export { NOTIFICATION_BODY, NOTIFICATION_TITLE } from './copy.js';
 export {
   FenceCapacityError,
   InvalidInputError,
+  ServiceError,
   StaleOperationError,
   StoreError,
   TransportError,
 } from './errors.js';
+export { createRelayService } from './service.js';
 export { DeliveryState, EnqueueStatus, Provider, RelayStore } from './store/relay-store.js';
 export {
   DEFAULT_MAX_FENCES_PER_HOST,

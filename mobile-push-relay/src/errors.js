@@ -60,8 +60,8 @@ export class StaleOperationError extends Error {
  * The host already holds the maximum number of registration fences this relay
  * keeps. The operation was not applied. `retryAfterMs` is present only when a
  * revoke fence is expected to become prunable; it is derived from that fence's
- * retention deadline, never from request input, and is absent when every fence
- * is an active register fence that is kept indefinitely.
+ * retention deadline, never from request input, and is absent when no fence
+ * is eligible to age out.
  */
 export class FenceCapacityError extends Error {
   constructor(retryAfterMs) {
@@ -71,6 +71,22 @@ export class FenceCapacityError extends Error {
       Number.isSafeInteger(retryAfterMs) && retryAfterMs > 0
         ? retryAfterMs
         : undefined;
+  }
+}
+
+const SERVICE_ERROR_CODES = new Set(['listen', 'started', 'stopped']);
+
+/**
+ * The relay service could not start, or a lifecycle call came in the wrong
+ * order. The code is fixed, so a listen failure never repeats the address and
+ * a lifecycle misuse never repeats the state it was in.
+ */
+export class ServiceError extends Error {
+  constructor(code = 'listen') {
+    const reason = SERVICE_ERROR_CODES.has(code) ? code : 'listen';
+    super(`relay service failed: ${reason}`);
+    this.name = 'ServiceError';
+    this.code = reason;
   }
 }
 
