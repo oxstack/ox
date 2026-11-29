@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use crate::session_end::{self, Attempt, Target};
+use crate::session_end::{self, Attempt, BulkAttempt, Target};
 
 pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
     let credential = crate::credentials::load()?;
@@ -36,6 +36,12 @@ pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
 fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> {
     let origin = credential.origin();
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
+}
+
+/// Explicitly discard pairing data this build cannot read. Only the Pair
+/// screen calls this, after a decode failure.
+pub(crate) fn reset() -> io::Result<bool> {
+    crate::credentials::reset()
 }
 
 pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient)> {
@@ -76,6 +82,9 @@ pub(crate) fn operator(client: PairedClient, project: PathBuf) -> io::Result<Ope
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
+    /// The host's own signed name, when it sent one. The phone shows this
+    /// instead of an address.
+    pub host_name: Option<String>,
 }
 
 /// What the host says about its saved agent accounts and this device's
@@ -202,6 +211,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .map(|entry| entry.path)
                             .collect(),
                         routes: directory.routes,
+                        host_name: link.directory.host_name.clone(),
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
@@ -262,6 +272,53 @@ fn processes_on(link: &mut Link) -> io::Result<Vec<ProcessView>> {
     }
 }
 
+/// The request id for the one move-destination inventory this phone asks for.
+/// The host echoes it, so a frame answering another request is not taken as
+/// this answer.
+const MOVE_DESTINATIONS_REQUEST: &str = "mobile-move-destinations";
+
+/// The authenticated `Client::WorkerHosts` inventory the browser's move
+/// controls read. It is a read: the host answers with the same rows the
+/// desktop picker uses, and this phone sends no move or grant change.
+pub(crate) fn move_destinations(
+    client: PairedClient,
+    project: PathBuf,
+) -> io::Result<serde_json::Value> {
+    let mut link = Link::open(&client)?;
+    if !link.caps.iter().any(|cap| cap == "worker_placement") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::move_destinations::OLDER_HOST,
+        ));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::WorkerHosts {
+            id: MOVE_DESTINATIONS_REQUEST.into(),
+            project,
+        },
+    )?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorkerReply { id, result, error } if id == MOVE_DESTINATIONS_REQUEST => {
+                if let Some(error) = error {
+                    return Err(io::Error::other(error));
+                }
+                return result
+                    .ok_or_else(|| io::Error::other("The host did not return move destinations."));
+            }
+            Server::Error { id, message }
+                if id
+                    .as_deref()
+                    .is_none_or(|id| id == MOVE_DESTINATIONS_REQUEST) =>
+            {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// End one idle session over the same signed paired-device link the listing
 /// uses, then read the host's list again on that link.
 ///
@@ -304,6 +361,49 @@ pub(crate) fn end_session(client: PairedClient, target: Target) -> Attempt {
     Attempt {
         outcome,
         processes: processes_on(&mut link).ok(),
+    }
+}
+
+/// End every target over one signed paired-device link, then read the host's
+/// list once.
+///
+/// Each target is the same typed, subscribed `Action::EndSession` the
+/// single-session path sends; nothing is forced. One target may fail and the
+/// link stay usable, so the rest are still tried. A link that breaks part way
+/// stops the batch and leaves no list, and the screen then says it cannot tell
+/// what ended instead of guessing.
+pub(crate) fn end_idle(client: PairedClient, targets: Vec<Target>) -> BulkAttempt {
+    let mut link = match Link::open(&client) {
+        Ok(link) => link,
+        Err(error) => return BulkAttempt::failed(error),
+    };
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return BulkAttempt::failed(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host does not offer a process list. Update OX on the host, then try again.",
+        ));
+    }
+    let mut outcomes = Vec::with_capacity(targets.len());
+    let mut lost = false;
+    for target in &targets {
+        match end_thread(&mut link, target) {
+            Ended::Acknowledged => outcomes.push(Ok(())),
+            Ended::Refused(message) => outcomes.push(Err(io::Error::other(message))),
+            Ended::Lost(error) => {
+                outcomes.push(Err(error));
+                lost = true;
+                break;
+            }
+        }
+    }
+    BulkAttempt {
+        outcomes,
+        processes: if lost {
+            None
+        } else {
+            processes_on(&mut link).ok()
+        },
+        dispatched: true,
     }
 }
 
@@ -379,7 +479,11 @@ impl Link {
                     input,
                     caps: capabilities,
                     version,
-                    directory: Directory { projects, routes },
+                    directory: Directory {
+                        projects,
+                        routes,
+                        host_name: host.and_then(|host| host.name),
+                    },
                     overview,
                 })
             }
@@ -393,6 +497,10 @@ impl Link {
 
 pub(crate) struct Session {
     pub store: Store,
+    /// The host-wide capabilities this subscription's Hello listed. The
+    /// destination review reads `session_moves` from here, as the browser
+    /// reads it from its own Hello.
+    pub caps: Vec<String>,
     socket: UnixStream,
 }
 
@@ -450,6 +558,7 @@ pub(crate) fn subscribe(
         .send(LinkEvent::Host(Box::new(first)))
         .map_err(io::Error::other)?;
     let client_id = getrandom::u64().map_err(io::Error::other)?;
+    let caps = link.caps.clone();
     let store = ReplicaTransport {
         request_prefix: format!("mobile-{client_id:016x}"),
         native_commands: true,
@@ -461,6 +570,7 @@ pub(crate) fn subscribe(
     Ok((
         Session {
             store,
+            caps,
             socket: close,
         },
         incoming,

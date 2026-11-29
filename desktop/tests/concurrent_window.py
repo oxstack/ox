@@ -152,6 +152,31 @@ def run(gui, stock, root):
                         time.sleep(.06)
                     raise AssertionError(f"Timed out waiting for thread state: {view}")
 
+                def press_thread(thread_id, *, title=None):
+                    """Press the sidebar row for an exact host thread id.
+
+                    The row's visible title can be a generated title, a nickname or a
+                    preview, so key navigation by the id the host returned.
+                    """
+                    end = time.monotonic() + 14
+                    seen = []
+                    while time.monotonic() < end:
+                        probe.sendto(b"snapshot", child["OX_DESK_STATS_SOCKET"])
+                        layout = json.loads(probe.recv(1 << 20)).get("layout", [])
+                        seen = [(c["id"], c["label"]) for c in layout
+                                if c["id"].startswith("thread-")]
+                        row = next((c for c in layout if c["enabled"]
+                                    and c["id"].startswith("thread-")
+                                    and c["id"].endswith("-" + thread_id)), None)
+                        if row:
+                            click(row["x"] + row["w"] // 2, row["y"] + row["h"] // 2)
+                            wait_view(lambda s: s["selected_thread"] == thread_id)
+                            return
+                        time.sleep(.06)
+                    raise AssertionError(
+                        f"No visible sidebar row for thread {thread_id!r}"
+                        f" ({title!r}): {seen}")
+
                 def archive_thread():
                     def menu_items(view):
                         return [
@@ -224,9 +249,12 @@ def run(gui, stock, root):
                         time.sleep(.08)
                     assert descendants, "The live parent did not create a stock child"
                     child_title = descendants[0].get("name") or descendants[0]["agentNickname"]
-                click(*word(child_title.split()[0].lower(), sidebar=True))
-                worker = wait_view(lambda s: s["selected_parent"] and s["selected_requests"]
-                                   and s["visible_turn"])["selected_thread"]
+                    child_id = descendants[0]["id"]
+                press_thread(child_id, title=child_title)
+                worker = wait_view(lambda s: s["selected_thread"] == child_id
+                                   and s["selected_parent"] == parent
+                                   and s["selected_requests"] and s["visible_turn"])["selected_thread"]
+                assert worker == child_id
                 enter("Apply the window clarification.")
                 switch_to_waiting("Beta", beta_thread)
                 word("once")

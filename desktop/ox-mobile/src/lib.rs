@@ -5,12 +5,16 @@ mod provider_key_prompt;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod provider_keys;
 
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -55,6 +59,11 @@ pub(crate) mod tap;
 #[cfg(target_os = "android")]
 mod android_ime;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod destination_review;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod move_destinations;
+
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
@@ -72,6 +81,9 @@ use gpui::{
 };
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod turn_review;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
@@ -114,6 +126,8 @@ fn android_main(app: android_activity::AndroidApp) {
     credentials::android::initialize(app.internal_data_path());
     preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
+    #[cfg(feature = "android-fcm")]
+    android_fcm::capture_launch_intent();
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())
         .with_assets(gpui_kit_assets::Assets)

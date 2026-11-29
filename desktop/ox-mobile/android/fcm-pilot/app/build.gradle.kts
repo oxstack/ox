@@ -61,7 +61,9 @@ android {
             // Build the SDK and the app from the same sources as the normal
             // APK. The manifest keeps dev.ox.mobile and the camera activity.
             manifest.srcFile("../../AndroidManifest.xml")
-            java.srcDirs(gpuiJavaDir, "../../java")
+            // The Firebase classes are pilot-only: the normal build compiles
+            // android/java alone and therefore never sees them.
+            java.srcDirs(gpuiJavaDir, "../../java", "../../fcm-pilot/java")
             jniLibs.srcDir(nativeLibsDir)
             assets.srcDir(assetsDir)
         }
