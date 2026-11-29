@@ -18,6 +18,30 @@ pub(crate) fn routes(configured: &[Route]) -> impl Iterator<Item = &Route> {
         .filter(|route| route.runtime.supports_workers())
 }
 
+pub(crate) enum Placement<'a> {
+    Local(&'a Route),
+    Linked,
+}
+
+pub(crate) fn local_route<'a>(
+    configured: &'a [Route],
+    preferred: Option<&Route>,
+) -> Option<&'a Route> {
+    preferred
+        .and_then(|preferred| routes(configured).find(|route| *route == preferred))
+        .or_else(|| routes(configured).next())
+}
+
+pub(crate) fn initial_placement<'a>(
+    configured: &'a [Route],
+    preferred: Option<&Route>,
+    linked: bool,
+) -> Option<Placement<'a>> {
+    local_route(configured, preferred)
+        .map(Placement::Local)
+        .or(linked.then_some(Placement::Linked))
+}
+
 pub(crate) fn start(
     parent: &str,
     route: &Route,
@@ -320,6 +344,51 @@ mod tests {
 
     fn inventory(row: Value) -> Inventory {
         Inventory::read(json!({"hosts":[{"parent_host":true,"host":{"id":OTHER}}, row]})).unwrap()
+    }
+
+    #[test]
+    fn an_antigravity_parent_can_review_a_linked_worker_without_a_local_route() {
+        let source = Runtime::Antigravity.route(None);
+        let routes = std::slice::from_ref(&source);
+        assert!(initial_placement(routes, Some(&source), false).is_none());
+        assert!(matches!(
+            initial_placement(routes, Some(&source), true),
+            Some(Placement::Linked)
+        ));
+
+        let mut review = Review::default();
+        let choice = Choice {
+            snapshot: review.begin(),
+            host: Uuid::parse_str(LINK).unwrap(),
+            route: Runtime::Claude.route(Some("build/only".into())),
+            mode: WorkerMode::Session,
+        };
+        assert!(review.start(&choice, "parent", "Review").is_err());
+        assert!(review.finish(choice.snapshot, Ok(inventory(destination()))));
+        let start = review.start(&choice, "parent", "Review").unwrap();
+        assert_eq!(start.host.as_deref(), Some(LINK));
+        assert_eq!(start.route(), choice.route);
+        assert_eq!(start.permission, Some(ModeRequest::Level(Level::Read)));
+        assert_eq!(start.parent, "parent");
+    }
+
+    #[test]
+    fn the_local_route_stays_the_default_when_linked_placement_is_available() {
+        let first = Route::CODEX_SUBSCRIPTION;
+        let preferred = Runtime::Claude.route(None);
+        let configured = [
+            Runtime::Antigravity.route(None),
+            first.clone(),
+            preferred.clone(),
+        ];
+        assert!(matches!(
+            initial_placement(&configured, Some(&preferred), true),
+            Some(Placement::Local(route)) if route == &preferred
+        ));
+        assert!(matches!(
+            initial_placement(&configured, None, true),
+            Some(Placement::Local(route)) if route == &first
+        ));
     }
 
     fn event(id: &str, result: Value) -> LinkEvent {

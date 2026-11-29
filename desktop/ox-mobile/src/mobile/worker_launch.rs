@@ -30,7 +30,7 @@ enum Submission {
 
 pub(super) struct WorkerForm {
     binding: Binding,
-    route: Route,
+    local_route: Option<Route>,
     task: Entity<TextareaState>,
     _input: Subscription,
     mode: WorkerMode,
@@ -41,25 +41,48 @@ pub(super) struct WorkerForm {
 }
 
 impl Mobile {
+    fn ready_worker_parent(&self) -> Option<Binding> {
+        let binding = self.worker_binding()?;
+        let store = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)?;
+        store
+            .transcript(binding.thread())
+            .filter(|transcript| transcript.is_ready())?;
+        Some(binding)
+    }
+
+    fn initial_worker_placement(&self) -> Option<worker_launch::Placement<'_>> {
+        worker_launch::initial_placement(
+            &self.directory.routes,
+            self.scope.as_ref().map(|scope| &scope.route),
+            self.supports_linked_placement(),
+        )
+    }
+
     pub(super) fn can_start_worker(&self) -> bool {
-        self.owner()
-            .and_then(|owner| {
-                self.store()
-                    .filter(|store| store.state() == &Connection::Ready)?
-                    .transcript(owner)
-            })
-            .is_some_and(|transcript| transcript.is_ready())
-            && worker_launch::routes(&self.directory.routes)
-                .next()
-                .is_some()
+        self.ready_worker_parent().is_some()
+            && worker_launch::initial_placement(
+                &self.directory.routes,
+                None,
+                self.supports_linked_placement(),
+            )
+            .is_some()
     }
 
     pub(super) fn open_worker_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != Screen::Conversation || !self.can_start_worker() {
+        if self.screen != Screen::Conversation {
             return;
         }
-        let Some(binding) = self.worker_binding() else {
+        let Some((binding, placement)) = self
+            .ready_worker_parent()
+            .zip(self.initial_worker_placement())
+        else {
             return;
+        };
+        let (route, linked) = match placement {
+            worker_launch::Placement::Local(route) => (Some(route.clone()), None),
+            worker_launch::Placement::Linked => (None, Some(linked::LinkedForm::default())),
         };
         if self.worker_form.as_ref().is_none_or(|form| {
             form.binding != binding
@@ -68,14 +91,6 @@ impl Mobile {
                     Some(Submission::Complete(_) | Submission::PreparingLinked)
                 )
         }) {
-            let preferred = self.scope.as_ref().map(|scope| &scope.route);
-            let Some(route) = worker_launch::routes(&self.directory.routes)
-                .find(|route| Some(*route) == preferred)
-                .or_else(|| worker_launch::routes(&self.directory.routes).next())
-                .cloned()
-            else {
-                return;
-            };
             let task = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(3, 8)
@@ -87,22 +102,29 @@ impl Mobile {
             });
             self.worker_form = Some(WorkerForm {
                 binding,
-                route,
+                local_route: route,
                 task,
                 _input: input,
                 mode: WorkerMode::Session,
                 permission: ModeRequest::Inherit,
-                linked: None,
+                linked,
                 submission: None,
                 error: None,
             });
         } else if let Some(form) = self.worker_form.as_mut()
             && form.submission.is_none()
-            && let Some(linked) = &mut form.linked
         {
             // Reopening the form keeps the task and linked placement, but
             // requires another look at the destinations before submitting.
-            *linked = linked::LinkedForm::default();
+            if form.linked.is_some() || linked.is_some() {
+                form.linked = Some(linked::LinkedForm::default());
+            }
+            if form.local_route.as_ref().is_none_or(|selected| {
+                !worker_launch::routes(&self.directory.routes).any(|offered| offered == selected)
+            }) {
+                form.local_route = route;
+                form.mode = WorkerMode::Session;
+            }
         }
         self.interrupt_tap();
         self.navigate(Screen::WorkerLaunch, window, cx);
@@ -169,21 +191,25 @@ impl Mobile {
         };
         if self.screen != Screen::WorkerLaunch
             || form.submission.is_some()
-            || self.worker_binding().as_ref() != Some(&form.binding)
-            || !self.can_start_worker()
+            || self.ready_worker_parent().as_ref() != Some(&form.binding)
         {
             return;
         }
         let task = form.task.read(cx).value();
         let request = match (&form.linked, choice) {
-            (None, None) => worker_launch::start(
-                form.binding.thread(),
-                &form.route,
-                &self.directory.routes,
-                task.as_ref(),
-                form.mode,
-                form.permission,
-            ),
+            (None, None) => {
+                let Some(route) = &form.local_route else {
+                    return;
+                };
+                worker_launch::start(
+                    form.binding.thread(),
+                    route,
+                    &self.directory.routes,
+                    task.as_ref(),
+                    form.mode,
+                    form.permission,
+                )
+            }
             (Some(linked), Some(choice))
                 if self.supports_linked_placement() && linked.choice().as_ref() == Some(choice) =>
             {
@@ -255,6 +281,11 @@ impl Mobile {
         if let Some(linked) = &form.linked {
             return view.child(self.linked_placement_screen(form, linked, cx));
         }
+        let Some(route) = &form.local_route else {
+            return view.child("No worker route is available on this host.");
+        };
+        let local_route_offered =
+            worker_launch::routes(&self.directory.routes).any(|offered| offered == route);
         let routes = column().child("Model route").children(
             worker_launch::routes(&self.directory.routes)
                 .enumerate()
@@ -262,14 +293,10 @@ impl Mobile {
                     let label = route.label();
                     let route = route.clone();
                     button(("worker-model-route", index), label)
-                        .selected(form.route == route)
+                        .selected(form.local_route.as_ref() == Some(&route))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(form) = app
-                                .worker_form
-                                .as_mut()
-                                .filter(|form| form.submission.is_none())
-                            {
-                                form.route = route.clone();
+                            if let Some(form) = app.editable_worker_form() {
+                                form.local_route = Some(route.clone());
                                 form.mode = WorkerMode::Session;
                                 cx.notify();
                             }
@@ -298,22 +325,20 @@ impl Mobile {
             .child(
                 column()
                     .child("Run as")
-                    .children(modes(form.route.runtime).enumerate().map(
-                        |(index, (mode, label))| {
-                            button(("worker-run-mode", index), label)
-                                .selected(form.mode == mode)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(form) = app
-                                        .worker_form
-                                        .as_mut()
-                                        .filter(|form| form.submission.is_none())
-                                    {
-                                        form.mode = mode;
-                                        cx.notify();
-                                    }
-                                }))
-                        },
-                    )),
+                    .children(
+                        modes(route.runtime)
+                            .enumerate()
+                            .map(|(index, (mode, label))| {
+                                button(("worker-run-mode", index), label)
+                                    .selected(form.mode == mode)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if let Some(form) = app.editable_worker_form() {
+                                            form.mode = mode;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
             )
             .child(
                 column()
@@ -325,16 +350,12 @@ impl Mobile {
                             .map(|(index, permission)| {
                                 let label = match permission {
                                     ModeRequest::Inherit => "Inherit from conversation",
-                                    ModeRequest::Level(level) => level.label(form.route.runtime),
+                                    ModeRequest::Level(level) => level.label(route.runtime),
                                 };
                                 button(("worker-permission", index), label)
                                     .selected(form.permission == permission)
                                     .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(form) = app
-                                            .worker_form
-                                            .as_mut()
-                                            .filter(|form| form.submission.is_none())
-                                        {
+                                        if let Some(form) = app.editable_worker_form() {
                                             form.permission = permission;
                                             cx.notify();
                                         }
@@ -346,7 +367,9 @@ impl Mobile {
                 button("submit-worker", "Start worker")
                     .primary()
                     .disabled(
-                        !self.can_start_worker() || form.task.read(cx).value().trim().is_empty(),
+                        !local_route_offered
+                            || self.ready_worker_parent().is_none()
+                            || form.task.read(cx).value().trim().is_empty(),
                     )
                     .on_click(
                         cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx)),
