@@ -1112,7 +1112,15 @@ def claude_gate(f):
         f.x("key", "ctrl+l")
         if launches() != sent:
             raise RuntimeError(f"Opening Claude history started a process: {launches()} launches after {sent} sends")
-        f.x("type", "Generate a measured Claude stream")
+        prompt = "Generate a measured Claude stream"
+        f.x("type", prompt)
+        # Selection changes before the host and composer can accept input.
+        # Keep the shortcut check, and send only after this thread's draft and
+        # enabled Send control are visible to the app's layout probe.
+        f.wait_for(
+            f"the Claude composer for {ident} to accept the prompt",
+            lambda: f.stats().get("draft") == prompt and f.control("send-message"),
+        )
         f.x("key", "ctrl+Return")
         f.wait_for(
             f"the Claude fixture to receive the user turn for {ident}",
