@@ -28,3 +28,28 @@ check. A second build in the same target directory verified that the standard
 bundle had its original plist and no extension. This exercise covered bundle
 installation and launch. Session state still needs to call the ActivityKit
 bridge. [Packaging check](https://github.com/oxstack/ox/actions/runs/46216790514/job/141202614279)
+
+## App binary linkage (this slice)
+
+`build.sh` now compiles `OXSessionActivity`, `OXSessionLiveActivity` and
+`OXLiveActivityCShim.swift` into static libraries and links them into the
+app binary only inside `OX_LIVE_ACTIVITY=1`. The default branch is byte-for-byte
+the same link command as before. No Objective-C source includes the C header
+and no runtime call site was added.
+
+Checked on this Linux host:
+
+- `bash -n desktop/ox-mobile/build.sh` and `sh -n` on the new symbol checker.
+- All 23 contract tests pass. Four of them inspect the opt-in `build.sh`
+  wiring and prove the default link takes no bridge inputs; two run the symbol
+  checker on C binaries; the stale/bridge/widget/plist checks are unchanged.
+- `scripts/check-app-binary.sh` was run against two tiny C programs, one
+  defining the three shim symbols and one not. It accepted the linked pair and
+  rejected the plain binary with `missing defined symbol`. That exercises the
+  checker, not the Swift/Mach-O path.
+
+Not verified here: this Linux host has no Swift toolchain, so the opt-in
+Darwin simulator link was not run. The Swift driver invocation, the static
+libraries' autolink needs and `nm` output for the real Mach-O binaries still
+need one run on an Apple runner or Xcode host. Run the checker there against
+the standard and opt-in app binaries as shown in the README.
