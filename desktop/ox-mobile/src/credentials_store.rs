@@ -213,17 +213,23 @@ impl Envelope {
         match hint {
             // The registry count includes saved entries whose platform key can no longer load.
             TapHint::Legacy => self.hosts.len() == 1 && is_current(&self.hosts[0]),
-            TapHint::Routed(hint) => {
-                let mut matching = self.hosts.iter().filter_map(|entry| {
-                    let binding = entry.routing_binding()?;
-                    (binding.hint == *hint).then_some((entry, binding.identity))
-                });
-                matching.next().is_some_and(|(entry, bound_identity)| {
-                    bound_identity == identity && is_current(entry)
-                }) && matching.next().is_none()
-            }
+            TapHint::Routed(hint) => self
+                .approval_pairing(hint)
+                .is_some_and(|(selected, bound)| selected == pairing && bound == identity),
             TapHint::Malformed => false,
         }
+    }
+
+    fn approval_pairing(&self, hint: &PairingHint) -> Option<(&str, String)> {
+        let mut matching = self.hosts.iter().filter_map(|entry| {
+            let binding = entry.routing_binding()?;
+            (binding.hint == *hint).then_some((entry, binding.identity))
+        });
+        let (entry, identity) = matching.next()?;
+        if matching.next().is_some() || entry.credential_identity().as_deref() != Some(&identity) {
+            return None;
+        }
+        Some((&entry.pairing, identity))
     }
 
     /// The host list: each local pairing reference with the canonical origin
@@ -458,6 +464,20 @@ pub(crate) fn accepts_approval_tap(
     hint: &TapHint,
 ) -> io::Result<bool> {
     Ok(stored_envelope(storage)?.accepts_approval_tap(pairing, identity, hint))
+}
+
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "android", feature = "android-fcm"),
+    test
+))]
+pub(crate) fn approval_pairing(
+    storage: &mut impl Storage,
+    hint: &PairingHint,
+) -> io::Result<Option<(String, String)>> {
+    Ok(stored_envelope(storage)?
+        .approval_pairing(hint)
+        .map(|(pairing, identity)| (pairing.into(), identity)))
 }
 
 pub(crate) fn save_routing_hint(
@@ -1323,6 +1343,39 @@ mod tests {
         save_routing_hint(&mut storage, &one, &first, Some(hint)).unwrap();
         assert!(!accepts_approval_tap(&mut storage, &one, &replacement, &routed).unwrap());
         assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+    }
+
+    #[test]
+    fn a_saved_hint_selects_the_other_credential_without_activating_it() {
+        let (source, destination) = (id(1), id(2));
+        let stored = stored(
+            &source,
+            vec![entry(&source, A, TOKEN), entry(&destination, B, "second")],
+        );
+        let mut storage = Memory::new(Some(stored), None);
+        let identity = serde_json::from_value::<Credential>(cred(B, "second"))
+            .unwrap()
+            .identity();
+        let hint = PairingHint::parse(&"A".repeat(43)).unwrap();
+        save_routing_hint(&mut storage, &destination, &identity, Some(hint.clone())).unwrap();
+
+        let writes = storage.writes;
+        assert_eq!(
+            approval_pairing(&mut storage, &hint).unwrap(),
+            Some((destination.clone(), identity))
+        );
+        assert_eq!(storage.writes, writes);
+        assert_eq!(
+            stored_envelope(&mut storage).unwrap().active_pairing(),
+            Some(source.as_str())
+        );
+
+        remove(&mut storage, &destination).unwrap();
+        assert_eq!(approval_pairing(&mut storage, &hint).unwrap(), None);
+        assert_eq!(
+            stored_envelope(&mut storage).unwrap().active_pairing(),
+            Some(source.as_str())
+        );
     }
 
     #[test]

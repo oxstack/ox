@@ -20,11 +20,13 @@ authorization, registration, token-rotation and tap events with
 
 A tap carries the relay's opaque `ox.approval_ref` and may include an opaque
 `ox.pairing_hint`. Approval decisions remain in the signed paired session.
-The app follows a hinted tap when the current host matches the saved hint
-and confirms that hint through its signed status response. For older alerts
-with no hint, the current credential must be the phone's sole saved pairing.
-Otherwise, open the alert's host in **Paired hosts** to review pending
-approvals manually.
+The app follows a hinted tap when exactly one saved pairing matches and
+the same host confirms its enabled enrollment through signed status. A tap
+for another paired host opens the verified live approval temporarily and
+keeps the phone's startup host choice. For older alerts with no hint, the
+current credential must be the phone's sole saved pairing. Open the alert's
+host in **Paired hosts** to review pending approvals if a tap cannot be
+matched.
 Both the queue and the duplicate-response memory are bounded. A newer
 request makes an earlier callback stale, so a late denial cannot turn a newer
 grant into an opt-out, and a status read cannot cancel the prompt that was

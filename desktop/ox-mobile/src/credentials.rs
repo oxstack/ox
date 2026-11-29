@@ -93,6 +93,12 @@ pub(crate) fn accepts_approval_tap(
     credentials_store::accepts_approval_tap(&mut storage(), pairing, identity, hint)
 }
 
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+pub(crate) fn approval_pairing(hint: &PairingHint) -> io::Result<Option<(String, String)>> {
+    let _guard = lock();
+    credentials_store::approval_pairing(&mut storage(), hint)
+}
+
 pub(crate) fn save_routing_hint(
     pairing: &str,
     identity: &str,

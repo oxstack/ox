@@ -21,6 +21,10 @@ pub(crate) enum Intent {
 }
 
 impl Intent {
+    pub(crate) fn enabled(identity: &str) -> io::Result<bool> {
+        Ok(read_intent(&account(identity), identity)? == Some(Self::On))
+    }
+
     pub(crate) fn load(client: &PairedClient) -> io::Result<Option<Self>> {
         let pairing_id = client.local_pairing_id();
         if let Some(intent) = read_intent(&account(pairing_id), pairing_id)? {
