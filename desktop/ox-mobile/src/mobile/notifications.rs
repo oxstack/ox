@@ -20,6 +20,7 @@ pub(super) struct Notifications {
     token: Option<DeviceToken>,
     registering: bool,
     checked_permission: bool,
+    permission_refresh_pending: bool,
     disable_requested: bool,
     busy: bool,
     error: Option<&'static str>,
@@ -171,17 +172,28 @@ impl Mobile {
     }
 
     fn check_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.notifications.busy || self.client.is_none() {
+        if self.client.is_none() {
+            return;
+        }
+        if self.notifications.busy {
+            if self.notifications.on() {
+                self.notifications.authorization = None;
+                self.notifications.permission_refresh_pending = true;
+            }
             return;
         }
         self.notifications.error = None;
+        self.refresh_alert_permission();
+        self.enrollment(EnrollmentCommand::Status, window, cx);
+    }
+
+    fn refresh_alert_permission(&mut self) {
         self.notifications.registering = false;
         self.notifications.checked_permission = false;
         if self.notifications.on() {
             self.notifications.authorization = None;
             push::read_authorization_status();
         }
-        self.enrollment(EnrollmentCommand::Status, window, cx);
     }
 
     pub(super) fn alert_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,6 +320,9 @@ impl Mobile {
                     return;
                 }
                 app.notifications.busy = false;
+                if std::mem::take(&mut app.notifications.permission_refresh_pending) {
+                    app.refresh_alert_permission();
+                }
                 match status {
                     Ok(status) => {
                         app.notifications.host = Some(status);
