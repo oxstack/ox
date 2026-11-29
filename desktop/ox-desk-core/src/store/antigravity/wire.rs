@@ -256,6 +256,16 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
             }
             let message_id = update["messageId"].as_str().map(str::to_owned);
             let text = content_text(content)?.to_owned();
+            // `agy` 1.5 replays an embedded resource as a text chunk of its own,
+            // `Content of <uri>:` and the text, ahead of the operator's message.
+            if tag == "user_message_chunk"
+                && text
+                    .strip_prefix("Content of ")
+                    .and_then(|rest| rest.strip_prefix(super::TURN_CONTEXT_URI))
+                    .is_some_and(|rest| rest.starts_with(":\n"))
+            {
+                return None;
+            }
             match tag {
                 "agent_message_chunk" => Update::AgentText { message_id, text },
                 "agent_thought_chunk" => Update::Thought { message_id, text },
@@ -611,6 +621,21 @@ mod tests {
             }}))
             .is_none()
         );
+        // The official CLI flattens the resource into its own text chunk on replay.
+        let chunk = |text: &str| {
+            update(json!({"sessionId":"s", "update": {
+                "sessionUpdate":"user_message_chunk", "content":{"type":"text", "text":text}
+            }}))
+        };
+        assert!(
+            chunk("Content of ox://turn-context:\nThis message was sent from OX Desktop.\n")
+                .is_none()
+        );
+        for shown in ["Hey are u there?", "Content of ox://turn-context is odd"] {
+            assert!(
+                matches!(chunk(shown), Some((_, Update::UserText { text, .. })) if text == shown)
+            );
+        }
     }
 
     #[test]
