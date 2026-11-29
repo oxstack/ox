@@ -29,8 +29,11 @@ mod updates;
 #[cfg(target_os = "android")]
 mod android_ime;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
 pub(crate) mod live_activity;
+
 pub mod push;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
