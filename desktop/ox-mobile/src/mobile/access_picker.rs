@@ -1,0 +1,1012 @@
+//! The permission picker for the open conversation and for the next one.
+//!
+//! The host is the only authority for which modes exist. The phone lists the
+//! runtime's own `Access::choices`, hides modes above a worker's inherited
+//! ceiling, and shows the mode the host last confirmed. The live session uses
+//! `SetAccess`; a new conversation uses `SetNextAccess`, and only where the
+//! connected host advertised the matching capability. Applying is one explicit
+//! action, and the host keeps every server check, worker ceiling and YOLO rule.
+//! A standing YOLO grant for workers is deliberately not offered in this slice.
+use super::{Mobile, Screen, button};
+use gpui::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, relative,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
+};
+use ox_desk_core::{
+    actions::Action,
+    host_protocol::Scope,
+    modes::Level,
+    origin::Origin,
+    runtime::{Access, Runtime},
+    store::{Connection, Store},
+};
+
+/// Which permission scope the sheet is editing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Session,
+    Next,
+}
+
+impl Target {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Session => "This session",
+            Self::Next => "Next conversation",
+        }
+    }
+}
+
+struct Open {
+    /// The scope the sheet was opened in. A different subscription closes it.
+    scope: Scope,
+    /// The conversation the sheet belongs to. `None` is a new conversation.
+    thread: Option<String>,
+    target: Target,
+    /// A mode the phone has highlighted and not applied. `None` follows the host.
+    choice: Option<Access>,
+    problem: Option<String>,
+}
+
+type OpenInfo<'a> = (
+    Scope,
+    Option<String>,
+    Target,
+    Option<Access>,
+    Option<&'a str>,
+);
+
+#[derive(Clone, PartialEq, Eq)]
+enum Pending {
+    Session { thread: String, mode: Access },
+    Next { mode: Access },
+}
+
+/// Where the phone is in one permission change.
+#[derive(Default)]
+pub(crate) struct AccessPicker {
+    open: Option<Open>,
+    pending: Option<Pending>,
+    feedback: Option<String>,
+}
+
+/// What the host advertises for one target right now.
+#[derive(Clone, Copy)]
+struct Capability {
+    offered: bool,
+    ready: bool,
+}
+
+impl Capability {
+    fn enabled(self) -> bool {
+        self.offered && self.ready
+    }
+    fn reason(self, target: Target) -> &'static str {
+        if !self.ready {
+            "Reconnect to this host to change permissions."
+        } else if self.offered {
+            ""
+        } else {
+            match target {
+                Target::Session => "This host does not offer permission changes for this session.",
+                Target::Next => {
+                    "This host does not offer permission changes for the next conversation."
+                }
+            }
+        }
+    }
+}
+
+fn capability(store: &Store, target: Target, thread: Option<&str>) -> Capability {
+    Capability {
+        offered: match target {
+            Target::Session => thread.is_some_and(|id| store.can_change_access(id)),
+            Target::Next => store.can_change_next_access(),
+        },
+        ready: store.state() == &Connection::Ready,
+    }
+}
+
+/// The mode the host confirmed for this target.
+fn confirmed(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
+    match target {
+        Target::Session => thread.and_then(|id| store.applied_access(Some(id))),
+        Target::Next => store.applied_access(None),
+    }
+}
+
+/// What the host says the target will use: a confirmed mode first, then the
+/// mode planned for a start or resume, exactly as the web picker shows it.
+fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access> {
+    confirmed(store, target, thread).or_else(|| match target {
+        // A saved Claude session has no applied mode until it resumes. The host
+        // still publishes the mode it will resume in.
+        Target::Session => thread.and_then(|id| store.claude_resume_access(id)),
+        Target::Next => store.next_access(),
+    })
+}
+
+/// The modes this target may use. A worker or its fork keeps the ceiling its
+/// launch stamp recorded; a handoff target belongs to the operator and has no
+/// parent ceiling. Antigravity gets its own runtime list.
+fn allowed(runtime: Runtime, ceiling: Option<Level>) -> Vec<Access> {
+    bounded(runtime, Access::choices(runtime).iter().copied(), ceiling)
+}
+
+fn bounded(
+    runtime: Runtime,
+    modes: impl IntoIterator<Item = Access>,
+    ceiling: Option<Level>,
+) -> Vec<Access> {
+    modes
+        .into_iter()
+        .filter(|&mode| ceiling.is_none_or(|level| level.allows(runtime, mode)))
+        .collect()
+}
+
+fn ceiling(store: &Store, target: Target, thread: Option<&str>) -> Option<Level> {
+    match target {
+        Target::Session => thread
+            .and_then(|id| store.origin(id))
+            .and_then(Origin::limits_children),
+        // A fixed host policy clamps the next conversation's starting mode too.
+        Target::Next => store.starting_ceiling(),
+    }
+}
+
+fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
+    let runtime = store.profile().route.runtime;
+    let ceiling = ceiling(store, target, thread);
+    match (target, thread) {
+        // An open Antigravity session is limited to the modes the host
+        // negotiated for that session; new conversations use the runtime list.
+        (Target::Session, Some(id)) if runtime == Runtime::Antigravity => bounded(
+            runtime,
+            store.host_access_choices(id).unwrap_or(&[]).iter().copied(),
+            ceiling,
+        ),
+        _ => allowed(runtime, ceiling),
+    }
+}
+
+impl AccessPicker {
+    pub(crate) fn belongs_to(&self, owner: Option<&str>) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.thread.as_deref() == owner)
+    }
+    pub(crate) fn feedback(&self) -> Option<&str> {
+        self.feedback.as_deref()
+    }
+    /// Leaving a screen drops the sheet and every wait that belonged to it.
+    pub(crate) fn navigate(&mut self) {
+        self.open = None;
+        self.pending = None;
+        self.feedback = None;
+    }
+    pub(crate) fn close(&mut self) {
+        self.open = None;
+        self.pending = None;
+    }
+    fn open(&mut self, scope: Scope, thread: Option<String>, target: Target) {
+        self.open = Some(Open {
+            scope,
+            thread,
+            target,
+            choice: None,
+            problem: None,
+        });
+        self.pending = None;
+        self.feedback = None;
+    }
+    fn toggle(&mut self, scope: Scope, thread: Option<String>, target: Target) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.scope == scope && open.thread == thread)
+        {
+            self.close();
+        } else {
+            self.open(scope, thread, target);
+        }
+    }
+    fn info(&self) -> Option<OpenInfo<'_>> {
+        let open = self.open.as_ref()?;
+        Some((
+            open.scope.clone(),
+            open.thread.clone(),
+            open.target,
+            open.choice,
+            open.problem.as_deref(),
+        ))
+    }
+    fn select_target(&mut self, target: Target) {
+        if let Some(open) = self.open.as_mut() {
+            open.target = target;
+            open.choice = None;
+            open.problem = None;
+        }
+        self.feedback = None;
+    }
+    fn select(&mut self, mode: Access) {
+        if let Some(open) = self.open.as_mut() {
+            open.choice = Some(mode);
+            open.problem = None;
+        }
+        self.feedback = None;
+    }
+    fn reject(&mut self, problem: impl Into<String>) {
+        if let Some(open) = self.open.as_mut() {
+            open.problem = Some(problem.into());
+        }
+    }
+    fn problem(&self) -> Option<&str> {
+        self.open.as_ref()?.problem.as_deref()
+    }
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    fn wait_for(&mut self, pending: Pending) {
+        self.pending = Some(pending);
+        self.feedback = None;
+    }
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+    fn stop_waiting(&mut self) {
+        self.pending = None;
+        if let Some(open) = self.open.as_mut() {
+            open.problem = None;
+        }
+        self.feedback = Some("Stopped waiting. The host's confirmed mode stays on screen.".into());
+    }
+    /// Read what the host published back and turn it into one inline line.
+    /// The host stays authoritative; this only confirms what it changed. The
+    /// scope-wide notice is deliberately not consulted: it can change for an
+    /// unrelated error, a worker event or a snapshot, so only the advertised
+    /// mode confirms this command. A host that refuses it shows its general
+    /// error in the existing notice UI, and the user can stop waiting.
+    pub(crate) fn reconcile(&mut self, store: &Store, scope: Option<&Scope>, owner: Option<&str>) {
+        let Some(open) = self.open.as_ref() else {
+            return;
+        };
+        if scope != Some(&open.scope) || open.thread.as_deref() != owner {
+            self.close();
+            return;
+        }
+        let Some(pending) = self.pending.clone() else {
+            return;
+        };
+        // The advertised mode decides first, even when a reconnect or a mode
+        // change has temporarily withdrawn the `access` capability.
+        let applied_session = match &pending {
+            Pending::Session { thread, .. } => store.applied_access(Some(thread)),
+            Pending::Next { .. } => None,
+        };
+        let planned_session = match &pending {
+            Pending::Session { thread, .. } => store.claude_resume_access(thread),
+            Pending::Next { .. } => None,
+        };
+        let applied = wait_applied(
+            &pending,
+            applied_session,
+            planned_session,
+            store.next_access(),
+        );
+        if applied {
+            self.cancel_pending();
+            if let Some(open) = self.open.as_mut() {
+                open.choice = None;
+                open.problem = None;
+            }
+            let mode = match &pending {
+                Pending::Session { mode, .. } | Pending::Next { mode } => *mode,
+            };
+            let planned = matches!(&pending, Pending::Session { .. })
+                && applied_session.is_none()
+                && planned_session.is_some();
+            self.feedback = Some(match pending {
+                Pending::Session { .. } if planned => {
+                    format!("The saved session will resume in {}.", mode.label())
+                }
+                Pending::Session { .. } => {
+                    format!("Permissions for this session are now {}.", mode.label())
+                }
+                Pending::Next { .. } => {
+                    format!("The next conversation will start in {}.", mode.label())
+                }
+            });
+        }
+        // Otherwise keep waiting: the host may still apply it, the connection
+        // may come back, and "Stop waiting" is the deliberate way out.
+    }
+}
+
+/// Whether the host advertised the exact mode this request asked for.
+fn wait_applied(
+    pending: &Pending,
+    applied_session: Option<Access>,
+    planned_session: Option<Access>,
+    next_access: Option<Access>,
+) -> bool {
+    match pending {
+        // A live session confirms through `access`; a saved one through the
+        // resume mode the host publishes until it starts.
+        Pending::Session { mode, .. } => {
+            applied_session == Some(*mode)
+                || (applied_session.is_none() && planned_session == Some(*mode))
+        }
+        // The host publishes the next draft's chosen mode as `next_access`.
+        Pending::Next { mode } => next_access == Some(*mode),
+    }
+}
+
+impl Mobile {
+    /// The conversation header button that opens the picker.
+    pub(crate) fn access_picker_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let store = self.store()?;
+        let owner = self.owner();
+        let session = owner.is_some_and(|id| store.can_change_access(id));
+        let next = store.can_change_next_access();
+        let open = self.access_picker.belongs_to(owner);
+        if !open && !session && !next {
+            return None;
+        }
+        let label = if open { "Close" } else { "Permissions" };
+        Some(
+            button("session-permissions", label)
+                .on_click(cx.listener(|app, _, window, cx| app.toggle_access_picker(window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// The inline picker, shown only for the scope and conversation it was
+    /// opened in.
+    pub(crate) fn access_picker_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let (scope, thread, target, choice, _) = self.access_picker.info()?;
+        if self.scope.as_ref() != Some(&scope) || thread.as_deref() != self.owner() {
+            return None;
+        }
+        let store = self.store()?;
+        let session = capability(store, Target::Session, thread.as_deref());
+        let next = capability(store, Target::Next, None);
+        let capability = match target {
+            Target::Session => session,
+            Target::Next => next,
+        };
+        let current = current(store, target, thread.as_deref());
+        let modes = choices(store, target, thread.as_deref());
+        let limited = modes.len() < Access::choices(store.profile().route.runtime).len();
+        let waiting = self.access_picker.has_pending();
+        let selected = choice
+            .filter(|mode| modes.contains(mode))
+            .or_else(|| current.filter(|mode| modes.contains(mode)));
+        let changed = selected.is_some_and(|mode| Some(mode) != current);
+        let can_apply = capability.enabled()
+            && !waiting
+            && changed
+            && selected.is_some_and(|m| modes.contains(&m));
+        let muted = cx.theme().muted_foreground;
+        let mut card = super::column()
+            .id("session-permissions-sheet")
+            .p_2()
+            .max_h(relative(0.7))
+            .overflow_y_scroll()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Session permissions"),
+            );
+        if thread.is_some() && (session.offered || next.offered) {
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        button("permission-target-session", "This session")
+                            .selected(target == Target::Session)
+                            .disabled(waiting || !session.offered)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.select_access_target(Target::Session, cx)
+                            })),
+                    )
+                    .child(
+                        button("permission-target-next", "Next conversation")
+                            .selected(target == Target::Next)
+                            .disabled(waiting || !next.offered)
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.select_access_target(Target::Next, cx)
+                            })),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(format!(
+                    "{} · {}",
+                    target.label(),
+                    current.map_or("Host default", Access::label)
+                )),
+        );
+        if !capability.enabled() && !waiting {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(capability.reason(target)),
+            );
+        }
+        card = card.children(modes.into_iter().enumerate().map(|(index, mode)| {
+            let is_selected = selected == Some(mode);
+            super::column()
+                .gap_1()
+                .child(
+                    button(("permission-mode", index), mode.label())
+                        .w_full()
+                        .selected(is_selected)
+                        .disabled(!capability.enabled() || waiting)
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| app.select_access_mode(mode, cx)),
+                        ),
+                )
+                .child(div().text_xs().text_color(muted).child(mode.description()))
+        }));
+        if limited {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Some modes are above this session's inherited ceiling."),
+            );
+        }
+        card = card.child(
+            button("permission-apply", "Apply")
+                .primary()
+                .disabled(!can_apply)
+                .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
+        );
+        if waiting {
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Waiting for the host to apply the permission change."),
+                )
+                .child(
+                    button("permission-stop-waiting", "Stop waiting")
+                        .on_click(cx.listener(|app, _, _, cx| app.cancel_access_wait(cx))),
+                );
+        }
+        if capability.enabled() && !waiting && current.is_none() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("The host has not reported a current mode yet."),
+            );
+        }
+        if let Some(problem) = self.access_picker.problem() {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(problem.to_owned()),
+            );
+        }
+        if let Some(feedback) = self.access_picker.feedback() {
+            card = card.child(div().text_sm().text_color(muted).child(feedback.to_owned()));
+        }
+        Some(card.into_any_element())
+    }
+
+    fn toggle_access_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let owner = self.owner().map(str::to_owned);
+        let (session, next) = match self.store() {
+            Some(store) => (
+                owner.as_ref().is_some_and(|id| store.can_change_access(id)),
+                store.can_change_next_access(),
+            ),
+            None => return,
+        };
+        if self.access_picker.belongs_to(owner.as_deref()) {
+            self.access_picker.close();
+        } else if session || next {
+            window.blur(cx);
+            // Only one inline sheet is open at a time. The message draft stays
+            // in the store while either sheet covers the composer.
+            self.session_actions.close();
+            self.access_picker.toggle(
+                scope,
+                owner,
+                if session {
+                    Target::Session
+                } else {
+                    Target::Next
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    fn select_access_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        let Some((scope, thread, _, _, _)) = self.access_picker.info() else {
+            return;
+        };
+        if self.scope.as_ref() != Some(&scope) || thread.as_deref() != self.owner() {
+            self.access_picker.close();
+            cx.notify();
+            return;
+        }
+        if self
+            .store()
+            .is_some_and(|store| capability(store, target, thread.as_deref()).offered)
+        {
+            self.access_picker.select_target(target);
+        }
+        cx.notify();
+    }
+
+    fn select_access_mode(&mut self, mode: Access, cx: &mut Context<Self>) {
+        if self.access_picker.has_pending() {
+            return;
+        }
+        if let Some((scope, thread, target, _, _)) = self.access_picker.info()
+            && self.scope.as_ref() == Some(&scope)
+            && thread.as_deref() == self.owner()
+            && self.store().is_some_and(|store| {
+                capability(store, target, thread.as_deref()).enabled()
+                    && choices(store, target, thread.as_deref()).contains(&mode)
+            })
+        {
+            self.access_picker.select(mode);
+        }
+        cx.notify();
+    }
+
+    fn apply_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.access_picker.has_pending() {
+            self.access_picker
+                .reject("Waiting for the host to apply the last change.");
+            cx.notify();
+            return;
+        }
+        let Some((scope, thread, target, choice, _)) = self.access_picker.info() else {
+            return;
+        };
+        let Some(mode) = choice else {
+            return;
+        };
+        // Re-check the scope, thread and capability the sheet was opened with
+        // immediately before the request goes out.
+        if self.scope.as_ref() != Some(&scope) || thread.as_deref() != self.owner() {
+            self.access_picker.close();
+            cx.notify();
+            return;
+        }
+        let prepared = self.store().map(|store| {
+            (
+                capability(store, target, thread.as_deref()),
+                current(store, target, thread.as_deref()),
+                choices(store, target, thread.as_deref()),
+            )
+        });
+        let Some((capability, current, modes)) = prepared else {
+            return;
+        };
+        if !capability.enabled() {
+            self.access_picker.reject(capability.reason(target));
+            cx.notify();
+            return;
+        }
+        if !modes.contains(&mode) {
+            self.access_picker
+                .reject("That mode is not available for this session.");
+            cx.notify();
+            return;
+        }
+        if current == Some(mode) {
+            self.access_picker.reject("That mode is already set.");
+            cx.notify();
+            return;
+        }
+        let (pending, action) = match target {
+            Target::Session => {
+                let Some(thread) = thread else {
+                    return;
+                };
+                (
+                    Pending::Session {
+                        thread: thread.clone(),
+                        mode,
+                    },
+                    Action::SetAccess(thread, mode),
+                )
+            }
+            Target::Next => (Pending::Next { mode }, Action::SetNextAccess(mode)),
+        };
+        self.access_picker.wait_for(pending);
+        if !self.action(action, window, cx) {
+            self.access_picker.cancel_pending();
+        }
+        cx.notify();
+    }
+
+    fn cancel_access_wait(&mut self, cx: &mut Context<Self>) {
+        self.access_picker.stop_waiting();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::{
+        host_protocol::{Cursor, ScopeState, Server, SessionView},
+        links::LinkEvent,
+        store::Profile,
+    };
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn remote(runtime: Runtime) -> Store {
+        Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: runtime.route(None),
+                provider: "test".into(),
+            },
+            |_, _| Ok("request".into()),
+        )
+    }
+
+    fn scope(runtime: Runtime) -> Scope {
+        Scope {
+            project: "/p".into(),
+            route: runtime.route(None),
+        }
+    }
+
+    fn session(id: &str, detail: serde_json::Value) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 0,
+            capabilities: vec!["access".into()],
+            detail,
+        }
+    }
+
+    fn apply(store: &mut Store, runtime: Runtime, sessions: Vec<SessionView>) {
+        apply_with_detail(store, runtime, json!({}), sessions);
+    }
+
+    fn apply_with_detail(
+        store: &mut Store,
+        runtime: Runtime,
+        detail: serde_json::Value,
+        sessions: Vec<SessionView>,
+    ) {
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope(runtime),
+                    connection: "ready".into(),
+                    capabilities: vec!["access".into()],
+                    sessions,
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail,
+                }],
+            }))],
+            Instant::now(),
+        );
+    }
+
+    #[test]
+    fn a_worker_ceiling_limits_the_modes_the_phone_lists() {
+        assert_eq!(
+            allowed(Runtime::Codex, Some(Level::Write)),
+            vec![Access::ReadOnly, Access::Workspace]
+        );
+        assert_eq!(
+            allowed(Runtime::Claude, Some(Level::Classifier)),
+            vec![
+                Access::Default,
+                Access::Auto,
+                Access::AcceptEdits,
+                Access::Plan
+            ]
+        );
+        assert_eq!(allowed(Runtime::Antigravity, None).len(), 4);
+    }
+
+    #[test]
+    fn an_unverified_mode_is_never_above_a_ceiling() {
+        assert!(!Level::Read.allows(Runtime::Claude, Access::BypassPermissions));
+        assert!(Level::Yolo.allows(Runtime::Claude, Access::BypassPermissions));
+        assert!(!Level::Write.allows(Runtime::Antigravity, Access::Yolo));
+    }
+
+    #[test]
+    fn only_the_requested_targets_advertised_mode_confirms_a_wait() {
+        let session = Pending::Session {
+            thread: "thread".into(),
+            mode: Access::Yolo,
+        };
+        assert!(wait_applied(&session, Some(Access::Yolo), None, None));
+        assert!(!wait_applied(&session, Some(Access::Workspace), None, None));
+        assert!(
+            !wait_applied(&session, None, None, Some(Access::Yolo)),
+            "a draft mode cannot confirm a live session"
+        );
+        assert!(
+            wait_applied(&session, None, Some(Access::Yolo), None),
+            "a saved session confirms through its advertised resume mode"
+        );
+        assert!(
+            !wait_applied(&session, Some(Access::Plan), Some(Access::Yolo), None),
+            "a confirmed live mode wins over a stale resume mode"
+        );
+
+        let next = Pending::Next { mode: Access::Auto };
+        assert!(wait_applied(&next, None, None, Some(Access::Auto)));
+        assert!(
+            !wait_applied(&next, Some(Access::Auto), None, None),
+            "a live session mode cannot confirm the next draft"
+        );
+        assert!(!wait_applied(&next, None, None, Some(Access::Plan)));
+    }
+
+    #[test]
+    fn a_saved_claude_session_shows_the_mode_it_will_resume_in() {
+        let mut store = remote(Runtime::Claude);
+        apply(
+            &mut store,
+            Runtime::Claude,
+            vec![session(
+                "saved",
+                json!({"row": {"id": "saved"}, "access": null, "resume_access": "plan"}),
+            )],
+        );
+        assert_eq!(
+            current(&store, Target::Session, Some("saved")),
+            Some(Access::Plan)
+        );
+
+        let mut picker = AccessPicker {
+            open: Some(Open {
+                scope: scope(Runtime::Claude),
+                thread: Some("saved".into()),
+                target: Target::Session,
+                choice: Some(Access::Plan),
+                problem: None,
+            }),
+            pending: Some(Pending::Session {
+                thread: "saved".into(),
+                mode: Access::Plan,
+            }),
+            ..AccessPicker::default()
+        };
+        picker.reconcile(&store, Some(&scope(Runtime::Claude)), Some("saved"));
+        assert!(picker.pending.is_none(), "the planned mode confirms it");
+        assert!(
+            picker
+                .feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("resume in Plan"))
+        );
+    }
+
+    #[test]
+    fn an_open_antigravity_session_uses_only_the_host_session_choices() {
+        let mut store = remote(Runtime::Antigravity);
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session(
+                "agent",
+                json!({
+                    "row": {"id": "agent"},
+                    "access_choices": ["default", "plan"]
+                }),
+            )],
+        );
+        assert_eq!(
+            choices(&store, Target::Session, Some("agent")),
+            vec![Access::Default, Access::Plan],
+            "the runtime list would also offer YOLO"
+        );
+    }
+
+    #[test]
+    fn an_old_host_without_session_choices_offers_none() {
+        let mut store = remote(Runtime::Antigravity);
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session("agent", json!({"row": {"id": "agent"}}))],
+        );
+        assert!(choices(&store, Target::Session, Some("agent")).is_empty());
+    }
+
+    #[test]
+    fn host_session_choices_still_respect_the_inherited_ceiling() {
+        let mut store = remote(Runtime::Antigravity);
+        let origin = json!({
+            "relation": "worker",
+            "parent": {"project": "/p", "scope": null, "session": null, "runtime": null},
+            "launch": "test",
+            "by_operator": false,
+            "runtime": "antigravity",
+            "route": {"runtime": "antigravity", "billing": "subscription"},
+            "mode": "session",
+            "job_id": 1,
+            "requested": "write",
+            "ceiling": "write"
+        });
+        apply(
+            &mut store,
+            Runtime::Antigravity,
+            vec![session(
+                "agent",
+                json!({
+                    "row": {"id": "agent"},
+                    "origin": origin,
+                    "access_choices": ["default", "accept_edits", "yolo"]
+                }),
+            )],
+        );
+        assert_eq!(
+            choices(&store, Target::Session, Some("agent")),
+            vec![Access::Default, Access::AcceptEdits]
+        );
+    }
+
+    #[test]
+    fn a_new_antigravity_conversation_keeps_the_runtime_choices() {
+        let store = remote(Runtime::Antigravity);
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![
+                Access::Default,
+                Access::Plan,
+                Access::AcceptEdits,
+                Access::Yolo
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fixed_host_start_bounds_the_next_mode_and_its_choices() {
+        let mut store = remote(Runtime::Codex);
+        store.set_host_start(Some(Level::Write));
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::Workspace),
+            "the host would clamp YOLO to Workspace"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly, Access::Workspace],
+            "YOLO cannot be requested above the host's starting bound"
+        );
+    }
+
+    #[test]
+    fn a_live_host_policy_moves_the_next_mode_and_clears_when_selected() {
+        let mut store = remote(Runtime::Codex);
+        // The signed Hello said AlwaysRead before the first scope state.
+        store.set_host_start(Some(Level::Read));
+        let state = |bound: serde_json::Value, next: serde_json::Value| json!({"starting_ceiling": bound, "next_access": next});
+
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("read"), json!("read_only")),
+            vec![],
+        );
+        assert_eq!(current(&store, Target::Next, None), Some(Access::ReadOnly));
+        assert_eq!(choices(&store, Target::Next, None), vec![Access::ReadOnly]);
+
+        // The host moves to AlwaysWrite while its chosen draft stays lower.
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("write"), json!("read_only")),
+            vec![],
+        );
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::ReadOnly),
+            "the host's effective mode wins over the wider ceiling"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly, Access::Workspace],
+            "the Apply recheck sees the new policy's available modes"
+        );
+
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(json!("write"), json!("workspace")),
+            vec![],
+        );
+        assert_eq!(current(&store, Target::Next, None), Some(Access::Workspace));
+
+        // Follow interface is an explicit null: clear the ceiling and use the
+        // mode the operator selected.
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            state(serde_json::Value::Null, json!("auto_review")),
+            vec![],
+        );
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::AutoReview)
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            Access::choices(Runtime::Codex).to_vec()
+        );
+    }
+
+    #[test]
+    fn an_old_host_detail_keeps_the_signed_hello_ceiling() {
+        let mut store = remote(Runtime::Codex);
+        store.set_host_start(Some(Level::Read));
+        apply_with_detail(
+            &mut store,
+            Runtime::Codex,
+            json!({"next_access": "yolo"}),
+            vec![],
+        );
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(
+            current(&store, Target::Next, None),
+            Some(Access::Yolo),
+            "the host's published next mode stays authoritative"
+        );
+        assert_eq!(
+            choices(&store, Target::Next, None),
+            vec![Access::ReadOnly],
+            "a host without the optional field keeps its Hello bound"
+        );
+    }
+
+    #[test]
+    fn stopping_a_wait_keeps_the_host_mode_and_says_so() {
+        let mut picker = AccessPicker {
+            pending: Some(Pending::Next { mode: Access::Yolo }),
+            ..AccessPicker::default()
+        };
+        picker.stop_waiting();
+        assert!(picker.pending.is_none());
+        assert!(picker.feedback.is_some());
+    }
+}

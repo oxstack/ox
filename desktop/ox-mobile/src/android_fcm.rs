@@ -426,8 +426,11 @@ mod android {
     }
 
     /// Capture only a typed approval intent on the activity that launched the
-    /// app. The Java side validates the action, the extra's type and the
-    /// canonical 43-character ref, then deduplicates a bounded store.
+    /// app. A cold FCM notification tap carries the relay's exact
+    /// `android.notification.click_action` and its `android.data.approval_ref`
+    /// extra. The Java side validates the action, the extra's type and the
+    /// canonical 43-character ref, then deduplicates a bounded store. A launch
+    /// is an untrusted hint: nothing here approves, denies or routes anything.
     pub fn capture_launch_intent() {
         let Ok(refs) = approval_refs_from_launch_intent() else {
             return;

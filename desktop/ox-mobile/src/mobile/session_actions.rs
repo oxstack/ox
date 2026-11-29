@@ -146,7 +146,7 @@ impl SessionActions {
             "This session was archived.".into()
         });
     }
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.open = None;
         self._rename_draft = None;
     }
@@ -407,6 +407,7 @@ impl Mobile {
             self.session_actions.close();
         } else {
             window.blur(cx);
+            self.access_picker.close();
             // Only an opening thread is a request the replica can still
             // confirm; every other wait is resettable by looking again.
             let keep_pending = matches!(self.session_actions.pending, Some(Pending::Fork { .. }))

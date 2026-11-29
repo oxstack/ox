@@ -10,6 +10,15 @@ pub(super) struct Search {
     pub(super) error: Option<String>,
 }
 impl Store {
+    /// Whether this client may ask the host for file rows. A remote client
+    /// relies on the capability the host projected for the open scope; a local
+    /// store asks its own command schema.
+    pub fn can_mention(&self) -> bool {
+        self.remote().map_or_else(
+            || self.command_caps(None).methods.contains("fuzzyFileSearch"),
+            |remote| remote.scope_caps.iter().any(|cap| cap == "mention"),
+        )
+    }
     pub fn mention_matches(&self, id: Option<&str>, query: &str) -> (&[PathBuf], Option<&str>) {
         if self.mention.owner.as_deref() == id && self.mention.query.as_deref() == Some(query) {
             (&self.mention.paths, self.mention.error.as_deref())
