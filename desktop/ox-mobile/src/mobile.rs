@@ -93,6 +93,10 @@ pub(crate) struct Mobile {
     list_prepended: usize,
     busy: bool,
     error: Option<String>,
+    /// Set only when stored pairing data cannot be decoded. A temporary
+    /// access failure leaves this false, so the reset action is not offered.
+    unreadable_storage: bool,
+    notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
 }
@@ -184,6 +188,8 @@ impl Mobile {
             list_prepended: 0,
             busy: false,
             error: None,
+            unreadable_storage: false,
+            notice: None,
             request: None,
             events: None,
         };
@@ -201,7 +207,7 @@ impl Mobile {
                 match result {
                     Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
                     Ok(None) => cx.notify(),
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => app.load_failed(error, cx),
                 }
             });
         }));
@@ -343,10 +349,54 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The cached load failed before a screen was shown. Only unreadable bytes
+    /// offer the reset; a temporary access failure keeps the data and shows
+    /// the error alone.
+    fn load_failed(&mut self, error: io::Error, cx: &mut Context<Self>) {
+        self.unreadable_storage = error.kind() == io::ErrorKind::InvalidData;
+        self.failure(error, cx);
+    }
+
+    /// Explicitly discard stored pairing data this build cannot read, then let
+    /// the user pair again. Never runs on its own and needs no confirmation.
+    fn reset_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::reset() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(true) => {
+                        app.unreadable_storage = false;
+                        app.notice = Some(
+                            "Unreadable pairing data was reset. Pair with the host again.".into(),
+                        );
+                    }
+                    Ok(false) => {
+                        app.unreadable_storage = false;
+                        app.notice =
+                            Some("Stored pairing data is readable; nothing was reset.".into());
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
         self.screen = screen;
         self.error = None;
+        self.notice = None;
         cx.notify();
     }
 
@@ -361,6 +411,7 @@ impl Mobile {
         }
         self.busy = true;
         self.error = None;
+        self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -375,7 +426,12 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.connected(origin, client, window, cx);
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            app.unreadable_storage = true;
+                        }
+                        app.failure(error, cx);
+                    }
                 }
             });
         }));
@@ -875,6 +931,14 @@ impl Render for Mobile {
                         .child(error.clone()),
                 )
             })
+            .when_some(self.notice.as_ref(), |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice.clone()),
+                )
+            })
             .child(body)
     }
 }
@@ -904,6 +968,20 @@ impl Mobile {
             .child(button("pair", if self.busy { "Connecting…" } else { "Pair with host" })
                 .primary().disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx))))
+            .when(self.unreadable_storage, |view| {
+                view.child(
+                    div().text_sm().text_color(cx.theme().muted_foreground)
+                        .child("The pairing data saved on this phone is unreadable. Reset it to pair again."),
+                )
+                .child(
+                    button(
+                        "reset-pairing",
+                        if self.busy { "Resetting…" } else { "Reset pairing data" },
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.reset_storage(window, cx))),
+                )
+            })
             .child(button("pair-input-test", "Input test").on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))))
     }
 

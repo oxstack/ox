@@ -6,9 +6,15 @@
 //! [`Credential`].
 //!
 //! The new record is a separate account (iOS) or file (Android) from the legacy
-//! single-host record. At startup the legacy record is folded in and deleted
-//! only after the envelope is durable, so a write failure retries on the next
-//! start. An envelope that does not parse is never overwritten.
+//! single-host record. Once it exists it is authoritative: startup folds the
+//! legacy record in only when no envelope is stored, and otherwise removes a
+//! stale one best-effort without letting a read failure block the load. An
+//! envelope that does not parse is never overwritten; [`reset`] is the explicit
+//! recovery for it.
+//!
+//! Decode failures surface as [`io::ErrorKind::InvalidData`], so the Pair
+//! screen can offer that reset only for unreadable data and not for a
+//! temporary access failure.
 
 use crate::credentials_store::{self, Storage};
 use ox_host_web::client::Credential;
@@ -48,7 +54,7 @@ pub(crate) fn load() -> io::Result<Option<Credential>> {
     credentials_store::load(&mut storage(), &pairing_id()?)?
         .map(serde_json::from_value)
         .transpose()
-        .map_err(io::Error::other)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub(crate) fn save(credential: &Credential) -> io::Result<()> {
@@ -65,9 +71,18 @@ pub(crate) fn clear() -> io::Result<()> {
     credentials_store::clear(&mut storage())
 }
 
+/// Explicit recovery for stored data this build cannot read. The Pair screen
+/// only offers it after a decode failure; it never runs on its own. Returns
+/// whether anything was reset.
+pub(crate) fn reset() -> io::Result<bool> {
+    let _guard = lock();
+    credentials_store::reset(&mut storage())
+}
+
 #[cfg(target_os = "ios")]
 mod ios {
     use super::Storage;
+    use crate::credentials_store::Committed;
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
     };
@@ -101,8 +116,10 @@ mod ios {
             read(LEGACY_ACCOUNT)
         }
 
-        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-            set_generic_password(SERVICE, ACCOUNT, bytes).map_err(io::Error::other)
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
+            set_generic_password(SERVICE, ACCOUNT, bytes)
+                .map(|()| Committed::Durable)
+                .map_err(io::Error::other)
         }
 
         fn delete_legacy(&mut self) -> io::Result<()> {
@@ -118,6 +135,7 @@ mod ios {
 #[cfg(target_os = "android")]
 pub(crate) mod android {
     use super::Storage;
+    use crate::credentials_store::Committed;
     use std::{
         fs,
         io::{self, Write},
@@ -166,7 +184,12 @@ pub(crate) mod android {
     /// Replace `path` with one rename in the same directory, after the bytes
     /// and the directory entry reach the device. The temporary file is forced
     /// to 0600, and the rename keeps that mode on the result.
-    fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    ///
+    /// The rename is visible as soon as it returns, so a failed directory sync
+    /// is reported as [`Committed::Visible`] rather than as a failed save: the
+    /// caller must not revoke a credential the phone now holds. Only
+    /// [`Committed::Durable`] lets the caller remove the legacy record.
+    fn write_private(path: &Path, bytes: &[u8]) -> io::Result<Committed> {
         let directory = path
             .parent()
             .ok_or_else(|| io::Error::other("Storage path has no directory."))?;
@@ -188,10 +211,14 @@ pub(crate) mod android {
             file.sync_all()?;
             drop(file);
             fs::rename(&temp, path)?;
-            // The rename is already visible; a directory sync failure only
-            // weakens power-loss durability and must not fail the update.
-            let _ = fs::File::open(directory).and_then(|dir| dir.sync_all());
-            Ok(())
+            let durable = fs::File::open(directory)
+                .and_then(|dir| dir.sync_all())
+                .is_ok();
+            Ok(if durable {
+                Committed::Durable
+            } else {
+                Committed::Visible
+            })
         })();
         if written.is_err() {
             let _ = fs::remove_file(&temp);
@@ -210,7 +237,7 @@ pub(crate) mod android {
             read(&path(LEGACY)?)
         }
 
-        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
             write_private(&path(ENVELOPE)?, bytes)
         }
 

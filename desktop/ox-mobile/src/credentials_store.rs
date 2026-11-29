@@ -8,11 +8,17 @@
 //! read and a write, and [`Credential`] is the only source of its origin.
 //!
 //! A stored envelope is authoritative once it exists, even when empty, so a
-//! legacy single-host record never brings back a removed host. Migration
-//! deletes that record only after the envelope is durable; rolling back to an
-//! older build therefore needs a fresh pairing, and the old key is not kept as
-//! a duplicate. Credentials, extras and parser messages are redacted from
-//! `Debug` and errors alike.
+//! legacy single-host record never brings back a removed host. While an
+//! envelope is valid, nothing reads that legacy record except a best-effort
+//! delete: an unreadable stale record must not block pairing or startup.
+//! Migration deletes the record only after the envelope is durable; rolling
+//! back to an older build therefore needs a fresh pairing, and the old key is
+//! not kept as a duplicate. Credentials, extras and parser messages are
+//! redacted from `Debug` and errors alike.
+//!
+//! A decode failure is reported as [`io::ErrorKind::InvalidData`], separately
+//! from a temporary storage-access failure, so the UI can offer an explicit
+//! [`reset`] only for data this build cannot read.
 
 use ox_host_web::client::{Credential, canonical_origin};
 use serde::{Deserialize, Serialize};
@@ -250,45 +256,27 @@ impl Envelope {
     }
 }
 
-/// What a startup migration decided. The caller must persist `envelope`
-/// atomically and durably before acting on `delete_legacy`; a failed write has
-/// to leave the legacy record in place so the next start can try again.
-///
-/// `Debug` comes from the envelope, which redacts credentials and extras.
+/// What a startup migration decided. `write` is true when the legacy record
+/// must be folded in; the caller persists `envelope` and then removes the
+/// record best-effort. `Debug` comes from the envelope, which redacts
+/// credentials and extras.
 #[derive(Debug)]
 pub(crate) struct Migration {
     pub(crate) envelope: Envelope,
     pub(crate) write: bool,
-    pub(crate) delete_legacy: bool,
 }
 
-/// Fold the single-host record of an older build into the envelope.
+/// Fold the single-host record of an older build into an empty envelope.
 ///
-/// A stored envelope wins whenever it is present and valid, even when empty:
-/// importing the legacy record again would resurrect a removed host. A legacy
-/// record next to it is only deleted, so an interrupted deletion is retried.
-/// Deletion is local; it revokes nothing on the host.
-pub(crate) fn migrate(
-    legacy: Option<&[u8]>,
-    stored: Option<&[u8]>,
-    pairing: &str,
-) -> Result<Migration, Error> {
-    let mut envelope = match stored {
-        Some(bytes) => Envelope::decode(bytes)?,
-        None => Envelope::empty(),
-    };
-    if stored.is_some() {
-        return Ok(Migration {
-            envelope,
-            write: false,
-            delete_legacy: legacy.is_some(),
-        });
-    }
+/// This only runs when no envelope is stored: a stored envelope wins even when
+/// empty, because importing the legacy record again would resurrect a removed
+/// host. Deletion is local; it revokes nothing on the host.
+pub(crate) fn migrate(legacy: Option<&[u8]>, pairing: &str) -> Result<Migration, Error> {
+    let mut envelope = Envelope::empty();
     let Some(bytes) = legacy else {
         return Ok(Migration {
             envelope,
             write: false,
-            delete_legacy: false,
         });
     };
     let credential: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
@@ -296,61 +284,100 @@ pub(crate) fn migrate(
     Ok(Migration {
         envelope,
         write: true,
-        delete_legacy: true,
     })
 }
 
+/// How much a successful [`Storage::write`] proved about the new record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Committed {
+    /// The record is replaced and its directory entry is durable.
+    Durable,
+    /// The record is replaced and visible now, but the platform could not
+    /// confirm the directory entry (a rename whose directory sync failed). The
+    /// write succeeded for this session and must not be reported as a failure;
+    /// the older legacy record is kept until a later write is durable.
+    Visible,
+}
+
 /// The whole-record storage a platform supplies. Reads return the record's
-/// bytes; a write must replace the record atomically and durably, because a
-/// half-written envelope would be authoritative on the next start.
+/// bytes; a write must replace the record atomically, because a half-written
+/// envelope would be authoritative on the next start.
 pub(crate) trait Storage {
     fn envelope(&mut self) -> io::Result<Option<Vec<u8>>>;
     fn legacy(&mut self) -> io::Result<Option<Vec<u8>>>;
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn write(&mut self, bytes: &[u8]) -> io::Result<Committed>;
     fn delete_legacy(&mut self) -> io::Result<()>;
+}
+
+/// A decode failure is unreadable stored data, not a temporary access problem.
+/// Access failures from [`Storage`] keep their own `io::ErrorKind`.
+fn unreadable(error: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Retry removing the legacy record, but never let it block a valid envelope.
+///
+/// The legacy record is authoritative only when no envelope exists, so an
+/// access failure here merely means the stale record may need another attempt.
+fn retry_legacy_delete(storage: &mut impl Storage) {
+    match storage.legacy() {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => {
+            let _ = storage.delete_legacy();
+        }
+    }
 }
 
 /// Startup: fold in a legacy single-host record, then return the active
 /// credential.
 ///
-/// A stored envelope that does not parse is an error before anything is
-/// written, so corrupt data is never overwritten. A failed write leaves the
-/// legacy record in place for the next start; a failed legacy delete is
-/// harmless because the envelope is already authoritative and the delete is
-/// retried on the next start.
+/// A stored envelope is authoritative on its own: it is decoded before the
+/// legacy record is consulted, and an unreadable legacy record cannot fail the
+/// load. Deleting that stale record is retried best-effort. A stored envelope
+/// that does not parse is reported as [`io::ErrorKind::InvalidData`] before
+/// anything is written, so corrupt data is never overwritten. Without an
+/// envelope, a failed write leaves the legacy record in place for the next
+/// start.
 pub(crate) fn load(storage: &mut impl Storage, pairing: &str) -> io::Result<Option<Value>> {
-    let stored = storage.envelope()?;
+    if let Some(bytes) = storage.envelope()? {
+        let envelope = Envelope::decode(&bytes).map_err(unreadable)?;
+        retry_legacy_delete(storage);
+        return Ok(active_credential(&envelope));
+    }
     let legacy = storage.legacy()?;
-    let migration =
-        migrate(legacy.as_deref(), stored.as_deref(), pairing).map_err(io::Error::other)?;
+    let migration = migrate(legacy.as_deref(), pairing).map_err(unreadable)?;
     if migration.write {
-        storage.write(&migration.envelope.encode().map_err(io::Error::other)?)?;
+        let bytes = migration.envelope.encode().map_err(io::Error::other)?;
+        if storage.write(&bytes)? == Committed::Durable {
+            let _ = storage.delete_legacy();
+        }
     }
-    if migration.delete_legacy {
-        let _ = storage.delete_legacy();
-    }
-    let active = migration.envelope.active_pairing().map(str::to_owned);
-    Ok(active.and_then(|pairing| migration.envelope.credential(&pairing).cloned()))
+    Ok(active_credential(&migration.envelope))
+}
+
+fn active_credential(envelope: &Envelope) -> Option<Value> {
+    let active = envelope.active_pairing().map(str::to_owned);
+    active.and_then(|pairing| envelope.credential(&pairing).cloned())
 }
 
 /// Persist a freshly paired credential and make it active.
 ///
 /// The existing envelope is decoded before anything is written, so an
 /// unreadable envelope is reported and left untouched. A stale legacy record
-/// is deleted only after the new envelope is durable.
+/// is deleted only after a durable write; a write that is merely visible is
+/// still a success, so a post-rename fsync failure does not make the caller
+/// revoke the key it just stored.
 pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value) -> io::Result<()> {
-    let stored = storage.envelope()?;
-    let legacy = storage.legacy()?;
-    let mut envelope = match stored {
-        Some(bytes) => Envelope::decode(&bytes).map_err(io::Error::other)?,
+    let mut envelope = match storage.envelope()? {
+        Some(bytes) => Envelope::decode(&bytes).map_err(unreadable)?,
         None => Envelope::empty(),
     };
     envelope
         .save_pairing(pairing, credential)
         .map_err(io::Error::other)?;
-    storage.write(&envelope.encode().map_err(io::Error::other)?)?;
-    if legacy.is_some() {
-        let _ = storage.delete_legacy();
+    let bytes = envelope.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? == Committed::Durable {
+        retry_legacy_delete(storage);
     }
     Ok(())
 }
@@ -359,22 +386,70 @@ pub(crate) fn save(storage: &mut impl Storage, pairing: &str, credential: Value)
 ///
 /// The envelope is rewritten empty instead of deleted: without a stored
 /// envelope, a legacy record would be imported again on the next start. An
-/// envelope that cannot be decoded is left untouched.
+/// envelope that cannot be decoded is left untouched, and a legacy record is
+/// removed only after a durable write.
 pub(crate) fn clear(storage: &mut impl Storage) -> io::Result<()> {
-    let stored = storage.envelope()?;
-    let legacy = storage.legacy()?;
-    let mut envelope = match stored {
-        Some(bytes) => Envelope::decode(&bytes).map_err(io::Error::other)?,
-        None if legacy.is_none() => return Ok(()),
-        None => Envelope::empty(),
+    let Some(stored) = storage.envelope()? else {
+        // No envelope yet: only a legacy record could bring a host back, and
+        // reading it here is safe because no valid data can be blocked.
+        if storage.legacy()?.is_none() {
+            return Ok(());
+        }
+        let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
+        if storage.write(&bytes)? == Committed::Durable {
+            let _ = storage.delete_legacy();
+        }
+        return Ok(());
     };
+    let mut envelope = Envelope::decode(&stored).map_err(unreadable)?;
     envelope.clear_hosts();
-    storage.write(&envelope.encode().map_err(io::Error::other)?)?;
-    if legacy.is_some() {
-        let _ = storage.delete_legacy();
+    let bytes = envelope.encode().map_err(io::Error::other)?;
+    if storage.write(&bytes)? == Committed::Durable {
+        retry_legacy_delete(storage);
     }
     Ok(())
 }
+
+/// Explicitly discard stored data this build cannot read.
+///
+/// Callers hold the storage lock, so this revalidates the same bytes the
+/// failed load saw: a valid envelope is preserved and nothing is written, and
+/// a temporary access failure is reported rather than treated as corruption.
+/// Otherwise an empty authoritative envelope is written before the legacy
+/// record is deleted best-effort (and only after a durable write). This is
+/// never called automatically; the Pair screen offers it as an explicit
+/// action. Returns whether anything was reset.
+pub(crate) fn reset(storage: &mut impl Storage) -> io::Result<bool> {
+    match storage.envelope()? {
+        Some(bytes) if Envelope::decode(&bytes).is_ok() => Ok(false),
+        Some(_) => {
+            let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
+            if storage.write(&bytes)? == Committed::Durable {
+                let _ = storage.delete_legacy();
+            }
+            Ok(true)
+        }
+        None => {
+            let Some(legacy) = storage.legacy()? else {
+                return Ok(false);
+            };
+            // A readable legacy record would migrate on the next load; it is
+            // not unreadable stored data and must not be discarded here.
+            if migrate(Some(&legacy), RESET_PAIRING).is_ok() {
+                return Ok(false);
+            }
+            let bytes = Envelope::empty().encode().map_err(io::Error::other)?;
+            if storage.write(&bytes)? == Committed::Durable {
+                let _ = storage.delete_legacy();
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// A syntactically valid pairing reference used only to revalidate a legacy
+/// record with the same rules startup migration applies.
+const RESET_PAIRING: &str = "00000000000000000000000000000000";
 
 fn check_pairing(pairing: &str) -> Result<(), Error> {
     let valid = pairing.len() == PAIRING_ID_LEN
@@ -653,75 +728,36 @@ mod tests {
     #[test]
     fn migration_imports_only_without_an_envelope() {
         let one = id(1);
-        let m = migrate(Some(&bytes(cred(A, TOKEN))), None, &one).unwrap();
-        assert!(m.write && m.delete_legacy);
+        let m = migrate(Some(&bytes(cred(A, TOKEN))), &one).unwrap();
+        assert!(m.write);
         assert_eq!(m.envelope.active_pairing(), Some(one.as_str()));
         assert_eq!(m.envelope.credential(&one), Some(&cred(A, TOKEN)));
 
-        // An empty envelope is authoritative: a removed host stays removed.
-        let empty = bytes(json!({ "version": VERSION, "active": null, "hosts": [] }));
-        let m = migrate(Some(&bytes(cred(A, TOKEN))), Some(&empty), &one).unwrap();
-        assert!(!m.write && m.delete_legacy);
-        assert!(m.envelope.active_pairing().is_none());
-
-        // A host the envelope does not know is not imported either.
-        let stored = stored(&one, vec![entry(&one, A, "current")]);
-        let m = migrate(Some(&bytes(cred(B, "legacy"))), Some(&stored), &id(2)).unwrap();
-        assert!(!m.write && m.delete_legacy);
-        assert_eq!(m.envelope.credential(&one), Some(&cred(A, "current")));
-        assert!(m.envelope.credential(&id(2)).is_none());
-
-        // No legacy record at all is also a no-op.
-        let none = migrate(None, None, &one).unwrap();
-        assert!(!none.write && !none.delete_legacy);
-    }
-
-    #[test]
-    fn migration_retries_a_pending_delete_and_ignores_unreadable_legacy() {
-        let one = id(1);
-        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
-        for legacy in [bytes(cred(A, TOKEN)), b"not json".to_vec()] {
-            let m = migrate(Some(&legacy), Some(&stored), &id(2)).unwrap();
-            assert!(!m.write && m.delete_legacy);
-            assert_eq!(m.envelope.credential(&one), Some(&cred(A, TOKEN)));
-        }
+        // No legacy record at all is a no-op.
+        let none = migrate(None, &one).unwrap();
+        assert!(!none.write);
+        assert!(none.envelope.active_pairing().is_none());
     }
 
     #[test]
     fn migration_refuses_inputs_it_cannot_read() {
         let good = bytes(cred(A, TOKEN));
-        let future = bytes(json!({ "version": VERSION + 1, "active": null, "hosts": [] }));
         let cases = [
-            (
-                Some(good.clone()),
-                Some(future),
-                Error::UnknownVersion(VERSION + 1),
-            ),
-            (
-                Some(good.clone()),
-                Some(b"not json".to_vec()),
-                Error::InvalidJson,
-            ),
-            (Some(b"not json".to_vec()), None, Error::InvalidJson),
+            (Some(b"not json".to_vec()), Error::InvalidJson),
             (
                 Some(bytes(json!({ "origin": A }))),
-                None,
                 Error::InvalidCredential,
             ),
             (
                 Some(bytes(cred("https://alpha.example.com", TOKEN))),
-                None,
                 Error::InvalidOrigin,
             ),
         ];
-        for (legacy, stored, expected) in cases {
-            assert_eq!(
-                migrate(legacy.as_deref(), stored.as_deref(), &id(1)).unwrap_err(),
-                expected
-            );
+        for (legacy, expected) in cases {
+            assert_eq!(migrate(legacy.as_deref(), &id(1)).unwrap_err(), expected);
         }
         assert_eq!(
-            migrate(Some(&good), None, "SHORT").unwrap_err(),
+            migrate(Some(&good), "SHORT").unwrap_err(),
             Error::InvalidPairingId
         );
     }
@@ -735,6 +771,9 @@ mod tests {
         deletes: usize,
         fail_write: bool,
         fail_delete: bool,
+        fail_read_envelope: bool,
+        fail_read_legacy: bool,
+        visible_write: bool,
         order: Vec<&'static str>,
     }
 
@@ -747,6 +786,9 @@ mod tests {
                 deletes: 0,
                 fail_write: false,
                 fail_delete: false,
+                fail_read_envelope: false,
+                fail_read_legacy: false,
+                visible_write: false,
                 order: Vec::new(),
             }
         }
@@ -754,21 +796,37 @@ mod tests {
 
     impl Storage for Memory {
         fn envelope(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.fail_read_envelope {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic access failure",
+                ));
+            }
             Ok(self.envelope.clone())
         }
 
         fn legacy(&mut self) -> io::Result<Option<Vec<u8>>> {
+            if self.fail_read_legacy {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic access failure",
+                ));
+            }
             Ok(self.legacy.clone())
         }
 
-        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
             self.order.push("write");
             if self.fail_write {
                 return Err(io::Error::other("synthetic write failure"));
             }
             self.writes += 1;
             self.envelope = Some(bytes.to_vec());
-            Ok(())
+            Ok(if self.visible_write {
+                Committed::Visible
+            } else {
+                Committed::Durable
+            })
         }
 
         fn delete_legacy(&mut self) -> io::Result<()> {
@@ -800,7 +858,8 @@ mod tests {
     #[test]
     fn load_never_overwrites_an_unreadable_envelope() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
-        assert!(load(&mut storage, &id(1)).is_err());
+        let error = load(&mut storage, &id(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
         assert_eq!((storage.writes, storage.deletes), (0, 0));
         assert!(storage.legacy.is_some());
@@ -860,7 +919,8 @@ mod tests {
     #[test]
     fn save_never_overwrites_an_unreadable_envelope() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
-        assert!(save(&mut storage, &id(1), cred(A, TOKEN)).is_err());
+        let error = save(&mut storage, &id(1), cred(A, TOKEN)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
         assert_eq!(storage.writes, 0);
         assert!(storage.legacy.is_some());
@@ -903,7 +963,8 @@ mod tests {
     #[test]
     fn clear_refuses_an_unreadable_envelope_and_does_nothing_when_empty() {
         let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
-        assert!(clear(&mut storage).is_err());
+        let error = clear(&mut storage).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
         assert_eq!(storage.writes, 0);
         assert!(storage.legacy.is_some());
@@ -911,5 +972,144 @@ mod tests {
         let mut empty = Memory::new(None, None);
         clear(&mut empty).unwrap();
         assert_eq!(empty.writes, 0);
+    }
+
+    #[test]
+    fn a_valid_envelope_ignores_an_unreadable_legacy_record() {
+        let one = id(1);
+        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+        let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        assert_eq!(load(&mut storage, &id(2)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(storage.writes, 0);
+        assert_eq!(storage.deletes, 1);
+        assert!(storage.legacy.is_none());
+    }
+
+    #[test]
+    fn save_and_clear_do_not_let_an_unreadable_legacy_record_block_them() {
+        let one = id(1);
+        let stored = stored(&one, vec![entry(&one, A, TOKEN)]);
+
+        let mut storage = Memory::new(Some(stored.clone()), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        save(&mut storage, &id(2), cred(B, "second")).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 1);
+
+        let mut storage = Memory::new(Some(stored), Some(b"stale legacy".to_vec()));
+        storage.fail_read_legacy = true;
+        clear(&mut storage).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 1);
+    }
+
+    #[test]
+    fn access_failures_are_not_mistaken_for_corruption() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), None);
+        assert_eq!(
+            load(&mut storage, &id(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), None);
+        storage.fail_read_envelope = true;
+        let error = load(&mut storage, &id(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_visible_write_succeeds_without_removing_the_legacy_record() {
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        save(&mut storage, &id(1), cred(A, TOKEN)).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), Some(cred(A, TOKEN)));
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        let mut storage = Memory::new(None, legacy());
+        storage.visible_write = true;
+        clear(&mut storage).unwrap();
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_preserves_a_valid_envelope_and_a_readable_legacy_record() {
+        let one = id(1);
+        let mut storage = Memory::new(Some(stored(&one, vec![entry(&one, A, TOKEN)])), legacy());
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!(storage.writes, 0);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+
+        // Without an envelope, a readable legacy record would migrate on the
+        // next load; reset must not discard it.
+        let mut storage = Memory::new(None, legacy());
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!(storage.writes, 0);
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_does_nothing_when_nothing_is_stored() {
+        let mut storage = Memory::new(None, None);
+        assert!(!reset(&mut storage).unwrap());
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+    }
+
+    #[test]
+    fn reset_reports_an_access_failure_without_writing() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        storage.fail_read_envelope = true;
+        let error = reset(&mut storage).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!((storage.writes, storage.deletes), (0, 0));
+        assert_eq!(storage.envelope.as_deref(), Some(b"not json".as_slice()));
+        assert!(storage.legacy.is_some());
+    }
+
+    #[test]
+    fn reset_writes_an_empty_envelope_before_dropping_unreadable_data() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        assert!(reset(&mut storage).unwrap());
+        assert_eq!(storage.order, ["write", "delete_legacy"]);
+        let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+        assert!(envelope.active_pairing().is_none());
+        assert!(storage.legacy.is_none());
+        assert_eq!(load(&mut storage, &id(1)).unwrap(), None);
+    }
+
+    #[test]
+    fn reset_clears_an_unreadable_legacy_record_without_an_envelope() {
+        for legacy in [b"not json".to_vec(), bytes(json!({ "origin": A }))] {
+            let mut storage = Memory::new(None, Some(legacy));
+            assert!(reset(&mut storage).unwrap());
+            assert_eq!(storage.order, ["write", "delete_legacy"]);
+            let envelope = Envelope::decode(storage.envelope.as_deref().unwrap()).unwrap();
+            assert!(envelope.active_pairing().is_none());
+            assert!(storage.legacy.is_none());
+        }
+    }
+
+    #[test]
+    fn reset_keeps_the_legacy_record_when_the_empty_envelope_is_only_visible() {
+        let mut storage = Memory::new(Some(b"not json".to_vec()), legacy());
+        storage.visible_write = true;
+        assert!(reset(&mut storage).unwrap());
+        assert_eq!(storage.writes, 1);
+        assert_eq!(storage.deletes, 0);
+        assert!(storage.legacy.is_some());
+        assert_eq!(storage.order, ["write"]);
     }
 }

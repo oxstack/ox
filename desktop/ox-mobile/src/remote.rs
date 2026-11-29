@@ -27,6 +27,12 @@ fn paired_client(credential: &Credential) -> io::Result<(String, PairedClient)> 
     PairedClient::new(origin, credential).map(|client| (origin.to_owned(), client))
 }
 
+/// Explicitly discard pairing data this build cannot read. Only the Pair
+/// screen calls this, after a decode failure.
+pub(crate) fn reset() -> io::Result<bool> {
+    crate::credentials::reset()
+}
+
 pub(crate) fn pair(address: String, code: String) -> io::Result<(String, PairedClient)> {
     let runtime = client::runtime()?;
     let credential = if code.trim().is_empty() && !address.contains("#pair=") {
