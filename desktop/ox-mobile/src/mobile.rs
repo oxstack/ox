@@ -3,7 +3,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, host_details, keyboard_on_tap,
+    catalog, handoff, host_details, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -26,7 +26,7 @@ use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
-    runtime::RequestId,
+    runtime::{RequestId, Route},
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
 };
@@ -44,6 +44,7 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    Handoff,
     Settings,
     HostDetails,
     Updates,
@@ -65,6 +66,18 @@ struct ReviewedAsk {
     token: String,
 }
 
+/// The open "Continue in…" form. Its source binding is fixed when it opens, so
+/// a selection or host change cannot make it act on another conversation.
+struct HandoffForm {
+    binding: handoff::Binding,
+    route: Option<Route>,
+    request_id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    /// This attempt finished or its delivery could not be confirmed.
+    done: bool,
+}
+
 pub(crate) struct Mobile {
     screen: Screen,
     before_test: Screen,
@@ -72,6 +85,8 @@ pub(crate) struct Mobile {
     pub(crate) catalog: catalog::Catalog,
     address: Entity<InputState>,
     code: Entity<InputState>,
+    handoff_request: Entity<InputState>,
+    handoff: Option<HandoffForm>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
     #[cfg(target_os = "ios")]
@@ -130,6 +145,8 @@ impl Mobile {
                 .placeholder("Pairing code")
                 .masked(true)
         });
+        let handoff_request =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Request for the new session"));
         #[cfg(target_os = "ios")]
         let composer_task = {
             let events = ios_composer::events();
@@ -154,6 +171,13 @@ impl Mobile {
         let mut subscriptions = vec![
             cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
             cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
+            cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
+                keyboard(event);
+                // The Start button follows whether a request has been typed.
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             #[cfg(target_os = "android")]
             cx.subscribe_in(&composer, window, |this, input, event, _, cx| {
                 keyboard(event);
@@ -192,6 +216,8 @@ impl Mobile {
             catalog,
             address,
             code,
+            handoff_request,
+            handoff: None,
             #[cfg(target_os = "android")]
             composer,
             #[cfg(target_os = "ios")]
@@ -429,6 +455,8 @@ impl Mobile {
             }
             self.catalog.stop();
         }
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
@@ -445,6 +473,9 @@ impl Mobile {
         }
         self.screen = screen;
         self.error = None;
+        if returning_to_conversation {
+            self.refresh_conversation(window, cx);
+        }
         cx.notify();
     }
 
@@ -557,6 +588,8 @@ impl Mobile {
         self.details.reset(window, cx);
         self.folders = None;
         self.browsing_unavailable = false;
+        // A new pairing has a different host; an open handoff form is stale.
+        self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
     }
@@ -717,6 +750,9 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                // The subscription this form sent through is gone. Its reply
+                // cannot arrive on the new one, so the form must not act.
+                app.handoff = None;
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting {
@@ -727,14 +763,24 @@ impl Mobile {
                     while let Ok(first) = incoming.recv_async().await {
                         let events = std::iter::once(first)
                             .chain(incoming.try_iter().take(255))
-                            .collect();
+                            .collect::<Vec<_>>();
                         if app
                             .update_in(cx, |app, window, cx| {
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
+                                let handoff_reply = app
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|form| form.request_id.as_deref())
+                                    .and_then(|id| {
+                                        events.iter().find_map(|event| handoff::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
+                                }
+                                if let Some(reply) = handoff_reply {
+                                    app.finish_handoff(reply, window, cx);
                                 }
                                 if app.creating
                                     && was_opening
@@ -1026,6 +1072,137 @@ impl Mobile {
         }
     }
 
+    /// Open "Continue in…" for the selected conversation. The form records the
+    /// exact scope, thread and paired host it was opened against.
+    fn open_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let Some(thread) = self.owner().map(str::to_owned) else {
+            return;
+        };
+        if self.store().is_none() {
+            return;
+        }
+        // Keep a form that still belongs to this conversation, so going back
+        // and returning does not lose a pending request or its typed text.
+        let reusable = self.handoff.as_ref().is_some_and(|form| {
+            !form.done
+                && form
+                    .binding
+                    .is_current(Some(&scope), Some(&thread), &self.origin)
+        });
+        if reusable {
+            self.navigate(Screen::Handoff, window, cx);
+            return;
+        }
+        self.handoff_request
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.handoff = Some(HandoffForm {
+            route: handoff::default_route(&scope, &self.directory.routes),
+            binding: handoff::Binding {
+                scope,
+                thread,
+                origin: self.origin.clone(),
+            },
+            request_id: None,
+            status: None,
+            error: None,
+            done: false,
+        });
+        self.navigate(Screen::Handoff, window, cx);
+    }
+
+    /// Send the typed, host-side `StartHandoff`. The source is the thread the
+    /// form opened on and the destination is one exact configured route; the
+    /// mode stays inherited and YOLO is never confirmed here.
+    fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.handoff.as_ref() else {
+            return;
+        };
+        if form.request_id.is_some() || form.done {
+            return;
+        }
+        let binding = form.binding.clone();
+        let Some(route) = form.route.clone() else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("No model route is available on this host.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin) {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error =
+                    Some("This form belongs to a conversation that is no longer selected. Open Continue in… again.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let request = self.handoff_request.read(cx).value().to_string();
+        let start = match handoff::start(&binding, &route, &self.directory.routes, &request) {
+            Ok(start) => start,
+            Err(error) => {
+                if let Some(form) = self.handoff.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            if let Some(form) = self.handoff.as_mut() {
+                form.error = Some("Reconnect to the host before starting a handoff.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let result = store.start_replica_handoff(start);
+        if let Some(form) = self.handoff.as_mut() {
+            match result {
+                Ok(id) => {
+                    form.request_id = Some(id);
+                    form.status = None;
+                    form.error = None;
+                    window.blur(cx);
+                }
+                Err(error) => form.error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_handoff(
+        &mut self,
+        reply: handoff::Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.handoff.as_mut() else {
+            return;
+        };
+        form.request_id = None;
+        match reply {
+            handoff::Reply::Started(route) => {
+                form.status = Some(format!("Continued in {route}."));
+                form.done = true;
+                self.handoff_request
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            handoff::Reply::Refused(message) => form.error = Some(message),
+            handoff::Reply::Unknown => {
+                form.error = Some(
+                    "The host did not confirm this handoff. Check the session list before trying again."
+                        .into(),
+                );
+                form.done = true;
+            }
+        }
+    }
+
     fn forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
@@ -1046,6 +1223,7 @@ impl Mobile {
                         app.session = None;
                         app.events = None;
                         app.scope = None;
+                        app.handoff = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
@@ -1099,6 +1277,7 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
@@ -1135,6 +1314,7 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
@@ -1528,6 +1708,136 @@ impl Mobile {
             )
     }
 
+    fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("handoff");
+        let Some(form) = self.handoff.as_ref() else {
+            return view.child("Open Continue in… from a conversation.");
+        };
+        let source = form.binding.scope.route.clone();
+        let current = form
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin);
+        let routes: Vec<Route> = handoff::supported_routes(&self.directory.routes)
+            .cloned()
+            .collect();
+        let title = self
+            .store()
+            .and_then(|store| {
+                store
+                    .threads()
+                    .iter()
+                    .find(|thread| thread.id == form.binding.thread)
+            })
+            .map(|thread| thread.title().to_owned())
+            .unwrap_or_else(|| "this conversation".to_owned());
+        let provider_notice = form
+            .route
+            .as_ref()
+            .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
+        let request = self.handoff_request.read(cx).value().trim().to_owned();
+        let can_start = current
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Ready)
+            && form.request_id.is_none()
+            && !form.done
+            && form.route.is_some()
+            && !routes.is_empty()
+            && !request.is_empty();
+
+        let mut view = view
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Starts a new session from {title} on {}.",
+                        source.label()
+                    )),
+            )
+            .when(routes.is_empty(), |view| {
+                view.child("No runtime or model route is configured on this host. Configure one on the host, then refresh projects.")
+            })
+            .children(routes.iter().enumerate().map(|(index, route)| {
+                let chosen = form.route.as_ref() == Some(route);
+                let route = route.clone();
+                button(("handoff-route", index), route.label())
+                    .selected(chosen)
+                    .disabled(form.request_id.is_some() || form.done)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(form) = app.handoff.as_mut() {
+                            if form.request_id.is_some() || form.done {
+                                return;
+                            }
+                            if form.route.as_ref() != Some(&route) {
+                                form.route = Some(route.clone());
+                                form.status = None;
+                                form.error = None;
+                            }
+                        }
+                        cx.notify();
+                    }))
+            }))
+            .when_some(provider_notice, |view, notice| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Permission mode: inherited from this session."),
+            )
+            .child(keyboard_on_tap(
+                Input::new(&self.handoff_request).disabled(form.request_id.is_some() || form.done),
+                self.handoff_request.read(cx).focus_handle(cx),
+            ));
+        if !current && !form.done {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("This form belongs to a conversation that is no longer selected. Open Continue in… again."),
+            );
+        }
+        if let Some(error) = form.error.clone() {
+            view = view.child(div().text_sm().text_color(cx.theme().danger).child(error));
+        }
+        if form.request_id.is_some() {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Waiting for the host to answer…"),
+            );
+        }
+        if let Some(status) = form.status.clone() {
+            view = view.child(div().text_sm().child(status));
+        }
+        view.child(
+            button(
+                "start-handoff",
+                if form.request_id.is_some() {
+                    "Starting…"
+                } else {
+                    "Start"
+                },
+            )
+            .primary()
+            .disabled(!can_start)
+            .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
+        )
+        .when(form.done, |view| {
+            view.child(button("handoff-back", "Back to conversation").on_click(
+                cx.listener(|app, _, window, cx| app.navigate(Screen::Conversation, window, cx)),
+            ))
+        })
+    }
+
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let message = match self.store().map(Store::state) {
             Some(Connection::Connecting) => {
@@ -1603,8 +1913,20 @@ impl Mobile {
             .min_h_0()
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title.to_owned()),
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title.to_owned()),
+                    )
+                    .when(owner.is_some() && !self.creating, |row| {
+                        row.child(button("continue-in", "Continue in…").on_click(
+                            cx.listener(|app, _, window, cx| app.open_handoff(window, cx)),
+                        ))
+                    }),
             )
             .when_some(memory_activity, |view, labels| {
                 view.child(
