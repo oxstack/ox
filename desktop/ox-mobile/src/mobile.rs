@@ -566,8 +566,8 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        let returning_to_conversation =
-            self.screen == Screen::Handoff && screen == Screen::Conversation;
+        let returning_to_conversation = matches!(self.screen, Screen::Handoff | Screen::TurnReview)
+            && screen == Screen::Conversation;
         window.blur(cx);
         if screen != Screen::ChatGpt {
             // Leaving the sign-in screen closes its operator socket, so the
