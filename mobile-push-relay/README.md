@@ -573,5 +573,6 @@ store and a bounded mechanism for dispatching queued work. Vercel Hobby also
 restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
 
 - [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+- [Host configuration](../docs/mobile-push-relay-host.md)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)
