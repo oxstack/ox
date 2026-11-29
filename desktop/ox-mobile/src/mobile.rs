@@ -81,6 +81,7 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod linked_worker;
 mod memory_view;
 mod worker_launch;
 
@@ -130,6 +131,7 @@ enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
     Moved(MovedOpen),
+    LinkedWorker(Box<linked_worker::Opening>),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
@@ -413,6 +415,7 @@ pub(crate) struct Mobile {
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
     linked_workers_owner: Option<crate::session_usage::Binding>,
+    linked_worker_request: Option<uuid::Uuid>,
     drafts: HashMap<DraftKey, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
@@ -724,6 +727,7 @@ impl Mobile {
             scope: None,
             session: None,
             linked_workers_owner: None,
+            linked_worker_request: None,
             drafts: HashMap::new(),
             file_patch: None,
             turn_review: None,
@@ -1463,6 +1467,7 @@ impl Mobile {
         // The linked-worker list belongs to the conversation in front. Leaving
         // either surface closes it; opening it again re-reads the active thread.
         if screen != Screen::LinkedWorkers {
+            self.cancel_linked_worker_open();
             self.linked_workers_owner = None;
         }
         if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
@@ -1780,6 +1785,7 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_linked_worker_open();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.temporary_host = false;
         self.clear_move_offer();
@@ -2062,7 +2068,9 @@ impl Mobile {
         };
         let binding = client.local_pairing_id().to_owned();
         self.busy = true;
-        self.error = None;
+        if !matches!(&intent, SessionOpen::LinkedWorker(_)) {
+            self.error = None;
+        }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let subscribing = scope.clone();
         let target = match &intent {
@@ -2071,11 +2079,22 @@ impl Mobile {
             }
             _ => None,
         };
+        let worker = match &intent {
+            SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
+            _ => None,
+        };
         let task = cx.background_spawn(async move {
             if let Some((receipt, saved)) = target {
                 remote::subscribe_move(&receipt, &saved)
                     .map(|moved| (moved.session, Some((moved.client, moved.directory))))
                     .map_err(|_| remote::moved_unavailable())
+            } else if let Some(worker) = worker {
+                worker.subscribe().map(|verified| {
+                    (
+                        verified.session,
+                        Some((verified.client, verified.directory)),
+                    )
+                })
             } else {
                 remote::subscribe(client, subscribing).map(|subscription| (subscription, None))
             }
@@ -2091,6 +2110,14 @@ impl Mobile {
                     SessionOpen::Moved(moved) => Some(moved),
                     _ => None,
                 };
+                let worker = match &intent {
+                    SessionOpen::LinkedWorker(worker) => Some(worker.as_ref()),
+                    _ => None,
+                };
+                if worker.is_some_and(|opening| !app.finish_linked_worker_open(opening)) {
+                    cx.notify();
+                    return;
+                }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap = match &intent {
                     SessionOpen::Tap { generation, thread } => Some((generation, thread)),
@@ -2132,6 +2159,10 @@ impl Mobile {
                 let ((mut session, incoming), target) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
+                        if worker.is_some() {
+                            app.linked_worker_unavailable(cx);
+                            return;
+                        }
                         if from_catalog {
                             app.catalog.clear_pending();
                         }
@@ -2211,6 +2242,23 @@ impl Mobile {
                 } else {
                     None
                 };
+                let (worker_snapshot, target) = if let Some(worker) = worker {
+                    let Some(first) = target.and_then(|target| {
+                        app.adopt_linked_worker(
+                            worker,
+                            target,
+                            (&mut session, &incoming),
+                            window,
+                            cx,
+                        )
+                    }) else {
+                        app.linked_worker_unavailable(cx);
+                        return;
+                    };
+                    (Some(first), None)
+                } else {
+                    (None, target)
+                };
                 let moved_snapshot =
                     if let (Some(moved), Some((client, directory))) = (moved, target) {
                         let receipt = &moved.source.receipt;
@@ -2266,7 +2314,7 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
-                let first = moved_snapshot;
+                let first = moved_snapshot.or(worker_snapshot);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let first = first.or(tap_snapshot);
                 let draft_changed = first.is_some_and(|first| {
@@ -2290,6 +2338,9 @@ impl Mobile {
                 app.clear_move_offer();
                 if from_catalog {
                     app.creating = false;
+                } else if worker.is_some() {
+                    app.creating = false;
+                    app.navigate(Screen::Conversation, window, cx);
                 } else if !reconnecting && !from_tap {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
@@ -5563,6 +5614,7 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(meta),
                 )
+                .children(self.linked_worker_action(worker, cx))
         }))
     }
 
