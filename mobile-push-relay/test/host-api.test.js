@@ -13,7 +13,10 @@ import {
   MAX_BODY_BYTES_CEILING,
 } from '../src/http/host-api.js';
 import { Provider } from '../src/store/relay-store.js';
-import { SqliteRelayStore } from '../src/store/sqlite-store.js';
+import {
+  MAX_OPERATION_LIFETIME_MS,
+  SqliteRelayStore,
+} from '../src/store/sqlite-store.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOST_A = 'host-alpha';
@@ -195,6 +198,23 @@ function registerBody(overrides = {}) {
     installationId: INSTALLATION,
     provider: Provider.APNS,
     routingToken: TOKEN_A,
+    ...overrides,
+  });
+}
+
+function versionedRegisterBody(overrides = {}) {
+  return registerBody({
+    version: 1,
+    operationExpiresAt: NOW + 60_000,
+    ...overrides,
+  });
+}
+
+function versionedRevokeBody(overrides = {}) {
+  return JSON.stringify({
+    installationId: INSTALLATION,
+    version: 2,
+    operationExpiresAt: NOW + 60_000,
     ...overrides,
   });
 }
@@ -873,4 +893,288 @@ test('validates handler configuration before serving', () => {
     () => createHostApi({ store, hosts: [] }),
     { name: 'InvalidInputError' },
   );
+});
+
+test('versioned registration echoes the version and rejects reordering', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+
+  const registered = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody(),
+  );
+  assert.equal(registered.status, 200);
+  assert.deepEqual(registered.json, { status: 'registered', version: 1 });
+
+  // The exact repeat is the same operation and the same answer.
+  const repeated = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody(),
+  );
+  assert.equal(repeated.status, 200);
+  assert.deepEqual(repeated.json, { status: 'registered', version: 1 });
+
+  const revoked = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody(),
+  });
+  assert.equal(revoked.status, 200);
+  assert.deepEqual(revoked.json, { status: 'revoked', version: 2 });
+
+  // Older, same-version and newer registers are all lost to the final
+  // revoked fence and share one fixed answer.
+  for (const version of [1, 2, 3]) {
+    const stale = await register(
+      { call },
+      ws.credentials.a,
+      versionedRegisterBody({ version }),
+    );
+    assert.equal(stale.status, 409, `register ${version} after revoke 2`);
+    assert.deepEqual(stale.json, { error: 'stale' });
+  }
+
+  const olderRevoke = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody({ version: 1 }),
+  });
+  assert.equal(olderRevoke.status, 409);
+  assert.deepEqual(olderRevoke.json, { error: 'stale' });
+
+  const unversioned = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: JSON.stringify({ installationId: INSTALLATION }),
+  });
+  assert.equal(unversioned.status, 409);
+  assert.deepEqual(unversioned.json, { error: 'stale' });
+
+  const repeatRevoke = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody(),
+  });
+  assert.equal(repeatRevoke.status, 200);
+  assert.deepEqual(repeatRevoke.json, { status: 'revoked', version: 2 });
+
+  for (const answer of [registered, repeated, revoked, repeatRevoke]) {
+    assert.ok(!answer.text.includes(TOKEN_A));
+    assert.ok(!answer.text.includes(HOST_A));
+    assert.ok(!answer.text.includes(INSTALLATION));
+  }
+});
+
+test('versioned revoke of a missing installation records a tombstone', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const missing = 'install-never-registered';
+
+  const revoked = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody({ installationId: missing, version: 5 }),
+  });
+  assert.equal(revoked.status, 200);
+  assert.deepEqual(revoked.json, { status: 'revoked', version: 5 });
+
+  const unversioned = await register(
+    { call },
+    ws.credentials.a,
+    registerBody({ installationId: missing }),
+  );
+  assert.equal(unversioned.status, 409);
+  assert.deepEqual(unversioned.json, { error: 'stale' });
+
+  for (const version of [4, 5, 6]) {
+    const stale = await register(
+      { call },
+      ws.credentials.a,
+      versionedRegisterBody({ installationId: missing, version }),
+    );
+    assert.equal(stale.status, 409);
+    assert.deepEqual(stale.json, { error: 'stale' });
+  }
+
+  const again = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody({ installationId: missing, version: 5 }),
+  });
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.json, { status: 'revoked', version: 5 });
+  assert.ok(!again.text.includes(missing));
+});
+
+test('refuses a partial or out-of-range version envelope', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const put = (body) =>
+    call({ method: 'PUT', headers: authHeaders(ws.credentials.a), body });
+  const del = (body) =>
+    call({ method: 'DELETE', headers: authHeaders(ws.credentials.a), body });
+
+  for (const body of [
+    JSON.stringify({
+      installationId: INSTALLATION,
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 1,
+    }),
+    JSON.stringify({
+      installationId: INSTALLATION,
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      operationExpiresAt: NOW + 1_000,
+    }),
+    JSON.stringify({ installationId: INSTALLATION, version: 1 }),
+    JSON.stringify({
+      installationId: INSTALLATION,
+      operationExpiresAt: NOW + 1_000,
+    }),
+  ]) {
+    const answer = await (body.includes('routingToken') ? put(body) : del(body));
+    assert.equal(answer.status, 400);
+    assert.deepEqual(answer.json, { error: 'bad_request' });
+  }
+
+  for (const body of [
+    versionedRegisterBody({ version: 0 }),
+    versionedRegisterBody({ version: -1 }),
+    versionedRegisterBody({ version: 1.5 }),
+    versionedRegisterBody({ version: '1' }),
+    versionedRegisterBody({ operationExpiresAt: 'now' }),
+    versionedRegisterBody({ operationExpiresAt: 1.5 }),
+    versionedRegisterBody({
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS + 1,
+    }),
+  ]) {
+    const answer = await put(body);
+    assert.equal(answer.status, 400, body);
+    assert.deepEqual(answer.json, { error: 'bad_request' });
+  }
+
+  // The freshness check belongs to the store clock, so a request that is
+  // still four bytes short of valid is an ordering loss rather than a shape
+  // error.
+  const late = await put(versionedRegisterBody({ operationExpiresAt: NOW }));
+  assert.equal(late.status, 409);
+  assert.deepEqual(late.json, { error: 'stale' });
+
+  await ws.clock.advance(MAX_OPERATION_LIFETIME_MS);
+  const atBound = await put(
+    versionedRegisterBody({
+      operationExpiresAt: NOW + 2 * MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(atBound.status, 200);
+  assert.deepEqual(atBound.json, { status: 'registered', version: 1 });
+});
+
+test('fence capacity for active fences has no Retry-After', async (t) => {
+  const ws = workspace(t, { maxFencesPerHost: 1 });
+  const { call } = await ws.start();
+
+  const first = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-one',
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(first.status, 200);
+
+  const full = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-two',
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(full.status, 429);
+  assert.deepEqual(full.json, { error: 'fence_capacity' });
+  assert.equal(full.headers['retry-after'], undefined);
+  assert.equal(full.headers['cache-control'], 'no-store');
+
+  // Active register fences are kept indefinitely, so time does not free the
+  // cap and the answer must not claim that it will.
+  ws.clock.advance(10 * MAX_OPERATION_LIFETIME_MS);
+  const stillFull = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-two',
+      operationExpiresAt: NOW + 11 * MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(stillFull.status, 429);
+  assert.deepEqual(stillFull.json, { error: 'fence_capacity' });
+  assert.equal(stillFull.headers['retry-after'], undefined);
+});
+
+test('fence capacity from an aging revoke fence has a Retry-After', async (t) => {
+  const ws = workspace(t, { maxFencesPerHost: 1 });
+  const { call } = await ws.start();
+
+  const first = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-one',
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(first.status, 200);
+
+  const revoked = await call({
+    method: 'DELETE',
+    headers: authHeaders(ws.credentials.a),
+    body: versionedRevokeBody({
+      installationId: 'install-one',
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+  });
+  assert.equal(revoked.status, 200);
+
+  const full = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-two',
+      operationExpiresAt: NOW + MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(full.status, 429);
+  assert.deepEqual(full.json, { error: 'fence_capacity' });
+  assert.match(full.headers['retry-after'], /^[1-9][0-9]*$/);
+
+  ws.clock.advance(MAX_OPERATION_LIFETIME_MS);
+  const after = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-two',
+      operationExpiresAt: NOW + 2 * MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(after.status, 200);
+  assert.deepEqual(after.json, { status: 'registered', version: 1 });
+
+  // The pruned revoke fence is replaced by the ordered revoked row, so the
+  // known binding stays final without a stored token or a retained fence.
+  const reopened = await register(
+    { call },
+    ws.credentials.a,
+    versionedRegisterBody({
+      installationId: 'install-one',
+      version: 3,
+      operationExpiresAt: NOW + 2 * MAX_OPERATION_LIFETIME_MS,
+    }),
+  );
+  assert.equal(reopened.status, 409);
+  assert.deepEqual(reopened.json, { error: 'stale' });
 });
