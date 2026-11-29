@@ -354,15 +354,15 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                // A buffered tap with no readable pairing belongs to no
+                // host the phone can identify.
+                #[cfg(target_os = "ios")]
+                if !matches!(&result, Ok(Some(_))) {
+                    app.discard_taps();
+                }
                 match result {
                     Ok(Some((origin, client))) => app.connected(origin, client, window, cx),
-                    Ok(None) => {
-                        // No cached pairing: an alert buffered before launch
-                        // must not be sent to whichever host is paired next.
-                        #[cfg(target_os = "ios")]
-                        app.discard_taps();
-                        cx.notify();
-                    }
+                    Ok(None) => cx.notify(),
                     Err(error) => app.failure(error, cx),
                 }
             });
@@ -534,6 +534,9 @@ impl Mobile {
         self.error = None;
         if returning_to_conversation {
             self.refresh_conversation(window, cx);
+        }
+        if screen == Screen::Settings {
+            self.interrupt_tap();
         }
         cx.notify();
     }
@@ -834,8 +837,14 @@ impl Mobile {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
-                if from_catalog {
+                if opened.is_some_and(|opened| opened.scope != resolved) {
                     app.catalog.clear_pending();
+                    return app.failure(
+                        io::Error::other(
+                            "That session's project or route changed. Refresh the list.",
+                        ),
+                        cx,
+                    );
                 }
                 // The first frame `remote::subscribe` read is queued, not
                 // applied. For a tap, apply this exact scope's snapshot to the
@@ -1493,7 +1502,7 @@ impl Mobile {
     /// It waits while another host request is in flight, so a tap taken during
     /// launch does not race the directory load or a route the user chose.
     fn pump_tap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.screen == Screen::Pair || self.client.is_none() {
+        if self.busy || self.screen == Screen::Pair || self.catalog.pending().is_some() {
             return;
         }
         let Some((generation, target)) = self.tap.target() else {
@@ -1670,12 +1679,9 @@ impl Render for Mobile {
                     .child(title),
             )
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.interrupt_tap();
-                        app.navigate(Screen::Settings, window, cx);
-                    },
-                )))
+                header.child(button("settings", "Settings").on_click(
+                    cx.listener(|app, _, window, cx| app.navigate(Screen::Settings, window, cx)),
+                ))
             });
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
@@ -1717,6 +1723,16 @@ impl Render for Mobile {
         let tap_notice = self.tap.notice().map(tap::Notice::text);
         #[cfg(not(target_os = "ios"))]
         let tap_notice: Option<&'static str> = None;
+        let header = column()
+            .child(header)
+            .when_some(tap_notice, |root, notice| {
+                root.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(notice),
+                )
+            });
         let padding = px(12.);
         column()
             .size_full()
@@ -1733,14 +1749,6 @@ impl Render for Mobile {
                         .text_sm()
                         .text_color(cx.theme().danger)
                         .child(error.clone()),
-                )
-            })
-            .when_some(tap_notice, |root, notice| {
-                root.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(notice),
                 )
             })
             .child(body)
