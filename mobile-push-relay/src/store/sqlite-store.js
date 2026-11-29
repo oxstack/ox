@@ -1,9 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { InvalidInputError, StoreError } from '../errors.js';
+import {
+  FenceCapacityError,
+  InvalidInputError,
+  StaleOperationError,
+  StoreError,
+} from '../errors.js';
 import { EVENT_REF_PATTERN, OPAQUE_ID_PATTERN, PROVIDER_TOKEN_PATTERN } from '../values.js';
 import { DeliveryState, EnqueueStatus, Provider, RelayStore } from './relay-store.js';
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
+import { MIGRATION_1_TO_2_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_LEASE_MS = 30_000;
@@ -13,9 +18,36 @@ const DEFAULT_ENQUEUE_WINDOW_MS = 60_000;
 const MAX_CLAIM_LIMIT = 1_000;
 const BUSY_RETRY_MS = 5_000;
 const BUSY_RETRY_SLEEP_MS = 10;
+/** Longest `operationExpiresAt` a versioned request may be ahead of the store clock. */
+export const MAX_OPERATION_LIFETIME_MS = 5 * 60_000;
+/**
+ * How long a fence is kept after the last accepted operation. It equals the
+ * longest lifetime an operation may claim, so every operation created before
+ * the fence was recorded has expired by the time the row is pruned.
+ */
+const FENCE_RETENTION_MS = MAX_OPERATION_LIFETIME_MS;
+/**
+ * Fences are cheap but installation ids are caller-supplied and unbounded.
+ * Keep at most this many per host; when they are all still inside their
+ * retention window the new operation is refused instead of evicting memory
+ * that a delayed operation could still need.
+ */
+export const DEFAULT_MAX_FENCES_PER_HOST = 1_024;
 
-const REGISTRATION_FIELDS = new Set(['hostId', 'installationId', 'provider', 'routingToken']);
-const REVOCATION_FIELDS = new Set(['hostId', 'installationId']);
+const REGISTRATION_FIELDS = new Set([
+  'hostId',
+  'installationId',
+  'provider',
+  'routingToken',
+  'version',
+  'operationExpiresAt',
+]);
+const REVOCATION_FIELDS = new Set([
+  'hostId',
+  'installationId',
+  'version',
+  'operationExpiresAt',
+]);
 const DELIVERY_FIELDS = new Set(['hostId', 'installationId', 'eventRef', 'expiresAt']);
 const CLAIM_FIELDS = new Set(['limit', 'hostId']);
 const COMPLETION_FIELDS = new Set(['leaseId']);
@@ -24,15 +56,21 @@ const LEASE_FIELDS = new Set(['leaseId']);
 
 const SELECT_REGISTRATION = `
 SELECT registration_id, host_id, installation_id, provider, routing_token,
-       generation, state, created_at, updated_at
+       generation, state, ordered, created_at, updated_at
 FROM registrations
 WHERE registration_id = ?
 `;
 
 const FIND_REGISTRATION = `
 SELECT registration_id, host_id, installation_id, provider, routing_token,
-       generation, state, created_at, updated_at
+       generation, state, ordered, created_at, updated_at
 FROM registrations
+WHERE host_id = ? AND installation_id = ?
+`;
+
+const FIND_FENCE = `
+SELECT version, operation, recorded_at, retain_until
+FROM registration_fences
 WHERE host_id = ? AND installation_id = ?
 `;
 
@@ -118,6 +156,7 @@ export class SqliteRelayStore extends RelayStore {
   #retryDelayMs;
   #enqueueLimit;
   #enqueueWindowMs;
+  #maxFencesPerHost;
   #closed = false;
 
   constructor({
@@ -128,6 +167,7 @@ export class SqliteRelayStore extends RelayStore {
     retryDelayMs = DEFAULT_RETRY_DELAY_MS,
     enqueueLimit = DEFAULT_ENQUEUE_LIMIT,
     enqueueWindowMs = DEFAULT_ENQUEUE_WINDOW_MS,
+    maxFencesPerHost = DEFAULT_MAX_FENCES_PER_HOST,
   } = {}) {
     super();
     if (typeof path !== 'string' || path.length === 0) throw new InvalidInputError('path');
@@ -138,6 +178,7 @@ export class SqliteRelayStore extends RelayStore {
     this.#retryDelayMs = nonNegativeInteger(retryDelayMs, 'retryDelayMs');
     this.#enqueueLimit = positiveInteger(enqueueLimit, 'enqueueLimit');
     this.#enqueueWindowMs = positiveInteger(enqueueWindowMs, 'enqueueWindowMs');
+    this.#maxFencesPerHost = positiveInteger(maxFencesPerHost, 'maxFencesPerHost');
 
     try {
       this.#db = new DatabaseSync(path);
@@ -166,28 +207,97 @@ export class SqliteRelayStore extends RelayStore {
     const installationId = readOpaqueId(input.installationId, 'installationId');
     const provider = readProvider(input.provider);
     const routingToken = readRoutingToken(input.routingToken);
+    const envelope = readVersionEnvelope(input);
     this.#ensureOpen();
 
     return this.#transaction(() => {
       const now = this.#timestamp();
+      if (envelope) {
+        checkOperationExpiry(envelope.operationExpiresAt, now);
+        this.#pruneFences(hostId, now);
+      }
+
       const existing = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
+      const fence = this.#db.prepare(FIND_FENCE).get(hostId, installationId);
+
+      if (envelope) {
+        if (fence) {
+          // A versioned revoke is final for this binding. A later register
+          // carries the wrong side of the fence, whatever its version.
+          if (fence.operation === 'revoke') throw new StaleOperationError();
+          if (envelope.version < fence.version) throw new StaleOperationError();
+          if (envelope.version === fence.version) {
+            // The registration row is the provider/token witness for an
+            // active register fence; the fence itself keeps no copy.
+            if (
+              !existing ||
+              existing.state !== 'active' ||
+              existing.ordered !== 1 ||
+              existing.provider !== provider ||
+              existing.routing_token !== routingToken
+            ) {
+              throw new StaleOperationError();
+            }
+            this.#touchFence(hostId, installationId, now);
+            return {
+              created: false,
+              rotated: false,
+              invalidatedDeliveries: 0,
+              registration: registrationFrom(existing),
+              version: envelope.version,
+            };
+          }
+          // A newer register on an active register fence is the next
+          // operation and is applied below.
+        } else if (existing && existing.ordered === 1) {
+          // No fence but a versioned binding: a revoked row is final, and an
+          // active row whose fence was lost outside the store cannot be
+          // ordered against its last version. Refuse both rather than risk a
+          // rollback of a live rotation.
+          throw new StaleOperationError();
+        } else {
+          this.#reserveFence(hostId, now);
+        }
+      } else if (fence || (existing && existing.ordered === 1)) {
+        // An unversioned operation has no place in the ordering. A versioned
+        // binding stays closed even after its revoke fence is pruned.
+        throw new StaleOperationError();
+      }
+
+      const ordered = envelope ? 1 : 0;
       if (!existing) {
         const registrationId = newId();
         this.#db
           .prepare(
             `INSERT INTO registrations
                (registration_id, host_id, installation_id, provider, routing_token,
-                generation, state, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
+                generation, state, ordered, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)`,
           )
-          .run(registrationId, hostId, installationId, provider, routingToken, now, now);
+          .run(
+            registrationId,
+            hostId,
+            installationId,
+            provider,
+            routingToken,
+            ordered,
+            now,
+            now,
+          );
         const row = this.#db.prepare(SELECT_REGISTRATION).get(registrationId);
-        return {
+        const result = {
           created: true,
           rotated: false,
           invalidatedDeliveries: 0,
           registration: registrationFrom(row),
         };
+        return this.#finishRegisterFence(
+          result,
+          envelope,
+          hostId,
+          installationId,
+          now,
+        );
       }
 
       if (
@@ -195,12 +305,19 @@ export class SqliteRelayStore extends RelayStore {
         existing.provider === provider &&
         existing.routing_token === routingToken
       ) {
-        return {
+        const result = {
           created: false,
           rotated: false,
           invalidatedDeliveries: 0,
           registration: registrationFrom(existing),
         };
+        return this.#finishRegisterFence(
+          result,
+          envelope,
+          hostId,
+          installationId,
+          now,
+        );
       }
 
       // A token change, a provider change or reactivation starts a generation.
@@ -209,21 +326,36 @@ export class SqliteRelayStore extends RelayStore {
       this.#db
         .prepare(
           `UPDATE registrations
-           SET provider = ?, routing_token = ?, generation = ?, state = 'active', updated_at = ?
+           SET provider = ?, routing_token = ?, generation = ?, state = 'active',
+               ordered = ?, updated_at = ?
            WHERE registration_id = ?`,
         )
-        .run(provider, routingToken, generation, now, existing.registration_id);
+        .run(
+          provider,
+          routingToken,
+          generation,
+          envelope ? 1 : existing.ordered,
+          now,
+          existing.registration_id,
+        );
       const invalidatedDeliveries = this.#invalidateOutstanding(
         existing.registration_id,
         now,
       );
       const row = this.#db.prepare(SELECT_REGISTRATION).get(existing.registration_id);
-      return {
+      const result = {
         created: false,
         rotated: true,
         invalidatedDeliveries,
         registration: registrationFrom(row),
       };
+      return this.#finishRegisterFence(
+        result,
+        envelope,
+        hostId,
+        installationId,
+        now,
+      );
     });
   }
 
@@ -232,25 +364,79 @@ export class SqliteRelayStore extends RelayStore {
     rejectUnknown(input, REVOCATION_FIELDS);
     const hostId = readOpaqueId(input.hostId, 'hostId');
     const installationId = readOpaqueId(input.installationId, 'installationId');
+    const envelope = readVersionEnvelope(input);
     this.#ensureOpen();
 
     return this.#transaction(() => {
       const now = this.#timestamp();
+      if (envelope) {
+        checkOperationExpiry(envelope.operationExpiresAt, now);
+        this.#pruneFences(hostId, now);
+      }
+
       const existing = this.#db.prepare(FIND_REGISTRATION).get(hostId, installationId);
-      if (!existing) return { status: 'not_found', invalidatedDeliveries: 0 };
+      const fence = this.#db.prepare(FIND_FENCE).get(hostId, installationId);
+      let fenceLost = false;
+
+      if (envelope) {
+        if (fence) {
+          if (envelope.version < fence.version) throw new StaleOperationError();
+          if (
+            envelope.version === fence.version &&
+            fence.operation !== 'revoke'
+          ) {
+            throw new StaleOperationError();
+          }
+          // An exact repeat, or a newer revoke on any fence, is applied
+          // through the idempotent revocation below.
+        } else if (existing && existing.ordered === 1) {
+          // The revoke fence was pruned. The ordered row keeps the binding
+          // final, and a revoke is monotonic, so it may proceed without a new
+          // fence and without consuming capacity.
+          fenceLost = true;
+        } else {
+          this.#reserveFence(hostId, now);
+        }
+      } else if (fence || (existing && existing.ordered === 1)) {
+        // Older clients may not act on a binding that has ever been versioned.
+        throw new StaleOperationError();
+      }
+
+      if (!existing) {
+        if (!envelope) return { status: 'not_found', invalidatedDeliveries: 0 };
+        // A versioned revoke of a missing binding records the tombstone first
+        // and reports the same success as one that had a binding to remove.
+        this.#upsertFence(
+          hostId,
+          installationId,
+          envelope.version,
+          'revoke',
+          now,
+        );
+        return {
+          status: 'revoked',
+          invalidatedDeliveries: 0,
+          version: envelope.version,
+        };
+      }
 
       // The routing token is the only credential the store keeps, so revoking
       // removes it from the logical row in this same transaction. A caller
       // cannot recover it from the store afterwards; only a new registration
       // can store a token for this binding again.
-      if (existing.state !== 'revoked' || existing.routing_token !== null) {
+      if (
+        existing.state !== 'revoked' ||
+        existing.routing_token !== null ||
+        (envelope && existing.ordered !== 1)
+      ) {
         this.#db
           .prepare(
             `UPDATE registrations
-             SET state = 'revoked', routing_token = NULL, updated_at = ?
+             SET state = 'revoked', routing_token = NULL, ordered = ?,
+                 updated_at = ?
              WHERE registration_id = ?`,
           )
-          .run(now, existing.registration_id);
+          .run(envelope ? 1 : existing.ordered, now, existing.registration_id);
       }
 
       // Running the invalidation even for an already revoked registration is
@@ -260,11 +446,27 @@ export class SqliteRelayStore extends RelayStore {
         now,
       );
       const row = this.#db.prepare(SELECT_REGISTRATION).get(existing.registration_id);
-      return {
+      const result = {
         status: 'revoked',
         invalidatedDeliveries,
         registration: registrationFrom(row),
       };
+      if (envelope) {
+        // A pruned revoke fence is not recreated: the ordered revoked row is
+        // the durable finality marker, and a capacity failure must not stop a
+        // host from revoking.
+        if (!fenceLost) {
+          this.#upsertFence(
+            hostId,
+            installationId,
+            envelope.version,
+            'revoke',
+            now,
+          );
+        }
+        result.version = envelope.version;
+      }
+      return result;
     });
   }
 
@@ -543,6 +745,14 @@ export class SqliteRelayStore extends RelayStore {
           this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
           return;
         }
+        if (version === 1) {
+          // Known version 1: add the fence table only. Existing registrations
+          // and deliveries are not read, rewritten or given an invented
+          // fence, so an old relay keeps its exact rows.
+          this.#db.exec(MIGRATION_1_TO_2_SQL);
+          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+          return;
+        }
         if (version !== SCHEMA_VERSION) throw new StoreError('schema');
       });
     } catch (error) {
@@ -586,7 +796,14 @@ export class SqliteRelayStore extends RelayStore {
         throw error;
       }
     } catch (error) {
-      if (error instanceof StoreError || error instanceof InvalidInputError) throw error;
+      if (
+        error instanceof StoreError ||
+        error instanceof InvalidInputError ||
+        error instanceof StaleOperationError ||
+        error instanceof FenceCapacityError
+      ) {
+        throw error;
+      }
       throw new StoreError();
     }
   }
@@ -627,6 +844,131 @@ export class SqliteRelayStore extends RelayStore {
          WHERE registration_id = ? AND state IN ('queued', 'leased')`,
       )
       .run(now, registrationId).changes;
+  }
+
+  /**
+   * Record the versioned register, or return the existing unversioned result
+   * untouched. The `ordered` marker is what keeps unversioned requests out of
+   * this binding after the fence itself is gone.
+   */
+  #finishRegisterFence(result, envelope, hostId, installationId, now) {
+    if (!envelope) return result;
+    this.#db
+      .prepare(
+        `UPDATE registrations
+         SET ordered = 1
+         WHERE host_id = ? AND installation_id = ? AND ordered = 0`,
+      )
+      .run(hostId, installationId);
+    this.#upsertFence(
+      hostId,
+      installationId,
+      envelope.version,
+      'register',
+      now,
+    );
+    result.version = envelope.version;
+    return result;
+  }
+
+  #upsertFence(hostId, installationId, version, operation, now) {
+    this.#db
+      .prepare(
+        `INSERT INTO registration_fences
+           (host_id, installation_id, version, operation, recorded_at, retain_until)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (host_id, installation_id) DO UPDATE
+           SET version = excluded.version,
+               operation = excluded.operation,
+               recorded_at = excluded.recorded_at,
+               retain_until = MAX(
+                 registration_fences.retain_until,
+                 excluded.retain_until
+               )`,
+      )
+      .run(
+        hostId,
+        installationId,
+        version,
+        operation,
+        now,
+        now + FENCE_RETENTION_MS,
+      );
+  }
+
+  /** An exact repeat must not shorten the window that protects its ordering. */
+  #touchFence(hostId, installationId, now) {
+    this.#db
+      .prepare(
+        `UPDATE registration_fences
+         SET retain_until = MAX(retain_until, ?)
+         WHERE host_id = ? AND installation_id = ?`,
+      )
+      .run(now + FENCE_RETENTION_MS, hostId, installationId);
+  }
+
+  /**
+   * Only a revoke fence is removable, and only after the longest operation
+   * that could have been created before it was recorded has expired. An
+   * active register fence is kept indefinitely: an old operation with a
+   * freshly computed deadline must not roll back a live rotation.
+   *
+   * Prune only when a revoked ordered registration still keeps the binding
+   * final. A tombstone for a missing row stays durable because legacy
+   * operations have no deadline.
+   */
+  #pruneFences(hostId, now) {
+    this.#db
+      .prepare(
+        `DELETE FROM registration_fences
+         WHERE host_id = ?
+           AND operation = 'revoke'
+           AND retain_until <= ?
+           AND EXISTS (
+             SELECT 1 FROM registrations r
+             WHERE r.host_id = registration_fences.host_id
+               AND r.installation_id = registration_fences.installation_id
+               AND r.state = 'revoked' AND r.ordered = 1
+           )`,
+      )
+      .run(hostId, now);
+  }
+
+  /**
+   * Bound fences per host without evicting a row that a delayed operation
+   * could still collide with. `Retry-After` is offered only when at least one
+   * revoke fence will actually become prunable. Active registrations and
+   * tombstones without a registration keep their slots indefinitely.
+   */
+  #reserveFence(hostId, now) {
+    this.#pruneFences(hostId, now);
+    const row = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM registration_fences
+         WHERE host_id = ?`,
+      )
+      .get(hostId);
+    if (Number(row.count) < this.#maxFencesPerHost) return;
+    const prunable = this.#db
+      .prepare(
+        `SELECT MIN(f.retain_until) AS oldest
+         FROM registration_fences f
+         WHERE f.host_id = ?
+           AND f.operation = 'revoke'
+           AND EXISTS (
+             SELECT 1 FROM registrations r
+             WHERE r.host_id = f.host_id
+               AND r.installation_id = f.installation_id
+               AND r.state = 'revoked' AND r.ordered = 1
+           )`,
+      )
+      .get(hostId);
+    const retryAfterMs =
+      prunable.oldest === null
+        ? undefined
+        : Math.max(1, Number(prunable.oldest) - now);
+    throw new FenceCapacityError(retryAfterMs);
   }
 
   #reserveEnqueue(hostId, now) {
@@ -690,6 +1032,37 @@ export class SqliteRelayStore extends RelayStore {
 
 function newId() {
   return randomBytes(24).toString('base64url');
+}
+
+/**
+ * Read the optional ordering envelope. The two fields travel together: a
+ * request may omit both, or supply both, and nothing else.
+ */
+function readVersionEnvelope(input) {
+  const hasVersion = input.version !== undefined;
+  const hasExpiry = input.operationExpiresAt !== undefined;
+  if (!hasVersion && !hasExpiry) return undefined;
+  if (hasVersion !== hasExpiry) {
+    throw new InvalidInputError(hasVersion ? 'operationExpiresAt' : 'version');
+  }
+  return Object.freeze({
+    version: positiveInteger(input.version, 'version'),
+    operationExpiresAt: readOperationExpiresAt(input.operationExpiresAt),
+  });
+}
+
+/**
+ * The freshness check uses the store clock and runs inside the same write
+ * transaction as the fence lookup, so an operation cannot pass here and then
+ * land after the clock moved. A request that is already late is an ordering
+ * loss, not a malformed body; one that claims more than the allowed lifetime
+ * is malformed.
+ */
+function checkOperationExpiry(operationExpiresAt, now) {
+  if (operationExpiresAt <= now) throw new StaleOperationError();
+  if (operationExpiresAt - now > MAX_OPERATION_LIFETIME_MS) {
+    throw new InvalidInputError('operationExpiresAt');
+  }
 }
 
 /** SQLITE_BUSY (5) and SQLITE_LOCKED (6) from node:sqlite. */
@@ -792,6 +1165,13 @@ function readExpiresAt(value) {
   }
   if (!Number.isSafeInteger(expiresAtMs)) throw new InvalidInputError('expiresAt');
   return expiresAtMs;
+}
+
+function readOperationExpiresAt(value) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new InvalidInputError('operationExpiresAt');
+  }
+  return value;
 }
 
 function readClaimRequest(value) {
