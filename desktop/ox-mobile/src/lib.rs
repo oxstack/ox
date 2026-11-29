@@ -1,9 +1,13 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod catalog;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(target_os = "ios")]
 mod ios_composer;
+#[cfg(target_os = "ios")]
+mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -12,6 +16,11 @@ mod probe;
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod updates;
+
+#[cfg(target_os = "android")]
+mod android_ime;
 
 pub mod push;
 

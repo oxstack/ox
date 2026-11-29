@@ -43,6 +43,7 @@ const MAX_NOTIFICATION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MUTATION_LIFETIME_MS: i64 = 120_000;
 /// `expiresAt` crosses a JSON boundary whose safe range ends here.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -157,6 +158,8 @@ pub enum Error {
     NotRegistered,
     /// The installation was revoked.
     Revoked,
+    /// The relay already saw a newer or conflicting registration operation.
+    StaleOperation,
     /// `expiresAt` had passed, locally or on the relay clock.
     Expired,
     /// `expiresAt` was further ahead than the accepted lifetime.
@@ -197,6 +200,7 @@ impl fmt::Display for Error {
             Self::NotFound => "the approval relay endpoint was not found",
             Self::NotRegistered => "the installation is not registered with the approval relay",
             Self::Revoked => "the installation was revoked by the approval relay",
+            Self::StaleOperation => "the approval relay refused an outdated registration operation",
             Self::Expired => "the approval notification expired",
             Self::ExpiryTooFar => "the approval notification expiry is too far ahead",
             Self::BadRequest => "the approval relay rejected the request",
@@ -294,6 +298,25 @@ pub struct Installation {
     installation_id: InstallationId,
     provider: Provider,
     routing_token: RoutingToken,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MutationOrder {
+    version: u64,
+    operation_expires_at: i64,
+}
+
+impl MutationOrder {
+    fn new(version: u64) -> Result<Self, Error> {
+        if !(1..=MAX_SAFE_INTEGER as u64).contains(&version) {
+            return Err(Error::BadRequest);
+        }
+        Ok(Self {
+            version,
+            operation_expires_at: unix_ms().saturating_add(MUTATION_LIFETIME_MS),
+        })
+    }
 }
 
 impl Installation {
@@ -415,21 +438,48 @@ impl Client {
 
     /// `PUT /v1/registrations`.
     pub async fn register(&self, installation: &Installation) -> Result<RegistrationStatus, Error> {
+        self.register_inner(installation, None).await
+    }
+
+    /// Register or rotate with the installation's durable host generation.
+    pub async fn register_versioned(
+        &self,
+        installation: &Installation,
+        version: u64,
+    ) -> Result<RegistrationStatus, Error> {
+        self.register_inner(installation, Some(MutationOrder::new(version)?))
+            .await
+    }
+
+    async fn register_inner(
+        &self,
+        installation: &Installation,
+        order: Option<MutationOrder>,
+    ) -> Result<RegistrationStatus, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
             installation_id: &'a str,
             provider: Provider,
             routing_token: &'a str,
+            #[serde(flatten)]
+            order: Option<MutationOrder>,
         }
         let body = serde_json::to_vec(&Body {
             installation_id: &installation.installation_id.0,
             provider: installation.provider,
             routing_token: &installation.routing_token.0,
+            order,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         match self
-            .exchange(Method::PUT, REGISTRATIONS, body, reqwest::StatusCode::OK)
+            .exchange(
+                Method::PUT,
+                REGISTRATIONS,
+                body,
+                reqwest::StatusCode::OK,
+                order.map(|order| order.version),
+            )
             .await?
         {
             Status::Registered => Ok(RegistrationStatus::Registered),
@@ -442,17 +492,44 @@ impl Client {
         &self,
         installation_id: &InstallationId,
     ) -> Result<RevocationStatus, Error> {
+        self.revoke_inner(installation_id, None).await
+    }
+
+    /// Revoke with the installation's durable host generation.
+    pub async fn revoke_versioned(
+        &self,
+        installation_id: &InstallationId,
+        version: u64,
+    ) -> Result<RevocationStatus, Error> {
+        self.revoke_inner(installation_id, Some(MutationOrder::new(version)?))
+            .await
+    }
+
+    async fn revoke_inner(
+        &self,
+        installation_id: &InstallationId,
+        order: Option<MutationOrder>,
+    ) -> Result<RevocationStatus, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
             installation_id: &'a str,
+            #[serde(flatten)]
+            order: Option<MutationOrder>,
         }
         let body = serde_json::to_vec(&Body {
             installation_id: &installation_id.0,
+            order,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         match self
-            .exchange(Method::DELETE, REGISTRATIONS, body, reqwest::StatusCode::OK)
+            .exchange(
+                Method::DELETE,
+                REGISTRATIONS,
+                body,
+                reqwest::StatusCode::OK,
+                order.map(|order| order.version),
+            )
             .await?
         {
             Status::Revoked => Ok(RevocationStatus::Revoked),
@@ -494,6 +571,7 @@ impl Client {
                 NOTIFICATIONS,
                 body,
                 reqwest::StatusCode::ACCEPTED,
+                None,
             )
             .await?
         {
@@ -509,6 +587,7 @@ impl Client {
         path: &str,
         body: Vec<u8>,
         expected: reqwest::StatusCode,
+        version: Option<u64>,
     ) -> Result<Status, Error> {
         if body.len() > MAX_REQUEST_BYTES {
             return Err(Error::RequestTooLarge);
@@ -541,7 +620,7 @@ impl Client {
             // Only the refused-status bodies that name a more specific reason
             // need reading; every other status maps without its body, so an
             // oversized error page cannot hide the status.
-            let body = if matches!(status.as_u16(), 400 | 404 | 422) {
+            let body = if matches!(status.as_u16(), 400 | 404 | 409 | 422) {
                 bounded_body(response).await?
             } else {
                 Vec::new()
@@ -549,9 +628,12 @@ impl Client {
             return Err(failure(status.as_u16(), retry_after, &body));
         }
         let body = bounded_body(response).await?;
-        serde_json::from_slice::<StatusBody>(&body)
-            .map(|body| body.status)
-            .map_err(|_| Error::UnexpectedResponse)
+        let reply =
+            serde_json::from_slice::<StatusBody>(&body).map_err(|_| Error::UnexpectedResponse)?;
+        if reply.version != version {
+            return Err(Error::UnexpectedResponse);
+        }
+        Ok(reply.status)
     }
 }
 
@@ -607,6 +689,14 @@ fn canonical_origin(input: &str) -> Option<String> {
 #[serde(deny_unknown_fields)]
 struct StatusBody {
     status: Status,
+    #[serde(default, deserialize_with = "present_version")]
+    version: Option<u64>,
+}
+
+fn present_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -642,6 +732,7 @@ fn failure(status: u16, retry_after: Option<Duration>, body: &[u8]) -> Error {
             _ => Error::UnexpectedResponse,
         },
         405 => Error::MethodNotAllowed,
+        409 if code == Some("stale") => Error::StaleOperation,
         410 => Error::Revoked,
         413 => Error::PayloadTooLarge,
         415 => Error::UnsupportedMediaType,
