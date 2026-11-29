@@ -166,3 +166,6 @@ fn android_main(app: android_activity::AndroidApp) {
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
 }
+
+#[cfg(any(target_os = "ios", test))]
+mod image_attachments;

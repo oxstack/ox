@@ -210,6 +210,14 @@ impl Store {
         self.remote()
             .is_some_and(|remote| remote.can(id, capability))
     }
+    /// Whether this host advertised image input for the selected draft.
+    pub fn replica_can_attach_image(&self, id: Option<&str>) -> bool {
+        self.remote().is_some_and(|remote| match id {
+            Some(id) => remote.can(id, "attach_image"),
+            None => remote.scope_caps.iter().any(|cap| cap == "attach_image"),
+        })
+    }
+
     pub(crate) fn remote(&self) -> Option<&Remote> {
         if let Link::Host(r) = &self.link {
             Some(r)
