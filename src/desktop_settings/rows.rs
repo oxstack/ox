@@ -19,6 +19,15 @@ fn private(key: Key, s: &str) -> bool {
             })
 }
 fn cell(key: Key, item: &Item) -> Option<Cell> {
+    // An editor must distinguish an absent override from one it cannot safely
+    // replace. The generic projection below skips non-string array entries.
+    if key == Key::InputModalities
+        && !item
+            .as_array()
+            .is_some_and(|array| array.iter().all(|value| value.is_str()))
+    {
+        return Some(Cell::Private);
+    }
     if let Some(s) = item.as_str() {
         Some(if private(key, s) {
             Cell::Private
@@ -104,6 +113,7 @@ pub(super) fn read(home: &Path) -> Result<Snapshot, RelayError> {
     let (s, legacy_id) = snapshot(home)?;
     let mut out = Snapshot {
         version: s.version,
+        lossless_input_modalities: true,
         api_provider: s.api_provider,
         chatgpt_account: s.chatgpt_account,
         claude_account: s.claude_account,
