@@ -56,12 +56,22 @@ again** after reconnecting if an update could not reach the host.
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
+6. Open **Settings → Running processes** to see the host's live sessions.
+   **End** ends an idle session and its idle workers. Transcript history is
+   kept. The host refuses a session that started work, and the screen then
+   shows the host's own list. A running turn, the warm draft process, an
+   OpenCode route and a Codex process serving several sessions offer no end.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
 dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
+
+**Settings → Paired devices** lists the devices paired with this host, marks
+this phone, revokes another device, and approves or declines a device waiting
+in an open pairing window.
+
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
 ## Sign in to ChatGPT from the phone
@@ -106,9 +116,13 @@ prototype for a generic lock-screen and Dynamic Island status view. The default
 `build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
 builds an app bundle with the extension in a separate output directory and
-links the app-side ActivityKit bridge and its C shim into the app binary. The
-standard app binary contains none of those symbols, and no host code calls them
-yet. See its [README](live-activity/README.md) and
+links the app-side ActivityKit bridge and its C shim into the app binary. That
+build also enables the Rust `live-activity` Cargo feature, which adds one
+explicit **Show lock-screen status** control to an open conversation. The
+control tracks only that conversation from the replica's active turn and
+matching pending ask, is never saved, and starts nothing by itself. The
+standard app binary and Android build contain none of those symbols or control.
+See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
 ## Provider API keys
@@ -337,8 +351,8 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and the rest of the phone web
-app settings are outside this first remote-session build.
+Terminal access, push, background approvals, and settings other than paired
+devices are outside this first remote-session build.
 
 ## Internal TestFlight setup
 
@@ -379,6 +393,17 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Open the host terminal
+
+Tap **Host terminal** on the Sessions screen, or enter `/terminal` in a
+conversation. Review the command and project, then tap **Run**. Enter or
+**Send** runs a command and **Interrupt** sends Ctrl-C. **Back** or
+**Disconnect** closes the shell. **Reconnect** opens a new one.
+
+The paired device needs terminal access. Enable it with
+`ox host terminal <device> on` or pair with `ox host pair --terminal`. The
+terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
 ## Parity and retirement
 

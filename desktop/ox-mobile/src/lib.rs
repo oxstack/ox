@@ -11,6 +11,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -24,6 +26,8 @@ mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_status;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -36,6 +40,10 @@ mod qr_decode;
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_end;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
@@ -47,8 +55,13 @@ mod android_ime;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
+#[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
+pub(crate) mod live_activity;
 
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
@@ -100,6 +113,7 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())
