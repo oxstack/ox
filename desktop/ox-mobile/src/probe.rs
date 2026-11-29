@@ -1,10 +1,12 @@
 use gpui::{
-    App, AppContext, Context, Entity, Focusable as _, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div,
+    App, AppContext, Context, Entity, ParentElement as _, Render, Styled as _, Window, div,
 };
+#[cfg(target_os = "android")]
+use gpui::{Focusable as _, Subscription};
+#[cfg(target_os = "android")]
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::{
     IndexPath,
-    input::{InputEvent, Textarea, TextareaState},
     list::{List, ListDelegate, ListItem, ListState},
 };
 use ox_desk_core::transcript::item::Item;
@@ -50,18 +52,22 @@ impl ListDelegate for Fixtures {
 }
 
 pub(crate) struct Probe {
+    #[cfg(target_os = "android")]
     input: Entity<TextareaState>,
     list: Entity<ListState<Fixtures>>,
+    #[cfg(target_os = "android")]
     _input_subscription: Subscription,
 }
 
 impl Probe {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "android")]
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 4)
                 .placeholder("Type, dictate or paste a prompt")
         });
+        #[cfg(target_os = "android")]
         let input_subscription = cx.subscribe_in(&input, window, |_, _, event, _, _| match event {
             InputEvent::Focus => gpui_mobile::show_keyboard(),
             InputEvent::Blur => gpui_mobile::hide_keyboard(),
@@ -85,26 +91,30 @@ impl Probe {
             .searchable(false)
         });
         Self {
+            #[cfg(target_os = "android")]
             input,
             list,
+            #[cfg(target_os = "android")]
             _input_subscription: input_subscription,
         }
     }
 }
 
 impl Render for Probe {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        div()
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let view = div()
             .size_full()
             .flex()
             .flex_col()
             .min_h_0()
             .gap_2()
             .p_3()
-            .child(div().flex_1().min_h_0().child(List::new(&self.list)))
-            .child(crate::keyboard_on_tap(
-                Textarea::new(&self.input),
-                self.input.read(cx).focus_handle(cx),
-            ))
+            .child(div().flex_1().min_h_0().child(List::new(&self.list)));
+        #[cfg(target_os = "android")]
+        let view = view.child(crate::keyboard_on_tap(
+            Textarea::new(&self.input),
+            self.input.read(_cx).focus_handle(_cx),
+        ));
+        view
     }
 }

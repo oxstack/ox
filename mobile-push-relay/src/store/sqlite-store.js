@@ -11,7 +11,7 @@ import { DeliveryState, EnqueueStatus, Provider, RelayStore } from './relay-stor
 import { MIGRATION_1_TO_2_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
 
 const DEFAULT_MAX_ATTEMPTS = 5;
-const DEFAULT_LEASE_MS = 30_000;
+export const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_RETRY_DELAY_MS = 5_000;
 const DEFAULT_ENQUEUE_LIMIT = 60;
 const DEFAULT_ENQUEUE_WINDOW_MS = 60_000;

@@ -15,7 +15,7 @@ const MAX_TTL_SECONDS = 2_419_200;
 /** Ask for a token that is still valid after normal request latency. */
 const ACCESS_TOKEN_SKEW_MS = 60_000;
 /** Never wait past the moment the alert stops being useful. */
-const REQUEST_TIMEOUT_MS = 10_000;
+export const FCM_REQUEST_TIMEOUT_MS = 10_000;
 
 const KNOWN_WORDS = new Set([
   ...FCM_INVALID_TOKEN_REASONS,
@@ -115,7 +115,7 @@ export class FcmPushAdapter {
       }),
     );
 
-    const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, parsed.expiresAtMs - nowMs);
+    const timeoutMs = Math.min(FCM_REQUEST_TIMEOUT_MS, parsed.expiresAtMs - nowMs);
 
     let response;
     try {
