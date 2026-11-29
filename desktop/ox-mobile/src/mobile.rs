@@ -55,13 +55,12 @@ use {crate::device_auth, gpui_component::switch::Switch};
 use crate::{devices, drafts::DraftStorage, file_change};
 
 #[cfg(target_os = "ios")]
-use crate::{
-    push,
-    tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps},
-};
+use crate::push;
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 #[cfg(target_os = "ios")]
 mod notifications;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use ox_host_web::{
     approval_ref,
     client::{self as host_client, ApprovalLookup},
@@ -109,7 +108,7 @@ enum Screen {
 enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
         thread: Option<String>,
@@ -166,7 +165,7 @@ impl SuggestionRow {
 }
 
 /// The address one tapped approval named on the paired host.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 #[derive(Clone)]
 struct TappedApproval {
     scope: Scope,
@@ -351,10 +350,14 @@ pub(crate) struct Mobile {
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
     _notification_events: Task<()>,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap: Taps<TappedApproval>,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap_task: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    android_tap_booting: bool,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    pending_android_tap: Option<crate::android_fcm::ApprovalRef>,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     alerts: android_alerts::Alerts,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -479,13 +482,19 @@ impl Mobile {
         let alert_events = {
             let events = crate::android_fcm::events();
             cx.spawn_in(window, async move |this, cx| {
-                while let Ok(events) = events.recv_controls().await {
-                    if events.is_empty() {
-                        continue;
-                    }
+                while let Ok(events) = events.recv_events().await {
                     if this
                         .update_in(cx, |app, window, cx| {
-                            app.android_alert_events(events, window, cx)
+                            if !events.controls.is_empty() {
+                                app.android_alert_events(events.controls, window, cx);
+                            }
+                            if let Some(reference) = events.tap {
+                                if app.android_tap_booting {
+                                    app.pending_android_tap = Some(reference);
+                                } else {
+                                    app.follow_tap(reference.as_str(), window, cx);
+                                }
+                            }
                         })
                         .is_err()
                     {
@@ -595,10 +604,14 @@ impl Mobile {
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
             _notification_events: notification_events,
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap: Taps::new(),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap_task: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            android_tap_booting: true,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            pending_android_tap: None,
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             alerts: android_alerts::Alerts::default(),
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -653,9 +666,13 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                {
+                    app.android_tap_booting = false;
+                }
                 // A buffered tap with no readable pairing belongs to no
                 // host the phone can identify.
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 if !matches!(&result, Ok(Some(_))) {
                     app.discard_taps();
                 }
@@ -1326,7 +1343,7 @@ impl Mobile {
         }
         // A fresh pairing is saved inside this request; drop alerts that
         // arrived for no current host before that can happen.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.discard_taps();
         self.busy = true;
         self.error = None;
@@ -1342,7 +1359,7 @@ impl Mobile {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                         app.discard_taps();
                         app.address
                             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1444,7 +1461,7 @@ impl Mobile {
             let _ = previous.clear();
         }
         self.draft_storage = DraftStorage::open(identity).ok();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
@@ -1467,14 +1484,20 @@ impl Mobile {
         self.turn_review = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.tap.host_changed(&pairing);
         #[cfg(target_os = "ios")]
         {
-            self.tap.host_changed(&pairing);
             self.bind_alerts(window, cx);
             self.tapped(window, cx);
         }
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
-        self.bind_android_alerts(window, cx);
+        {
+            self.bind_android_alerts(window, cx);
+            if let Some(reference) = self.pending_android_tap.take() {
+                self.follow_tap(reference.as_str(), window, cx);
+            }
+        }
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1492,7 +1515,10 @@ impl Mobile {
                     Ok(directory) => app.directory = directory,
                     Err(error) => app.failure(error, cx),
                 }
-                #[cfg(target_os = "ios")]
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
                 app.pump_tap(_window, cx);
                 cx.notify();
             });
@@ -1547,7 +1573,10 @@ impl Mobile {
                         }
                     }
                 }
-                #[cfg(target_os = "ios")]
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
                 app.pump_tap(_window, cx);
                 cx.notify();
             });
@@ -1588,14 +1617,17 @@ impl Mobile {
                     SessionOpen::Catalog(opened) => Some(opened),
                     _ => None,
                 };
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap = match &intent {
                     SessionOpen::Tap { generation, thread } => Some((generation, thread)),
                     _ => None,
                 };
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let from_tap = tap.is_some();
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(not(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                )))]
                 let from_tap = false;
                 if let Some(opened) = opened
                     && (app.screen != Screen::Catalog
@@ -1624,7 +1656,10 @@ impl Mobile {
                         }
                         // A tapped approval that cannot be opened says so
                         // calmly; it is not a red host error the user caused.
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
                         if let Some((generation, _)) = tap {
                             app.tap.settle(*generation, tap::Notice::Unreachable);
                             app.pump_tap(window, cx);
@@ -1632,7 +1667,10 @@ impl Mobile {
                             return;
                         }
                         app.failure(error, cx);
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
                         app.pump_tap(window, cx);
                         return;
                     }
@@ -1653,7 +1691,7 @@ impl Mobile {
                 // A tap verifies the exact live ask before taking any drafts
                 // from the active session. Keep its first snapshot until the
                 // replacement store has those drafts and restore markers.
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap_snapshot = if let Some((generation, thread)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
@@ -1718,7 +1756,7 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let tap_draft_changed = tap_snapshot.is_some_and(|first| {
                     session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
                         != 0
@@ -1726,7 +1764,7 @@ impl Mobile {
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 if tap_draft_changed {
                     app.schedule_draft_save(window, cx);
                 }
@@ -1742,7 +1780,7 @@ impl Mobile {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
                 }
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 if let Some((_, thread)) = tap {
                     app.show_tapped(thread.clone(), window, cx);
                 }
@@ -1833,7 +1871,10 @@ impl Mobile {
                                 if from_catalog {
                                     app.advance_catalog_open(window, cx);
                                 }
-                                #[cfg(target_os = "ios")]
+                                #[cfg(any(
+                                    target_os = "ios",
+                                    all(target_os = "android", feature = "android-fcm")
+                                ))]
                                 app.pump_tap(window, cx);
                                 cx.notify();
                                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -1848,7 +1889,10 @@ impl Mobile {
                     }
                 }));
                 app.refresh_conversation(window, cx);
-                #[cfg(target_os = "ios")]
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
                 app.pump_tap(window, cx);
                 cx.notify();
             });
@@ -2687,8 +2731,12 @@ impl Mobile {
                         #[cfg(target_os = "ios")]
                         {
                             app.notifications = notifications::Notifications::default();
-                            app.discard_taps();
                         }
+                        #[cfg(any(
+                            target_os = "ios",
+                            all(target_os = "android", feature = "android-fcm")
+                        ))]
+                        app.discard_taps();
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.directory.host_name = None;
@@ -2709,7 +2757,10 @@ impl Mobile {
                         app.failure(error, cx);
                     }
                 }
-                #[cfg(target_os = "ios")]
+                #[cfg(any(
+                    target_os = "ios",
+                    all(target_os = "android", feature = "android-fcm")
+                ))]
                 app.pump_tap(window, cx);
                 cx.notify();
             });
@@ -2719,41 +2770,53 @@ impl Mobile {
 
     /// The user moved on by their own action; a tap still in flight loses.
     fn interrupt_tap(&mut self) {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
             self.tap.cancel();
             drop(self.tap_task.take());
         }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.pending_android_tap = None;
+        }
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 impl Mobile {
     /// Drop the tap in flight and every tap buffered in the push inbox.
     fn discard_taps(&mut self) {
-        self.tap.cancel();
-        drop(self.tap_task.take());
+        self.interrupt_tap();
+        #[cfg(target_os = "ios")]
         let _ = push::drain_taps();
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        crate::android_fcm::discard_pending_taps();
     }
 
     /// Follow buffered approval taps once the pairing and host UI can take one.
     ///
     /// A tap that arrives before a host is paired stays in the bounded push
     /// inbox: this returns without sending anything.
+    #[cfg(target_os = "ios")]
     fn tapped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if self.screen == Screen::Pair {
+        if self.client.is_none() || self.screen == Screen::Pair {
             return;
         }
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        let reference = tap.approval_ref.as_str().to_owned();
+        self.follow_tap(tap.approval_ref.as_str(), window, cx);
+    }
+
+    fn follow_tap(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| self.screen != Screen::Pair) else {
+            return;
+        };
         let pairing = client.local_pairing_id().to_owned();
-        let generation = self.tap.begin(&reference, &pairing);
-        if !approval_ref::is_ref(&reference) {
+        let generation = self.tap.begin(reference, &pairing);
+        // A newer tap cancels the lookup of the older one.
+        drop(self.tap_task.take());
+        if !approval_ref::is_ref(reference) {
             // The relay only mints `ox.approval_ref` values, but a tap this
             // app cannot ask about sends no request and opens nothing.
             let _ = self
@@ -2762,12 +2825,11 @@ impl Mobile {
             cx.notify();
             return;
         }
+        let reference = reference.to_owned();
         let lookup = cx.background_spawn(async move {
             host_client::runtime()
                 .and_then(|runtime| runtime.block_on(client.lookup_approval(&reference)))
         });
-        // A newer tap cancels the lookup of the older one.
-        drop(self.tap_task.take());
         self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -2912,7 +2974,7 @@ impl Mobile {
 }
 
 /// The reference of the one ask a conversation would show.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 fn store_in_view_ref(store: &Store, thread: Option<&str>) -> Option<String> {
     let ask = store
         .asks()
@@ -3232,9 +3294,9 @@ impl Render for Mobile {
             let _ = window;
             gpui::Edges::<gpui::Pixels>::default()
         };
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let tap_notice = self.tap.notice().map(tap::Notice::text);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let tap_notice: Option<&'static str> = None;
         let header = column()
             .child(header)

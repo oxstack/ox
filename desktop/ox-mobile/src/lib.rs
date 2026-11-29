@@ -69,7 +69,11 @@ mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "android", feature = "android-fcm"),
+    test
+))]
 pub(crate) mod tap;
 
 #[cfg(target_os = "android")]

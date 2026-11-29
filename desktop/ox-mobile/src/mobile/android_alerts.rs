@@ -14,8 +14,8 @@
 //! No Firebase registration, permission prompt or host request runs at
 //! import time. `Turn on` is the only path that asks Android for the
 //! notification permission, and registration follows only after that opt-in.
-//! Approval taps never enter this state: the event pump drains control events
-//! and leaves refs queued for their own handler.
+//! The Android event pump sends only enrollment controls here. A notification
+//! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button, column};
 use crate::{
