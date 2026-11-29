@@ -43,12 +43,7 @@ use ox_desk_core::{
     },
 };
 use ox_host_web::client::PairedClient;
-use std::{
-    collections::HashMap,
-    io,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 use crate::{devices, file_change};
 
@@ -199,6 +194,9 @@ pub(crate) struct Mobile {
     pub(crate) move_review_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
+    /// The debounced file search for the token under the caret. Dropping it
+    /// cancels a reply that belongs to an older draft.
+    mention_task: Option<Task<()>>,
     provider_keys: Option<Entity<ProviderKeys>>,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
@@ -218,9 +216,6 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
-    /// The debounced file search for the token under the caret. Dropping it
-    /// cancels a reply that belongs to an older draft.
-    mention_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -386,6 +381,7 @@ impl Mobile {
             move_review_task: None,
             #[cfg(target_os = "android")]
             composer,
+            mention_task: None,
             provider_keys: None,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
@@ -402,7 +398,6 @@ impl Mobile {
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
-            mention_task: None,
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -1747,7 +1742,7 @@ impl Mobile {
         let owner = self.owner().map(str::to_owned);
         self.mention_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(150))
+                .timer(std::time::Duration::from_millis(150))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.screen != Screen::Conversation
@@ -1866,7 +1861,11 @@ impl Mobile {
         let Some(store) = self.store() else {
             return;
         };
-        if store.selected() != owner.as_deref() {
+        // Starting a new draft can leave the previous thread selected.
+        if owner
+            .as_deref()
+            .is_some_and(|thread| store.selected() != Some(thread))
+        {
             return;
         }
         let (paths, _) = store.mention_matches(owner.as_deref(), &file.query);
