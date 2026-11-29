@@ -18,6 +18,8 @@ void gpui_ios_will_resign_active(void *app);
 
 bool ox_terminal_auth_required(void);
 void ox_terminal_auth_set_required(bool required);
+bool ox_key_transfer_auth_required(void);
+void ox_key_transfer_auth_set_required(bool required);
 void ox_device_authenticate(int32_t reason, void *context,
                             void (*reply)(void *context, int32_t result));
 
@@ -40,7 +42,7 @@ typedef struct {
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool can_submit, bool running, bool enter_sends, bool attachments,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
 // The editor's selection, reported after every text or selection change. The

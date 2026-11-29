@@ -39,13 +39,28 @@ payload="$work/Payload"
 mkdir "$payload"
 ditto -x -k "$unsigned" "$payload"
 app="$payload/OXGPUIProbe.app"
+widget="$app/PlugIns/OXLiveActivityWidget.appex"
+has_widget=0
+if [[ -e "$widget" || -L "$widget" ]]; then
+    has_widget=1
+fi
+case "${OX_IOS_EXPECT_LIVE_ACTIVITY:-}" in
+    '') ;;
+    0|1)
+        if [[ "$OX_IOS_EXPECT_LIVE_ACTIVITY" != "$has_widget" ]]; then
+            echo "The unsigned archive does not match the selected TestFlight Live Activity package." >&2
+            exit 1
+        fi
+        ;;
+    *) echo "Set OX_IOS_EXPECT_LIVE_ACTIVITY to 0 or 1." >&2; exit 1 ;;
+esac
+
 profile="$app/embedded.mobileprovision"
 printf '%s' "$APPLE_IOS_APP_STORE_PROFILE_BASE64" | base64 --decode > "$profile"
 security cms -D -i "$profile" > "$work/profile.plist"
 
-widget="$app/PlugIns/OXLiveActivityWidget.appex"
 widget_info=
-if [[ -e "$widget" || -L "$widget" ]]; then
+if [[ "$has_widget" == 1 ]]; then
     : "${APPLE_IOS_LIVE_ACTIVITY_PROFILE_BASE64:?Missing App Store Connect Live Activity profile}"
     if [[ ! -d "$widget" || -L "$widget" || -L "$app/PlugIns" ]]; then
         echo "The Live Activity widget must be a directory inside the app." >&2

@@ -14,7 +14,7 @@ use crate::{
     move_destinations, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
-    remote::{self, Directory, Folders, Session},
+    remote::{self, Directory, Folders, PairedHost, Session},
     running,
     terminal::Terminal,
     turn_review, updates,
@@ -32,7 +32,9 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
     text::TextView,
 };
 use ox_desk_core::{
@@ -50,16 +52,28 @@ use ox_desk_core::{
     },
 };
 use ox_host_web::client::{self, PairedClient};
-use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    path::PathBuf,
+    time::Instant,
+};
 #[cfg(target_os = "ios")]
 use {crate::device_auth, gpui_component::switch::Switch};
 
-use crate::{devices, drafts::DraftStorage, file_change, preferences::EnterKey};
+use crate::{
+    devices,
+    drafts::{DraftKey, DraftStorage},
+    file_change,
+    preferences::EnterKey,
+};
 
 #[cfg(target_os = "ios")]
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
+#[cfg(target_os = "ios")]
+mod ios_attachments;
 #[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -84,6 +98,7 @@ enum Screen {
     TextSize,
     EnterKey,
     Projects,
+    Hosts,
     Folders,
     Routes,
     ProjectMemory,
@@ -91,6 +106,7 @@ enum Screen {
     Sessions,
     Conversation,
     TurnReview,
+    StarredModels,
     FindTranscript,
     Terminal,
     Handoff,
@@ -104,6 +120,7 @@ enum Screen {
     Devices,
     Updates,
     HostDetails,
+    AdvancedConfiguration,
     Running,
     Claude,
     Antigravity,
@@ -191,11 +208,18 @@ struct HandoffForm {
     done: bool,
 }
 
-/// Read-only key transfer review state.
+/// Key-transfer review and explicit send state.
 ///
 /// One request is outstanding at a time. `generation` is bumped whenever the
 /// screen, the selected destination or the paired host changes, so a reply
 /// that describes anything else is dropped instead of shown.
+///
+/// `chosen` holds only names and scopes copied from `review`; it is cleared
+/// whenever a new review arrives. `sending` blocks a second tap while one send
+/// is out. A send that errors, and a send the host confirmed, both set `stale`
+/// because neither leaves revisions that can authorize another send: an error
+/// may hide a write that reached the host, and a confirmed write changes the
+/// destination. The screen then refuses to send until a fresh review is read.
 #[derive(Default)]
 struct KeyTransferState {
     destinations: Option<Vec<key_transfer::Destination>>,
@@ -203,15 +227,34 @@ struct KeyTransferState {
     selected: Option<key_transfer::Destination>,
     review: Option<key_transfer::Review>,
     review_error: Option<String>,
+    chosen: BTreeSet<key_transfer::Selection>,
+    /// The pairing epoch `review` was read under, rechecked before a send.
+    review_epoch: u64,
+    /// The host's confirmed reply and the request size it answered.
+    receipt: Option<(key_transfer::Receipt, usize)>,
+    /// A send that the phone could not confirm. The review stays stale.
+    send_error: Option<String>,
+    /// The review can no longer authorize a send.
+    stale: bool,
     busy: bool,
+    sending: bool,
+    authenticating: bool,
     generation: u64,
     request: Option<Task<()>>,
 }
 
 impl KeyTransferState {
+    fn blocked(&self) -> bool {
+        self.busy || self.sending || self.authenticating
+    }
+
     fn cancel(&mut self) {
         self.request = None;
         self.busy = false;
+        // Dropping the task abandons a send whose outcome is unknown. It is
+        // never replayed; returning to the screen reads a fresh review.
+        self.sending = false;
+        self.authenticating = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -222,6 +265,11 @@ impl KeyTransferState {
         self.selected = None;
         self.review = None;
         self.review_error = None;
+        self.chosen.clear();
+        self.review_epoch = 0;
+        self.receipt = None;
+        self.send_error = None;
+        self.stale = false;
     }
 }
 
@@ -248,6 +296,7 @@ pub(crate) struct Mobile {
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
     providers: Option<Entity<crate::providers::Providers>>,
+    starred_models: Option<Entity<crate::starred_models::StarredModels>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
@@ -265,6 +314,7 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
+    advanced_configuration: Option<Entity<crate::advanced_configuration::AdvancedConfiguration>>,
     key_transfer: KeyTransferState,
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
@@ -287,6 +337,10 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    image_picker: ios_attachments::Picker,
+    #[cfg(target_os = "ios")]
+    _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
@@ -301,6 +355,19 @@ pub(crate) struct Mobile {
     draft_save: Option<Task<()>>,
     draft_epoch: u64,
     pub(crate) devices: devices::Devices,
+    /// This phone's local reference for the host `client` belongs to. It keys
+    /// drafts and is what the host list switches by, so two hosts on the same
+    /// origin still keep separate local state.
+    pairing: Option<String>,
+    /// Saved hosts read from this phone's storage, never from a host.
+    hosts: Vec<PairedHost>,
+    /// Where the pair screen came from, so adding a host can be abandoned
+    /// without losing the host list.
+    pair_back: Option<Screen>,
+    /// True while a host switch or pairing request has already been sent and
+    /// its reply is pending. The header Back is held for that wait so the
+    /// screen the reply belongs to cannot be left underneath it.
+    navigation_locked: bool,
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
@@ -322,7 +389,7 @@ pub(crate) struct Mobile {
     /// always read from the live store; this only remembers which thread the
     /// user opened it for so an authority change can close it.
     linked_workers_owner: Option<crate::session_usage::Binding>,
-    drafts: HashMap<Scope, ReplicaDrafts>,
+    drafts: HashMap<DraftKey, ReplicaDrafts>,
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
@@ -332,7 +399,7 @@ pub(crate) struct Mobile {
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
     #[cfg(target_os = "ios")]
-    terminal_protection_request: Option<Task<()>>,
+    device_protection_request: Option<Task<()>>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -406,6 +473,20 @@ impl Mobile {
                 while let Ok(event) = events.recv_async().await {
                     if this
                         .update_in(cx, |app, window, cx| app.composer_event(event, window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "ios")]
+        let image_picker_events = {
+            let events = ios_attachments::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(event) = events.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| app.finish_image_pick(event, cx))
                         .is_err()
                     {
                         break;
@@ -560,6 +641,7 @@ impl Mobile {
             probe: None,
             catalog,
             providers: None,
+            starred_models: None,
             address,
             code,
             handoff_request,
@@ -574,6 +656,7 @@ impl Mobile {
             #[cfg(target_os = "android")]
             android_mention_query: None,
             provider_keys: None,
+            advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
             #[cfg(target_os = "ios")]
@@ -590,6 +673,10 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
+            #[cfg(target_os = "ios")]
+            image_picker: ios_attachments::Picker::default(),
+            #[cfg(target_os = "ios")]
+            _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
@@ -604,6 +691,10 @@ impl Mobile {
             draft_save: None,
             draft_epoch: 0,
             devices: devices::Devices::default(),
+            pairing: None,
+            hosts: Vec::new(),
+            pair_back: None,
+            navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
@@ -629,7 +720,7 @@ impl Mobile {
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
             #[cfg(target_os = "ios")]
-            terminal_protection_request: None,
+            device_protection_request: None,
             creating: false,
             list,
             list_owner: None,
@@ -731,8 +822,8 @@ impl Mobile {
                     app.discard_taps();
                 }
                 match result {
-                    Ok(Some((origin, client, identity))) => {
-                        app.connected(origin, client, identity, window, cx)
+                    Ok(Some((pairing, origin, client, identity))) => {
+                        app.connected(pairing, origin, client, identity, window, cx)
                     }
                     Ok(None) => cx.notify(),
                     Err(error) => app.load_failed(error, cx),
@@ -764,18 +855,6 @@ impl Mobile {
     fn flush_drafts(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.persist_drafts();
-    }
-
-    /// Drop the pending draft save and remove the draft file only when it
-    /// records the pairing this handle was opened for. A file another pairing
-    /// wrote is left for that pairing, and no scheduled save can rewrite a
-    /// cleared file afterwards.
-    fn clear_drafts(&mut self) {
-        self.draft_epoch = self.draft_epoch.wrapping_add(1);
-        self.draft_save = None;
-        if let Some(storage) = self.draft_storage.take() {
-            let _ = storage.clear();
-        }
     }
 
     fn schedule_draft_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1037,22 +1116,28 @@ impl Mobile {
     fn sync_native_composer(&mut self) {
         let owner = self.current_composer_owner();
         if owner != self.composer_owner {
+            self.image_picker.invalidate();
             self.composer_epoch += 1;
             self.composer_revision = 0;
             self.composer_caret = None;
             self.composer_owner = owner;
         }
-        let (visible, conversation, can_submit, running, text) = match &self.composer_owner {
+        let (visible, conversation, can_submit, running, attachments, text) = match &self
+            .composer_owner
+        {
             ComposerOwner::Conversation(_, owner, _) => {
                 let id = owner.as_deref();
                 let running = id
                     .and_then(|id| self.store()?.transcript(id))
                     .is_some_and(|transcript| transcript.active_turn().is_some());
                 let text = self.store().map_or("", |store| store.draft(id));
-                (true, true, self.can_submit(), running, text)
+                let attachments = self
+                    .store()
+                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                (true, true, self.can_submit(), running, attachments, text)
             }
-            ComposerOwner::Probe => (true, false, false, false, self.probe_text.as_str()),
-            ComposerOwner::Hidden => (false, false, false, false, ""),
+            ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Hidden => (false, false, false, false, false, ""),
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
@@ -1070,6 +1155,7 @@ impl Mobile {
                 can_submit,
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
+                attachments,
             },
             text,
             &suggestions,
@@ -1144,11 +1230,14 @@ impl Mobile {
                 }
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
-                let has_text = !text.trim().is_empty();
+                let has_input = !text.trim().is_empty()
+                    || self
+                        .store()
+                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
                 self.edit_conversation(text);
                 self.clear_mention_search();
                 self.composer_caret = None;
-                if has_text && self.can_submit() {
+                if has_input && self.can_submit() {
                     self.submit(window, cx);
                 } else {
                     self.schedule_draft_save(window, cx);
@@ -1225,21 +1314,31 @@ impl Mobile {
             return;
         }
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::reset() });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
                     Ok(true) => {
-                        // Reset discards the stored pairing. Remove the draft
-                        // file only for the pairing this handle knows; with no
-                        // handle there is no identity to prove the file is
-                        // ours, so another pairing's text is left alone.
-                        app.clear_drafts();
+                        // Flush and park the open host first, then discard every
+                        // draft file this phone can identify. Only names that are
+                        // the legacy file or one validated pairing reference are
+                        // touched, so the reset cannot reach another path.
+                        app.abandon_host(window, cx);
+                        let _ = DraftStorage::reset_all();
+                        app.drafts.clear();
+                        app.hosts.clear();
+                        app.pairing = None;
+                        app.pair_back = None;
+                        app.client = None;
+                        app.origin.clear();
+                        app.updates.reset();
                         app.unreadable_storage = false;
                         app.notice = Some(
                             "Unreadable pairing data was reset. Pair with the host again.".into(),
@@ -1289,8 +1388,14 @@ impl Mobile {
         if screen != Screen::LinkedWorkers {
             self.linked_workers_owner = None;
         }
+        if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
+            self.starred_models = None;
+        }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
+        }
+        if self.screen == Screen::AdvancedConfiguration && screen != Screen::AdvancedConfiguration {
+            self.advanced_configuration = None;
         }
         // A key transfer reply belongs to the selected destination and the
         // screen that selected it. Leaving drops the wait and the selection.
@@ -1305,7 +1410,7 @@ impl Mobile {
         }
         #[cfg(target_os = "ios")]
         if screen != Screen::Settings {
-            self.terminal_protection_request = None;
+            self.device_protection_request = None;
         }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
@@ -1325,6 +1430,11 @@ impl Mobile {
             // outlives the view. Switching provider also cancels the old
             // login before the new screen can start another.
             self.cancel_login(window, cx);
+        }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
         }
         // The connection status follows a live link. Leaving the screen closes
         // it, so no later sample lands on another screen.
@@ -1418,6 +1528,7 @@ impl Mobile {
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.discard_taps();
         self.busy = true;
+        self.navigation_locked = true;
         self.error = None;
         self.notice = None;
         window.blur(cx);
@@ -1426,8 +1537,9 @@ impl Mobile {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.navigation_locked = false;
                 match result {
-                    Ok((origin, client, identity)) => {
+                    Ok((pairing, origin, client, identity)) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -1437,7 +1549,7 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(origin, client, identity, window, cx);
+                        app.connected(pairing, origin, client, identity, window, cx);
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
@@ -1515,49 +1627,37 @@ impl Mobile {
         }
     }
 
+    /// Adopt a freshly opened client and start from its projects. Any state
+    /// attached to the previous host is saved or dropped here, so nothing from
+    /// one host can land in another host's store, catalog or composer.
     fn connected(
         &mut self,
+        pairing: String,
         origin: String,
         client: PairedClient,
         identity: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A scheduled save from the previous pairing must not land on the new
-        // one. Invalidate it before the handle can change.
-        self.draft_epoch = self.draft_epoch.wrapping_add(1);
-        self.draft_save = None;
-        if let Some(previous) = self.draft_storage.take()
-            && previous.identity() != identity.as_str()
-        {
-            let _ = previous.clear();
-        }
-        self.draft_storage = DraftStorage::open(identity).ok();
+        // Flush and drop the host being left first: its pending draft save is
+        // written to its own file and neither can run under the new host.
+        self.abandon_host(window, cx);
+        // One app-private file per local pairing, still gated by the
+        // per-credential identity envelope inside it.
+        self.drafts
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.pairing = Some(pairing);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-        let pairing = client.local_pairing_id().to_owned();
+        let alert_pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
-        self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
-        self.key_transfer.reset();
-        self.host_connection.reset();
-        self.updates.reset();
-        // A new host is a new scope even when a project path repeats.
-        self.stop_live_activity();
-        self.running.reset();
-        self.project_memory.reset();
-        self.folders = None;
-        self.details.reset(window, cx);
-        self.browsing_unavailable = false;
-        self.move_destinations.close();
-        self.move_review_task = None;
-        self.devices = devices::Devices::default();
-        // A new pairing has a different host; an open handoff form is stale.
-        self.handoff = None;
-        self.turn_review = None;
+        self.pair_back = None;
+        self.unreadable_storage = false;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-        self.tap.host_changed(&pairing);
+        self.tap.host_changed(&alert_pairing);
         #[cfg(target_os = "ios")]
         {
             self.bind_alerts(window, cx);
@@ -1570,6 +1670,195 @@ impl Mobile {
                 self.follow_tap(reference.as_str(), window, cx);
             }
         }
+    }
+
+    fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
+        Some(DraftKey {
+            pairing: self.pairing.clone()?,
+            credential: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope,
+        })
+    }
+
+    /// Put the current host's local drafts aside under its pairing and credential
+    /// and reset everything scoped to it. The drafts stay in memory so
+    /// switching back to the same pairing and scope restores them.
+    ///
+    /// The open composer is written to this host's own file first, then the
+    /// pending save and the file handle are dropped, so a delayed save on the
+    /// host being left can neither run under the new host nor write its text
+    /// into the new host's file.
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.key_transfer.reset();
+        self.flush_drafts();
+        self.draft_save = None;
+        self.draft_storage = None;
+        self.catalog.stop();
+        self.stop_live_activity();
+        self.clear_mention_search();
+        if let Some(key) = self.scope.clone().and_then(|scope| self.draft_key(scope))
+            && let Some(drafts) = self.store_mut().and_then(Store::take_replica_drafts)
+        {
+            self.drafts.insert(key, drafts);
+        }
+        self.events = None;
+        self.session = None;
+        self.scope = None;
+        self.host_terminal = None;
+        self.turn_review = None;
+        self.usage_open = None;
+        self.model_open = None;
+        self.find_owner = None;
+        self.find_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.worker_form = None;
+        self.linked_workers_owner = None;
+        self.access_picker = access_picker::AccessPicker::default();
+        self.move_destinations.close();
+        self.move_review_task = None;
+        self.creating = false;
+        self.question_fields = None;
+        self.question_subscriptions.clear();
+        // Host settings, the handoff form and the process list belong to the
+        // host being left, and a status read still in flight must not fill
+        // them for the next one.
+        self.host_connection.reset();
+        self.account = Account::default();
+        self.terminal = None;
+        self.login = None;
+        self.status = None;
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        if self.client.is_some() {
+            self.discard_taps();
+        }
+        #[cfg(target_os = "ios")]
+        {
+            self.notifications = notifications::Notifications::default();
+        }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.alerts = android_alerts::Alerts::default();
+        }
+        self.running.reset();
+        self.project_memory.reset();
+        self.updates.reset();
+        self.devices = devices::Devices::default();
+        self.details.reset(window, cx);
+        self.provider_keys = None;
+        self.providers = None;
+        self.handoff = None;
+        self.file_patch = None;
+        self.project = None;
+        self.folders = None;
+        self.browsing_unavailable = false;
+        self.directory = Directory {
+            projects: vec![],
+            routes: vec![],
+            host_name: None,
+        };
+        self.list.reset(0);
+        self.list_owner = None;
+        self.list_len = 0;
+        self.list_prepended = 0;
+        #[cfg(target_os = "android")]
+        self.composer
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Show the saved host list. Reads this phone's storage only.
+    fn open_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.navigate(Screen::Hosts, window, cx);
+        self.refresh_hosts(window, cx);
+    }
+
+    fn refresh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_spawn(async move { remote::hosts() });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                if app.screen != Screen::Hosts {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(hosts) => app.hosts = hosts,
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open one saved pairing. Its local reference selects the credential, so
+    /// two hosts can never be confused for one another even if they share a
+    /// display name.
+    fn choose_host(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.pairing.as_deref() == Some(pairing.as_str()) && self.client.is_some() {
+            self.navigate(Screen::Projects, window, cx);
+            return;
+        }
+        self.busy = true;
+        self.navigation_locked = true;
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let selected = pairing.clone();
+        let task = cx.background_spawn(async move { remote::select(&pairing) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                app.navigation_locked = false;
+                match result {
+                    Ok((origin, client, identity)) => {
+                        app.connected(selected.clone(), origin, client, identity, window, cx)
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Leave the host list for the existing pair form, keeping a way back.
+    fn add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.pair_back = Some(Screen::Hosts);
+        self.navigate(Screen::Pair, window, cx);
+    }
+
+    /// Back from the pair form. A pairing request already sent holds Back, so
+    /// this only runs once it has finished. Cancelling "Add a host" discards
+    /// what was typed, so the next visit starts blank.
+    fn leave_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_locked {
+            return;
+        }
+        let Some(back) = self.pair_back.take() else {
+            return;
+        };
+        self.address
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.navigate(back, window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1812,12 +2101,15 @@ impl Mobile {
                     }
                 } else {
                     app.flush_drafts();
-                    if let Some(previous_scope) = app.scope.clone()
+                    if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
                         && let Some(drafts) = app.store_mut().and_then(Store::take_replica_drafts)
                     {
-                        app.drafts.insert(previous_scope, drafts);
+                        app.drafts.insert(key, drafts);
                     }
-                    if let Some(drafts) = app.drafts.remove(&resolved) {
+                    let cached = app
+                        .draft_key(resolved.clone())
+                        .and_then(|key| app.drafts.remove(&key));
+                    if let Some(drafts) = cached {
                         session.store.restore_replica_drafts(drafts);
                     } else {
                         app.restore_persisted_drafts(&resolved, &mut session.store);
@@ -1834,6 +2126,8 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
+                #[cfg(target_os = "ios")]
+                app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2535,6 +2829,8 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
         let draft = store.draft(owner.as_deref());
@@ -2771,60 +3067,47 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
+        let Some(pairing) = self.pairing.clone() else {
+            // A client without a local reference was not saved by this build.
+            // Refuse rather than fall back to clearing every saved host.
+            self.failure(
+                io::Error::other("This host is not stored on this phone."),
+                cx,
+            );
+            return;
+        };
         // Drop the in-flight enrollment before removal. The local opt-in is
         // removed only once the credential is gone.
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         self.clear_android_alerts();
         self.busy = true;
-        let task = cx.background_spawn(async move { remote::remove(client) });
+        self.error = None;
+        self.notice = None;
+        window.blur(cx);
+        let removed = pairing.clone();
+        let task = cx.background_spawn(async move { remote::remove(client, pairing) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(warning) => {
-                        app.clear_drafts();
-                        app.stop_live_activity();
-                        app.catalog.stop();
+                    Ok((next, warning)) => {
+                        app.abandon_host(window, cx);
+                        // Only this host's drafts go; the other hosts keep theirs.
+                        app.drafts.retain(|key, _| key.pairing != removed);
+                        let _ = DraftStorage::clear_pairing(&removed);
+                        app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
-                        app.host_connection.reset();
-                        app.account = Account::default();
-                        app.terminal = None;
-                        app.status = None;
-                        app.devices = devices::Devices::default();
-                        app.updates.reset();
-                        app.running.reset();
-                        app.project_memory.reset();
-                        app.session = None;
-                        app.events = None;
-                        app.host_terminal = None;
-                        app.scope = None;
-                        app.move_destinations.close();
-                        app.move_review_task = None;
-                        app.handoff = None;
-                        app.turn_review = None;
-                        app.drafts.clear();
-                        app.question_fields = None;
-                        app.question_subscriptions.clear();
                         app.origin.clear();
-                        #[cfg(target_os = "ios")]
-                        {
-                            app.notifications = notifications::Notifications::default();
+                        app.pairing = next.clone();
+                        app.pair_back = None;
+                        match next {
+                            Some(_) => {
+                                app.navigate(Screen::Hosts, window, cx);
+                                app.refresh_hosts(window, cx);
+                            }
+                            None => app.navigate(Screen::Pair, window, cx),
                         }
-                        #[cfg(any(
-                            target_os = "ios",
-                            all(target_os = "android", feature = "android-fcm")
-                        ))]
-                        app.discard_taps();
-                        app.directory.projects.clear();
-                        app.directory.routes.clear();
-                        app.directory.host_name = None;
-                        app.folders = None;
-                        app.details.reset(window, cx);
-                        app.browsing_unavailable = false;
-                        app.provider_keys = None;
-                        app.key_transfer.reset();
-                        app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
                     Err(error) => {
@@ -3191,16 +3474,26 @@ fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
         .child(title.to_owned())
 }
 
-fn key_transfer_row(row: &key_transfer::Row, cx: &mut Context<Mobile>) -> gpui::Div {
+fn key_transfer_row(
+    index: usize,
+    row: &key_transfer::Row,
+    chosen: bool,
+    disabled: bool,
+    cx: &mut Context<Mobile>,
+) -> gpui::Div {
+    let selection = row.selection();
     let mut card = column()
         .p_2()
         .rounded_md()
         .bg(cx.theme().secondary)
         .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(row.label()),
+            Checkbox::new(("key-transfer-row", index))
+                .label(row.label())
+                .checked(chosen)
+                .disabled(disabled || !row.available)
+                .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                    app.set_key_transfer_choice(selection.clone(), *checked, cx);
+                })),
         )
         .child(
             div()
@@ -3241,6 +3534,19 @@ async fn fetch_review(client: PairedClient, host: String) -> io::Result<key_tran
     serde_json::from_value(reply).map_err(io::Error::other)
 }
 
+/// Send exactly the request the reviewed rows produced. The paired client
+/// retries only a host-busy refusal, which the host returns before the action
+/// runs; a timeout or closed connection is returned to the screen and never
+/// replayed here.
+async fn send_review(
+    client: PairedClient,
+    request: key_transfer::Request,
+) -> io::Result<key_transfer::Receipt> {
+    let request = serde_json::to_value(request).map_err(io::Error::other)?;
+    let reply = client.settings(request).await?;
+    serde_json::from_value(reply).map_err(io::Error::other)
+}
+
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
@@ -3249,12 +3555,18 @@ impl Render for Mobile {
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::Model => ("Conversation model", Some(Screen::Conversation)),
-            Screen::Pair => ("OX Mobile", None),
+            Screen::Pair => ("OX Mobile", self.pair_back),
             Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::EnterKey => ("Hardware Enter key", Some(self.enter_key_back)),
             Screen::Projects => ("Projects", None),
+            // Without an open host the list came from removing one, so there
+            // is no project screen to go back to; every row still opens.
+            Screen::Hosts => (
+                "Paired hosts",
+                self.client.is_some().then_some(Screen::Projects),
+            ),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
@@ -3262,6 +3574,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
+            Screen::StarredModels => ("Starred models", Some(Screen::Settings)),
             Screen::Terminal => (
                 self.host_terminal
                     .as_ref()
@@ -3279,6 +3592,13 @@ impl Render for Mobile {
             Screen::Devices => ("Paired devices", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
+            Screen::AdvancedConfiguration => (
+                "Advanced configuration",
+                self.advanced_configuration
+                    .as_ref()
+                    .is_none_or(|view| !view.read(cx).editing())
+                    .then_some(Screen::Settings),
+            ),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Antigravity => ("Sign in to Antigravity", Some(Screen::Settings)),
@@ -3286,18 +3606,27 @@ impl Render for Mobile {
             Screen::InputTest => ("Input test", Some(self.before_test)),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
+        let back_locked = self.navigation_locked;
         let header = div()
             .flex()
             .justify_between()
             .items_center()
             .gap_1()
             .when_some(back, |header, back| {
-                header.child(button("back", "Back").on_click(cx.listener(
-                    move |app, _, window, cx| {
-                        app.interrupt_tap();
-                        app.navigate(back, window, cx);
-                    },
-                )))
+                header.child(
+                    button("back", "Back")
+                        // A switch or pairing request is already in flight; its
+                        // reply owns this screen, so Back waits for it.
+                        .disabled(back_locked)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.interrupt_tap();
+                            if app.screen == Screen::Pair {
+                                app.leave_pair(window, cx);
+                            } else {
+                                app.navigate(back, window, cx);
+                            }
+                        })),
+                )
             })
             .child(
                 div()
@@ -3322,6 +3651,7 @@ impl Render for Mobile {
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Hosts => self.hosts_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
@@ -3329,6 +3659,10 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
+            Screen::StarredModels => self
+                .starred_models
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::FindTranscript => self.find_transcript_screen(cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
@@ -3345,6 +3679,10 @@ impl Render for Mobile {
             Screen::Devices => devices::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
+            Screen::AdvancedConfiguration => self
+                .advanced_configuration
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Antigravity => self.antigravity_screen(cx).into_any_element(),
@@ -3555,6 +3893,11 @@ impl Mobile {
 
     fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("projects")
+            .child(
+                button("paired-hosts", "Paired hosts")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+            )
             .child(
                 button(
                     "refresh-projects",
@@ -3782,6 +4125,67 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The saved hosts on this phone. Each row shows only the canonical origin
+    /// and whether it is the host this app currently holds; the local pairing
+    /// reference stays internal and no host is contacted to draw the list.
+    fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        scroll("paired-hosts")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This phone keeps a separate device pairing for each host."),
+            )
+            .when(self.busy, |view| view.child("Loading hosts…"))
+            .when(self.hosts.is_empty() && !self.busy, |view| {
+                view.child("No hosts are saved on this phone yet.")
+            })
+            .children(self.hosts.iter().enumerate().map(|(index, host)| {
+                let pairing = host.pairing.clone();
+                let current = self.pairing.as_deref() == Some(host.pairing.as_str());
+                let open = current && self.client.is_some();
+                column()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().secondary)
+                    .child(div().child(host.origin.clone()))
+                    .when(current, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if open {
+                                    "Current host"
+                                } else {
+                                    "Saved as the current host"
+                                }),
+                        )
+                    })
+                    .child(
+                        button(
+                            ("host", index),
+                            if open {
+                                "Open projects"
+                            } else {
+                                "Switch to this host"
+                            },
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.choose_host(pairing.clone(), window, cx);
+                            },
+                        )),
+                    )
+            }))
+            .child(
+                button("add-host", "Add a host")
+                    .primary()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.add_host(window, cx))),
+            )
+    }
+
     fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = scroll("host-folders");
         if self.browsing_unavailable {
@@ -3961,12 +4365,31 @@ impl Mobile {
             })
     }
 
+    fn open_starred_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.starred_models =
+            Some(cx.new(|cx| crate::starred_models::StarredModels::new(client, window, cx)));
+        self.navigate(Screen::StarredModels, window, cx);
+    }
+
     fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
         self.navigate(Screen::Providers, window, cx);
+    }
+
+    fn open_advanced_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.advanced_configuration = Some(cx.new(|cx| {
+            crate::advanced_configuration::AdvancedConfiguration::new(client, window, cx)
+        }));
+        self.navigate(Screen::AdvancedConfiguration, window, cx);
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4090,6 +4513,13 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
             )
             .child(
+                button("host-starred-models", "Starred models")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.open_starred_models(window, cx)),
+                    ),
+            )
+            .child(
                 button("forget-pairing", "Remove paired host")
                     .danger()
                     .disabled(self.busy)
@@ -4109,6 +4539,13 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
             )
             .child(
+                button("host-advanced-configuration", "Advanced configuration")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.open_advanced_configuration(window, cx);
+                    })),
+            )
+            .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
             );
@@ -4117,37 +4554,55 @@ impl Mobile {
             Switch::new("terminal-protection")
                 .label("Require Face ID or passcode for terminal")
                 .checked(device_auth::required_for_terminal())
-                .disabled(self.terminal_protection_request.is_some())
+                .disabled(self.device_protection_request.is_some())
                 .on_change(cx.listener(|app, required: &bool, window, cx| {
-                    app.change_terminal_protection(*required, window, cx);
+                    app.change_device_protection(
+                        device_auth::Protection::Terminal,
+                        *required,
+                        window,
+                        cx,
+                    );
+                })),
+        );
+        #[cfg(target_os = "ios")]
+        let settings = settings.child(
+            Switch::new("key-transfer-protection")
+                .label("Require Face ID or passcode for key transfer")
+                .checked(device_auth::Protection::KeyTransfer.required())
+                .disabled(self.device_protection_request.is_some())
+                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                    app.change_device_protection(
+                        device_auth::Protection::KeyTransfer,
+                        *required,
+                        window,
+                        cx,
+                    );
                 })),
         );
         settings
     }
 
     #[cfg(target_os = "ios")]
-    fn change_terminal_protection(
+    fn change_device_protection(
         &mut self,
+        protection: device_auth::Protection,
         required: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal_protection_request.is_some()
-            || required == device_auth::required_for_terminal()
-        {
+        if self.device_protection_request.is_some() || required == protection.required() {
             return;
         }
         self.error = None;
-        let authentication =
-            device_auth::authenticate(device_auth::Reason::ChangeTerminalProtection);
-        self.terminal_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+        let authentication = device_auth::authenticate(protection.change_reason());
+        self.device_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
             use device_auth::Outcome;
 
             let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
             let _ = this.update_in(cx, |app, _, cx| {
-                app.terminal_protection_request = None;
+                app.device_protection_request = None;
                 if matches!(result, Outcome::Allowed) {
-                    device_auth::set_required_for_terminal(required);
+                    protection.set(required);
                 } else {
                     app.error = result.error().map(str::to_owned);
                 }
@@ -4296,15 +4751,21 @@ impl Mobile {
     /// Ask this exact paired client for its destination list. The list is
     /// metadata only; the host filters out this host itself.
     fn refresh_key_destinations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.busy) else {
+        let Some(client) = self.client.clone().filter(|_| !self.key_transfer.blocked()) else {
             return;
         };
-        // A fresh list invalidates the destination chosen from the old one.
+        // A fresh list invalidates the destination chosen from the old one and
+        // every choice made against its review.
         self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
         self.key_transfer.destinations = None;
         self.key_transfer.selected = None;
         self.key_transfer.review = None;
         self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
         self.key_transfer.busy = true;
         self.key_transfer.destinations_error = None;
         let epoch = self.pairing_epoch;
@@ -4347,7 +4808,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.key_transfer.busy {
+        if self.key_transfer.blocked() {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -4358,6 +4819,11 @@ impl Mobile {
         self.key_transfer.selected = Some(destination);
         self.key_transfer.review = None;
         self.key_transfer.review_error = None;
+        self.key_transfer.chosen.clear();
+        self.key_transfer.review_epoch = 0;
+        self.key_transfer.receipt = None;
+        self.key_transfer.send_error = None;
+        self.key_transfer.stale = false;
         self.key_transfer.busy = true;
         let epoch = self.pairing_epoch;
         let origin = self.origin.clone();
@@ -4381,12 +4847,21 @@ impl Mobile {
                 app.key_transfer.busy = false;
                 match result {
                     Ok(review) => {
+                        // The choices belong to this exact review; a fresh
+                        // review starts from the host's own pre-selection.
+                        app.key_transfer.chosen = review.default_selection();
                         app.key_transfer.review = Some(review);
                         app.key_transfer.review_error = None;
+                        app.key_transfer.review_epoch = epoch;
+                        app.key_transfer.receipt = None;
+                        app.key_transfer.send_error = None;
+                        app.key_transfer.stale = false;
                     }
                     Err(error) => {
                         app.key_transfer.review = None;
                         app.key_transfer.review_error = Some(error.to_string());
+                        app.key_transfer.chosen.clear();
+                        app.key_transfer.review_epoch = 0;
                     }
                 }
                 cx.notify();
@@ -4402,8 +4877,170 @@ impl Mobile {
         self.select_key_destination(destination, window, cx);
     }
 
+    /// Toggle one reviewed row. Only an available row of the review on screen
+    /// can enter the selection, and nothing changes while a send is out or the
+    /// review is stale.
+    fn set_key_transfer_choice(
+        &mut self,
+        selection: key_transfer::Selection,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_transfer.blocked() || self.key_transfer.stale {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.as_ref() else {
+            return;
+        };
+        if !review.allows(&selection) {
+            return;
+        }
+        if chosen {
+            self.key_transfer.chosen.insert(selection);
+        } else {
+            self.key_transfer.chosen.remove(&selection);
+        }
+        cx.notify();
+    }
+
+    /// Send the selected names and scopes through the existing signed
+    /// `send_key_transfer` request, using the destination id, pairing and both
+    /// revisions from the review on screen. No key value, document, or URL
+    /// other than the reviewed key scope is part of the request.
+    fn send_selected_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::KeyTransfer
+            || self.key_transfer.blocked()
+            || self.key_transfer.stale
+        {
+            return;
+        }
+        let Some(review) = self.key_transfer.review.clone() else {
+            return;
+        };
+        let Some(destination) = self.key_transfer.selected.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        // Recheck the exact source client and the reviewed destination now,
+        // before anything leaves the phone.
+        if self.pairing_epoch != self.key_transfer.review_epoch || destination.id != review.host.id
+        {
+            self.key_transfer.stale = true;
+            self.key_transfer.send_error =
+                Some("This review is out of date. Refresh it before sending.".into());
+            cx.notify();
+            return;
+        }
+        let (request, requested) =
+            match review.send_request(&destination.id, &self.key_transfer.chosen) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // A stale choice makes the whole review unusable, so the
+                    // screen cannot keep offering a send it will not build.
+                    if error == key_transfer::SendError::Stale {
+                        self.key_transfer.stale = true;
+                    }
+                    self.key_transfer.send_error = Some(error.message().into());
+                    cx.notify();
+                    return;
+                }
+            };
+        self.key_transfer.send_error = None;
+        self.key_transfer.receipt = None;
+        let destination_id = destination.id;
+        #[cfg(target_os = "ios")]
+        if device_auth::Protection::KeyTransfer.required() {
+            let epoch = self.pairing_epoch;
+            let generation = self.key_transfer.generation;
+            let authentication = device_auth::authenticate(device_auth::Reason::SendSelectedKeys);
+            self.key_transfer.authenticating = true;
+            self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+                use device_auth::Outcome;
+
+                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let _ = view.update_in(cx, |app, window, cx| {
+                    if !app.key_transfer_matches(epoch, generation, &destination_id) {
+                        return;
+                    }
+                    app.key_transfer.authenticating = false;
+                    if matches!(result, Outcome::Allowed) {
+                        app.submit_reviewed_key_transfer(
+                            client,
+                            request,
+                            requested,
+                            destination_id,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.key_transfer.send_error = result.error().map(str::to_owned);
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+            return;
+        }
+        self.submit_reviewed_key_transfer(client, request, requested, destination_id, window, cx);
+    }
+
+    fn key_transfer_matches(&self, epoch: u64, generation: u64, destination: &str) -> bool {
+        self.screen == Screen::KeyTransfer
+            && self.pairing_epoch == epoch
+            && self.key_transfer.generation == generation
+            && self
+                .key_transfer
+                .selected
+                .as_ref()
+                .is_some_and(|current| current.id == destination)
+    }
+
+    fn submit_reviewed_key_transfer(
+        &mut self,
+        client: PairedClient,
+        request: key_transfer::Request,
+        requested: usize,
+        destination_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.key_transfer.sending = true;
+        let epoch = self.pairing_epoch;
+        let generation = self.key_transfer.generation;
+        let task = cx.background_spawn(async move {
+            client::runtime()?.block_on(send_review(client, request))
+        });
+        self.key_transfer.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                // A reply about another pairing, screen or destination is
+                // dropped. The send itself is never replayed.
+                if !app.key_transfer_matches(epoch, generation, &destination_id) {
+                    return;
+                }
+                app.key_transfer.sending = false;
+                // Whether the host confirmed the send or the phone lost the
+                // answer, these revisions cannot authorize another send. A
+                // fresh review is required; nothing retries automatically.
+                app.key_transfer.stale = true;
+                app.key_transfer.chosen.clear();
+                match result {
+                    Ok(receipt) => app.key_transfer.receipt = Some((receipt, requested)),
+                    Err(error) => app.key_transfer.send_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.key_transfer.busy;
+        let sending = self.key_transfer.sending;
+        let stale = self.key_transfer.stale;
+        let blocked = self.key_transfer.blocked();
         let mut view = scroll("key-transfer").child(
             div()
                 .text_sm()
@@ -4418,7 +5055,7 @@ impl Mobile {
                 "Refresh destinations"
             },
         )
-        .disabled(busy)
+        .disabled(blocked)
         .on_click(cx.listener(|app, _, window, cx| {
             app.refresh_key_destinations(window, cx);
         }));
@@ -4447,7 +5084,7 @@ impl Mobile {
                     view = view.child(
                         button(("key-destination", index), destination.label())
                             .selected(selected)
-                            .disabled(busy)
+                            .disabled(blocked)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.select_key_destination(destination.clone(), window, cx);
                             })),
@@ -4472,7 +5109,7 @@ impl Mobile {
                     )
                     .child(
                         button("retry-key-destinations", "Try again")
-                            .disabled(busy)
+                            .disabled(blocked)
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.refresh_key_destinations(window, cx);
                             })),
@@ -4499,6 +5136,7 @@ impl Mobile {
                         .child(error.clone()),
                 );
             }
+            let mut sendable = false;
             if let Some(review) = &self.key_transfer.review {
                 if review.rows.is_empty() {
                     view = view.child(
@@ -4507,7 +5145,28 @@ impl Mobile {
                             .child("This host has no configured API keys to copy."),
                     );
                 } else {
-                    view = view.children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
+                    sendable = true;
+                    // The same warning the browser settings page shows before
+                    // its selection: what the destination can do with a copy.
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(
+                                "Anyone with access to the destination’s OX key store can use these keys and incur charges. The originals stay on this host. Revoking the pairing later leaves the copies on the destination.",
+                            ),
+                    );
+                    for (index, row) in review.rows.iter().enumerate() {
+                        let chosen = self.key_transfer.chosen.contains(&row.selection());
+                        view =
+                            view.child(key_transfer_row(index, row, chosen, blocked || stale, cx));
+                    }
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} selected", self.key_transfer.chosen.len())),
+                    );
                 }
             } else if busy && self.key_transfer.review_error.is_none() {
                 view = view.child(
@@ -4517,6 +5176,60 @@ impl Mobile {
                         .child("Reading the destination review…"),
                 );
             }
+
+            if let Some(error) = &self.key_transfer.send_error {
+                view = view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+            if let Some((receipt, requested)) = &self.key_transfer.receipt {
+                let (message, partial) = receipt.summary(*requested);
+                view = view.child(div().text_sm().child(message));
+                if partial {
+                    view = view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(
+                                "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
+                            ),
+                    );
+                }
+                if stale {
+                    view = view.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Refresh the review before sending again."),
+                    );
+                }
+            }
+
+            // A stale review never offers a send: a failed send may already
+            // have reached the host, so only a fresh review can authorize
+            // another write.
+            if sendable && !stale {
+                view = view.child(
+                    button(
+                        "send-selected-keys",
+                        if sending {
+                            "Sending…"
+                        } else if self.key_transfer.authenticating {
+                            "Verifying device…"
+                        } else {
+                            "Send selected keys"
+                        },
+                    )
+                    .disabled(blocked || self.key_transfer.chosen.is_empty())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.send_selected_keys(window, cx);
+                    })),
+                );
+            }
+
             view = view.child(
                 button(
                     "refresh-key-review",
@@ -4526,7 +5239,7 @@ impl Mobile {
                         "Refresh review"
                     },
                 )
-                .disabled(busy)
+                .disabled(blocked)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.refresh_key_review(window, cx);
                 })),
@@ -4930,7 +5643,11 @@ impl Mobile {
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 #[cfg(target_os = "ios")]
-                let controls: Vec<AnyElement> = Vec::new();
+                let controls: Vec<AnyElement> = self
+                    .attachment_controls(cx)
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .collect();
                 #[cfg(target_os = "android")]
                 let mut controls: Vec<AnyElement> = Vec::new();
                 #[cfg(target_os = "android")]
@@ -5531,7 +6248,11 @@ impl Mobile {
                 }
                 let page = patch_page(&patches, shown);
                 let more = page.more;
-                let mut block = Self::patch_block(page, cx);
+                let scroll_id = SharedString::from(format!(
+                    "inline-patch-scroll-{}-{file_index}-{shown}",
+                    key.item
+                ));
+                let mut block = Self::patch_block(scroll_id, page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -5578,12 +6299,9 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
-        column()
+    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+        let lines = column()
             .gap_1()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .children(page.lines.into_iter().map(|line| {
@@ -5593,13 +6311,18 @@ impl Mobile {
                     file_change::Kind::Hunk => Some(cx.theme().muted_foreground),
                     file_change::Kind::Other => None,
                 };
-                let row = div().w_full().child(line.text);
-                if let Some(color) = color {
-                    row.text_color(color)
-                } else {
-                    row
-                }
-            }))
+                div()
+                    .whitespace_nowrap()
+                    .when_some(color, |row, color| row.text_color(color))
+                    .child(line.text)
+            }));
+        column()
+            .w_full()
+            .min_w_0()
+            .p_2()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
     }
 
     /// A review of the changed files already projected for the turn the
@@ -5779,7 +6502,10 @@ impl Mobile {
                         }))
                     }),
                 );
-            let block = column().child(controls).child(Self::patch_block(page, cx));
+            let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
+            let block = column()
+                .child(controls)
+                .child(Self::patch_block(scroll_id, page, cx));
             view = view.child(block);
         }
         view

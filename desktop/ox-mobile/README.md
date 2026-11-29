@@ -175,7 +175,7 @@ session and respects inherited worker limits and the host’s starting policy.
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
 prototype for a generic lock-screen and Dynamic Island status view. The default
-`build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
+build and TestFlight package omit the prototype. On a Darwin
 simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
 builds an app bundle with the extension in a separate output directory and
 links the app-side ActivityKit bridge and its C shim into the app binary. That
@@ -186,9 +186,8 @@ matching pending ask, is never saved, and starts nothing by itself. The
 standard app binary and Android build contain none of those symbols or control.
 On the same Darwin host, `aarch64-apple-ios` instead of
 `aarch64-apple-ios-sim` writes an unsigned arm64 device package in its own
-output directory; the default device archive, signing, TestFlight delivery and
-APNs paths are unchanged, and the device package cannot be installed or
-uploaded as it is.
+output directory. Installing it requires a signed build. See the internal
+TestFlight setup below for the release opt-in.
 See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
@@ -261,6 +260,16 @@ desktop/ox-mobile/sign-android-apk.sh \
 The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
 and publishes the signed file only after its certificate matches. This path
 produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
+
+For CI signing, configure an `android-release` environment restricted to
+`main`. Set its `OX_ANDROID_SIGNING_KEYSTORE_BASE64` and
+`OX_ANDROID_SIGNING_STORE_PASSWORD` secrets, and add the optional
+`OX_ANDROID_SIGNING_KEY_PASSWORD` secret if the key uses a separate password.
+Set `OX_ANDROID_SIGNING_ALIAS` and `OX_ANDROID_SIGNING_CERT_SHA256` as
+environment variables. Then set the repository variable
+`OX_ANDROID_SIGN_RELEASE` to `1`. The signing job downloads the unsigned APK
+from the same run and publishes `mobile-android-arm64-signed` after checking
+the release certificate and alignment. Keep the signing key for future updates.
 
 ## Opt-in Android Firebase pilot
 
@@ -552,9 +561,21 @@ The signing environment uses these values with the existing App Store Connect ke
 | `APPLE_IOS_APP_STORE_PROFILE_BASE64` | Base64 App Store Connect provisioning profile for `dev.ox.mobile` using that identity |
 
 The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
-`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After Apple processes
-the build, select it in an internal TestFlight group and add your
-App Store Connect user as a tester.
+`APPLE_API_ISSUER_ID` need upload access to OX Mobile. After an accepted upload,
+the release job checks the processing state of that exact build and records it
+in the run summary. Apple can still be processing the build when this check
+ends. After processing, select the build in an internal TestFlight group and
+add your App Store Connect user as a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
+
+For the internal Live Activity pilot, register the extension App ID
+`dev.ox.mobile.LiveActivityWidget` and create an App Store Connect provisioning profile
+using the same team and distribution certificate as the app. Store the
+base64-encoded extension profile as `APPLE_IOS_LIVE_ACTIVITY_PROFILE_BASE64`
+in the `apple-release` environment. Then set the repository variable
+`OX_IOS_TESTFLIGHT_LIVE_ACTIVITY` to `1`. Signing checks that the archive carries
+the selected package and that the app and extension profiles both match.
+Set the variable to `0` to return to the standard TestFlight package.
+[Apple's provisioning profile instructions](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile/)
 
 For the approval push pilot, enable Push Notifications for `dev.ox.mobile`
 in Apple Developer and regenerate its App Store Connect provisioning profile.
@@ -584,6 +605,17 @@ On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
 iOS verifies the device owner before each open or reconnect and before
 changing the setting. The host still checks the phone's terminal grant and
 shows its command review. Set up a device passcode in iOS Settings first.
+
+## Send selected keys to another host
+
+Open **Host settings → Review key transfer**. Choose the destination, review
+the key names and scopes that can be copied, and tap **Send selected keys**.
+The originals stay on this host. People with access to the destination’s
+key store can use the copies.
+
+On iPhone, transfer requires Face ID or your device passcode by default. Use
+**Require Face ID or passcode for key transfer** in Host settings to change
+this preference after verifying the device owner.
 
 ## Parity and retirement
 

@@ -5165,6 +5165,7 @@ version = "0.0.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "base64 0.22.1",
  "flume",
  "getrandom 0.3.4",
  "gpui-component",
@@ -5180,6 +5181,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 

@@ -3,9 +3,8 @@
 //! This screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
 //! the web settings page. It shows only safe, projected values and adds one
 //! custom endpoint with one static model through the signed typed `Edit`
-//! request. It never accepts, stores or shows an API key value, imports no raw
-//! document, edits no permission and contacts no endpoint: the host validates
-//! and applies the change.
+//! request. The host uses its saved configuration for explicit connection
+//! tests and validates changes. API key values stay on the host.
 use crate::{
     keyboard_on_tap,
     mobile::keyboard,
@@ -23,15 +22,19 @@ use gpui_component::{
 };
 use ox_desk_core::settings_protocol::{
     self as protocol,
-    model::{Outcome, Snapshot},
+    model::{Legacy, Outcome, Snapshot},
 };
 use ox_host_web::client::{self, PairedClient};
 use std::io;
+
+mod legacy;
 
 pub(crate) struct Providers {
     client: PairedClient,
     rows: Vec<ProviderView>,
     model_editor: Option<ModelEditor>,
+    legacy: Option<(Legacy, String)>,
+    legacy_editor: Option<legacy::Editor>,
     revision: String,
     registry_readable: bool,
     /// True after the first successful snapshot. The add form stays hidden
@@ -48,6 +51,7 @@ pub(crate) struct Providers {
     model_name: Entity<InputState>,
     context_window: Entity<InputState>,
     wire: &'static str,
+    connection_test: Option<ConnectionTest>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,6 +62,12 @@ struct ModelEditor {
     name: Entity<InputState>,
     context: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+enum SaveKind {
+    Add,
+    Model,
+    Legacy,
 }
 
 struct Message {
@@ -114,6 +124,8 @@ impl Providers {
             client,
             rows: Vec::new(),
             model_editor: None,
+            legacy: None,
+            legacy_editor: None,
             revision: String::new(),
             registry_readable: true,
             loaded: false,
@@ -128,6 +140,7 @@ impl Providers {
             model_name,
             context_window,
             wire: "responses",
+            connection_test: None,
             _subscriptions: subscriptions,
         };
         view.load(window, cx);
@@ -158,6 +171,9 @@ impl Providers {
                         this.revision.clone_from(&snapshot.revisions.registry);
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
+                        this.legacy = snapshot
+                            .legacy
+                            .map(|value| (value, snapshot.revisions.legacy));
                         this.loaded = true;
                         if !snapshot.issues.is_empty() {
                             this.message = Some(Message::error(snapshot.issues.join(" ")));
@@ -194,7 +210,7 @@ impl Providers {
             }
         };
         let notice = format!("Added provider {} on the host.", add.id.trim());
-        self.save_request(request, notice, false, window, cx);
+        self.save_request(request, notice, SaveKind::Add, window, cx);
     }
 
     fn begin_edit_model(
@@ -283,7 +299,7 @@ impl Providers {
         self.save_request(
             request,
             format!("Updated {label} on the host."),
-            true,
+            SaveKind::Model,
             window,
             cx,
         );
@@ -293,7 +309,7 @@ impl Providers {
         &mut self,
         request: protocol::Request,
         notice: String,
-        editing_model: bool,
+        kind: SaveKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -315,11 +331,16 @@ impl Providers {
                 match result {
                     Ok(Outcome::Applied) => {
                         this.message = Some(Message::success(notice));
-                        if editing_model {
-                            window.blur(cx);
-                            this.model_editor = None;
-                        } else {
-                            this.clear_form(window, cx);
+                        match kind {
+                            SaveKind::Add => this.clear_form(window, cx),
+                            SaveKind::Model => {
+                                window.blur(cx);
+                                this.model_editor = None;
+                            }
+                            SaveKind::Legacy => {
+                                window.blur(cx);
+                                this.legacy_editor = None;
+                            }
                         }
                         this.load(window, cx);
                     }
@@ -337,6 +358,74 @@ impl Providers {
             });
         }));
         cx.notify();
+    }
+
+    fn test_saved_connection(
+        &mut self,
+        id: &str,
+        revision: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.registry_readable || self.model_editor.is_some() {
+            return;
+        }
+        let Some(request) =
+            provider_setup::test_saved_provider(id, revision, &self.revision, &self.rows)
+        else {
+            return;
+        };
+
+        let id = id.to_owned();
+        let revision = revision.to_owned();
+        self.connection_test = Some(ConnectionTest {
+            id: id.clone(),
+            revision: revision.clone(),
+            result: None,
+        });
+        self.busy = true;
+        self.message = None;
+        window.blur(cx);
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime()?;
+            let request = serde_json::to_value(request).map_err(io::Error::other)?;
+            let reply = runtime.block_on(client.settings(request))?;
+            serde_json::from_value::<usize>(reply).map_err(|_| {
+                io::Error::other("The host returned an unsupported provider test response.")
+            })
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.busy = false;
+                if let Some(test) = this
+                    .connection_test
+                    .as_mut()
+                    .filter(|test| test.id == id && test.revision == revision)
+                {
+                    test.result = Some(match result {
+                        Ok(count) => {
+                            let unit = if count == 1 { "model" } else { "models" };
+                            Message::success(format!(
+                                "Connection verified. Discovered {count} {unit}."
+                            ))
+                        }
+                        // The signed settings endpoint returns a fixed failure
+                        // message for provider errors and never forwards raw output.
+                        Err(error) => Message::error(error.to_string()),
+                    });
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn testing_connection(&self) -> bool {
+        self.connection_test
+            .as_ref()
+            .is_some_and(|test| test.result.is_none())
     }
 
     fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,7 +526,7 @@ impl Providers {
             .child(
                 button(
                     "save-provider",
-                    if busy {
+                    if busy && !self.testing_connection() {
                         "Saving…"
                     } else {
                         "Save provider on this host"
@@ -471,7 +560,7 @@ impl Render for Providers {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Endpoint settings stay on this host. This screen never accepts, stores or shows an API key value, and it never contacts the endpoint."),
+                    .child("API keys stay on the host. Connection tests use the provider settings saved there."),
             )
             .when_some(self.message.as_ref(), |view, message| {
                 view.child(
@@ -488,13 +577,25 @@ impl Render for Providers {
             .child(
                 button(
                     "refresh-providers",
-                    if busy { "Loading…" } else { "Refresh" },
+                    if busy && !self.testing_connection() { "Loading…" } else { "Refresh" },
                 )
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
             );
         if !self.loaded {
             return view;
+        }
+        if let Some(editor) = &self.legacy_editor {
+            return view.child(self.legacy_form(editor, cx));
+        }
+        if self.legacy.is_some() && self.model_editor.is_none() {
+            view = view.child(
+                button("edit-legacy-codex", "Legacy Codex settings")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.begin_edit_legacy(window, cx)),
+                    ),
+            );
         }
         if !self.registry_readable {
             return view.child(
@@ -516,13 +617,18 @@ impl Render for Providers {
             return view.child(self.edit_model_form(editor, cx));
         }
         for provider in &self.rows {
-            view = view.child(card(provider, busy, cx));
+            view = view.child(card(provider, self, cx));
         }
         view.child(self.form(busy, cx))
     }
 }
 
-fn card(provider: &ProviderView, busy: bool, cx: &mut Context<Providers>) -> gpui::Div {
+fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) -> gpui::Div {
+    let busy = view.busy;
+    let test = view
+        .connection_test
+        .as_ref()
+        .filter(|test| test.id == provider.id && test.revision == view.revision);
     let title = provider.name.clone().unwrap_or_else(|| provider.id.clone());
     let endpoint = provider
         .base_url
@@ -567,7 +673,44 @@ fn card(provider: &ProviderView, busy: bool, cx: &mut Context<Providers>) -> gpu
     if provider.has_private {
         card = card.child(hint("Some values stay private on the host.", cx));
     }
-    card
+    let id = provider.id.clone();
+    let revision = view.revision.clone();
+    card.child(
+        button(
+            SharedString::from(format!("test-saved-provider-{id}")),
+            if test.is_some_and(|test| test.result.is_none()) {
+                "Testing…"
+            } else {
+                "Test saved connection"
+            },
+        )
+        .accessibility_label(format!("Test saved connection for {id}"))
+        .disabled(busy || revision.is_empty())
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.test_saved_connection(&id, &revision, window, cx);
+        })),
+    )
+    .when_some(
+        test.and_then(|test| test.result.as_ref()),
+        |card, result| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(if result.success {
+                        cx.theme().success
+                    } else {
+                        cx.theme().danger
+                    })
+                    .child(result.text.clone()),
+            )
+        },
+    )
+}
+
+struct ConnectionTest {
+    id: String,
+    revision: String,
+    result: Option<Message>,
 }
 
 fn model_label(model: &ModelView) -> String {

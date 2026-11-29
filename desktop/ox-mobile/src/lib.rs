@@ -1,5 +1,8 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod advanced_configuration;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod provider_key_prompt;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -25,7 +28,7 @@ mod credentials_store;
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
@@ -62,6 +65,8 @@ mod running;
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_usage;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod starred_models;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -168,3 +173,6 @@ fn android_main(app: android_activity::AndroidApp) {
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
 }
+
+#[cfg(any(target_os = "ios", test))]
+mod image_attachments;
