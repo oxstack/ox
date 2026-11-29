@@ -56,9 +56,6 @@ again** after reconnecting if an update could not reach the host.
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
-6. Type `/` in the composer. A short list above it shows the commands this
-   conversation supports; tapping one fills the draft and still waits for
-   Send. Commands that only the host terminal can run are not listed.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
@@ -66,6 +63,9 @@ the conversation and input test use a UIKit editor. Tap the transcript to
 dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+Type `/` in the composer to see the commands available for the current
+conversation. Tap a suggestion to put it in the draft, then tap **Send**.
 
 ## Sign in to ChatGPT from the phone
 
