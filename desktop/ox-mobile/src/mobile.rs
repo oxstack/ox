@@ -8,7 +8,7 @@ use crate::{
     catalog, handoff, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
-    running, updates,
+    running, turn_review, updates,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -39,7 +39,6 @@ use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
 
 use crate::file_change;
-use crate::turn_review;
 
 #[cfg(target_os = "ios")]
 mod notifications;
@@ -511,10 +510,8 @@ impl Mobile {
             }
             self.catalog.stop();
         }
-        let returning_to_conversation = matches!(
-            (self.screen, screen),
-            (Screen::Handoff, Screen::Conversation) | (Screen::TurnReview, Screen::Conversation)
-        );
+        let returning_to_conversation =
+            self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
         if screen != Screen::ChatGpt {
             // Leaving the sign-in screen closes its operator socket, so the
