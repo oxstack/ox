@@ -1,1 +1,12 @@
 /target/
+/android/fcm-pilot/.gradle/
+/android/fcm-pilot/build/
+/android/fcm-pilot/app/build/
+
+# The opt-in Firebase pilot takes this from an explicit path outside the
+# checkout. Never commit app configuration, service-account keys or signing
+# material.
+google-services.json
+service-account*.json
+*.jks
+*.keystore
