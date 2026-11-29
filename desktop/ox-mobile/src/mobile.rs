@@ -1469,6 +1469,7 @@ impl Mobile {
             .child(self.origin.clone())
             .child(
                 button("key-transfer", "Key transfer")
+                    .disabled(self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
             )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
@@ -1503,6 +1504,7 @@ impl Mobile {
         };
         // A fresh list invalidates the destination chosen from the old one.
         self.key_transfer.generation = self.key_transfer.generation.wrapping_add(1);
+        self.key_transfer.destinations = None;
         self.key_transfer.selected = None;
         self.key_transfer.review = None;
         self.key_transfer.review_error = None;
@@ -1609,7 +1611,7 @@ impl Mobile {
             div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
-                .child("Sending keys from this phone is unavailable in this build. You can review the destinations and the keys this host would offer."),
+                .child("Choose a destination to review which keys are available for transfer."),
         );
         let refresh = button(
             "refresh-key-destinations",
@@ -1646,7 +1648,7 @@ impl Mobile {
                         .is_some_and(|current| current.id == destination.id);
                     let destination = destination.clone();
                     view = view.child(
-                        button(("key-destination", index), destination.name.clone())
+                        button(("key-destination", index), destination.label())
                             .selected(selected)
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
@@ -1691,7 +1693,7 @@ impl Mobile {
         }
 
         if let Some(selected) = &self.key_transfer.selected {
-            view = view.child(key_transfer_section(&selected.name, cx));
+            view = view.child(key_transfer_section(&selected.label(), cx));
             if let Some(error) = &self.key_transfer.review_error {
                 view = view.child(
                     div()
@@ -1708,14 +1710,7 @@ impl Mobile {
                             .child("This host has no configured API keys to copy."),
                     );
                 } else {
-                    view = view
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("These are the keys this host would offer to the destination. Nothing is sent from this screen."),
-                        )
-                        .children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
+                    view = view.children(review.rows.iter().map(|row| key_transfer_row(row, cx)));
                 }
             } else if busy && self.key_transfer.review_error.is_none() {
                 view = view.child(

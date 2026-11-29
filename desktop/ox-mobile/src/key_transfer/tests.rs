@@ -20,7 +20,7 @@ fn the_screen_sends_only_the_two_read_only_actions() {
 }
 
 #[test]
-fn destinations_keep_the_name_and_selection_id_only() {
+fn destinations_show_the_origin_and_drop_credentials() {
     // `KeyAction::KeyDestinations` writes `id`, `name` and `origin` for each
     // host. The extra fields stand in for anything a later host may add.
     let reply = json!({
@@ -35,10 +35,13 @@ fn destinations_keep_the_name_and_selection_id_only() {
     let destinations: Destinations = serde_json::from_value(reply).unwrap();
     assert_eq!(destinations.hosts.len(), 1);
     assert_eq!(destinations.hosts[0].id, "host-1");
-    assert_eq!(destinations.hosts[0].name, "Studio");
+    assert_eq!(
+        destinations.hosts[0].label(),
+        "Studio · https://studio.example.ts.net"
+    );
     assert_eq!(
         serde_json::to_value(&destinations.hosts[0]).unwrap(),
-        json!({"id": "host-1", "name": "Studio"})
+        json!({"id": "host-1", "name": "Studio", "origin": "https://studio.example.ts.net"})
     );
 }
 

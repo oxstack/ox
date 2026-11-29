@@ -4,10 +4,10 @@
 //! `desktop/ox-host-web/src/key_transfer.rs`, used the same way the browser
 //! settings page uses them (`desktop/ox-host-web/assets/settings.js`).
 //!
-//! The projection is deliberately narrow: a destination keeps only the name
+//! The projection is deliberately narrow: a destination keeps only the name and origin
 //! shown to the user and the opaque id sent back to select it. A review keeps
 //! only the key label, scope, host status and availability. Key values,
-//! credentials, pairing or key revisions, origins and paths are never
+//! credentials, pairing or key revisions, and filesystem paths are never
 //! deserialized, stored or rendered here. Extra reply fields are ignored.
 use serde::{Deserialize, Serialize};
 
@@ -20,18 +20,27 @@ pub(crate) enum Request {
     ReviewKeyTransfer { host: String },
 }
 
-/// The `key_destinations` reply. `origin` and any future fields are ignored.
+/// The metadata needed to distinguish the saved destinations.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Destinations {
     pub(crate) hosts: Vec<Destination>,
 }
 
-/// One paired destination. Only `name` is rendered; `id` is the opaque
-/// selection the host understands.
+/// One paired destination. Its origin distinguishes hosts with the same name.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Destination {
     pub(crate) id: String,
     pub(crate) name: String,
+    pub(crate) origin: Option<String>,
+}
+
+impl Destination {
+    pub(crate) fn label(&self) -> String {
+        self.origin.as_deref().map_or_else(
+            || self.name.clone(),
+            |origin| format!("{} · {origin}", self.name),
+        )
+    }
 }
 
 /// The metadata-only `review_key_transfer` reply. The host also answers with
