@@ -432,7 +432,9 @@ impl Engine {
             | Action::Submit(Some(thread))
             | Action::DraftEdit(Some(thread), _)
             | Action::Stop(thread) => (thread.as_str(), Effect::CurrentTurn(None)),
-            Action::AnswerAsk(id, _) | Action::AnswerQuestions(id, _) => {
+            Action::AnswerAsk(id, _)
+            | Action::AnswerQuestions(id, _)
+            | Action::AnswerOpenCodeQuestions(id, _) => {
                 let Some(ask) = self
                     .running
                     .get(scope)

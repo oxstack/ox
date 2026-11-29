@@ -8,6 +8,24 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+## Approval push bridge
+
+`src/push` and `PushBridge.m` are the private iOS adapter for approval
+alerts. The app installs the UserNotifications delegate at launch, but
+requests no authorization and no APNs token until a Rust caller calls
+`push::request_authorization`, `push::read_authorization_status` or
+`push::register_for_remote_notifications`. The caller drains typed
+authorization, registration, token-rotation and tap events with
+`push::drain_events`, or just approval taps with `push::drain_taps`.
+
+A tap carries only the relay's opaque `ox.approval_ref`, validated against
+`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+Both the queue and the duplicate-response memory are bounded. A newer
+request makes an earlier callback stale, so a late denial cannot turn a newer
+grant into an opt-out, and a status read cannot cancel the prompt that was
+started after it. The bridge adds no APNs entitlement, so the unsigned
+simulator launch check runs without one.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -34,6 +52,15 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
+## Live Activity prototype (experimental, not built)
+
+[`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
+prototype for a generic lock-screen and Dynamic Island status view. It is not
+part of the current `build.sh`, TestFlight or signing path, and no CI lane
+builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+[README](live-activity/README.md) and
+[verification notes](live-activity/VERIFICATION.md).
+
 ## Run on Android
 
 Use Rust 1.100.0, JDK 21, Android platform and build tools 36, NDK
@@ -58,6 +85,34 @@ The Android 15 x86_64 emulator smoke test covered app launch, touch
 scrolling, emoji rendering, and multiline typing with the software
 keyboard. The composer stayed above the system bars and the keyboard
 reopened on tap after dismissal. Live host testing on a phone is pending.
+
+### Build and sign an Android APK for direct distribution
+
+Build the release APK without access to the signing key. Set the version code
+to an integer greater than the previous release's code.
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+```
+
+On the signing machine, set `OX_ANDROID_SIGNING_KEYSTORE`,
+`OX_ANDROID_SIGNING_ALIAS`, `OX_ANDROID_SIGNING_STORE_PASSWORD`, and
+`OX_ANDROID_SIGNING_CERT_SHA256` from your key storage. Set
+`OX_ANDROID_SIGNING_KEY_PASSWORD` if the key uses a separate password. The
+certificate fingerprint is 64 hex characters without colons. Keep the keystore
+and passwords outside the source checkout and build job.
+The signing machine uses an installed Android SDK Build Tools set that supports
+APK signing and 16 KiB alignment.
+
+```sh
+desktop/ox-mobile/sign-android-apk.sh \
+  desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.apk OXMobile.apk
+```
+
+The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
+and publishes the signed file only after its certificate matches. This path
+produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
 
 ## Run in vphone-linux
 
@@ -159,7 +214,22 @@ The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
 the build, select it in an internal TestFlight group and add your
 App Store Connect user as a tester.
 
+For the approval push pilot, enable Push Notifications for `dev.ox.mobile`
+in Apple Developer and regenerate its App Store Connect provisioning profile.
+Replace `APPLE_IOS_APP_STORE_PROFILE_BASE64` and set the `apple-release`
+environment variable `OX_IOS_REQUIRE_PRODUCTION_APNS` to `1`. The release job
+requires `aps-environment=production` in both the profile and the signed app
+before uploading. With the variable unset or set to `0`, the beta signs without
+the APNs entitlement. [Apple's APS environment documentation](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+
 - [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id/)
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Parity and retirement
+
+[docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
+capability to a native screen and its place in the headless-first order, or
+to a specific reason it stays on the host or desktop. It also lists the
+production gates that are still unverified.

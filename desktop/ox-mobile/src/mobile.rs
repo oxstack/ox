@@ -3,7 +3,7 @@ use crate::ios_composer;
 use crate::{
     keyboard_on_tap,
     probe::Probe,
-    remote::{self, Directory, Session},
+    remote::{self, Directory, Folders, Session},
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -36,6 +36,7 @@ mod session_actions;
 enum Screen {
     Pair,
     Projects,
+    Folders,
     Routes,
     Sessions,
     Conversation,
@@ -49,6 +50,12 @@ enum ComposerOwner {
     Hidden,
     Probe,
     Conversation(Option<Scope>, Option<String>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewedAsk {
+    id: RequestId,
+    token: String,
 }
 
 pub(crate) struct Mobile {
@@ -69,13 +76,15 @@ pub(crate) struct Mobile {
     probe_text: String,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
-    question_fields: Option<(RequestId, Vec<Entity<InputState>>)>,
+    question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     _subscriptions: Vec<Subscription>,
     client: Option<PairedClient>,
     origin: String,
     directory: Directory,
+    folders: Option<Folders>,
+    browsing_unavailable: bool,
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
@@ -166,6 +175,8 @@ impl Mobile {
                 projects: vec![],
                 routes: vec![],
             },
+            folders: None,
+            browsing_unavailable: false,
             project: None,
             scope: None,
             session: None,
@@ -395,6 +406,8 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        self.folders = None;
+        self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
     }
@@ -413,6 +426,61 @@ impl Mobile {
                 match result {
                     Ok(directory) => app.directory = directory,
                     Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Open the host folder picker at the last folder browsed, or at the
+    /// host's home directory the first time.
+    fn open_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.folders.as_ref().map(|folders| folders.path.clone());
+        self.navigate(Screen::Folders, window, cx);
+        self.browse(path, None, window, cx);
+    }
+
+    /// One page of host folders. `after` continues the current listing; any
+    /// other request replaces it, so a slow page cannot merge into a folder
+    /// the user has already left.
+    fn browse(
+        &mut self,
+        path: Option<PathBuf>,
+        after: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        let append = after.is_some();
+        let task = cx.background_spawn(async move { remote::folders(client, path, after) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                if app.screen != Screen::Folders {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(folders) => {
+                        app.browsing_unavailable = false;
+                        match (&mut app.folders, append) {
+                            (Some(listing), true) if listing.path == folders.path => {
+                                listing.folders.extend(folders.folders);
+                                listing.more = folders.more;
+                            }
+                            _ => app.folders = Some(folders),
+                        }
+                    }
+                    Err(error) => {
+                        app.browsing_unavailable = error.kind() == io::ErrorKind::Unsupported;
+                        app.failure(error, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -440,6 +508,9 @@ impl Mobile {
                     project: session.store.profile().project.clone(),
                     route: scope.route,
                 };
+                if !app.directory.projects.contains(&resolved.project) {
+                    app.directory.projects.push(resolved.project.clone());
+                }
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
@@ -576,12 +647,17 @@ impl Mobile {
         let current = self
             .ask()
             .filter(|ask| !ask.questions.is_empty())
-            .map(|ask| (ask.id.clone(), ask.questions.clone()));
-        if current.as_ref().map(|(id, _)| id) == self.question_fields.as_ref().map(|(id, _)| id) {
+            .and_then(|ask| {
+                self.reviewed_ask(&ask.id)
+                    .map(|review| (review, ask.questions.clone()))
+            });
+        if current.as_ref().map(|(review, _)| review)
+            == self.question_fields.as_ref().map(|(review, _)| review)
+        {
             return;
         }
         self.question_subscriptions.clear();
-        self.question_fields = current.map(|(id, questions)| {
+        self.question_fields = current.map(|(review, questions)| {
             let fields: Vec<_> = questions
                 .iter()
                 .map(|question| {
@@ -599,8 +675,32 @@ impl Mobile {
                         cx.notify();
                     })
                 }));
-            (id, fields)
+            (review, fields)
         });
+    }
+
+    fn reviewed_ask(&self, id: &RequestId) -> Option<ReviewedAsk> {
+        Some(ReviewedAsk {
+            id: id.clone(),
+            token: self.store()?.command_review_token(id)?.to_owned(),
+        })
+    }
+
+    fn review_is_current(&mut self, review: &ReviewedAsk, cx: &mut Context<Self>) -> bool {
+        if self.screen == Screen::Conversation
+            && self.ask().is_some_and(|ask| ask.id == review.id)
+            && self
+                .store()
+                .and_then(|store| store.command_review_token(&review.id))
+                == Some(review.token.as_str())
+        {
+            return true;
+        }
+        self.failure(
+            io::Error::other("This request changed. Review the current request."),
+            cx,
+        );
+        false
     }
 
     fn ask(&self) -> Option<&ox_desk_core::asks::Ask> {
@@ -693,9 +793,13 @@ impl Mobile {
                         app.events = None;
                         app.scope = None;
                         app.drafts.clear();
+                        app.question_fields = None;
+                        app.question_subscriptions.clear();
                         app.origin.clear();
                         app.directory.projects.clear();
                         app.directory.routes.clear();
+                        app.folders = None;
+                        app.browsing_unavailable = false;
                         app.navigate(Screen::Pair, window, cx);
                         app.error = warning;
                     }
@@ -736,6 +840,7 @@ impl Render for Mobile {
         let (title, back) = match self.screen {
             Screen::Pair => ("OX Mobile", None),
             Screen::Projects => ("Projects", None),
+            Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
@@ -767,6 +872,7 @@ impl Render for Mobile {
         let body: AnyElement = match self.screen {
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
@@ -859,9 +965,22 @@ impl Mobile {
                 .disabled(self.busy)
                 .on_click(cx.listener(|app, _, window, cx| app.refresh_projects(window, cx))),
             )
+            .child(
+                button("browse-folders", "Browse host folders")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
+            )
+            .when(self.browsing_unavailable, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This host does not offer folder browsing. Update OX on the host, then try again."),
+                )
+            })
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    "No projects are available on this host. Open one in OX Desktop and refresh.",
+                    "No projects are registered on this host yet. Browse host folders to choose one.",
                 )
             })
             .children(
@@ -894,6 +1013,74 @@ impl Mobile {
                             )
                     }),
             )
+    }
+
+    fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("host-folders");
+        if self.browsing_unavailable {
+            return view.child(
+                "This host does not offer folder browsing. Update OX on the host, then try again.",
+            );
+        }
+        let Some(folders) = self.folders.as_ref() else {
+            return view
+                .when(self.busy, |view| view.child("Loading folders…"))
+                .when(!self.busy, |view| {
+                    view.child("Could not load the host's folders.").child(
+                        button("retry-folders", "Try again").on_click(
+                            cx.listener(|app, _, window, cx| app.browse(None, None, window, cx)),
+                        ),
+                    )
+                });
+        };
+        let here = folders.path.clone();
+        view.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(folders.path.display().to_string()),
+        )
+        .when_some(folders.parent.clone(), |view, parent| {
+            view.child(
+                button("parent-folder", "Parent folder")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.browse(Some(parent.clone()), None, window, cx);
+                    })),
+            )
+        })
+        .child(
+            button("choose-folder", "Choose this folder")
+                .primary()
+                .disabled(self.busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.project = Some(here.clone());
+                    app.navigate(Screen::Routes, window, cx);
+                })),
+        )
+        .when(self.busy, |view| view.child("Loading folders…"))
+        .when(!self.busy && folders.folders.is_empty(), |view| {
+            view.child("This folder has no subfolders. Choose this folder to open a project here.")
+        })
+        .children(folders.folders.iter().enumerate().map(|(index, name)| {
+            let path = folders.path.join(name);
+            button(("folder", index), name.clone())
+                .disabled(self.busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.browse(Some(path.clone()), None, window, cx);
+                }))
+        }))
+        .when(folders.more, |view| {
+            let path = folders.path.clone();
+            let after = folders.folders.last().cloned().unwrap_or_default();
+            view.child(
+                button("more-folders", "More folders")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.browse(Some(path.clone()), Some(after.clone()), window, cx);
+                    })),
+            )
+        })
     }
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1015,38 +1202,38 @@ impl Mobile {
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.store().map(Store::state) {
-            Some(Connection::Connecting) => div().text_sm().child("Connecting…").into_any_element(),
+        let message = match self.store().map(Store::state) {
+            Some(Connection::Connecting) => {
+                return div().text_sm().child("Connecting…").into_any_element();
+            }
             Some(Connection::SignInRequired) => div()
                 .text_sm()
-                .child("Sign in to this runtime on the OX host.")
-                .into_any_element(),
-            Some(Connection::Closed(reason)) => column()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(reason.clone()),
+                .child("Sign in to this runtime on the OX host, then reconnect."),
+            Some(Connection::Closed(reason)) => div()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(reason.clone()),
+            _ => return div().into_any_element(),
+        };
+        column()
+            .child(message)
+            .child(
+                button(
+                    "reconnect",
+                    if self.busy {
+                        "Reconnecting…"
+                    } else {
+                        "Reconnect"
+                    },
                 )
-                .child(
-                    button(
-                        "reconnect",
-                        if self.busy {
-                            "Reconnecting…"
-                        } else {
-                            "Reconnect"
-                        },
-                    )
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(scope) = app.scope.clone() {
-                            app.connect_scope(scope, window, cx);
-                        }
-                    })),
-                )
-                .into_any_element(),
-            _ => div().into_any_element(),
-        }
+                .disabled(self.busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    if let Some(scope) = app.scope.clone() {
+                        app.connect_scope(scope, window, cx);
+                    }
+                })),
+            )
+            .into_any_element()
     }
 
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1170,7 +1357,7 @@ impl Mobile {
     }
 
     fn approval(&self, ask: &ox_desk_core::asks::Ask, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = ask.id.clone();
+        let review = self.reviewed_ask(&ask.id);
         let mut pane = column()
             .p_2()
             .rounded_md()
@@ -1187,18 +1374,34 @@ impl Mobile {
             pane = pane.child(div().text_sm().child(command.command.clone()));
         }
         pane = pane.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
-            let id = id.clone();
-            button(("decision", index), decision.label.clone()).on_click(cx.listener(
-                move |app, _, window, cx| {
-                    app.action(Action::AnswerAsk(id.clone(), index), window, cx);
-                },
-            ))
+            let review = review.clone();
+            let label = match &decision.detail {
+                Some(detail) => format!("{}. {detail}", decision.label),
+                None => decision.label.clone(),
+            };
+            column()
+                .when_some(decision.detail.as_ref(), |choice, detail| {
+                    choice.child(div().text_sm().child(detail.clone()))
+                })
+                .child(
+                    button(("decision", index), decision.label.clone())
+                        .accessibility_label(label)
+                        .disabled(review.is_none())
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(review) = &review
+                                && app.review_is_current(review, cx)
+                            {
+                                app.action(Action::AnswerAsk(review.id.clone(), index), window, cx);
+                            }
+                        })),
+                )
         }));
-        if let Some((_, fields)) = self
+        if let Some((form_review, fields)) = self
             .question_fields
             .as_ref()
-            .filter(|(owner, _)| owner == &id)
+            .filter(|(form_review, _)| Some(form_review) == review.as_ref())
         {
+            let form_review = form_review.clone();
             let ready = fields
                 .iter()
                 .all(|field| !field.read(cx).value().trim().is_empty());
@@ -1237,17 +1440,20 @@ impl Mobile {
                         .primary()
                         .disabled(!ready)
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            if let Some((request, fields)) = app
+                            if !app.review_is_current(&form_review, cx) {
+                                return;
+                            }
+                            if let Some((_, fields)) = app
                                 .question_fields
                                 .as_ref()
-                                .filter(|(request, _)| request == &id)
+                                .filter(|(review, _)| review == &form_review)
                             {
                                 let values = fields
                                     .iter()
                                     .map(|field| field.read(cx).value().to_string())
                                     .collect();
                                 app.action(
-                                    Action::AnswerQuestions(request.clone(), values),
+                                    Action::AnswerQuestions(form_review.id.clone(), values),
                                     window,
                                     cx,
                                 );

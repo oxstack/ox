@@ -96,6 +96,7 @@ actions! {
     ForceEndSession(String)=>Target::Host,
     AnswerAsk(RequestId,usize)=>Target::ServerReply,
     AnswerQuestions(RequestId,Vec<String>)=>Target::ServerReply,
+    AnswerOpenCodeQuestions(RequestId,Vec<Vec<String>>)=>Target::ServerReply,
     SetNextAccess(Access)=>Target::Local,
     ModelOptions(Option<String>,crate::store::routes_thread::Choice)=>Target::Runtime(Operation::ModelOptions),
     ReadAccountLimits=>Target::Runtime(Operation::ReadAccountLimits),
@@ -186,6 +187,11 @@ impl Store {
             Action::EndSession(id) | Action::ForceEndSession(id) => self.end_session(&id)?,
             Action::AnswerAsk(id, choice) => self.answer(&id, choice)?,
             Action::AnswerQuestions(id, answers) => self.answer_questions(&id, &answers)?,
+            Action::AnswerOpenCodeQuestions(..) => {
+                return Err(io::Error::other(
+                    "OpenCode questions require the OX session host.",
+                ));
+            }
             Action::SetNextAccess(preset) => self.set_next_access(preset),
             Action::ModelOptions(id, choice) => self.choose(id.as_deref(), choice)?,
             Action::ReadAccountLimits => self.read_limits()?,
@@ -199,5 +205,33 @@ impl Store {
             Action::ResumeHere(id) => self.resume_here(&id)?,
         }
         Ok(Effect::Applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn open_code_answers_preserve_each_group_without_changing_legacy_serialization() {
+        let request = RequestId::Text("que_test".into());
+        let answers = vec![vec!["North, East".into(), "South".into()], vec![]];
+        let typed = json!({"answer_open_code_questions": ["que_test", answers]});
+        assert_eq!(
+            serde_json::to_value(Action::AnswerOpenCodeQuestions(
+                request.clone(),
+                answers.clone()
+            ))
+            .unwrap(),
+            typed
+        );
+        assert!(matches!(serde_json::from_value::<Action>(typed).unwrap(),
+                         Action::AnswerOpenCodeQuestions(id, values) if id == request && values == answers));
+        assert_eq!(
+            serde_json::to_value(Action::AnswerQuestions(request, vec!["North, East".into()]))
+                .unwrap(),
+            json!({"answer_questions": ["que_test", ["North, East"]]})
+        );
     }
 }
