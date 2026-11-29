@@ -5,7 +5,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, handoff, keyboard_on_tap, move_status,
+    catalog, handoff, host_connection, keyboard_on_tap, move_status,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -66,9 +66,11 @@ enum Screen {
     Conversation,
     Handoff,
     Settings,
+    Connection,
     ChatGpt,
     Updates,
     Running,
+    Providers,
     InputTest,
 }
 
@@ -121,6 +123,7 @@ pub(crate) struct Mobile {
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
+    providers: Option<Entity<crate::providers::Providers>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
@@ -148,6 +151,7 @@ pub(crate) struct Mobile {
     status: Option<Task<()>>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
+    pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     directory: Directory,
@@ -281,6 +285,7 @@ impl Mobile {
             before_test: Screen::Pair,
             probe: None,
             catalog,
+            providers: None,
             address,
             code,
             handoff_request,
@@ -308,6 +313,7 @@ impl Mobile {
             status: None,
             client: None,
             origin: String::new(),
+            host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
             directory: Directory {
@@ -568,10 +574,20 @@ impl Mobile {
         let returning_to_conversation =
             self.screen == Screen::Handoff && screen == Screen::Conversation;
         window.blur(cx);
+        // The provider screen holds the paired client it was opened for.
+        // Leaving it drops the wait and the form.
+        if self.screen == Screen::Providers && screen != Screen::Providers {
+            self.providers = None;
+        }
         if screen != Screen::ChatGpt {
             // Leaving the sign-in screen closes its operator socket, so the
             // host reaps the process and no terminal output outlives the view.
             self.login = None;
+        }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.reset();
         }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
@@ -707,6 +723,7 @@ impl Mobile {
         let pairing = client.local_pairing_id().to_owned();
         self.origin = origin;
         self.client = Some(client);
+        self.host_connection.reset();
         self.updates.reset();
         self.running.reset();
         self.folders = None;
@@ -1462,6 +1479,7 @@ impl Mobile {
                     Ok(warning) => {
                         app.catalog.stop();
                         app.client = None;
+                        app.host_connection.reset();
                         app.account = Account::default();
                         app.terminal = None;
                         app.status = None;
@@ -1736,9 +1754,11 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
+            Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -1779,9 +1799,14 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Handoff => self.handoff_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::ChatGpt => self.chatgpt_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
+            Screen::Providers => self
+                .providers
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -2162,6 +2187,14 @@ impl Mobile {
             })
     }
 
+    fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
+        self.navigate(Screen::Providers, window, cx);
+    }
+
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
@@ -2169,6 +2202,14 @@ impl Mobile {
         let notification_controls: Option<AnyElement> = None;
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("host-connection", "Host connection").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Connection, window, cx);
+                        host_connection::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(
                 column()
                     .p_2()
@@ -2206,6 +2247,11 @@ impl Mobile {
                         running::refresh(app, window, cx);
                     },
                 )),
+            )
+            .child(
+                button("host-providers", "Providers")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
             )
             .child(
                 button("forget-pairing", "Remove paired host")
