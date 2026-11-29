@@ -934,7 +934,7 @@ pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.error = bits(&d["error"]);
     t.cursor = (d["older"] == true).then(String::new);
     t.access = bits(&d["access"]);
-    t.reviews = bits(&d["reviews"]).unwrap_or_default();
+    t.replace_reviews(bits(&d["reviews"]).unwrap_or_default());
     t.usage = bits(&d["usage"]);
     t.command_notice = bits(&d["command_notice"]);
     t.model = bits(&d["model"]);
@@ -968,6 +968,36 @@ mod local_command_tests {
         asks::CommandApproval,
         host_protocol::{AskView, Change},
     };
+    #[test]
+    fn turn_review_updates_remeasure_only_file_rows_for_the_changed_turn() {
+        let mut transcript = Transcript::default();
+        for turn in ["first", "second"] {
+            transcript.observe_item(
+                turn.into(),
+                "file".into(),
+                Item::FileChange {
+                    status: "completed".into(),
+                    changes: Vec::new(),
+                },
+                true,
+                None,
+            );
+        }
+        transcript.take_remeasure();
+
+        let mut reviews = crate::transcript::review::Reviews::default();
+        reviews.turn("first", false).diff(
+            "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        );
+        let details = serde_json::json!({"reviews": reviews});
+        apply_meta(&mut transcript, details.clone());
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+        apply_meta(&mut transcript, details);
+        assert!(transcript.take_remeasure().is_empty());
+        apply_meta(&mut transcript, Value::Null);
+        assert_eq!(transcript.take_remeasure(), vec![0]);
+    }
+
     #[test]
     fn worker_replies_name_handoffs_and_yolo_waits() {
         let route = crate::runtime::Runtime::Claude.route(None);
