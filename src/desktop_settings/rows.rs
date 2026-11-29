@@ -1,5 +1,6 @@
 //! Translates the public rows and edits at the OX storage boundary.
 use super::*;
+use crate::provider::{Vendor, looks_like_credential};
 use crate::settings_protocol::model::*;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
@@ -17,6 +18,15 @@ fn private(key: Key, s: &str) -> bool {
                     || u.query().is_some()
                     || u.fragment().is_some()
             })
+}
+
+fn reviewed_catalog_endpoint(vendor: &Vendor) -> Option<reqwest::Url> {
+    // A configured catalog query is private. A query added by OX's
+    // discovery_url (such as OpenRouter's text filter) can be shown.
+    (!looks_like_credential(&vendor.key)
+        && !private(Key::BaseUrl, vendor.base_url.as_str())
+        && !private(Key::ModelsUrl, vendor.models_url.as_str()))
+    .then(|| crate::discovery_url(vendor, None))
 }
 fn cell(key: Key, item: &Item) -> Option<Cell> {
     // An editor must distinguish an absent override from one it cannot safely
@@ -125,10 +135,21 @@ pub(super) fn read(home: &Path) -> Result<Snapshot, RelayError> {
         match doc.id.as_str() {
             REGISTRY => {
                 out.revisions.registry = doc.revision;
+                let registry = registry(&doc.text);
                 if let Ok(config) = crate::provider::CodeoxConfig::load_from_str(&doc.text) {
+                    if registry.is_ok() {
+                        out.provider_catalog_endpoints = config
+                            .vendors
+                            .iter()
+                            .filter_map(|vendor| {
+                                let endpoint = reviewed_catalog_endpoint(vendor)?;
+                                Some((vendor.key.clone(), endpoint.to_string()))
+                            })
+                            .collect();
+                    }
                     out.yolo_grant_projects = config.yolo_grant_projects;
                 }
-                match registry(&doc.text) {
+                match registry {
                     Ok(r) => out.registry = Some(r),
                     Err(_) => out.issues.push(
                         "Could not read provider settings. Correct the provider file and reload."
@@ -380,29 +401,84 @@ pub(super) async fn test_provider(
     id: &str,
     revision: &str,
 ) -> Result<usize, RelayError> {
-    let current = document(home, REGISTRY)?;
-    if current.revision != revision {
-        return Err("Provider settings changed on disk. Reload before testing.".into());
-    }
-    let config = CodeoxConfig::load_from_str(&current.text)?;
-    let vendor = config
-        .vendors
-        .iter()
-        .find(|v| v.key == id)
-        .ok_or("Save this provider before testing.")?;
-    let keys = SavedKeys::for_config(home, &config)?;
-    let key = vendor
-        .api_key(&|n| keys.get(n))
-        .ok_or("This provider needs a configured API key.")?;
+    Ok(saved_provider_catalog(home, id, revision, None)
+        .await?
+        .len())
+}
+
+pub(super) async fn discover_provider_models(
+    home: &Path,
+    id: &str,
+    revision: &str,
+    expected_catalog_endpoint: &str,
+) -> Result<Vec<String>, RelayError> {
+    const MAX_DISCOVERED_MODEL_IDS: usize = 1024;
+    Ok(
+        saved_provider_catalog(home, id, revision, Some(expected_catalog_endpoint))
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .take(MAX_DISCOVERED_MODEL_IDS)
+            .collect(),
+    )
+}
+
+async fn saved_provider_catalog(
+    home: &Path,
+    id: &str,
+    revision: &str,
+    expected_catalog_endpoint: Option<&str>,
+) -> Result<Vec<crate::catalog::ModelSpec>, RelayError> {
+    let (vendor, key) = {
+        // Capture the reviewed configuration and its scoped key together,
+        // then release the settings lock before the provider request.
+        let _lock = expected_catalog_endpoint
+            .map(|_| setup::lock_config(home))
+            .transpose()?;
+        let current = document(home, REGISTRY)?;
+        if current.revision != revision {
+            return Err("Provider settings changed on disk. Reload before testing.".into());
+        }
+        let mut config = CodeoxConfig::load_from_str(&current.text)?;
+        let index = config
+            .vendors
+            .iter()
+            .position(|vendor| vendor.key == id)
+            .ok_or("Save this provider before testing.")?;
+        let vendor = &config.vendors[index];
+        if let Some(expected) = expected_catalog_endpoint
+            && (revision.is_empty()
+                || reviewed_catalog_endpoint(vendor).is_none_or(|url| url.as_str() != expected))
+        {
+            return Err(
+                "Provider catalog settings changed. Reload before discovering models.".into(),
+            );
+        }
+        let keys = SavedKeys::for_config(home, &config)?;
+        let key = vendor
+            .api_key(&|name| keys.get(name))
+            .ok_or("This provider needs a configured API key.")?;
+        (config.vendors.swap_remove(index), key)
+    };
     let deadline = tokio::time::Instant::now() + crate::CATALOG_TIMEOUT;
-    let list = crate::discover(
+    let mut catalog = crate::discover(
         &upstream_client()?,
-        vendor,
+        &vendor,
         &key,
         deadline,
         // The provider page lists models for both Codex and Claude sessions.
         None,
     )
     .await?;
-    Ok(crate::catalog::merge_models(Some(list), &[]).len())
+    if expected_catalog_endpoint.is_some() {
+        if vendor.is_openrouter() {
+            catalog.retain_wire(vendor.wire);
+        }
+        catalog.retain_ids(|model_id| {
+            alias_for(id, model_id, None).is_ok()
+                && !looks_like_credential(model_id)
+                && !model_id.contains(key.expose())
+        });
+    }
+    Ok(crate::catalog::merge_models(Some(catalog), &[]))
 }
