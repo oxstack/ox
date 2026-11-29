@@ -73,6 +73,7 @@ struct ModelEditor {
     name: Entity<InputState>,
     context: Entity<InputState>,
     input_types: Option<InputTypes>,
+    reviewing_removal: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,6 +166,9 @@ impl Providers {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
+        }
+        if let Some(editor) = &mut self.model_editor {
+            editor.reviewing_removal = false;
         }
         self.busy = true;
         let client = self.client.clone();
@@ -357,6 +361,7 @@ impl Providers {
             name,
             context,
             input_types,
+            reviewing_removal: false,
             _subscriptions: subscriptions,
         });
         self.message = None;
@@ -365,7 +370,11 @@ impl Providers {
     }
 
     fn save_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.model_editor.as_ref().filter(|_| !self.busy) else {
+        let Some(editor) = self
+            .model_editor
+            .as_ref()
+            .filter(|editor| !self.busy && !editor.reviewing_removal)
+        else {
             return;
         };
         if self.revision != editor.revision || !self.registry_readable {
@@ -416,6 +425,57 @@ impl Providers {
                 return;
             }
         };
+        self.save_request(request, notice, SaveKind::Model, window, cx);
+    }
+
+    fn model_removal_request(&self, editor: &ModelEditor) -> Option<protocol::Request> {
+        let ModelTarget::Existing(model) = &editor.target else {
+            return None;
+        };
+        if !self.registry_readable {
+            return None;
+        }
+        provider_setup::remove_static_model(
+            &editor.revision,
+            &self.revision,
+            &self.rows,
+            &editor.provider,
+            model,
+        )
+    }
+
+    fn review_model_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.model_editor.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        if self.model_removal_request(editor).is_some()
+            && let Some(editor) = &mut self.model_editor
+        {
+            editor.reviewing_removal = true;
+            self.message = None;
+            window.blur(cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm_model_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self
+            .model_editor
+            .as_ref()
+            .filter(|editor| !self.busy && editor.reviewing_removal)
+        else {
+            return;
+        };
+        let ModelTarget::Existing(model) = &editor.target else {
+            return;
+        };
+        let Some(request) = self.model_removal_request(editor) else {
+            return;
+        };
+        let notice = format!("Removed the saved static entry for {}.", model_label(model));
+        if let Some(editor) = &mut self.model_editor {
+            editor.reviewing_removal = false;
+        }
         self.save_request(request, notice, SaveKind::Model, window, cx);
     }
 
@@ -576,6 +636,43 @@ impl Providers {
     }
 
     fn edit_model_form(&self, editor: &ModelEditor, cx: &mut Context<Self>) -> gpui::Div {
+        if editor.reviewing_removal
+            && let ModelTarget::Existing(model) = &editor.target
+        {
+            return column()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Remove static model?"),
+                )
+                .child(hint(model_label(model), cx))
+                .child(hint(format!("Provider: {}", editor.provider), cx))
+                .child(hint(
+                    "OX will remove the saved model entry from this provider.",
+                    cx,
+                ))
+                .child(
+                    button("confirm-remove-static-model", "Remove static model")
+                        .danger()
+                        .disabled(self.busy || self.model_removal_request(editor).is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_model_removal(window, cx);
+                        })),
+                )
+                .child(
+                    button("cancel-remove-static-model", "Keep static model")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(editor) = &mut this.model_editor {
+                                editor.reviewing_removal = false;
+                                cx.notify();
+                            }
+                        })),
+                );
+        }
         let (title, id_input) = match &editor.target {
             ModelTarget::Existing(original) => (
                 format!("Edit {}", original.id.as_deref().unwrap_or("static model")),
@@ -618,6 +715,15 @@ impl Providers {
                     .disabled(fields_disabled)
                     .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
             )
+            .when(self.model_removal_request(editor).is_some(), |form| {
+                form.child(
+                    button("review-remove-static-model", "Remove static model…")
+                        .disabled(fields_disabled)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review_model_removal(window, cx);
+                        })),
+                )
+            })
             .child(
                 button(
                     "cancel-static-model",
