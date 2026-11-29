@@ -71,6 +71,20 @@ test('creates only the configured provider adapters', async (t) => {
   assert.deepEqual(await fcm.stop(), { drained: true, released: true });
 });
 
+test('reserves time to refresh an FCM token, send and settle one delivery', async (t) => {
+  const fixture = relayFixture(t, { apns: false });
+  const config = loadRelayConfig({ ...fixture.env, [CONFIG_KEYS.ACCESS_TOKEN_TIMEOUT_MS]: '30000' });
+  let leaseMs;
+  const running = await openRelay(config, {
+    createStore: (options) => {
+      leaseMs = options.leaseMs;
+      return new SqliteRelayStore(options);
+    },
+  });
+  t.after(() => running.stop());
+  assert.equal(leaseMs, 45_000);
+});
+
 test('uses installation IDs for Android deliveries in the configured relay', async (t) => {
   const fixture = relayFixture(t, { apns: false });
   const config = loadRelayConfig(fixture.env);

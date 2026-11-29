@@ -2,11 +2,13 @@ import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ConfigError, loadRelayConfig } from './config.js';
 import { InvalidInputError, ServiceError, StoreError } from './errors.js';
+import { FCM_REQUEST_TIMEOUT_MS } from './fcm/adapter.js';
 import { createProviderAdapters } from './providers.js';
 import { createRelayService } from './service.js';
-import { SqliteRelayStore } from './store/sqlite-store.js';
+import { DEFAULT_LEASE_MS, SqliteRelayStore } from './store/sqlite-store.js';
 
 const FAILURE_FIELD = /^[a-z][a-z0-9_]{0,31}$/;
+const LEASE_SETTLEMENT_SLACK_MS = 5_000;
 
 /**
  * Open the store, the configured provider adapters and the relay service, then
@@ -20,7 +22,7 @@ const FAILURE_FIELD = /^[a-z][a-z0-9_]{0,31}$/;
  * @param {ReturnType<typeof loadRelayConfig>} config
  * @param {{
  *   createAdapters?: typeof createProviderAdapters,
- *   createStore?: (options: {path: string}) => SqliteRelayStore,
+ *   createStore?: (options: {path: string, leaseMs: number}) => SqliteRelayStore,
  *   now?: () => number,
  * }} [options]
  * @returns {Promise<{
@@ -48,7 +50,15 @@ export async function openRelay(
     const providers = createAdapters(config, { now });
     resources.push(() => providers.close());
 
-    const store = createStore({ path: config.storePath });
+    // FCM obtains the access token before sending. Both deadlines may be
+    // exercised by one delivery, and the result still needs time to settle.
+    const leaseMs = config.fcm
+      ? Math.max(
+        DEFAULT_LEASE_MS,
+        config.accessTokenTimeoutMs + FCM_REQUEST_TIMEOUT_MS + LEASE_SETTLEMENT_SLACK_MS,
+      )
+      : DEFAULT_LEASE_MS;
+    const store = createStore({ path: config.storePath, leaseMs });
     if (store === null || typeof store !== 'object' || typeof store.close !== 'function') {
       throw new InvalidInputError('store');
     }
