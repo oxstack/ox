@@ -5175,6 +5175,7 @@ dependencies = [
  "ox-desk-core",
  "ox-host-web",
  "security-framework",
+ "serde",
  "serde_json",
 ]
 
