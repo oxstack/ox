@@ -45,6 +45,7 @@ struct OpenFile {
 pub(crate) struct State {
     pub binding: Binding,
     open: Option<OpenFile>,
+    page_copied: bool,
 }
 
 impl State {
@@ -52,6 +53,7 @@ impl State {
         Self {
             binding,
             open: None,
+            page_copied: false,
         }
     }
 
@@ -62,9 +64,22 @@ impl State {
             .map(|open| open.offset)
     }
 
+    pub(crate) fn matches_page(&self, binding: &Binding, path: &str, offset: usize) -> bool {
+        self.binding == *binding && self.shown(path) == Some(offset)
+    }
+
+    pub(crate) fn page_copied(&self) -> bool {
+        self.page_copied
+    }
+
+    pub(crate) fn mark_page_copied(&mut self) {
+        self.page_copied = true;
+    }
+
     /// Open the file at its first page, or close it if it is already open.
     /// Opening another file closes the previous one.
     pub(crate) fn toggle(&mut self, path: &str) {
+        self.page_copied = false;
         if self.open.as_ref().is_some_and(|open| open.path == path) {
             self.open = None;
         } else {
@@ -79,6 +94,7 @@ impl State {
     pub(crate) fn set_offset(&mut self, path: &str, offset: usize) {
         if let Some(open) = self.open.as_mut().filter(|open| open.path == path) {
             open.offset = offset;
+            self.page_copied = false;
         }
     }
 }
@@ -155,6 +171,27 @@ mod tests {
 
         state.toggle("docs/b.md");
         assert_eq!(state.shown("docs/b.md"), None);
+    }
+
+    #[test]
+    fn copy_control_only_matches_its_turn_file_and_page() {
+        let binding = binding();
+        let mut state = State::new(binding.clone());
+        state.toggle("src/a.rs");
+        assert!(state.matches_page(&binding, "src/a.rs", 0));
+        state.mark_page_copied();
+        assert!(state.page_copied());
+        state.set_offset("src/a.rs", 64);
+        assert!(!state.matches_page(&binding, "src/a.rs", 0));
+        assert!(!state.page_copied());
+        assert!(state.matches_page(&binding, "src/a.rs", 64));
+        let other_turn = Binding {
+            turn: "turn-2".into(),
+            ..binding.clone()
+        };
+        assert!(!state.matches_page(&other_turn, "src/a.rs", 64));
+        state.toggle("src/b.rs");
+        assert!(!state.matches_page(&binding, "src/a.rs", 64));
     }
 
     #[test]

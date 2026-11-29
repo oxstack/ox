@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 use crate::android_qr as qr;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -17,10 +19,10 @@ use crate::{
     turn_review, updates,
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    list, prelude::FluentBuilder, px, relative,
 };
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
@@ -46,6 +48,8 @@ use ox_desk_core::{
 };
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+#[cfg(target_os = "ios")]
+use {crate::device_auth, gpui_component::switch::Switch};
 
 use crate::{devices, drafts::DraftStorage, file_change};
 
@@ -64,6 +68,10 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod memory_view;
+
+use memory_view::ProjectMemoryState;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Usage,
@@ -74,6 +82,7 @@ enum Screen {
     Hosts,
     Folders,
     Routes,
+    ProjectMemory,
     Catalog,
     Sessions,
     Conversation,
@@ -259,6 +268,7 @@ pub(crate) struct Mobile {
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
+    project_memory: ProjectMemoryState,
     pub(crate) directory: Directory,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
@@ -283,6 +293,8 @@ pub(crate) struct Mobile {
     turn_review: Option<turn_review::State>,
     host_terminal: Option<Entity<Terminal>>,
     host_terminal_back: Screen,
+    #[cfg(target_os = "ios")]
+    terminal_protection_request: Option<Task<()>>,
     creating: bool,
     list: ListState,
     list_owner: Option<String>,
@@ -315,6 +327,10 @@ pub(crate) struct Mobile {
     tap: Taps<TappedApproval>,
     #[cfg(target_os = "ios")]
     tap_task: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alerts: android_alerts::Alerts,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    _alert_events: Task<()>,
 }
 
 #[path = "signin.rs"]
@@ -431,6 +447,25 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let alert_events = {
+            let events = crate::android_fcm::events();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(events) = events.recv_controls().await {
+                    if events.is_empty() {
+                        continue;
+                    }
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.android_alert_events(events, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             appearance,
@@ -489,6 +524,7 @@ impl Mobile {
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
+            project_memory: ProjectMemoryState::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -507,6 +543,8 @@ impl Mobile {
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
+            #[cfg(target_os = "ios")]
+            terminal_protection_request: None,
             creating: false,
             list,
             list_owner: None,
@@ -534,6 +572,10 @@ impl Mobile {
             tap: Taps::new(),
             #[cfg(target_os = "ios")]
             tap_task: None,
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            _alert_events: alert_events,
         };
         #[cfg(target_os = "android")]
         {
@@ -1148,6 +1190,10 @@ impl Mobile {
             // Back drops the operator socket; the host reaps the shell.
             self.host_terminal = None;
         }
+        #[cfg(target_os = "ios")]
+        if screen != Screen::Settings {
+            self.terminal_protection_request = None;
+        }
         window.blur(cx);
         // The provider screen holds the paired client it was opened for.
         // Leaving it drops the wait and the form.
@@ -1183,6 +1229,11 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        let leaving_project_memory =
+            self.screen == Screen::ProjectMemory && screen != Screen::ProjectMemory;
+        if leaving_project_memory {
+            self.project_memory.reset();
+        }
         // The destination list is a read for the conversation that was left.
         // Its reply must not land on a later review.
         if self.screen == Screen::MoveDestinations && screen != Screen::MoveDestinations {
@@ -1203,6 +1254,9 @@ impl Mobile {
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
+        }
+        if leaving_project_memory && screen == Screen::Conversation {
+            self.refresh_conversation(window, cx);
         }
         cx.notify();
         // The preview belongs to one open conversation. Leaving it ends the
@@ -1358,6 +1412,8 @@ impl Mobile {
             self.bind_alerts(window, cx);
             self.tapped(window, cx);
         }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.bind_android_alerts(window, cx);
     }
 
     /// Put the current host's local drafts aside under its pairing reference
@@ -1410,7 +1466,12 @@ impl Mobile {
                 self.discard_taps();
             }
         }
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        {
+            self.alerts = android_alerts::Alerts::default();
+        }
         self.running.reset();
+        self.project_memory.reset();
         self.updates.reset();
         self.devices = devices::Devices::default();
         self.details.reset(window, cx);
@@ -1769,6 +1830,8 @@ impl Mobile {
                     app.question_fields = None;
                     app.question_subscriptions.clear();
                     app.turn_review = None;
+                    // The memory screen read the previous scope's project.
+                    app.project_memory.reset();
                 }
                 #[cfg(target_os = "ios")]
                 let tap_draft_changed = tap_snapshot.is_some_and(|first| {
@@ -2666,6 +2729,10 @@ impl Mobile {
             );
             return;
         };
+        // Drop the alert opt-in and every in-flight enrollment before the
+        // pairing changes, so no completion can bind the removed device.
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        self.clear_android_alerts();
         self.busy = true;
         self.error = None;
         self.notice = None;
@@ -2697,7 +2764,14 @@ impl Mobile {
                         }
                         app.error = warning;
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        // The pairing is still usable. Reload the (now off)
+                        // alert preference instead of leaving the card stuck
+                        // in its unbound "checking" state.
+                        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+                        app.bind_android_alerts(window, cx);
+                        app.failure(error, cx);
+                    }
                 }
                 #[cfg(target_os = "ios")]
                 app.pump_tap(window, cx);
@@ -3051,6 +3125,7 @@ impl Render for Mobile {
             ),
             Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
@@ -3117,6 +3192,7 @@ impl Render for Mobile {
             Screen::Hosts => self.hosts_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
+            Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
@@ -3757,11 +3833,15 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(target_os = "android", feature = "android-fcm"))]
+        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
+        let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
         let notification_controls = Some(self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
-        scroll("host-settings")
+        let settings = scroll("host-settings")
             .child(self.origin.clone())
             .child(button("host-details", "Host details").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -3769,6 +3849,7 @@ impl Mobile {
                     host_details::refresh(app, window, cx);
                 },
             )))
+            .children(android_alert_controls)
             .child(
                 button("host-connection", "Host connection").on_click(cx.listener(
                     |app, _, window, cx| {
@@ -3875,7 +3956,50 @@ impl Mobile {
             .child(
                 button("settings-input-test", "Input test")
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            )
+            );
+        #[cfg(target_os = "ios")]
+        let settings = settings.child(
+            Switch::new("terminal-protection")
+                .label("Require Face ID or passcode for terminal")
+                .checked(device_auth::required_for_terminal())
+                .disabled(self.terminal_protection_request.is_some())
+                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                    app.change_terminal_protection(*required, window, cx);
+                })),
+        );
+        settings
+    }
+
+    #[cfg(target_os = "ios")]
+    fn change_terminal_protection(
+        &mut self,
+        required: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_protection_request.is_some()
+            || required == device_auth::required_for_terminal()
+        {
+            return;
+        }
+        self.error = None;
+        let authentication =
+            device_auth::authenticate(device_auth::Reason::ChangeTerminalProtection);
+        self.terminal_protection_request = Some(cx.spawn_in(window, async move |this, cx| {
+            use device_auth::Outcome;
+
+            let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.terminal_protection_request = None;
+                if matches!(result, Outcome::Allowed) {
+                    device_auth::set_required_for_terminal(required);
+                } else {
+                    app.error = result.error().map(str::to_owned);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4248,6 +4372,11 @@ impl Mobile {
             })
             .when_some(usage::entry(self, cx), |view, entry| view.child(entry))
             .child(self.connection(cx))
+            .when(self.scope.is_some() && owner.is_some(), |view| {
+                view.child(button("project-memory", "OX Memory").on_click(
+                    cx.listener(|app, _, window, cx| app.open_project_memory(window, cx)),
+                ))
+            })
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
                     column()
@@ -4807,7 +4936,9 @@ impl Mobile {
                             .child("From this turn's transcript patch."),
                     );
                 }
-                let (mut block, more) = self.patch_block(&patches, shown, cx);
+                let page = patch_page(&patches, shown);
+                let more = page.more;
+                let mut block = Self::patch_block(page, cx);
                 let controls = div().flex().gap_2().children(
                     [
                         (
@@ -4854,14 +4985,8 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(&self, patches: &[&FileChange], offset: usize, cx: &App) -> (gpui::Div, bool) {
-        let page = file_change::page(
-            patches.iter().map(|patch| patch.diff.as_ref()),
-            offset,
-            file_change::PAGE_LINES,
-        );
-        let more = page.more;
-        let block = column()
+    fn patch_block(page: file_change::Page, cx: &App) -> gpui::Div {
+        column()
             .gap_1()
             .p_2()
             .rounded_md()
@@ -4881,12 +5006,11 @@ impl Mobile {
                 } else {
                     row
                 }
-            }));
-        (block, more)
+            }))
     }
 
-    /// A read-only view of the changed files already projected for the turn the
-    /// person opened. It never reads a path, runs a command, copies or persists.
+    /// A review of the changed files already projected for the turn the
+    /// person opened. Copy is local and requires an explicit tap.
     fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = scroll("turn-review");
         let Some(state) = self.turn_review.as_ref() else {
@@ -4987,9 +5111,45 @@ impl Mobile {
                 .into_iter()
                 .filter(|patch| file_change::has_text(patch.diff.as_ref()))
                 .collect();
-            let (mut block, more) = self.patch_block(&patches, offset, cx);
+            let page = patch_page(&patches, offset);
+            let more = page.more;
+            let copy = page
+                .plain()
+                .zip(self.client.as_ref())
+                .map(|(text, client)| {
+                    let binding = state.binding.clone();
+                    let pairing = client.local_pairing_id().to_owned();
+                    let path = path.to_owned();
+                    button(
+                        SharedString::from(format!("review-copy-{index}-{offset}")),
+                        if state.page_copied() {
+                            "Copied"
+                        } else {
+                            "Copy page"
+                        },
+                    )
+                    .accessibility_label(if state.page_copied() {
+                        format!("Page copied for {label}. Copy again")
+                    } else {
+                        format!("Copy visible patch page for {label}")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app
+                            .current_review_page(&binding, &pairing, &path, offset)
+                            .as_deref()
+                            == Some(text.as_str())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.mark_page_copied();
+                            }
+                            cx.notify();
+                        }
+                    }))
+                });
             let controls = div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
                 .child(
@@ -4998,6 +5158,7 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
+                .children(copy)
                 .children(
                     [
                         (
@@ -5025,11 +5186,42 @@ impl Mobile {
                         }))
                     }),
                 );
-            block = block.child(controls);
+            let block = column().child(controls).child(Self::patch_block(page, cx));
             view = view.child(block);
         }
         view
     }
+
+    fn current_review_page(
+        &self,
+        binding: &turn_review::Binding,
+        pairing: &str,
+        path: &str,
+        offset: usize,
+    ) -> Option<String> {
+        let state = self.turn_review.as_ref()?;
+        let client = self.client.as_ref()?;
+        if self.screen != Screen::TurnReview
+            || client.local_pairing_id() != pairing
+            || !binding.is_current(self.scope.as_ref(), self.owner(), &self.origin)
+            || !state.matches_page(binding, path, offset)
+        {
+            return None;
+        }
+        let transcript = self.store()?.transcript(self.owner()?)?;
+        let files = turn_review::changed_files(&transcript.reviews, &binding.turn)?;
+        let (_, mut patches) = files.into_iter().find(|(file, _)| *file == path)?;
+        patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+        patch_page(&patches, offset).plain()
+    }
+}
+
+fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
+    file_change::page(
+        patches.iter().map(|patch| patch.diff.as_ref()),
+        offset,
+        file_change::PAGE_LINES,
+    )
 }
 
 fn patch_pending(status: &str) -> bool {
