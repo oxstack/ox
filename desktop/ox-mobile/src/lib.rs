@@ -46,8 +46,6 @@ mod remote;
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
-#[cfg(any(target_os = "ios", target_os = "android", test))]
-mod signin_policy;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -55,6 +53,9 @@ mod updates;
 
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod tap;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod signin_policy;
 
 #[cfg(target_os = "android")]
 mod android_ime;
