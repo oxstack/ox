@@ -313,6 +313,16 @@ that goes wrong.
   to get the pull request moving.
 - Then add `full-ci`.
 
+## OX Mobile design system
+
+Every UI change in `desktop/ox-mobile` follows `desktop/ox-mobile/DESIGN.md`
+(`crate::arcade` in `desktop/ox-mobile/src/arcade.rs`): build screens from
+`arcade::card`, `arcade::section_rule`, `arcade::status_pill`, `arcade::banner`,
+`arcade::primary_keycap`, `arcade::mono_well`, `arcade::eyebrow`, and
+`arcade::cartridge`; keep native iOS chrome synced to the OX Arcade Dark/Light
+palette; keep touch targets >= 44pt (`48pt` for primary/approval CTAs); wrap
+button/chip rows for large text sizes; and honor Reduce Motion.
+
 ## Local checks before you push
 
 ```sh

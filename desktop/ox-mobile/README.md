@@ -8,6 +8,10 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+UI changes follow the OX Arcade design system in [DESIGN.md](DESIGN.md)
+(`src/arcade.rs`). Use the shared `arcade::*` primitives, semantic tones,
+and Apple HIG / Reduce Motion rules on every screen and native surface.
+
 ## Approval push bridge
 
 `src/push` and `PushBridge.m` are the private iOS adapter for approval

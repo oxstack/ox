@@ -1,13 +1,14 @@
 //! On-demand status for the active paired host.
 
 use crate::{
+    arcade::{self, Palette, Tone},
     host_status::{self, ConnectionOverview},
-    mobile::{Mobile, button, column, scroll},
+    mobile::{Mobile, button, scroll},
     remote,
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _};
 
@@ -73,6 +74,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let busy = app.host_connection.busy;
     let overview = app.host_connection.overview.clone();
     let error = app.host_connection.error.clone();
@@ -90,37 +92,44 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(error, |view, error| {
-            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            view.child(arcade::banner(
+                palette,
+                Tone::Error,
+                "UNREACHABLE",
+                error,
+                cx,
+            ))
         })
         .when_some(overview, |view, overview| view.child(card(&overview, cx)))
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(rgb(palette.muted))
                 .child(host_status::DOCTOR_HINT),
         )
 }
 
 /// One card built only from the safe summary.
 fn card(overview: &ConnectionOverview, cx: &Context<Mobile>) -> gpui::Div {
-    let mut card = column()
-        .p_2()
-        .gap_1()
-        .rounded_md()
-        .bg(cx.theme().secondary)
+    let palette = Palette::get(cx);
+    let mut card = arcade::card(palette)
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(cx.theme().mono_font_family.clone())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .truncate()
                         .child(overview.host().to_owned()),
                 )
-                .child(div().text_sm().child("Reachable")),
+                .child(arcade::status_pill(palette, Tone::Success, "REACHABLE", cx)),
         )
         .child(fact(
             "Version",
@@ -139,15 +148,17 @@ fn card(overview: &ConnectionOverview, cx: &Context<Mobile>) -> gpui::Div {
 }
 
 fn fact(label: &'static str, value: &str, cx: &Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
     div()
         .flex()
         .justify_between()
         .gap_2()
+        .child(div().text_sm().text_color(rgb(palette.muted)).child(label))
         .child(
             div()
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
+                .truncate()
+                .child(value.to_owned()),
         )
-        .child(div().text_sm().truncate().child(value.to_owned()))
 }

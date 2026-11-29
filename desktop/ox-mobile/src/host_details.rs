@@ -6,16 +6,16 @@
 //! answers every request with the values it now holds. The phone keeps a draft
 //! only until Save; a successful reply replaces it with the host's own values.
 use crate::{
+    arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::{Mobile, button, scroll},
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
-    button::ButtonVariants as _,
+    Disableable as _,
     input::{Input, InputState},
 };
 use ox_host_web::{
@@ -247,6 +247,7 @@ fn save(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let pending = app.details.pending;
     let busy = pending.is_some();
     let loaded = app.details.loaded;
@@ -272,64 +273,65 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(load_error, |view, error| {
-            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
         })
         .when(loaded, |view| {
-            view.child(section("Host name", cx))
-                .child(keyboard_on_tap(
-                    Input::new(&app.details.name).disabled(busy),
-                    name_focus,
-                ))
+            view.child(arcade::section_rule(palette, "HOST IDENTITY", cx))
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Shown with this host on every paired device."),
+                    arcade::card(palette)
+                        .child(arcade::eyebrow(palette, Tone::Accent, "HOST NAME", cx))
+                        .child(keyboard_on_tap(
+                            Input::new(&app.details.name).disabled(busy),
+                            name_focus,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Shown with this host on every paired device."),
+                        )
+                        .child(arcade::eyebrow(
+                            palette,
+                            Tone::Accent,
+                            "PLACEMENT LABELS",
+                            cx,
+                        ))
+                        .child(keyboard_on_tap(
+                            Input::new(&app.details.labels).disabled(busy),
+                            labels_focus,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Use commas between single-word labels."),
+                        )
+                        .when_some(save_error, |card, error| {
+                            card.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
+                        })
+                        .child(
+                            arcade::primary_keycap(
+                                button(
+                                    "save-host-details",
+                                    if pending == Some(Request::Save) {
+                                        "Saving…"
+                                    } else {
+                                        "Save host details"
+                                    },
+                                ),
+                                palette,
+                            )
+                            .disabled(!can_save)
+                            .on_click(cx.listener(|app, _, window, cx| save(app, window, cx))),
+                        )
+                        .when_some(notice, |card, notice| {
+                            card.child(arcade::banner(palette, Tone::Success, "SAVED", notice, cx))
+                        }),
                 )
-                .child(section("Placement labels", cx))
-                .child(keyboard_on_tap(
-                    Input::new(&app.details.labels).disabled(busy),
-                    labels_focus,
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Use commas between single-word labels."),
-                )
-                .when_some(save_error, |view, error| {
-                    view.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                })
-                .child(
-                    button(
-                        "save-host-details",
-                        if pending == Some(Request::Save) {
-                            "Saving…"
-                        } else {
-                            "Save host details"
-                        },
-                    )
-                    .primary()
-                    .disabled(!can_save)
-                    .on_click(cx.listener(|app, _, window, cx| save(app, window, cx))),
-                )
-                .when_some(notice, |view, notice| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(notice),
-                    )
-                })
         })
         .child(policy::controls(app, cx))
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
-    div()
-        .mt_2()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(title)
+    arcade::section_rule(Palette::get(cx), title.to_ascii_uppercase(), cx)
 }

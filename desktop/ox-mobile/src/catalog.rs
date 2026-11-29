@@ -4,6 +4,7 @@
 //! every project. Opening a row only selects an existing session: the shared
 //! per-project subscription and its `Store` selection do the rest.
 use crate::{
+    arcade::{self, Palette, Tone},
     catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
     mobile::{Mobile, button, column, keyboard, scroll},
@@ -11,7 +12,7 @@ use crate::{
 };
 use gpui::{
     AppContext, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder,
+    Subscription, Task, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -267,6 +268,7 @@ impl Catalog {
     }
 
     pub(crate) fn screen(&self, cx: &mut Context<Mobile>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let mut view = scroll("live-sessions").child(keyboard_on_tap(
             Input::new(&self.search),
             self.search.read(cx).focus_handle(cx),
@@ -274,60 +276,100 @@ impl Catalog {
         match &self.state {
             State::Loading => {
                 return view
-                    .child(div().text_sm().child("Loading live sessions…"))
+                    .child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Loading live sessions…"),
+                        ),
+                    )
                     .into_any_element();
             }
             State::UpdateHost => {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Update OX on the host to list sessions across projects."),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "HOST UPDATE",
+                    "Update OX on the host to list sessions across projects.",
+                    cx,
+                ));
             }
             State::Disconnected(message) => {
-                view = view
-                    .child(div().text_sm().child("Live sessions are not updating."))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(message.clone()),
-                    );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "DISCONNECTED",
+                    format!("Live sessions are not updating. {message}"),
+                    cx,
+                ));
             }
             State::Ready => {
                 let rows = self.rows(cx);
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
                 if self.has_sessions() {
-                    view = view.child(self.controls(cx));
+                    view = view.child(arcade::card(palette).child(self.controls(cx)));
                 }
                 if rows.is_empty() {
                     let searching = !self.search.read(cx).value().trim().is_empty();
                     view = view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(catalog_rows::empty_message(self.filter, searching)),
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child(catalog_rows::empty_message(self.filter, searching)),
+                        ),
                     );
                 } else {
-                    view = view.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} live session{}",
-                                rows.len(),
-                                if rows.len() == 1 { "" } else { "s" }
-                            )),
-                    );
+                    view = view.child(arcade::section_rule(
+                        palette,
+                        format!("LIVE SESSIONS · {}", rows.len()),
+                        cx,
+                    ));
                     view = view.children(rows.into_iter().enumerate().map(|(index, row)| {
                         let scope = row.scope.clone();
                         let id = row.id.clone();
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
+                        let kind = arcade::cartridge_for_route(&scope.route);
+                        arcade::card(palette)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .gap(px(8.))
+                                            .child(arcade::cartridge(palette, kind, true))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        row.project, row.route
+                                                    )),
+                                            ),
+                                    )
+                                    .when(row.waiting, |item| {
+                                        item.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Warning,
+                                            "NEEDS APPROVAL",
+                                            cx,
+                                        ))
+                                    }),
+                            )
                             .child(
                                 button(("catalog-session", index), row.title.clone())
                                     .disabled(self.pending.is_some())
@@ -335,31 +377,22 @@ impl Catalog {
                                         app.open_catalog_row(scope.clone(), id.clone(), window, cx);
                                     })),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} · {}", row.project, row.route)),
-                            )
-                            .when(row.waiting, |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("Needs approval"),
-                                )
-                            })
                     }));
                 }
             }
         }
         if self.pending.is_some() {
-            view = view.child(div().text_sm().child("Opening session…"));
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "OPENING",
+                "Opening session…",
+                cx,
+            ));
         }
         if matches!(self.state, State::UpdateHost | State::Disconnected(_)) {
             view = view.child(
-                button("catalog-retry", "Retry")
+                arcade::primary_keycap(button("catalog-retry", "Retry"), palette)
                     .disabled(self.pending.is_some())
                     .on_click(cx.listener(|app, _, window, cx| app.retry_catalog(window, cx))),
             );
