@@ -8,6 +8,10 @@ mod catalog;
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_connection;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod host_status;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -19,6 +23,10 @@ mod mobile;
 mod move_status;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod provider_setup;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
