@@ -280,6 +280,60 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn typed_model_input_modalities_keep_absent_lists_and_protected_values_distinct() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("codeox.toml"),
+        r#"[providers.demo]
+base_url = "http://127.0.0.1:9/v1"
+discovery = false
+[[providers.demo.models]]
+id = "absent"
+[[providers.demo.models]]
+id = "visible"
+input_modalities = ["image", "future", "text", "image"]
+[[providers.demo.models]]
+id = "empty"
+input_modalities = []
+[[providers.demo.models]]
+id = "private"
+input_modalities = ["text", "<existing private value>"]
+[[providers.demo.models]]
+id = "mixed"
+input_modalities = ["text", 1]
+[[providers.demo.models]]
+id = "scalar"
+input_modalities = "image"
+[[providers.demo.models]]
+id = "structured"
+input_modalities = { fallback = "image" }
+"#,
+    )
+    .unwrap();
+
+    let snapshot = row_read(&f);
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["lossless_input_modalities"], true);
+    let models = snapshot["registry"]["providers"][0]["models"]
+        .as_array()
+        .unwrap();
+    assert_eq!(models.len(), 7);
+    assert!(models[0].get("input_modalities").is_none());
+    assert_eq!(
+        models[1]["input_modalities"],
+        json!({"type":"list","value":["image","future","text","image"]})
+    );
+    assert_eq!(
+        models[2]["input_modalities"],
+        json!({"type":"list","value":[]})
+    );
+    for model in &models[3..] {
+        assert_eq!(model["input_modalities"], json!({"type":"private"}));
+    }
+    assert!(!snapshot.to_string().contains("<existing private value>"));
+}
+
+#[test]
 fn typed_provider_merge_retries_without_disclosing_private_or_unknown_fields() {
     let f = Fixture::new();
     let path = f.0.join("codeox.toml");
@@ -294,6 +348,7 @@ env_key = "DEMO_KEY"
 future_flag = 37
 [[providers.demo.models]]
 id = "old"
+input_modalities = ["image", "text", "image"]
 custom = "private-model-metadata"
 "#;
     fs::write(&path, file).unwrap();
@@ -303,6 +358,10 @@ custom = "private-model-metadata"
     assert_eq!(
         snapshot["registry"]["providers"][0]["fields"]["models_url"],
         json!({"type":"private"})
+    );
+    assert_eq!(
+        snapshot["registry"]["providers"][0]["models"][0]["input_modalities"],
+        json!({"type":"list","value":["image","text","image"]})
     );
     let op = json!({"section":"providers","changes":[{"row":{"original":"demo","id":"renamed","fields":{"name":text("edited")}},"models":[{"original":"old","id":"new","fields":{}}]}]});
     fs::write(&path, file.replace("future_flag = 37", "future_flag = 42")).unwrap();
@@ -319,6 +378,7 @@ custom = "private-model-metadata"
         "private-unknown",
         "private-query",
         "private-model-metadata",
+        "input_modalities = [\"image\", \"text\", \"image\"]",
         "[providers.renamed]",
         "id = \"new\"",
         "name = \"edited\"",

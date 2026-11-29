@@ -1,10 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  The pilot packages the Firebase Messaging SDK but does not request a token
-  yet. Disable automatic registration so merely launching the pilot does not
-  contact Firebase. A later, explicit register()/onRegistered flow turns this
-  on deliberately.
--->
+<!-- Both opt-in APK variants register for Messaging only after user opt-in. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The pilot is the only build that asks for alert display. The normal
          no-config APK keeps its existing permission set. -->

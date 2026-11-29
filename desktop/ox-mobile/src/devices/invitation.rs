@@ -1,0 +1,149 @@
+use super::{Mobile, button, column, section};
+use crate::device_invitation::{Owner, PairingCode};
+use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Task, Window};
+use gpui_component::Disableable as _;
+use ox_host_web::client::{self, PairedClient};
+use serde_json::json;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Default)]
+pub(super) struct State {
+    generation: u64,
+    request: Option<Task<()>>,
+    expiry: Option<Task<()>>,
+    code: Option<PairingCode>,
+    notice: Option<&'static str>,
+}
+
+impl State {
+    pub(super) fn leave(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+}
+
+fn is_current(owner: &Owner, app: &Mobile) -> bool {
+    owner.owns(
+        app.devices.invitation.generation,
+        app.devices.visible,
+        app.client.as_ref().map(PairedClient::local_pairing_id),
+        &app.origin,
+    )
+}
+
+async fn issue(client: PairedClient, origin: String) -> Option<PairingCode> {
+    let reply = client
+        .settings(json!({"action":"pair_device"}))
+        .await
+        .ok()?;
+    PairingCode::from_reply(
+        serde_json::from_value(reply).ok()?,
+        &origin,
+        SystemTime::now(),
+        Instant::now(),
+    )
+}
+
+fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<Mobile>) {
+    if !is_current(&owner, app) || app.devices.busy {
+        return;
+    }
+    let state = &mut app.devices.invitation;
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| state.request.is_none() && state.code.is_none())
+    else {
+        return;
+    };
+    let origin = owner.origin.clone();
+    state.notice = None;
+    let request =
+        cx.background_spawn(async move { client::runtime().ok()?.block_on(issue(client, origin)) });
+    state.request = Some(cx.spawn_in(window, async move |view, cx| {
+        let code = request.await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            if !is_current(&owner, app) {
+                return;
+            }
+            let state = &mut app.devices.invitation;
+            state.request = None;
+            if let Some(code) = code {
+                state.code = Some(code);
+                state.expiry = Some(cx.spawn_in(window, async move |view, cx| {
+                    loop {
+                        let Ok(Some(pause)) = view.update_in(cx, |app, _, cx| {
+                            if !is_current(&owner, app) {
+                                return None;
+                            }
+                            let state = &mut app.devices.invitation;
+                            let remaining = state
+                                .code
+                                .as_ref()
+                                .and_then(|code| code.remaining(Instant::now()));
+                            if remaining.is_none() {
+                                state.code = None;
+                                state.notice = Some("Pairing code expired.");
+                            }
+                            cx.notify();
+                            remaining.map(|remaining| remaining.min(Duration::from_secs(15)))
+                        }) else {
+                            break;
+                        };
+                        cx.background_executor().timer(pause).await;
+                    }
+                }));
+            } else {
+                state.notice = Some("Could not create a pairing code on this host.");
+            }
+            cx.notify();
+        });
+    }));
+    cx.notify();
+}
+
+pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let state = &app.devices.invitation;
+    let mut view = column().child(section("One-time pairing code", cx));
+    if let Some(code) = &state.code
+        && let Some(remaining) = code.remaining(Instant::now())
+    {
+        let minutes = remaining.as_millis().div_ceil(60_000);
+        return view
+            .child("Use the same Tailscale login on the other phone.")
+            .child(format!("Host address: {}", code.address))
+            .child(format!("Pairing code: {}", code.code))
+            .child(if minutes <= 1 {
+                "Expires within a minute".into()
+            } else {
+                format!("Expires within {minutes} minutes")
+            });
+    }
+    if let Some(notice) = state.notice {
+        view = view.child(notice);
+    }
+    if let Some(client) = &app.client {
+        let owner = Owner {
+            generation: state.generation,
+            pairing: client.local_pairing_id().to_owned(),
+            origin: app.origin.clone(),
+        };
+        view = view.child(
+            button(
+                "create-pairing-code",
+                if state.request.is_some() {
+                    "Creating pairing code…"
+                } else {
+                    "Create one-time pairing code"
+                },
+            )
+            .disabled(app.devices.busy || state.request.is_some() || state.code.is_some())
+            .on_click(cx.listener(move |app, _, window, cx| {
+                create(app, owner.clone(), window, cx);
+            })),
+        );
+    }
+    view
+}

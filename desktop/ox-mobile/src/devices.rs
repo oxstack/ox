@@ -21,6 +21,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod invitation;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Class {
@@ -104,12 +106,14 @@ pub(crate) struct Devices {
     request: Option<Task<()>>,
     polling: Option<Task<()>>,
     visible: bool,
+    invitation: invitation::State,
 }
 
 impl Devices {
     pub(crate) fn leave(&mut self) {
         self.visible = false;
         self.polling = None;
+        self.invitation.leave();
     }
 }
 
@@ -358,6 +362,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         })
         .when_some(snapshot, |view, reply| {
             view.child(pairing_window(app, reply, busy, cx))
+                .child(invitation::controls(app, cx))
                 .when(!reply.pending.is_empty(), |view| {
                     view.child(section("Waiting to pair", cx)).children(
                         reply

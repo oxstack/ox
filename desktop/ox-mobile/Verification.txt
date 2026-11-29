@@ -105,6 +105,14 @@ and both actions. Submitting an empty form kept the dialog open and focused
 the host field. Cancel returned to OX Mobile, and reopening showed two empty
 fields. On this emulator both debug variants crashed during graphics setup.
 
+An opt-in launcher test used the same API 36 screen at 200% font scale with
+TalkBack 16.0 enabled in a loopback-only emulator. On unpaired startup, TalkBack
+highlighted the native Pair with OX host button. Opening it showed the native
+form. Cancel and Android Back returned to the launcher, and Back from the
+launcher dismissed it. The stock GPUI tree still exposed unlabeled containers.
+Physical TalkBack traversal and spoken feedback, VoiceOver, and a live pairing
+remain open.
+
 vphone-linux follow-up
 ----------------------
 I tested vphone-linux at 5c4e0ec33c0189ee10d484d965848b3b9d37e39f.

@@ -12,7 +12,7 @@
         android:usesCleartextTraffic="false">
         <activity
             android:name="dev.gpui.mobile.GpuiInputActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="ox_mobile" />
@@ -22,6 +22,10 @@
             </intent-filter>
         </activity>
         <activity android:name="dev.gpui.mobile.GpuiPathPicker" android:exported="false" />
+        <activity
+            android:name="dev.ox.mobile.OXImagePickerActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity
             android:name="dev.ox.mobile.OXQrScannerActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"

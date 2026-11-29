@@ -1845,4 +1845,92 @@ mod tests {
         assert!(!text.contains("installation"));
         assert!(!text.contains("error"));
     }
+
+    #[tokio::test]
+    async fn native_push_routing_hint_requires_the_enrolled_phones_signed_opt_in() {
+        use crate::admin::DeviceClass;
+        use crate::push_relay::{Provider, RoutingToken, enrollment};
+        use live::{Live, Req, pair_device, send, settings_body, start, write_relay_config};
+
+        const STATUS: &str = r#"{"action":"native_push_status"}"#;
+        const HINT: &str = r#"{"action":"native_push_status","routing_hint_version":1}"#;
+
+        async fn status(live: &Live, cookie: &str, body: &str) -> (u16, String) {
+            let (status, mut stream) = send(
+                live.addr,
+                Req {
+                    method: "POST",
+                    path: "/api/settings",
+                    cookie: Some(cookie),
+                    body,
+                    ..Req::default()
+                },
+                true,
+            )
+            .await;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            (status, reply)
+        }
+
+        let live = start().await;
+        write_relay_config(&live);
+        let device = enrollment::DeviceId::new(&live.id).unwrap();
+        let mut store = enrollment::Store::open(live.state_dir()).unwrap();
+        store
+            .enroll(
+                &device,
+                Provider::Apns,
+                &RoutingToken::new("routing-token-fixture").unwrap(),
+            )
+            .unwrap();
+        let pending = store.pending_registration(&device).unwrap();
+        let id = pending.installation_id();
+        store
+            .confirm_registration(&device, id, pending.generation())
+            .unwrap();
+
+        let (code, reply) =
+            status(&live, &live.cookie, &settings_body(&live, &live.id, STATUS)).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            json!({"status": "enabled"})
+        );
+
+        let (code, reply) =
+            status(&live, &live.cookie, &settings_body(&live, &live.id, HINT)).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            json!({"status": "enabled", "routing_hint": id.routing_hint_v1()})
+        );
+
+        let (other_cookie, other) = pair_device(&live, DeviceClass::Phone);
+        let (code, reply) = status(&live, &other_cookie, &settings_body(&live, &other, HINT)).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            json!({"status": "disabled"})
+        );
+
+        for request in [
+            r#"{"action":"native_push_status","routing_hint_version":2}"#,
+            r#"{"action":"native_push_status","routing_hint_version":1,"id":"other"}"#,
+        ] {
+            assert_eq!(
+                status(
+                    &live,
+                    &live.cookie,
+                    &settings_body(&live, &live.id, request)
+                )
+                .await
+                .0,
+                400
+            );
+        }
+        let revoked_request = settings_body(&live, &live.id, HINT);
+        live.app.state.lock().unwrap().revoke(&live.id).unwrap();
+        assert_eq!(status(&live, &live.cookie, &revoked_request).await.0, 403);
+    }
 }

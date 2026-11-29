@@ -54,7 +54,7 @@ fi
 # click_action to the existing exported GPUI activity as an implicit-intent
 # filter. The base manifest keeps the launcher filter, and no new exported
 # component is introduced.
-pilot_manifest="$pilot/app/src/debug/AndroidManifest.xml"
+pilot_manifest="$pilot/app/src/fcm/AndroidManifest.xml"
 grep -Fq '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest" ||
     die "the pilot overlay must extend the existing GPUI activity without changing its export"
 grep -Fq '<action android:name="dev.ox.mobile.action.APPROVAL" />' "$pilot_manifest" ||
@@ -89,14 +89,22 @@ if grep -Eq 'latest\.(release|integration)' "$pilot"/*.kts "$pilot"/app/*.kts ||
     die "the pilot must not use dynamic dependency versions"
 fi
 grep -Fq 'manifest.srcFile("../../AndroidManifest.xml")' "$pilot/app/build.gradle.kts" || die "the pilot must reuse the normal manifest"
+for variant in debug release; do
+    grep -Fq "getByName(\"$variant\").manifest.srcFile(messagingManifest)" "$pilot/app/build.gradle.kts" ||
+        die "the $variant pilot must include the same Firebase manifest"
+done
+grep -Fq 'signingConfig = null' "$pilot/app/build.gradle.kts" ||
+    die "the release variant must not have a signing configuration"
+grep -Fq 'isDebuggable = false' "$pilot/app/build.gradle.kts" ||
+    die "the release variant must not be debuggable"
 grep -Fq 'googleServicesJsonFiles.set' "$pilot/app/build.gradle.kts" || die "the pilot must use the explicit app configuration path"
 grep -Fq 'java.srcDirs(gpuiJavaDir, "../../java", "../../fcm-pilot/java")' "$pilot/app/build.gradle.kts" || die "the pilot must compile its own Java sources only in the pilot project"
-grep -Fq 'firebase_messaging_auto_init_enabled' "$pilot/app/src/debug/AndroidManifest.xml" || die "automatic Firebase registration must stay off"
-grep -Fq 'android:value="false"' "$pilot/app/src/debug/AndroidManifest.xml" || die "automatic Firebase registration is not false"
-grep -Fq 'firebase_messaging_installation_id_enabled' "$pilot/app/src/debug/AndroidManifest.xml" || die "the installation-ID registration API must be explicitly enabled"
-grep -Fq 'android:value="true"' "$pilot/app/src/debug/AndroidManifest.xml" || die "the installation-ID registration API is not true"
-grep -Fq 'POST_NOTIFICATIONS' "$pilot/app/src/debug/AndroidManifest.xml" || die "the pilot must request the notification permission"
-grep -Fq 'com.google.firebase.MESSAGING_EVENT' "$pilot/app/src/debug/AndroidManifest.xml" || die "the pilot service has no Messaging event filter"
+grep -Fq 'firebase_messaging_auto_init_enabled' "$pilot_manifest" || die "automatic Firebase registration must stay off"
+grep -Fq 'android:value="false"' "$pilot_manifest" || die "automatic Firebase registration is not false"
+grep -Fq 'firebase_messaging_installation_id_enabled' "$pilot_manifest" || die "the installation-ID registration API must be explicitly enabled"
+grep -Fq 'android:value="true"' "$pilot_manifest" || die "the installation-ID registration API is not true"
+grep -Fq 'POST_NOTIFICATIONS' "$pilot_manifest" || die "the pilot must request the notification permission"
+grep -Fq 'com.google.firebase.MESSAGING_EVENT' "$pilot_manifest" || die "the pilot service has no Messaging event filter"
 
 # The bridge is opt-in: the normal script leaves the Cargo feature off, and the
 # pilot builds the adapter library only after the no-config APK succeeded.
@@ -112,6 +120,10 @@ for source in OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java; do
     grep -Fq "android/java/dev/ox/mobile/$source" "$normal_build" || die "the normal build lost $source"
 done
 grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"' "$mobile/build-android-fcm.sh" || die "the pilot must build the adapter library explicitly"
+grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target" --unsigned' "$mobile/build-android-fcm.sh" ||
+    die "the unsigned pilot must build the release Rust adapter without the normal packaging"
+grep -Fq ':app:assembleRelease' "$mobile/build-android-fcm.sh" ||
+    die "the unsigned pilot must assemble the release variant"
 grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo feature is missing"
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"
@@ -481,5 +493,35 @@ if OX_FIREBASE_GOOGLE_SERVICES_JSON="$inside" "$mobile/build-android-fcm.sh" --v
     die "the pilot accepted an app configuration inside the checkout"
 fi
 grep -Fq 'inside the checkout' "$check_root/inside.err" || die "the in-checkout error is not actionable"
+
+if env -u OX_ANDROID_VERSION_CODE OX_FIREBASE_GOOGLE_SERVICES_JSON="$valid" \
+        "$mobile/build-android-fcm.sh" aarch64-linux-android --unsigned \
+        >/dev/null 2>"$check_root/version-code.err"; then
+    die "the unsigned release accepted a missing version code"
+fi
+grep -Fq 'OX_ANDROID_VERSION_CODE' "$check_root/version-code.err" ||
+    die "the missing release version code error is not actionable"
+
+if env -u OX_ANDROID_VERSION_NAME OX_ANDROID_VERSION_CODE=42 OX_FIREBASE_GOOGLE_SERVICES_JSON="$valid" \
+        "$mobile/build-android-fcm.sh" aarch64-linux-android --unsigned \
+        >/dev/null 2>"$check_root/version-name.err"; then
+    die "the unsigned release accepted a missing version name"
+fi
+grep -Fq 'OX_ANDROID_VERSION_NAME' "$check_root/version-name.err" ||
+    die "the missing release version name error is not actionable"
+
+for version_code in 0 2147483648; do
+    if OX_ANDROID_VERSION_CODE="$version_code" OX_ANDROID_VERSION_NAME=fixture \
+        OX_FIREBASE_GOOGLE_SERVICES_JSON="$valid" \
+        ANDROID_HOME="$check_root/sdk" JAVA_HOME="$check_root/jdk" \
+        CARGO_TARGET_DIR="$check_root/target" OX_ANDROID_FCM_CACHE="$check_root/fcm" \
+        OX_ANDROID_FCM_GRADLE_USER_HOME="$check_root/gradle" \
+        "$mobile/build-android-fcm.sh" aarch64-linux-android --unsigned \
+        >/dev/null 2>"$check_root/invalid-version.err"; then
+        die "the unsigned release accepted an out-of-range version code"
+    fi
+    grep -Fq 'The Android version code must be a positive 32-bit integer.' "$check_root/invalid-version.err" ||
+        die "the unsigned release did not enforce the normal version code range"
+done
 
 printf 'Android Firebase pilot checks passed.\n'

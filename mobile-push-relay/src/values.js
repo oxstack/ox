@@ -9,6 +9,12 @@ export const PROVIDER_TOKEN_PATTERN = /^[\x21-\x7E]{8,4096}$/;
 export const EVENT_REF_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 
 // A host or installation identifier is authenticated and opaque before the
-// store sees it. The relay never parses it and never uses it as a secret; it
-// only refuses control characters and unbounded values.
+// store sees it. The store accepts bounded printable values, including IDs
+// issued before the current paired installation format.
 export const OPAQUE_ID_PATTERN = /^[\x21-\x7E]{1,128}$/;
+
+/** An exact, unpadded base64url encoding of 32 bytes. */
+export function isCanonicalBase64Url32(value) {
+  return typeof value === 'string' && value.length === 43 &&
+    Buffer.from(value, 'base64url').toString('base64url') === value;
+}

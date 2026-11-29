@@ -844,7 +844,7 @@ mod tests {
     fn typed_intent_keeps_a_malformed_hint_distinct_from_a_legacy_tap() {
         let reference = canonical_ref(0);
         let hint = canonical_ref(1);
-        let legacy = ApprovalRef::from_intent(&[reference.clone()]).unwrap();
+        let legacy = ApprovalRef::from_intent(std::slice::from_ref(&reference)).unwrap();
         let invalid = ApprovalRef::from_intent(&[reference.clone(), String::new()]).unwrap();
         let routed = ApprovalRef::from_intent(&[reference, hint.clone()]).unwrap();
         assert_eq!(legacy.pairing_hint(), &TapHint::Legacy);

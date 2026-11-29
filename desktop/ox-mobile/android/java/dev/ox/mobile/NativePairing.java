@@ -2,10 +2,22 @@ package dev.ox.mobile;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Application;
+import android.app.Dialog;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.os.Bundle;
 import android.os.Looper;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.view.Window;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -18,14 +30,180 @@ import java.util.concurrent.ExecutionException;
 public final class NativePairing {
     private NativePairing() {}
 
-    public static String[] prompt(Activity activity) {
+    // All state below is read and updated only on Android's UI thread.
+    private static Entry entry;
+    private static AlertDialog form;
+    private static Activity formActivity;
+    private static long formEntry;
+    private static boolean watching;
+
+    private static final Application.ActivityLifecycleCallbacks LIFECYCLE =
+            new Application.ActivityLifecycleCallbacks() {
+        public void onActivityCreated(Activity ignored, Bundle state) {}
+        public void onActivityStarted(Activity ignored) {}
+        public void onActivityResumed(Activity activity) {
+            if (ownsEntry(activity)) entry.setResumed(true);
+        }
+        public void onActivityPaused(Activity activity) {
+            if (ownsEntry(activity)) entry.setResumed(false);
+        }
+        public void onActivityStopped(Activity activity) {
+            if (formActivity == activity && form != null) form.dismiss();
+        }
+        public void onActivitySaveInstanceState(Activity ignored, Bundle state) {}
+        public void onActivityDestroyed(Activity activity) {
+            if (ownsEntry(activity)) clearEntry();
+            if (formActivity == activity && form != null) form.dismiss();
+        }
+    };
+
+    private static void observe(Activity activity) {
+        if (!watching) {
+            activity.getApplication().registerActivityLifecycleCallbacks(LIFECYCLE);
+            watching = true;
+        }
+    }
+
+    private static boolean ownsEntry(Activity activity) {
+        return entry != null && entry.activity == activity;
+    }
+
+    private static void clearEntry() {
+        Entry previous = entry;
+        entry = null;
+        if (previous != null) {
+            previous.dispose();
+            if (formEntry == previous.ticket && form != null) form.dismiss();
+        }
+    }
+
+    public static void setEntry(Activity activity, long ticket) {
+        activity.runOnUiThread(() -> {
+            if (ticket == 0) {
+                if (ownsEntry(activity)) clearEntry();
+                return;
+            }
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            if (ownsEntry(activity) && entry.ticket == ticket) return;
+            clearEntry();
+            observe(activity);
+            entry = new Entry(activity, ticket);
+            entry.sync();
+        });
+    }
+
+    private static final class Entry
+            implements AccessibilityManager.TouchExplorationStateChangeListener,
+                       ViewTreeObserver.OnWindowFocusChangeListener {
+        final Activity activity;
+        final long ticket;
+        final AccessibilityManager accessibility;
+        final View decor;
+        private boolean resumed;
+        private boolean dismissed;
+        private Dialog dialog;
+
+        Entry(Activity activity, long ticket) {
+            this.activity = activity;
+            this.ticket = ticket;
+            accessibility = activity.getSystemService(AccessibilityManager.class);
+            decor = activity.getWindow().getDecorView();
+            resumed = activity.hasWindowFocus();
+            decor.getViewTreeObserver().addOnWindowFocusChangeListener(this);
+            if (accessibility != null) accessibility.addTouchExplorationStateChangeListener(this);
+        }
+
+        @Override public void onWindowFocusChanged(boolean focused) {
+            // The launcher's own window moves focus off the original surface.
+            // Activity callbacks own the transition to the background.
+            if (focused) setResumed(true);
+        }
+
+        @Override public void onTouchExplorationStateChanged(boolean enabled) {
+            if (!enabled) dismissed = false;
+            sync();
+        }
+
+        void setResumed(boolean value) {
+            resumed = value;
+            sync();
+        }
+
+        boolean available() {
+            return entry == this && resumed && !dismissed
+                && !activity.isFinishing() && !activity.isDestroyed()
+                && decor.isAttachedToWindow()
+                && accessibility != null && accessibility.isTouchExplorationEnabled();
+        }
+
+        void sync() {
+            if (!available()) {
+                hide();
+                return;
+            }
+            if (dialog != null || form != null) return;
+            // NativeActivity owns its surface. Use a separate app dialog
+            // window so the platform actually draws this focusable button.
+            Dialog launcher = new Dialog(activity);
+            launcher.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            launcher.setCanceledOnTouchOutside(false);
+            Button button = new Button(activity);
+            button.setText("Pair with OX host");
+            button.setMinimumHeight(dp(activity, 48));
+            button.setOnClickListener(unused -> {
+                if (available() && form == null) nativeOpenEntry(ticket);
+            });
+            launcher.setContentView(button);
+            Window window = launcher.getWindow();
+            if (window == null) return;
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+            window.setLayout(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.setGravity(Gravity.BOTTOM | Gravity.END);
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.x = dp(activity, 12);
+            params.y = dp(activity, 12);
+            window.setAttributes(params);
+            launcher.setOnDismissListener(unused -> {
+                if (dialog == launcher) {
+                    dialog = null;
+                    dismissed = true;
+                }
+            });
+            dialog = launcher;
+            try {
+                launcher.show();
+            } catch (WindowManager.BadTokenException ignored) {
+                dialog = null;
+            }
+        }
+
+        private void hide() {
+            Dialog shown = dialog;
+            dialog = null;
+            if (shown != null) shown.dismiss();
+        }
+
+        void dispose() {
+            if (accessibility != null) accessibility.removeTouchExplorationStateChangeListener(this);
+            ViewTreeObserver observer = decor.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnWindowFocusChangeListener(this);
+            hide();
+        }
+    }
+
+    public static String[] prompt(Activity activity, long ticket) {
         if (Looper.myLooper() == Looper.getMainLooper()) return null;
         CompletableFuture<String[]> result = new CompletableFuture<>();
         activity.runOnUiThread(() -> {
-            if (activity.isFinishing() || activity.isDestroyed()) {
+            if (activity.isFinishing() || activity.isDestroyed() || form != null
+                    || (ticket != 0 && (!ownsEntry(activity) || entry.ticket != ticket
+                        || !entry.available()))) {
                 result.complete(null);
                 return;
             }
+            observe(activity);
             LinearLayout fields = new LinearLayout(activity);
             fields.setOrientation(LinearLayout.VERTICAL);
             int padding = Math.round(24 * activity.getResources().getDisplayMetrics().density);
@@ -46,8 +224,29 @@ public final class NativePairing {
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Pair", null)
                 .create();
-            dialog.setOnDismissListener(unused -> result.complete(null));
-            dialog.show();
+            dialog.setOnDismissListener(unused -> {
+                if (form == dialog) {
+                    form = null;
+                    formActivity = null;
+                    formEntry = 0;
+                }
+                host.getText().clear();
+                code.getText().clear();
+                result.complete(null);
+                if (ownsEntry(activity)) entry.sync();
+            });
+            form = dialog;
+            formActivity = activity;
+            formEntry = ticket;
+            try {
+                dialog.show();
+            } catch (WindowManager.BadTokenException ignored) {
+                form = null;
+                formActivity = null;
+                formEntry = 0;
+                result.complete(null);
+                return;
+            }
             if (dialog.getWindow() != null) {
                 dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             }
@@ -59,8 +258,6 @@ public final class NativePairing {
                     return;
                 }
                 result.complete(new String[] { address, code.getText().toString() });
-                host.getText().clear();
-                code.getText().clear();
                 dialog.dismiss();
             });
         });
@@ -77,11 +274,15 @@ public final class NativePairing {
     public static void showError(Activity activity, String message) {
         activity.runOnUiThread(() -> {
             if (!activity.isFinishing() && !activity.isDestroyed()) {
-                new AlertDialog.Builder(activity)
-                    .setTitle("Pairing failed")
-                    .setMessage(message)
-                    .setPositiveButton("OK", null)
-                    .show();
+                try {
+                    new AlertDialog.Builder(activity)
+                        .setTitle("Pairing failed")
+                        .setMessage(message)
+                        .setPositiveButton("OK", null)
+                        .show();
+                } catch (WindowManager.BadTokenException ignored) {
+                    // Rust still shows the pairing error on the Pair screen.
+                }
             }
         });
     }
@@ -93,6 +294,7 @@ public final class NativePairing {
         edit.setId(View.generateViewId());
         edit.setSingleLine(true);
         edit.setInputType(type);
+        edit.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         edit.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         edit.setSaveEnabled(false);
         title.setLabelFor(edit.getId());
@@ -100,4 +302,10 @@ public final class NativePairing {
         fields.addView(edit);
         return edit;
     }
+
+    private static int dp(Activity activity, int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private static native void nativeOpenEntry(long ticket);
 }
