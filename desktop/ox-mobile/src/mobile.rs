@@ -2664,52 +2664,48 @@ impl Mobile {
             1 => "1 changed file".to_owned(),
             count => format!("{count} changed files"),
         };
-        let mut view = view
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(count),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Read-only. Tap a file to open one bounded patch."),
-            );
+        let mut view = view.child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(count),
+        );
 
         for (index, (path, patches)) in files.into_iter().enumerate() {
-            let path = if path.is_empty() {
-                "Patch".to_owned()
+            let label = if path.is_empty() {
+                "Unnamed file"
             } else {
-                path.to_owned()
+                path
             };
-            let shown = state.shown(&path);
+            let shown = state.shown(path);
             if !patches
                 .iter()
                 .any(|patch| file_change::has_text(patch.diff.as_ref()))
             {
                 view = view.child(
-                    column().py_1().child(div().text_sm().child(path)).child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No patch text in this transcript."),
-                    ),
+                    column()
+                        .py_1()
+                        .child(div().text_sm().child(label.to_owned()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No patch text in this transcript."),
+                        ),
                 );
                 continue;
             }
 
             let open = shown.is_some();
-            let toggle_path = path.clone();
+            let toggle_path = path.to_owned();
             view = view.child(
                 button(
                     SharedString::from(format!("review-file-{index}")),
-                    format!("{} {path}", if open { "▾" } else { "▸" }),
+                    format!("{} {label}", if open { "▾" } else { "▸" }),
                 )
                 .w_full()
                 .accessibility_label(format!(
-                    "{} patch for {path}",
+                    "{} patch for {label}",
                     if open { "Hide" } else { "Show" }
                 ))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -2752,7 +2748,7 @@ impl Mobile {
                     .into_iter()
                     .filter_map(|(label, next)| next.map(|next| (label, next)))
                     .map(|(label, next)| {
-                        let key = path.clone();
+                        let key = path.to_owned();
                         button(
                             SharedString::from(format!("review-page-{index}-{next}")),
                             label,
