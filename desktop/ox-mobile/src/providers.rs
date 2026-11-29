@@ -1015,7 +1015,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             if test.is_some_and(|test| test.result.is_none()) {
                 "Testing…"
             } else {
-                "Test saved connection"
+                "Test connection"
             },
         )
         .accessibility_label(format!("Test saved connection for {id}"))
