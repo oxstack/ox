@@ -13,7 +13,6 @@ pub mod client;
 pub mod discovery;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod host_profile;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod host_updates;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod inventory;
