@@ -26,6 +26,13 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+On iPhone, open **Host settings → Approval alerts** on a paired host.
+**Turn on** asks for iOS notification permission and enrolls with that host.
+The setting shows **On** after the host confirms enrollment. If permission is
+off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
+saves your choice on the phone and updates the current host. Use **Check
+again** after reconnecting if an update could not reach the host.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -56,6 +63,22 @@ this phone, revokes another device, and approves or declines a device waiting
 in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Claude,
+Antigravity and a general terminal are later changes.
 
 ## Live Activity prototype (experimental, opt-in)
 

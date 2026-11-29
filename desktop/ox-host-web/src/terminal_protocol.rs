@@ -16,6 +16,46 @@ pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
 }
 
+/// The stock ChatGPT device sign-in page, when the terminal shows it.
+///
+/// `codex login --device-auth` prints `https://auth.openai.com/codex/device`
+/// and the one-time code separately (verified against codex-cli 0.172.0 and
+/// OpenAI's [headless login documentation](https://learn.chatgpt.com/docs/auth)).
+/// The phone may hand this exact page to the system browser after a tap, so
+/// every other URL that happens to appear in the output is ignored: a
+/// look-alike host, a port, credentials, a different path or any query is
+/// not the stock page.
+pub fn codex_device_url(screen: &str) -> Option<String> {
+    screen.split_ascii_whitespace().find_map(|candidate| {
+        let end = candidate
+            .find(['<', '>', '"', '\''])
+            .unwrap_or(candidate.len());
+        let url = url::Url::parse(candidate.get(..end)?).ok()?;
+        (url.scheme() == "https"
+            && url.host_str() == Some("auth.openai.com")
+            && url.port().is_none()
+            && url.path() == "/codex/device"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then(|| url.to_string())
+    })
+}
+
+/// Read the code on the line following the stock Codex device prompt.
+pub fn codex_device_code(screen: &str) -> Option<&str> {
+    let mut lines = screen.lines();
+    lines.find(|line| line.contains("Enter this one-time code"))?;
+    let code = lines.map(str::trim).find(|line| !line.is_empty())?;
+    ((6..=32).contains(&code.len())
+        && code.contains('-')
+        && code
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())))
+    .then_some(code)
+}
+
 #[derive(Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
@@ -198,5 +238,55 @@ mod tests {
         assert!(!size_allowed(MAX_ROWS + 1, MAX_COLS));
         assert!(!size_allowed(MIN_ROWS, MIN_COLS - 1));
         assert!(!size_allowed(MAX_ROWS, MAX_COLS + 1));
+    }
+
+    #[test]
+    fn only_the_stock_codex_device_page_is_opened() {
+        let stock = "\
+Follow these steps to sign in with ChatGPT using device code authorization:
+1. Open this link in your browser and sign in to your account
+   https://auth.openai.com/codex/device
+2. Enter this one-time code
+   ABCD-1234
+(expires in 15 minutes)";
+        assert_eq!(
+            codex_device_url(stock).as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        // The host may also hand the complete line over on its own.
+        assert_eq!(
+            codex_device_url("https://auth.openai.com/codex/device").as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        // A screen without the exact stock page yields no link at all, so
+        // nothing else the program prints can reach the browser.
+        for screen in [
+            "no link here",
+            "https://auth.openai.com.evil.test/codex/device",
+            "http://auth.openai.com/codex/device",
+            "https://auth.openai.com@evil.test/codex/device",
+            "https://auth.openai.com:8443/codex/device",
+            "https://auth.openai.com/codex/device/extra",
+            "https://auth.openai.com/codex/device?next=https://evil.test",
+            "https://evil.test/?next=https://auth.openai.com/codex/device",
+            "https://chatgpt.com/codex/device",
+            "https://accounts.google.com/o/oauth2/auth?client_id=x",
+        ] {
+            assert_eq!(codex_device_url(screen), None, "{screen}");
+        }
+    }
+    #[test]
+    fn device_code_requires_the_stock_prompt_and_a_code_shaped_line() {
+        assert_eq!(
+            codex_device_code(
+                "2. Enter this one-time code (expires in 15 minutes)\n  ABCD-EFGH-1234 "
+            ),
+            Some("ABCD-EFGH-1234")
+        );
+        assert_eq!(codex_device_code("ABCD-EFGH-1234"), None);
+        assert_eq!(
+            codex_device_code("Enter this one-time code\nhttps://example.test/token"),
+            None
+        );
     }
 }

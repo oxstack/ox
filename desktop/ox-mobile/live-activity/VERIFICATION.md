@@ -53,3 +53,43 @@ Darwin simulator link was not run. The Swift driver invocation, the static
 libraries' autolink needs and `nm` output for the real Mach-O binaries still
 need one run on an Apple runner or Xcode host. Run the checker there against
 the standard and opt-in app binaries as shown in the README.
+
+## C shim ordering (this slice)
+
+The shim no longer starts one unstructured Task per C call. Each of
+`ox_live_activity_start`, `ox_live_activity_update` and `ox_live_activity_end`
+copies its arguments synchronously, then submits an
+`OXSessionLiveActivityRequest` to a single `OXSessionLiveActivityDispatcher`.
+The dispatcher holds one pending request and one in-flight request and awaits
+the existing `OXSessionLiveActivityBridge` before taking the next. A request
+made before `end` therefore cannot run after it, even across an ActivityKit
+await, and a burst of updates coalesces to the last requested phase. The C
+symbols and their signatures are unchanged.
+
+Checked on this Linux host:
+
+- All 28 contract tests pass, including five new checks that the phase is
+  copied before dispatch, that the C functions only submit to the dispatcher,
+  that the dispatcher keeps one pending request and awaits each handler call,
+  and that its request cases mirror start/update/end.
+- `bash -n desktop/ox-mobile/build.sh` still parses. The opt-in glob
+  `Sources/OXSessionLiveActivity/*.swift` picks up the new dispatcher file, so
+  `build.sh` needs no change.
+
+Not verified here: this host has no Swift toolchain, so the new
+`Tests/OXSessionLiveActivityTests` ordering tests and the shim were not
+compiled. Recommended checks on a host with Swift:
+
+```sh
+# Platform-neutral dispatcher ordering tests (Linux Swift or macOS).
+cd desktop/ox-mobile/live-activity
+swift test --build-system native --jobs 3
+
+# Apple type-check and link of the shim against the existing bridge.
+OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+```
+
+The second command compiles `OXSessionActivity`, `OXSessionLiveActivity`
+(including the dispatcher) and `OXLiveActivityCShim.swift` with the iPhone
+simulator SDK and links them into the opt-in app, which exercises the
+concurrency checking and the `@_cdecl` signatures on Apple Swift.
