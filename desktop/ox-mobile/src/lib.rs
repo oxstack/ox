@@ -1,24 +1,40 @@
-#![cfg(any(target_os = "ios", target_os = "android"))]
+#![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(target_os = "android")]
 mod android_qr;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod catalog;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
 mod ios_qr;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(target_os = "android")]
 mod qr_decode;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod updates;
 
+#[cfg(target_os = "android")]
+mod android_ime;
+
+pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
     App, AppContext, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, WindowOptions, div,
 };
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui_component::Root;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElement {
     // Dismissing the system keyboard can leave the GPUI editor focused.
     div()
@@ -30,6 +46,7 @@ fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElem
         })
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn launch(cx: &mut App) {
     gpui_component::init(cx);
     cx.open_window(WindowOptions::default(), |window, cx| {

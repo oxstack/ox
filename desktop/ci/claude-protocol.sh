@@ -8,11 +8,19 @@ latest=$(npm view @anthropic-ai/claude-code@latest version)
 ox=$(realpath "${1:?pass the path to the built OX helper}")
 OX_CLAUDE_WORKBENCH_TEST_BIN=$(desktop/ci/test-bin.sh ox-desktop --release -p ox-desktop)
 export OX_CLAUDE_WORKBENCH_TEST_BIN
+claude_platform=$(node -p '`${process.platform}-${process.arch}`')
+install_claude() {
+    local prefix=$1 version=$2
+    shift 2
+    # An optional dependency failure leaves an executable wrapper without its native binary.
+    npm install --prefix "$prefix" --no-audit --no-fund "$@" \
+        "@anthropic-ai/claude-code@$version" "@anthropic-ai/claude-code-$claude_platform@$version"
+}
 versions=("$floor")
 if [ "$latest" != "$floor" ]; then versions+=("$latest"); fi
 mkdir -p "$stage/home" "$stage/profile"
 for version in "${versions[@]}"; do
-    npm install --prefix "$stage/stock" --no-audit --no-fund "@anthropic-ai/claude-code@$version"
+    install_claude "$stage/stock" "$version"
     binary="$stage/stock/node_modules/.bin/claude"
     actual=$(env HOME="$stage/home" CLAUDE_CONFIG_DIR="$stage/profile" "$binary" --version)
     test "$actual" = "$version (Claude Code)"
@@ -34,8 +42,7 @@ for track in floor latest; do
         codex=$codex_latest
         if [[ "$cc" == "$floor" && "$codex" == "$codex_floor" ]]; then break; fi
     fi
-    npm install --prefix "$stage/titles" --no-audit --no-fund \
-        "@openai/codex@$codex" "@anthropic-ai/claude-code@$cc"
+    install_claude "$stage/titles" "$cc" "@openai/codex@$codex"
     python3 desktop/tests/stock_titles.py "$title_test" "$ox" \
         "$stage/titles/node_modules/.bin/codex" "$stage/titles/node_modules/.bin/claude"
 done

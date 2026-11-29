@@ -4,7 +4,7 @@ use crate::appearance::{AccentColor, Step};
 use crate::sidebar_state::{GroupingMode, SidebarState, ThreadMetaKey};
 mod discovery;
 use discovery::{Discovery, Location, Scope};
-pub(super) use discovery::{ParentLink, WorkerIndex};
+pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
 pub(crate) mod layout;
 mod palette;
 mod shortcuts;
@@ -26,7 +26,7 @@ use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::host_protocol::SessionOutcome;
 use ox_desk_core::runtime::{Billing, Runtime};
 use ox_desk_core::store::{Connection, Route, ThreadRow};
-use std::{ops::Range, path::PathBuf, time::Instant};
+use std::{collections::HashSet, ops::Range, path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 enum CatalogEntry {
@@ -178,6 +178,8 @@ pub struct Host {
     before_settings: Option<FocusHandle>,
     workers: Entity<WorkerIndex>,
     panes: Vec<Entity<Workbench>>,
+    /// Newly chosen OpenCode panes enter saved workspace state after the host is ready.
+    pending_opencode: HashSet<EntityId>,
     active: usize,
     models: Entity<Vec<String>>,
     // Replacing this task cancels delivery of older settings and provider results.
@@ -270,6 +272,7 @@ impl Host {
             if w.is_window_active() {
                 crate::sky::wake(cx);
             }
+            cx.notify();
         })
         .detach();
         let filter = crate::kit::field("", "Search threads…", false, window, cx);
@@ -318,6 +321,7 @@ impl Host {
             before_settings: None,
             workers,
             panes: vec![pane],
+            pending_opencode: HashSet::new(),
             active: 0,
             models,
             route_refresh,
@@ -621,7 +625,7 @@ impl Host {
             return;
         }
         let pane = self.panes[self.active].clone();
-        let (entries, runtime, owner) = {
+        let (entries, runtime, project, owner) = {
             let workbench = pane.read(cx);
             let Some(store) = &workbench.store else {
                 return self.open_all_models(window, cx);
@@ -630,12 +634,14 @@ impl Host {
             (
                 super::route_chip::composer_entries(store, owner.as_deref()),
                 store.profile().route.runtime,
+                workbench.project.clone(),
                 owner,
             )
         };
         let picker = cx.new(|cx| {
             ModelPicker::new(self.link.clone(), entries, window, cx)
                 .with_runtime(runtime)
+                .with_local_opencode(project, cx)
                 .with_route_catalog(&self.models, cx)
         });
         let subscription = cx.subscribe_in(
@@ -1172,7 +1178,9 @@ impl Host {
                 let (project, same_route, carried) = owner.update(cx, |view, _| {
                     let same_route = view.route == event.0;
                     let carried = view.store.as_mut().and_then(|store| {
-                        if store.selected().is_some() {
+                        // Preserve the original draft while a newly chosen OpenCode
+                        // route starts and checks the installed runtime's protocol.
+                        if store.selected().is_some() || event.0.runtime == Runtime::OpenCode {
                             return None;
                         }
                         let text = store.draft(None).to_owned();
@@ -1235,7 +1243,19 @@ impl Host {
             },
         )
         .detach();
-        cx.subscribe(pane, |s, _, _: &CatalogChanged, cx| {
+        cx.subscribe(pane, |s, owner, _: &CatalogChanged, cx| {
+            if s.pending_opencode.contains(&owner.entity_id())
+                && owner
+                    .read(cx)
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.state() == &Connection::Ready)
+            {
+                s.pending_opencode.remove(&owner.entity_id());
+                if owner == s.panes[s.active] {
+                    s.save_active_route(cx);
+                }
+            }
             s.refresh_palette_search(cx);
             cx.notify();
         })
@@ -1332,7 +1352,17 @@ impl Host {
         self.choose_route = None;
         self.search(self.filter.read(cx).value().trim().to_owned(), cx);
         self.panes[index].update(cx, |p, cx| p.set_front_in(true, window, cx));
-        let p = self.panes[index].read(cx);
+        if !self
+            .pending_opencode
+            .contains(&self.panes[index].entity_id())
+        {
+            self.save_active_route(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_active_route(&mut self, cx: &mut Context<Self>) {
+        let p = self.panes[self.active].read(cx);
         self.recent.remember(&p.project, &p.route);
         if let Err(err) = LastWorkspace::save(
             self.link
@@ -1343,7 +1373,6 @@ impl Host {
         ) {
             self.message = Some(err.to_string());
         }
-        cx.notify();
     }
     fn open(
         &mut self,
@@ -1362,7 +1391,8 @@ impl Host {
                 p.project == project && p.route == route
             })
             .unwrap_or_else(|| {
-                self.panes.push(Self::pane(
+                let is_opencode = route.runtime == Runtime::OpenCode;
+                let pane = Self::pane(
                     self.link.clone(),
                     self.workers.clone(),
                     project,
@@ -1372,7 +1402,11 @@ impl Host {
                     self.models.clone(),
                     window,
                     cx,
-                ));
+                );
+                if is_opencode {
+                    self.pending_opencode.insert(pane.entity_id());
+                }
+                self.panes.push(pane);
                 self.panes.len() - 1
             });
         self.switch(i, window, cx);
@@ -3167,6 +3201,7 @@ impl Host {
                     Runtime::Codex => activity::Cartridge::Codex,
                     Runtime::Claude => activity::Cartridge::Claude,
                     Runtime::Antigravity => activity::Cartridge::Antigravity,
+                    Runtime::OpenCode => activity::Cartridge::Api,
                 }
             };
             let project_name = project
@@ -3428,6 +3463,20 @@ impl Host {
         }
         let inline = !compact && self.sidebar_visible;
         let shown = inline || self.drawer_open;
+        let owns_top_chrome = !self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|ws| ws.read(cx).owns_top_chrome(cx));
+        let pane_top_chrome = owns_top_chrome && inline;
+        if let Some(preferences) = &self.preferences
+            && preferences.read(cx).top_chrome != pane_top_chrome
+        {
+            preferences.update(cx, |pref, cx| {
+                pref.top_chrome = pane_top_chrome;
+                cx.notify();
+            });
+        }
         self.running
             .update(cx, |r, cx| r.set_shown(shown && window.is_visible(), cx));
         let pane_width = window.viewport_size().width
@@ -3463,11 +3512,13 @@ impl Host {
         if pane.pane_width != pane_width
             || pane.host_caption != host_caption
             || pane.worker_update != worker_update
+            || pane.top_chrome != pane_top_chrome
         {
             self.panes[self.active].update(cx, |pane, cx| {
                 pane.pane_width = pane_width;
                 pane.host_caption = host_caption;
                 pane.worker_update = worker_update;
+                pane.top_chrome = pane_top_chrome;
                 cx.notify();
             });
         }
@@ -3635,27 +3686,95 @@ impl Host {
             | Some(SidebarInlineEdit::RenameSection { input, .. }) => Some(input.clone()),
             _ => None,
         };
-        let sidebar = col()
-            .w(sidebar_width)
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(p.nav))
-            // Signature header: the sky runs edge to edge, the OX mark and the borderless
-            // command button sit on the keyline.
-            .child(
-                row()
-                    .relative()
-                    .overflow_hidden()
-                    .h(px(56.))
-                    .flex_shrink_0()
-                    .px(gutter)
-                    .gap(px(SPACE_S))
-                    .justify_between()
-                    .child(activity::horizon(p, &crate::sky::now(cx)))
-                    .child(activity::marquee(p, hot, false))
-                    .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
-                        compact,
-                        |bar| {
+        let radii = gpui_component::window_corner_radii(window, cx);
+        let sidebar_toggle_key = if cfg!(target_os = "macos") {
+            "⌘B"
+        } else {
+            "Ctrl B"
+        };
+        let hide_sidebar_button = inline.then(|| {
+            crate::kit::icon(
+                p,
+                "hide-sidebar",
+                gpui_component::IconName::PanelLeftClose,
+                format!("Hide sidebar · {sidebar_toggle_key}"),
+                true,
+                cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+            )
+        });
+        let sidebar_leading = owns_top_chrome
+            .then(|| crate::chrome::leading_controls(p, window, cx))
+            .flatten();
+        let sidebar_header = if let Some(leading) = sidebar_leading {
+            // Continuous edge-to-edge Living Sky with native traffic lights (macOS) or
+            // left-side Linux CSD buttons floating cleanly in the upper 40 px drag band.
+            col()
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::SKY_HEADER_CHROME_HEIGHT))
+                .flex_shrink_0()
+                .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(
+                    crate::chrome::drag_strip("sidebar-titlebar", window, cx)
+                        .h(px(crate::chrome::TITLEBAR_HEIGHT))
+                        .w_full()
+                        .px(gutter)
+                        .gap(px(SPACE_S))
+                        .child(leading)
+                        .child(div().flex_1())
+                        .children(hide_sidebar_button),
+                )
+                .child(
+                    row()
+                        .flex_1()
+                        .w_full()
+                        .px(gutter)
+                        .gap(px(SPACE_S))
+                        .justify_between()
+                        .child(activity::marquee(p, hot, false))
+                        .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
+                            compact,
+                            |bar| {
+                                bar.child(crate::kit::icon_button(
+                                    p,
+                                    "close-threads",
+                                    "×",
+                                    "Close threads",
+                                    cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
+                                ))
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else {
+            let mut bar = if owns_top_chrome {
+                crate::chrome::drag_strip("sidebar-titlebar", window, cx)
+            } else {
+                div()
+                    .id("sidebar-titlebar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+            };
+            bar = bar
+                .relative()
+                .overflow_hidden()
+                .h(px(crate::chrome::SKY_HEADER_HEIGHT))
+                .flex_shrink_0()
+                .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
+                .px(gutter)
+                .gap(px(SPACE_S))
+                .justify_between()
+                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::marquee(p, hot, false))
+                .child(div().flex_1())
+                .child(
+                    row()
+                        .gap(px(SPACE_XS))
+                        .children(hide_sidebar_button)
+                        .child(self.palette_button(cx))
+                        .when(compact, |bar| {
                             bar.child(crate::kit::icon_button(
                                 p,
                                 "close-threads",
@@ -3663,9 +3782,21 @@ impl Host {
                                 "Close threads",
                                 cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
                             ))
-                        },
-                    )),
-            )
+                        }),
+                );
+            bar.into_any_element()
+        };
+        let sidebar = col()
+            .w(sidebar_width)
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(p.nav))
+            .when(owns_top_chrome && inline, |d| {
+                d.rounded_tl(radii.top_left).rounded_bl(radii.bottom_left)
+            })
+            // Signature header: the sky runs edge to edge, the OX mark and the borderless
+            // command button sit on the keyline.
+            .child(sidebar_header)
             .child(col().pt(px(SPACE_M)).px(gutter).child(picker).child(route))
             .child(
                 div().pt(px(SPACE_M)).px(gutter).child(
@@ -3929,24 +4060,51 @@ impl Host {
                     .min_w_0()
                     .h_full()
                     .when(!inline, |pane| {
+                        let leading = owns_top_chrome
+                            .then(|| crate::chrome::leading_controls(p, window, cx))
+                            .flatten();
+                        let trailing = owns_top_chrome
+                            .then(|| crate::chrome::trailing_controls(p, window, cx))
+                            .flatten();
+                        let bar = if owns_top_chrome {
+                            crate::chrome::drag_strip("compact-titlebar", window, cx)
+                        } else {
+                            div()
+                                .id("compact-titlebar")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                        };
                         pane.child(
-                            row()
-                                .relative()
+                            bar.relative()
                                 .overflow_hidden()
-                                .px_2()
-                                .py_1()
-                                .gap_2()
+                                .flex_shrink_0()
+                                .h(px(44.))
+                                .w_full()
+                                .px(px(crate::kit::SPACE_M))
+                                .gap(px(SPACE_S))
                                 .bg(rgb(p.nav))
+                                .border_b_1()
+                                .border_color(rgb(crate::appearance::mix(p.nav, p.line, 55)))
+                                .when(owns_top_chrome, |d| {
+                                    d.rounded_tl(radii.top_left).rounded_tr(radii.top_right)
+                                })
                                 .child(activity::horizon(p, &crate::sky::now(cx)))
+                                .children(leading)
                                 .child(activity::marquee(p, hot, true))
-                                .child(crate::kit::toolbar_button(
-                                    p,
-                                    "show-threads",
-                                    threads_label,
-                                    true,
-                                    cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
-                                ))
-                                .child(div().child(self.palette_button(cx))),
+                                .child(
+                                    crate::kit::toolbar_button(
+                                        p,
+                                        "show-threads",
+                                        threads_label,
+                                        true,
+                                        cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
+                                    )
+                                    .icon(gpui_component::IconName::PanelLeftOpen),
+                                )
+                                .child(div().child(self.palette_button(cx)))
+                                .child(div().flex_1())
+                                .children(trailing),
                         )
                     })
                     .child(
