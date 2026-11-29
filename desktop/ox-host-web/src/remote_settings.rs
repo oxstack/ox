@@ -124,49 +124,84 @@ impl NativePush {
     }
 }
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "action", deny_unknown_fields)]
 enum MemoryAction {
-    ReadProjectMemory { project: PathBuf },
-    AddProjectMemory { project: PathBuf, text: String },
+    #[serde(rename = "read_project_memory")]
+    Read { project: PathBuf },
+    #[serde(rename = "add_project_memory")]
+    Add { project: PathBuf, text: String },
+    #[serde(rename = "edit_project_memory")]
+    Edit {
+        project: PathBuf,
+        id: String,
+        expected_seq: u64,
+        text: String,
+    },
 }
 impl MemoryAction {
     fn apply(self, path: PathBuf, host: &str) -> Result<Value, ox_memory::MemoryError> {
-        use ox_memory::{Kind, MemoryStore, NewMemory, Scope, Sensitivity};
+        use ox_memory::{EditOutcome, Kind, MemoryStore, NewMemory, Scope, Sensitivity};
 
-        let (project, text) = match self {
-            Self::ReadProjectMemory { project } => (project, None),
-            Self::AddProjectMemory { project, text } => (project, Some(text)),
+        let project = match &self {
+            Self::Read { project } | Self::Add { project, .. } | Self::Edit { project, .. } => {
+                project
+            }
         };
         if !project.is_absolute() {
             return Err(ox_memory::MemoryError::InvalidInput(
                 "Open a project before using OX Memory.".into(),
             ));
         }
+        let project = ox_memory::canonical_project_id(project);
         let store = MemoryStore::open(path);
-        if let Some(text) = text {
-            store.upsert(NewMemory {
-                id: None,
-                scope: Scope::Project(ox_memory::canonical_project_id(&project)),
-                kind: Kind::Preference,
-                sensitivity: Sensitivity::Private,
+        let edit_status = match self {
+            Self::Read { .. } => None,
+            Self::Add { text, .. } => {
+                store.upsert(NewMemory {
+                    id: None,
+                    scope: Scope::Project(project.clone()),
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Private,
+                    text,
+                    tags: Vec::new(),
+                    pin: false,
+                    source_host: host.to_owned(),
+                })?;
+                None
+            }
+            Self::Edit {
+                id,
+                expected_seq,
                 text,
-                tags: Vec::new(),
-                pin: false,
-                source_host: host.to_owned(),
-            })?;
-        }
-        let entries = store.list_for_project(&project, host, Sensitivity::Private)?;
+                ..
+            } => Some(
+                match store.edit_project_preference(&project, &id, expected_seq, &text, host)? {
+                    EditOutcome::Saved(_) => "saved",
+                    EditOutcome::Stale => "stale",
+                    EditOutcome::Unavailable => "unavailable",
+                },
+            ),
+        };
+        let entries = store.list_for_project_id(&project, host, Sensitivity::Private)?;
         let entries: Vec<_> = entries
             .into_iter()
             .map(|entry| {
-                json!({
+                let mut row = json!({
                     "text": entry.text, "scope": entry.scope.short_label(),
                     "kind": entry.kind.as_str(), "sensitivity": entry.sensitivity.as_str(),
                     "pinned": entry.pin, "saved_here": entry.source_host == host,
-                })
+                });
+                if entry.is_editable_project_preference(&project, host) {
+                    row["edit"] = json!({"id":entry.id,"seq":entry.seq});
+                }
+                row
             })
             .collect();
-        Ok(json!({"entries": entries}))
+        let mut result = json!({"entries": entries});
+        if let Some(status) = edit_status {
+            result["status"] = status.into();
+        }
+        Ok(result)
     }
 }
 
@@ -629,7 +664,7 @@ mod memory_tests {
                 })
                 .unwrap();
         }
-        let result = MemoryAction::AddProjectMemory {
+        let result = MemoryAction::Add {
             project: project.clone(),
             text: "Use the staging API".into(),
         }
@@ -648,10 +683,174 @@ mod memory_tests {
                 .any(|entry| entry["text"] == "Use the staging API" && entry["scope"] == "project")
         );
         assert_eq!(
-            MemoryAction::ReadProjectMemory { project }
+            MemoryAction::Read { project }
                 .apply(path, "fixture")
                 .unwrap(),
             result
+        );
+    }
+
+    #[test]
+    fn paired_memory_only_projects_and_edits_local_private_project_preferences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("memory.json");
+        let project = tmp.path().join("project");
+        let copy = tmp.path().join("copy");
+        let other = tmp.path().join("other");
+        for checkout in [&project, &copy] {
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::write(
+                checkout.join(".git/config"),
+                "[remote \"origin\"]\nurl = https://git.example/repo.git\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(&other).unwrap();
+        let scope = Scope::Project(ox_memory::canonical_project_id(&project));
+        let store = MemoryStore::open(&path);
+        let mut ineligible = Vec::new();
+        for (scope, kind, sensitivity, source, text) in [
+            (
+                Scope::Global,
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "Global",
+            ),
+            (
+                Scope::Host("local".into()),
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "This host",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::Public,
+                "local",
+                "Public",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::LocalOnly,
+                "local",
+                "Local only",
+            ),
+            (
+                scope.clone(),
+                Kind::Preference,
+                Sensitivity::Private,
+                "remote",
+                "Synced",
+            ),
+            (
+                scope.clone(),
+                Kind::Fact,
+                Sensitivity::Private,
+                "local",
+                "Fact",
+            ),
+            (
+                Scope::Project(ox_memory::canonical_project_id(&other)),
+                Kind::Preference,
+                Sensitivity::Private,
+                "local",
+                "Other project",
+            ),
+        ] {
+            ineligible.push(
+                store
+                    .upsert(NewMemory {
+                        id: None,
+                        scope,
+                        kind,
+                        sensitivity,
+                        text: text.into(),
+                        tags: vec!["fixture-tag".into()],
+                        pin: true,
+                        source_host: source.into(),
+                    })
+                    .unwrap()
+                    .entry()
+                    .clone(),
+            );
+        }
+        let added = MemoryAction::Add {
+            project: project.clone(),
+            text: "Local project preference".into(),
+        }
+        .apply(path.clone(), "local")
+        .unwrap();
+        assert!(added.get("status").is_none());
+        let rows = added["entries"].as_array().unwrap();
+        let editable = rows
+            .iter()
+            .find(|row| row["text"] == "Local project preference")
+            .unwrap();
+        let id = editable["edit"]["id"].as_str().unwrap();
+        let seq = editable["edit"]["seq"].as_u64().unwrap();
+        assert_eq!(
+            editable,
+            &json!({
+                "text":"Local project preference", "scope":"project", "kind":"preference",
+                "sensitivity":"private", "pinned":false, "saved_here":true, "edit":{"id":id,"seq":seq},
+            })
+        );
+        for row in rows
+            .iter()
+            .filter(|row| row["text"] != "Local project preference")
+        {
+            assert_eq!(row.as_object().unwrap().len(), 6);
+            assert!(row.get("edit").is_none());
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row["text"].as_str(), Some("Local only" | "Other project")))
+        );
+        let edit = |project, id: &str, expected_seq| {
+            MemoryAction::Edit {
+                project,
+                id: id.into(),
+                expected_seq,
+                text: "Updated project preference".into(),
+            }
+            .apply(path.clone(), "local")
+            .unwrap()
+        };
+        let before = std::fs::read(&path).unwrap();
+        for row in ineligible {
+            assert_eq!(
+                edit(project.clone(), &row.id, row.seq)["status"],
+                "unavailable"
+            );
+        }
+        assert_eq!(edit(other, id, seq)["status"], "unavailable");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let saved = edit(copy, id, seq);
+        assert_eq!(saved["status"], "saved");
+        let updated = saved["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["edit"]["id"] == id)
+            .unwrap();
+        assert_eq!(updated["text"], "Updated project preference");
+        assert!(updated["edit"]["seq"].as_u64().unwrap() > seq);
+        let stale = edit(project.clone(), id, seq);
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["entries"], saved["entries"]);
+        store.forget(id, "local").unwrap();
+        let gone = edit(project, id, updated["edit"]["seq"].as_u64().unwrap());
+        assert_eq!(gone["status"], "unavailable");
+        assert!(
+            !gone["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row.get("edit").is_some())
         );
     }
 }
@@ -750,6 +949,56 @@ mod lookup_tests {
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
         settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    #[tokio::test]
+    async fn project_memory_edit_requires_the_signature_for_the_exact_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let host = "d956d815-5a3d-46f1-bd82-952ef08ed5f8";
+        std::fs::write(dir.path().join("host-id"), host).unwrap();
+        let (device, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            crate::admin::DeviceClass::Phone,
+        );
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = app.state.lock().unwrap().memory_path();
+        let signed_request = |request: Value| signed(&app, &device, &key, &request.to_string());
+        let add = json!({"action":"add_project_memory", "project":project, "text":"Initial note"});
+        let seeded = call(app.clone(), &cookie, signed_request(add))
+            .await
+            .unwrap()
+            .0;
+        let read = json!({"action":"read_project_memory", "project":project});
+        assert_eq!(
+            call(app.clone(), &cookie, signed_request(read))
+                .await
+                .unwrap()
+                .0,
+            seeded,
+        );
+        let target = &seeded["entries"][0]["edit"];
+        let request = json!({"action":"edit_project_memory", "project":project, "id":target["id"], "expected_seq":target["seq"], "text":"Signed edit"});
+        let mut tampered = signed_request(request.clone());
+        let mut altered = request.clone();
+        altered["text"] = "Unapproved edit".into();
+        tampered.request = altered.to_string().into();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            call(app.clone(), &cookie, tampered).await.unwrap_err(),
+            DENY
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let reply = call(app.clone(), &cookie, signed_request(request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reply["status"], "saved");
+        assert_eq!(reply["entries"][0]["text"], "Signed edit");
     }
 
     #[tokio::test]

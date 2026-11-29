@@ -8,7 +8,7 @@ mod search;
 mod store;
 
 pub use search::{DEFAULT_BRIEF_CHARS, RecallHit, RecallQuery, format_tier1_brief, rank_memories};
-pub use store::{MemoryStore, MergeStats, UpsertOutcome};
+pub use store::{EditOutcome, MemoryStore, MergeStats, UpsertOutcome};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -237,6 +237,17 @@ pub struct MemoryEntry {
     pub seq: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+}
+
+impl MemoryEntry {
+    /// This is the narrow project preference shape editable by a paired device.
+    pub fn is_editable_project_preference(&self, project: &str, host: &str) -> bool {
+        !self.deleted
+            && matches!(&self.scope, Scope::Project(id) if id == project)
+            && self.kind == Kind::Preference
+            && self.sensitivity == Sensitivity::Private
+            && self.source_host == host
+    }
 }
 
 fn is_false(value: &bool) -> bool {
