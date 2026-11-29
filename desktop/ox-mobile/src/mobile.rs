@@ -720,10 +720,10 @@ impl Mobile {
         self.running.reset();
         self.folders = None;
         self.browsing_unavailable = false;
-        // A new pairing has a different host; an open handoff form is stale.
-        self.handoff = None;
         self.move_destinations.close();
         self.move_review_task = None;
+        // A new pairing has a different host; an open handoff form is stale.
+        self.handoff = None;
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
@@ -1527,9 +1527,9 @@ impl Mobile {
                         app.session = None;
                         app.events = None;
                         app.scope = None;
-                        app.handoff = None;
                         app.move_destinations.close();
                         app.move_review_task = None;
+                        app.handoff = None;
                         app.drafts.clear();
                         app.question_fields = None;
                         app.question_subscriptions.clear();
