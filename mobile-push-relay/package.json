@@ -9,6 +9,10 @@
   },
   "exports": "./src/index.js",
   "scripts": {
+    "start": "node src/start.js",
     "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "google-auth-library": "11.3.4"
   }
 }
