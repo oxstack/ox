@@ -58,6 +58,12 @@ scope. The transport uses the fixed FCM HTTP v1 endpoint, refuses redirects,
 and bounds the notification TTL by the event expiry. The relay pilot needs
 a Firebase service account authorized for the installed app.
 
+For Android clients registered with a Firebase Installation ID, configure
+the adapter with `targetField: 'fid'` and pass the installation ID as
+`routingToken`. The default `targetField: 'token'` accepts existing FCM
+registration tokens. Both send a single destination in the
+[FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
 ## Durable event storage
 
 `SqliteRelayStore` is the pilot storage implementation. It uses the built-in
@@ -244,7 +250,221 @@ container images, and back it up only with the same access control as the
 token. A read-only or absent parent fails with `StoreError` code `open`, with
 no path in the message.
 
-- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+## Host HTTP API
 
+`createHostApi` in `src/http/host-api.js` is the request handler the OX host
+calls to register a paired phone, revoke it and enqueue an approval alert. It
+is not a server: the deployment supplies the listener and the store, a
+separate worker claims deliveries and calls APNs or FCM, and this package
+starts no process of its own. Import it directly; it is deliberately not
+re-exported from `src/index.js`.
+
+```js
+import { createServer } from 'node:http';
+import { createHostApi } from './src/http/host-api.js';
+
+const handle = createHostApi({
+  store,
+  // Trusted runtime configuration, one entry per OX host. Generate each value
+  // with generateHostCredential() from ./src/http/host-auth.js and deliver it
+  // to that host out of band.
+  hosts: [
+    { hostId: 'host-…', credentials: [currentCredential, previousCredential] },
+  ],
+  maxBodyBytes: 8 * 1024, // default; may be lowered, never above 64 KiB
+  maxNotificationLifetimeMs: 10 * 60_000, // default upper bound on expiry
+});
+
+// The deployment owns the listener. Tests use an ephemeral loopback port.
+createServer(handle).listen(8080, '127.0.0.1');
+```
+
+### Trust and transport
+
+**TLS is required at the deployment ingress.** The handler writes plain HTTP
+and `createHostApi` creates no socket. Terminate TLS at the ingress in front of
+the relay, never expose the handler on a plaintext port, and keep the relay
+reachable only by the hosts it serves. Plain HTTP is only for a loopback test.
+
+Only an OX host holds a credential. **The OX host pairs and authenticates its
+phones locally and is the only caller of this API.** It decides when a device
+is registered or removed and sends those events here; the relay does not learn
+how a phone proved itself to the host. **There is no phone-to-relay pairing,
+device-token or approval endpoint**, and a phone never talks to this API.
+
+Each credential is 32 random bytes in base64url (43 characters), provisioned
+from trusted runtime configuration. The relay indexes SHA-256 digests of the
+credentials in memory and never keeps the raw values. Several credentials may
+be listed for one host so a new one can be rotated in before the old one is
+retired; a credential listed for two different hosts is a configuration error
+and construction fails. Missing, malformed and unknown credentials all get the
+same `401`. The credential in the request is the only source of the opaque
+host id: a body field named `hostId` is an unknown field and is refused.
+
+### Endpoints
+
+Every request to one of these endpoints needs `Authorization: Bearer
+<credential>` and `Content-Type: application/json` (`charset=utf-8` is
+accepted). Any other path, and any query string, is `404` before the credential
+is read.
+
+| Method | Path | Body | Success |
+| --- | --- | --- | --- |
+| `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` | `200 {"status":"registered"}` |
+| `DELETE` | `/v1/registrations` | `{"installationId"}` | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+
+`provider` is `apns` or `fcm`. `expiresAt` is epoch milliseconds on the relay
+clock; it must be in the future and no further ahead than
+`maxNotificationLifetimeMs`. A repeated `(host, installation, eventRef)` returns
+`duplicate` and is the same delivery, matching the store's at-least-once
+semantics. The lifetime bound keeps a queued alert from outliving the approval
+it points at; a deployment that needs longer-lived approvals raises it on
+purpose.
+
+### Body limits
+
+A body is one flat UTF-8 JSON object with scalar values and exactly the fields
+above. An array, `null`, invalid UTF-8, invalid JSON, a duplicate key, an
+unknown field or a wrong value type is `400 {"error":"bad_request"}`. The
+handler keeps at most `maxBodyBytes` of a request: a larger declared
+`Content-Length` is refused before reading, and a streamed body is answered
+with `413` and its connection closed at the first byte past the bound, without
+waiting for the client to finish sending. Every response is a fixed string
+under 128 bytes.
+
+The bound is on bytes, not on time. An under-limit body that trickles in is
+still a slow request, and this handler adds no timer: the deployment's server
+or TLS ingress must set header and body read timeouts in front of it.
+
+### Responses
+
+Every response carries `Cache-Control: no-store` and
+`Content-Type: application/json; charset=utf-8`. Bodies are fixed statuses and
+never contain a credential, a provider token, a host id, another host's data or
+a value copied from the request.
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| `400` | `{"error":"bad_request"}` | malformed body, field or value |
+| `400` | `{"error":"expired"}` | `expiresAt` has passed |
+| `400` | `{"error":"expiry_too_far"}` | beyond `maxNotificationLifetimeMs` |
+| `401` | `{"error":"unauthorized"}` | missing, malformed or unknown credential |
+| `404` | `{"error":"not_found"}` | unknown path or a query string |
+| `404` | `{"error":"not_registered"}` | this host has no such installation |
+| `405` | `{"error":"method_not_allowed"}` | `Allow` lists the accepted methods |
+| `410` | `{"error":"revoked"}` | the installation was revoked |
+| `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
+| `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
+| `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
+| `500` | `{"error":"internal"}` | unexpected handler failure |
+| `503` | `{"error":"store_unavailable"}` | the store failed or is closed |
+
+`429` carries `Retry-After` in whole seconds, derived from the store's
+`retryAfterMs`. A store error is logged nowhere and reported only as `503`; the
+handler never includes the store's message, a database path or request input.
+The handler logs nothing at all, so a rejected credential and the request that
+carried it are never written down.
+
+## Relay service lifecycle
+
+`createRelayService` in `src/service.js` (also exported from `src/index.js`) is
+the composition root for one relay process. It wires the host HTTP API and the
+dispatcher to dependencies the deployment owns, opens one listener and runs one
+dispatch loop:
+
+```js
+import { createRelayService } from './src/index.js';
+
+const service = createRelayService({
+  store, // an open RelayStore; the service never opens or closes it
+  hosts: [{ hostId, credentials: [currentCredential] }],
+  adapters: { apns, fcm },
+});
+
+const { address, family, port } = await service.start();
+// ...
+const { drained } = await service.stop();
+if (drained) await store.close();
+```
+
+The listener defaults to `127.0.0.1` on an ephemeral port (`0`), so tests and a
+local run cannot collide or be reached from another machine. A deployment names
+its private interface and a fixed port. `start()` resolves with the bound
+address; `address()` returns it while the listener is open and `null` before
+start and after stop. `stop()` is idempotent, and a stopped service cannot
+start again; create another one over the same store instead.
+
+### Bounds and the dispatch loop
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `headersTimeoutMs` | 5 s | the client must finish the headers |
+| `requestTimeoutMs` | 10 s | the client must finish the whole request |
+| `keepAliveTimeoutMs` | 5 s | an idle connection is closed |
+| `batchLimit` | 1 | deliveries per `dispatchBatch` |
+| `idleDelayMs` | 500 ms | wait after a claim that found nothing |
+| `minBackoffMs` | 1 s | first wait after a failed batch |
+| `maxBackoffMs` | 30 s | ceiling for the doubling failure wait |
+| `shutdownTimeoutMs` | 15 s | grace period for requests and the active batch |
+
+`headersTimeoutMs` must not exceed `requestTimeoutMs`. Node checks those timeouts
+on an interval; the service sets it to at most one second so a short bound is
+not delayed by Node's 30-second default. Every value is validated before the
+service binds anything.
+
+There is exactly one loop and it awaits each `dispatchBatch` before the next, so
+batches never overlap. A batch of one delivery is the default because the
+dispatcher drains a whole batch after a stop begins; one delivery keeps shutdown
+bounded by one provider call. An empty store sleeps for `idleDelayMs`. A batch
+that throws, or that reports delivery errors or skipped deliveries, doubles its
+wait from `minBackoffMs` up to `maxBackoffMs`; a healthy batch resets it. The
+loop writes no logs and contains every failure: `stats()` reports `state`,
+`batches`, `workerErrors`, `deliveryErrors`, `deliverySkips`, `serverErrors` and
+`inFlight`, all numbers and fixed state words, never an identifier, token or
+error message.
+
+### Stop, ownership and blocked adapters
+
+`stop()` closes the listener, closes idle keep-alive connections, wakes the
+loop, and waits at most `shutdownTimeoutMs` for the current batch. It then waits
+for the listener to close, forcing remaining connections if that also runs past
+the deadline. Closing those connections has a final wait of up to one second.
+It returns `{ drained: true }` when the batch and all active HTTP handlers
+have finished. It returns `{ drained: false }` if either remains active at
+the deadline. When outstanding work settles, `stats().inFlight` turns false.
+
+The service owns only the listener, its timers and the loop. The injected
+`store` and `adapters` stay the caller's: the service never calls `store.close()`
+or an adapter's `close()`. After a timed-out stop, wait for outstanding work
+before closing the store, or let the process exit. An abandoned delivery
+stays leased; the store reclaims it after the lease expires, and delivery is
+at-least-once, so the next worker may send the same approval again. The service
+itself never starts that duplicate batch.
+
+### TLS ingress
+
+The listener writes plain HTTP and must not be exposed. Terminate TLS at an
+ingress in front of the relay, keep the relay reachable only by the OX hosts it
+serves, and do not configure the ingress to log request headers or bodies: the
+host credential travels in `Authorization` and a provider routing token travels
+in a request body. The service starts no socket until `start()` and logs
+nothing at all.
+
+### Pilot hosting
+
+Run one long-lived relay process on a host or in a container with a private
+persistent volume for SQLite. Before accepting registrations, check outbound
+TLS to `api.push.apple.com:443` with HTTP/2 and to `fcm.googleapis.com:443`
+and `oauth2.googleapis.com:443` from the actual relay runtime. Then send a
+test alert to an opted-in signed iPhone and Android installation using the
+dedicated credentials for those builds.
+
+Vercel Functions provide writable scratch space and impose an invocation
+duration limit. Hosting the pilot there would require an external durable
+store and a bounded mechanism for dispatching queued work. Vercel Hobby also
+restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
+
+- [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)

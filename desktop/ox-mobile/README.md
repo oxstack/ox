@@ -160,6 +160,14 @@ The existing `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, and
 the build, select it in an internal TestFlight group and add your
 App Store Connect user as a tester.
 
+For the approval push pilot, enable Push Notifications for `dev.ox.mobile`
+in Apple Developer and regenerate its App Store Connect provisioning profile.
+Replace `APPLE_IOS_APP_STORE_PROFILE_BASE64` and set the `apple-release`
+environment variable `OX_IOS_REQUIRE_PRODUCTION_APNS` to `1`. The release job
+requires `aps-environment=production` in both the profile and the signed app
+before uploading. With the variable unset or set to `0`, the beta signs without
+the APNs entitlement. [Apple's APS environment documentation](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+
 - [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id/)
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
