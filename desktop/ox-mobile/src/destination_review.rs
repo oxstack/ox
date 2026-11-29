@@ -281,7 +281,7 @@ pub(crate) fn schedule(app: &mut Mobile, destination: &str, cx: &mut Context<Mob
             }
         });
         if let Some(reason) = unavailable {
-            app.move_destinations.refuse_schedule(reason);
+            app.move_destinations.refuse_schedule(reason.into());
             cx.notify();
             return;
         }
