@@ -303,6 +303,12 @@ impl Store {
         self.forward_id(Action::MoveSession(session))
     }
 
+    /// Send one validated worker launch and return its signed reply's request ID.
+    pub fn start_replica_worker(&self, start: crate::origin::WorkerStart) -> io::Result<String> {
+        start.validate().map_err(io::Error::other)?;
+        self.forward_id(Action::StartWorker(start))
+    }
+
     fn forward_id(&self, action: Action) -> io::Result<String> {
         let r = self
             .remote()

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     io,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -102,11 +102,22 @@ pub(crate) struct Devices {
     pub busy: bool,
     pub notice: Option<String>,
     request: Option<Task<()>>,
+    polling: Option<Task<()>>,
+    visible: bool,
+}
+
+impl Devices {
+    pub(crate) fn leave(&mut self) {
+        self.visible = false;
+        self.polling = None;
+    }
 }
 
 #[derive(Clone)]
 enum Action {
     Load,
+    OpenWindow,
+    CloseWindow,
     Revoke { id: String, label: String },
     Approve { id: String, label: String },
     Deny { id: String, label: String },
@@ -134,6 +145,31 @@ async fn send(client: PairedClient, action: serde_json::Value, expected: &str) -
 async fn apply(client: PairedClient, action: Action) -> io::Result<(Reply, Option<String>)> {
     let (notice, request) = match action {
         Action::Load => return load(client).await.map(|reply| (reply, None)),
+        Action::OpenWindow => {
+            let confirmation = client
+                .settings(json!({"action":"open_pairing_window"}))
+                .await?;
+            if confirmation["expires_at"]
+                .as_i64()
+                .is_none_or(|expires| expires <= 0)
+            {
+                return Err(io::Error::other(
+                    "The host did not confirm the pairing window. Refresh to check its status.",
+                ));
+            }
+            return load(client).await.map(|reply| (reply, None));
+        }
+        Action::CloseWindow => {
+            send(
+                client.clone(),
+                json!({"action":"close_pairing_window"}),
+                "closed",
+            )
+            .await?;
+            return load(client)
+                .await
+                .map(|reply| (reply, Some("Pairing window closed.".into())));
+        }
         Action::Revoke { id, label } => (
             format!("Revoked {label}."),
             json!({"action": "revoke_device", "id": id}),
@@ -157,6 +193,7 @@ async fn apply(client: PairedClient, action: Action) -> io::Result<(Reply, Optio
 }
 
 pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    app.devices.visible = true;
     perform(app, window, cx, Action::Load);
 }
 
@@ -164,18 +201,20 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
     let Some(client) = app.client.clone().filter(|_| !app.devices.busy) else {
         return;
     };
+    app.devices.polling = None;
     app.devices.busy = true;
     app.devices.notice = None;
     let task =
         cx.background_spawn(async move { client::runtime()?.block_on(apply(client, action)) });
     app.devices.request = Some(cx.spawn_in(window, async move |view, cx| {
         let result = task.await;
-        let _ = view.update_in(cx, |app, _, cx| {
+        let _ = view.update_in(cx, |app, window, cx| {
             app.devices.busy = false;
             match result {
                 Ok((reply, notice)) => {
                     app.devices.snapshot = Some(reply);
                     app.devices.notice = notice;
+                    poll_window(app, window, cx);
                 }
                 // A failure after a successful change only reaches here when
                 // the reload failed; the next refresh shows the host's state.
@@ -185,6 +224,109 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
         });
     }));
     cx.notify();
+}
+
+/// Check for incoming requests while the host has a pairing window open.
+fn poll_window(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    if !app.devices.visible
+        || app
+            .devices
+            .snapshot
+            .as_ref()
+            .is_none_or(|reply| reply.window.is_none())
+    {
+        return;
+    }
+    let Some(client) = app.client.clone() else {
+        return;
+    };
+    let pairing = client.local_pairing_id().to_owned();
+    let pause = cx.background_executor().timer(Duration::from_secs(3));
+    app.devices.polling = Some(cx.spawn_in(window, async move |view, cx| {
+        pause.await;
+        let result = cx
+            .background_spawn(async move { client::runtime()?.block_on(load(client)) })
+            .await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            if !app.devices.visible
+                || app.devices.busy
+                || app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != pairing)
+            {
+                return;
+            }
+            match result {
+                Ok(reply) => {
+                    app.devices.snapshot = Some(reply);
+                    poll_window(app, window, cx);
+                }
+                Err(_) => {
+                    app.devices.notice = Some(
+                        "Could not check for new pairing requests. Refresh to try again.".into(),
+                    );
+                }
+            }
+            cx.notify();
+        });
+    }));
+}
+
+fn pairing_window(
+    app: &Mobile,
+    reply: &Reply,
+    busy: bool,
+    cx: &mut Context<Mobile>,
+) -> impl IntoElement {
+    let mut view = column().child(section("Pair another device", cx));
+    let Some(client) = app.client.as_ref() else {
+        return view;
+    };
+    let pairing = client.local_pairing_id().to_owned();
+    let open = reply.window.is_some();
+    if let Some(window) = reply.window.as_ref() {
+        view = view
+            .child("Enter this host’s address on the other device and leave the pairing code blank. Review its request here.")
+            .child(app.origin.clone())
+            .when(window.paired > 0, |view| view.child(format!("{} paired during this window", window.paired)));
+    } else {
+        view = view.child("Open a five-minute pairing window for another device signed in to the same Tailscale account.");
+    }
+    let label = if open {
+        "Close pairing window"
+    } else {
+        "Open pairing window"
+    };
+    view.child(
+        button("pairing-window", label)
+            .disabled(busy)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if !app.devices.visible
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing)
+                    || app
+                        .devices
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|reply| reply.window.is_some() != open)
+                {
+                    return;
+                }
+                perform(
+                    app,
+                    window,
+                    cx,
+                    if open {
+                        Action::CloseWindow
+                    } else {
+                        Action::OpenWindow
+                    },
+                );
+            })),
+    )
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
@@ -215,52 +357,38 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             view.child("No devices loaded yet. Refresh to ask the host.")
         })
         .when_some(snapshot, |view, reply| {
-            let pending = reply.pending.iter().any(|pending| !pending.approved);
-            view.when_some(reply.window.as_ref().filter(|_| pending), |view, window| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if window.paired > 0 {
-                            format!(
-                                "A pairing window is open ({} paired). Review the requests below.",
-                                window.paired
-                            )
-                        } else {
-                            "A pairing window is open. Approve or decline the requests below."
-                                .to_owned()
+            view.child(pairing_window(app, reply, busy, cx))
+                .when(!reply.pending.is_empty(), |view| {
+                    view.child(section("Waiting to pair", cx)).children(
+                        reply
+                            .pending
+                            .iter()
+                            .enumerate()
+                            .map(|(index, waiting)| pending_row(index, waiting, busy, cx)),
+                    )
+                })
+                .child(section("Paired devices", cx))
+                .when(
+                    reply.devices.is_empty() && reply.worker_hosts.is_empty(),
+                    |view| {
+                        view.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No devices are paired with this host."),
+                        )
+                    },
+                )
+                .children(
+                    reply
+                        .devices
+                        .iter()
+                        .chain(&reply.worker_hosts)
+                        .enumerate()
+                        .map(|(index, device)| {
+                            device_row(index, device, reply.this(device), busy, cx)
                         }),
                 )
-            })
-            .when(!reply.pending.is_empty(), |view| {
-                view.child(section("Waiting to pair", cx)).children(
-                    reply
-                        .pending
-                        .iter()
-                        .enumerate()
-                        .map(|(index, waiting)| pending_row(index, waiting, busy, cx)),
-                )
-            })
-            .child(section("Paired devices", cx))
-            .when(
-                reply.devices.is_empty() && reply.worker_hosts.is_empty(),
-                |view| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No devices are paired with this host."),
-                    )
-                },
-            )
-            .children(
-                reply
-                    .devices
-                    .iter()
-                    .chain(&reply.worker_hosts)
-                    .enumerate()
-                    .map(|(index, device)| device_row(index, device, reply.this(device), busy, cx)),
-            )
         })
 }
 

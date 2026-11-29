@@ -16,6 +16,22 @@ fn the_screen_sends_only_the_authenticated_projects_read_request() {
 }
 
 #[test]
+fn a_note_uses_the_existing_project_memory_request() {
+    assert_eq!(
+        serde_json::to_value(Request::AddProjectMemory {
+            project: PathBuf::from("/srv/checkout"),
+            text: "Run the checks in the staging account.".into(),
+        })
+        .unwrap(),
+        json!({
+            "action": "add_project_memory",
+            "project": "/srv/checkout",
+            "text": "Run the checks in the staging account.",
+        })
+    );
+}
+
+#[test]
 fn entries_keep_the_hosts_projection_and_drop_everything_else() {
     // `MemoryAction::ReadProjectMemory` writes exactly these six fields per
     // entry. The extra fields stand in for the store record and anything a

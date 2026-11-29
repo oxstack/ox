@@ -1,27 +1,18 @@
-//! Read-only project memory for an opened conversation.
-//!
-//! The wire contract is the host's signed `read_project_memory` settings action
-//! in `desktop/ox-host-web/src/remote_settings.rs`, used the way the browser
-//! settings page uses it (`desktop/ox-host-web/assets/settings.js` `memory()`).
-//!
-//! The screen is read-only. It sends the authenticated project from the active
-//! conversation `Scope` and nothing else: there is no path field, no project
-//! search, and no request for adding, editing, deleting or granting memory.
-//! The host already decides what a paired phone may see (no `local_only` entry
-//! leaves the host), so the projection keeps only the fields the host writes.
-//! Ids, tags, source host names and paths are never deserialized.
+//! Signed settings for the authenticated project of an open conversation.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// A settings request this screen may send.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Request {
     /// `project` is always the one from the active `Scope`.
     ReadProjectMemory { project: PathBuf },
+    /// Save the note as a private project preference on the host.
+    AddProjectMemory { project: PathBuf, text: String },
 }
 
-/// The `read_project_memory` reply.
+/// The current project memory projection returned by either request.
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Entries {
     pub(crate) entries: Vec<Entry>,

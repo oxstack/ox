@@ -83,8 +83,12 @@ data** clears it from this phone so you can pair again.
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
-dismiss the keyboard. In a conversation, Return inserts a line break and
+dismiss the keyboard. By default, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
+
+**Hardware Enter key** on the pairing screen and in Host settings can use
+Enter to send a conversation message. Tap **Send** when you use the onscreen
+keyboard. The setting is saved on this phone.
 
 **Settings → Paired devices** lists the devices paired with this host, marks
 this phone, revokes another device, and approves or declines a device waiting
@@ -122,8 +126,8 @@ the process exits, and then reads the host's saved account again.
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
 `ox host terminal <device> on`. Device-code sign-in also has to be enabled in
-the ChatGPT account's security settings or workspace permissions. Antigravity
-and a general terminal are later changes.
+the ChatGPT account's security settings or workspace permissions. A general
+terminal is a later change.
 
 **Settings → Sign in with Claude** does the same for the host's stock
 `ox login claude`: review the command, tap Run, then open only the official
@@ -135,6 +139,12 @@ code, paste it into the masked field; it is cleared when sent, when you go
 back and when the sign-in restarts. The terminal output, sign-in page and
 pasted code stay in memory only while the process runs and are discarded when
 it exits.
+
+**Settings → Sign in with Google** runs the host's `agy acp --login`.
+After the host captures the complete Google sign-in link, tap to open it in
+your browser. Paste the authorization code into the masked field. The app
+clears the code when you send it, leave the screen, or restart sign-in.
+Antigravity uses the Google account signed in on the host.
 
 ## Providers on the host
 
@@ -221,8 +231,12 @@ reopened on tap after dismissal. Live host testing on a phone is pending.
 
 ### Build and sign an Android APK for direct distribution
 
+The mobile CI run on `main` provides `mobile-android-arm64-unsigned`. Its
+version code is the CI run number times 1,000 plus the attempt number. Use the
+APK from the exact run you intend to release.
+
 Build the release APK without access to the signing key. Set the version code
-to an integer greater than the previous release's code.
+to an integer greater than the previous release's code when building locally.
 
 ```sh
 OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \

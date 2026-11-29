@@ -26,17 +26,6 @@ pub(super) struct Picker {
     /// Only the model picker is a searchable shared `ModelPicker`.
     models: Option<(Entity<ModelPicker>, Subscription)>,
 }
-/// Whether `id` is the model the session runs now. Claude's symbolic `default` is current while
-/// the stream reports the model it resolves to.
-fn is_current_model(caps: &Capabilities, current: &str, id: &str) -> bool {
-    id == current
-        || (id == "default"
-            && caps
-                .models
-                .get("default")
-                .and_then(|m| m.resolved.as_deref())
-                .is_some_and(|resolved| resolved == current))
-}
 /// The one route value the composer's model pill and the sidebar AGENT picker both show:
 /// "<runtime> · <model>", with the runtime's default model named.
 pub(super) fn route_value(store: &Store, owner: Option<&str>) -> String {
@@ -65,7 +54,7 @@ pub(super) fn composer_entries(store: &Store, owner: Option<&str>) -> Vec<model_
             let mut entry = model_picker::Entry {
                 rank: m.rank,
                 recommended: m.is_default,
-                current: is_current_model(&caps, &current, id),
+                current: caps.is_current_model(&current, id),
                 ..model_picker::api_entry(id)
             };
             if subscription {

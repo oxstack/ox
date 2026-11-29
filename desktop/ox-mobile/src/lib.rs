@@ -66,11 +66,22 @@ mod session_usage;
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod worker_launch;
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "android", feature = "android-fcm"),
+    test
+))]
 pub(crate) mod tap;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod signin_policy;
 
 #[cfg(target_os = "android")]
 mod android_ime;
