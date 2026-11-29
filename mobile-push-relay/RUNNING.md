@@ -128,6 +128,9 @@ refuse redirects, and every request is bounded by a 10-second timeout.
 
 ## Not in this slice
 
-There is no Dockerfile, no deployment automation, no credential discovery and
-no provider send in local tests. Tests generate throwaway files, use ephemeral
-loopback ports and injected mocks.
+The container packaging is in [Dockerfile](Dockerfile) and
+[CONTAINER.md](CONTAINER.md): a non-root image with mounted state and
+credential files, and no TLS or credential discovery of its own. There is no
+registry publishing or other deployment automation, and no provider send in
+local tests. Tests generate throwaway files, use ephemeral loopback ports and
+injected mocks.

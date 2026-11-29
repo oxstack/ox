@@ -136,14 +136,6 @@ pub(crate) struct Mobile {
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     #[cfg(target_os = "ios")]
-    notifications: notifications::Notifications,
-    #[cfg(target_os = "ios")]
-    _notification_events: Task<()>,
-    #[cfg(target_os = "ios")]
-    tap: Taps<TappedApproval>,
-    #[cfg(target_os = "ios")]
-    tap_task: Option<Task<()>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
     #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
@@ -154,6 +146,14 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(target_os = "ios")]
+    notifications: notifications::Notifications,
+    #[cfg(target_os = "ios")]
+    _notification_events: Task<()>,
+    #[cfg(target_os = "ios")]
+    tap: Taps<TappedApproval>,
+    #[cfg(target_os = "ios")]
+    tap_task: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -204,20 +204,6 @@ impl Mobile {
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
         #[cfg(target_os = "ios")]
-        let notification_events = {
-            let wakeups = crate::push::event_wakeups();
-            cx.spawn_in(window, async move |this, cx| {
-                while wakeups.recv_async().await.is_ok() {
-                    if this
-                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        };
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -232,6 +218,20 @@ impl Mobile {
             })
         };
         let catalog = catalog::Catalog::new(window, cx);
+        #[cfg(target_os = "ios")]
+        let notification_events = {
+            let wakeups = crate::push::event_wakeups();
+            cx.spawn_in(window, async move |this, cx| {
+                while wakeups.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.alert_events(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             before_test: Screen::Pair,
@@ -277,14 +277,6 @@ impl Mobile {
             request: None,
             events: None,
             #[cfg(target_os = "ios")]
-            notifications: notifications::Notifications::default(),
-            #[cfg(target_os = "ios")]
-            _notification_events: notification_events,
-            #[cfg(target_os = "ios")]
-            tap: Taps::new(),
-            #[cfg(target_os = "ios")]
-            tap_task: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
             #[cfg(target_os = "ios")]
             _qr_events: qr_events,
@@ -292,6 +284,14 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(target_os = "ios")]
+            notifications: notifications::Notifications::default(),
+            #[cfg(target_os = "ios")]
+            _notification_events: notification_events,
+            #[cfg(target_os = "ios")]
+            tap: Taps::new(),
+            #[cfg(target_os = "ios")]
+            tap_task: None,
         };
         #[cfg(target_os = "android")]
         {
@@ -617,17 +617,14 @@ impl Mobile {
         self.updates.reset();
         self.folders = None;
         self.browsing_unavailable = false;
+        self.navigate(Screen::Projects, window, cx);
+        self.refresh_projects(window, cx);
         #[cfg(target_os = "ios")]
         {
             self.tap.host_changed(&pairing);
             self.bind_alerts(window, cx);
+            self.tapped(window, cx);
         }
-        self.navigate(Screen::Projects, window, cx);
-        self.refresh_projects(window, cx);
-        // A cold-launch tap waits in the push inbox until the pairing and the
-        // host screens exist; this is the first moment it can be followed.
-        #[cfg(target_os = "ios")]
-        self.tapped(window, cx);
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1192,13 +1189,6 @@ impl Mobile {
                         app.catalog.stop();
                         app.client = None;
                         app.updates.reset();
-                        #[cfg(target_os = "ios")]
-                        {
-                            app.notifications = notifications::Notifications::default();
-                            // An explicit unpair removes the tap and any tap
-                            // still waiting in the push inbox.
-                            app.discard_taps();
-                        }
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -1206,6 +1196,11 @@ impl Mobile {
                         app.question_fields = None;
                         app.question_subscriptions.clear();
                         app.origin.clear();
+                        #[cfg(target_os = "ios")]
+                        {
+                            app.notifications = notifications::Notifications::default();
+                            app.discard_taps();
+                        }
                         app.directory.projects.clear();
                         app.directory.routes.clear();
                         app.folders = None;
@@ -1873,25 +1868,29 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = scroll("host-settings").child(self.origin.clone());
         #[cfg(target_os = "ios")]
-        let view = view.child(self.notification_controls(cx));
-        view.child(button("host-updates", "Host updates").on_click(cx.listener(
-            |app, _, window, cx| {
-                app.navigate(Screen::Updates, window, cx);
-                updates::refresh(app, window, cx);
-            },
-        )))
-        .child(
-            button("forget-pairing", "Remove paired host")
-                .danger()
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
-        )
-        .child(
-            button("settings-input-test", "Input test")
-                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-        )
+        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        #[cfg(not(target_os = "ios"))]
+        let notification_controls: Option<AnyElement> = None;
+        scroll("host-settings")
+            .child(self.origin.clone())
+            .child(button("host-updates", "Host updates").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.navigate(Screen::Updates, window, cx);
+                    updates::refresh(app, window, cx);
+                },
+            )))
+            .children(notification_controls)
+            .child(
+                button("forget-pairing", "Remove paired host")
+                    .danger()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+            )
+            .child(
+                button("settings-input-test", "Input test")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+            )
     }
 
     fn connection(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1954,6 +1953,16 @@ impl Mobile {
             })
             .map(str::to_owned);
         let weak = cx.weak_entity();
+        // Only the opened thread's signed detail projection is read, and only the
+        // labels it already carries. A missing or malformed entry leaves the rest
+        // of the conversation untouched.
+        let memory_activity = owner.and_then(|id| {
+            let labels = ox_desk_core::memory::recent_activity_labels(
+                store?.session_mark(id, "memory_activity")?,
+                3,
+            );
+            (!labels.is_empty()).then_some(labels)
+        });
 
         column()
             .flex_1()
@@ -1963,6 +1972,30 @@ impl Mobile {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title.to_owned()),
             )
+            .when_some(memory_activity, |view, labels| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Recent memory activity"),
+                        )
+                        .children(labels.into_iter().map(|label| {
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label.to_owned())
+                        })),
+                )
+            })
             .child(self.connection(cx))
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
