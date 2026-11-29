@@ -11,13 +11,15 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) type Packet = Arc<[u8]>;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const QUEUE_FRAMES: usize = 256;
+const FINAL_WRITE_GRACE: Duration = Duration::from_millis(250);
+const WRITE_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 pub(crate) fn encode(frame: &Server) -> io::Result<Packet> {
     let mut bytes = serde_json::to_vec(frame)?;
     bytes.push(b'\n');
@@ -94,6 +96,23 @@ impl Drop for Peer {
     }
 }
 
+/// Give the socket writers a shared deadline to hand their last frames to the
+/// kernel before a graceful restart drops the connections. A slow reader
+/// cannot extend the grace period for another client.
+pub(crate) fn flush_outputs<'a>(peers: impl Iterator<Item = &'a Peer> + Clone) {
+    let deadline = Instant::now() + FINAL_WRITE_GRACE;
+    while peers
+        .clone()
+        .any(|peer| peer.queued.load(Ordering::Acquire) != 0)
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(WRITE_CHECK_INTERVAL));
+    }
+}
+
 pub(crate) fn same_user(stream: &UnixStream) -> io::Result<()> {
     let uid;
     #[cfg(target_os = "linux")]
@@ -159,7 +178,7 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
             {
                 break;
             }
-            backlog.fetch_sub(data.len(), Ordering::Relaxed);
+            backlog.fetch_sub(data.len(), Ordering::Release);
         }
         let _ = lost.send(Message::Disconnect(id));
     });
@@ -211,6 +230,26 @@ mod tests {
         host_protocol::{Cursor, ProjectDirectory, Scope, ScopeState},
         runtime::{Route, Runtime},
     };
+
+    #[test]
+    fn a_graceful_restart_flushes_the_last_queued_frame() {
+        let (host, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (events, input) = mpsc::sync_channel(8);
+        attach(host, 1, events).unwrap();
+        let Message::Connect(1, peer) = input.recv().unwrap() else {
+            panic!("transport did not create a peer");
+        };
+        let final_frame = encode(&Server::Ack { id: "last".into() }).unwrap();
+        assert!(peer.send(final_frame.clone()));
+        flush_outputs(std::iter::once(&peer));
+        drop(peer);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert_eq!(received, &*final_frame);
+    }
 
     #[test]
     fn a_subscriber_that_never_reads_is_evicted_at_the_frame_limit() {
