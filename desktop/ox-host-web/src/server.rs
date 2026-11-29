@@ -44,6 +44,8 @@ pub(crate) struct App {
     /// `None` in tests that do not exercise it; the server always sets it.
     pub push_relay: Option<Arc<crate::push_relay::service::Service>>,
 }
+#[path = "approval_lookup.rs"]
+mod approval_lookup;
 #[path = "key_transfer.rs"]
 mod key_transfer;
 #[path = "operator.rs"]
