@@ -1465,13 +1465,13 @@ impl Mobile {
                         .child(
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(move_progress.title()),
+                                .child(move_progress.title),
                         )
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(move_progress.detail()),
+                                .child(move_progress.detail),
                         ),
                 )
             })
