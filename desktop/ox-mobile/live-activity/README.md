@@ -32,6 +32,7 @@ fixtures/                      platform-neutral state fixture
 tests/                        contract tests that run on Linux
 scripts/check.sh              runs the platform-neutral checks
 scripts/build-fixture.sh      opt-in xtool build, fails without Swift
+scripts/check-app-binary.sh   test-only nm check for the opt-in app binary
 ```
 
 ## The reusable model
@@ -83,6 +84,14 @@ returns the outcome for callers that can await it. A non-positive
 `startedAtEpoch` means the elapsed time is unknown. Compile the shim into the
 app target, not the widget extension.
 
+The opt-in `OX_LIVE_ACTIVITY=1` simulator build does that: it compiles
+`OXSessionActivity`, `OXSessionLiveActivity` and the C shim into static
+libraries, then links them into `OXGPUIProbe` with the Swift driver. The
+widget reuses the same `OXSessionActivity` module. The standard Linux and Apple
+builds link none of them, and no Objective-C source includes the header or
+calls the shim yet. This slice adds the code and its symbols, not a runtime
+call site.
+
 ## Opt-in fixture
 
 The fixture app has no host connection. It can start, update and end the
@@ -104,11 +113,13 @@ without a host. The in-app buttons exercise the same bridge.
 desktop/ox-mobile/live-activity/scripts/check.sh
 ```
 
-These 17 tests check the generic payload fixture, the stored properties of the
+These 23 tests check the generic payload fixture, the stored properties of the
 model, the empty attributes, the app-local bridge policy, the two-minute stale
 date, the widget's `ActivityConfiguration` and stale presentation, both plists,
 the xtool extension wiring, the C header and the generated extension plist.
-They are contract checks, not a Swift compile or a device test.
+Six of them check the opt-in linkage and its symbol checker: four inspect the
+`build.sh` wiring, and two run the checker on tiny C binaries. They are
+contract checks, not a Swift compile or a device test.
 
 ## iPhone build checks
 
@@ -120,10 +131,10 @@ against the iPhone SDK. [Verification](VERIFICATION.md)
 
 ## What release integration needs
 
-1. **A Swift build target.** Add these sources to the iPhone app build and
-   produce `OXLiveActivityWidget.appex` under `PlugIns/`. That means a real
-   Swift/Xcode or xtool build step, or changing `build.sh` on Darwin. This
-   prototype does not change either build script.
+1. **A Swift build target.** The opt-in simulator path now compiles these
+   sources and produces `OXLiveActivityWidget.appex` under `PlugIns/`. A
+   production (device or TestFlight) build still needs the same Swift/Xcode or
+   xtool step. The default `build.sh` and the release paths remain unchanged.
 2. **Bundle metadata.** The app needs `NSSupportsLiveActivities`; the
    extension needs `NSExtensionPointIdentifier =
    com.apple.widgetkit-extension` and a bundle identifier prefixed by the app
@@ -175,5 +186,19 @@ The app and its ad-hoc signed extension are under
 `target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app` relative to
 `desktop/ox-mobile`. If set, `CARGO_TARGET_DIR` replaces `target`. The
 separate output leaves the standard simulator and TestFlight bundles available.
-The simulator app bundles the widget. The fixture remains the way to start an
-activity and exercise its transitions.
+The simulator app bundles the widget and links the app-side bridge and C shim
+into `OXGPUIProbe`. The standard app binary contains neither.
+
+A test-only check reads the symbols of both binaries with `nm`; build the
+standard simulator app first, then the opt-in one:
+
+```sh
+desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+desktop/ox-mobile/live-activity/scripts/check-app-binary.sh \
+  desktop/ox-mobile/target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app/OXGPUIProbe \
+  desktop/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app/OXGPUIProbe
+```
+
+The fixture remains the way to start an activity and exercise its transitions;
+the app binary links the bridge but no host code calls it yet.
