@@ -35,13 +35,13 @@ pub(crate) const ALL_NEED_UPDATE: &str =
 /// Every linked host is down.
 pub(crate) const ALL_OFFLINE: &str =
     "No linked host is online right now. Start OX on a host and refresh.";
-/// What the screen's one action does, said before it can be tapped.
-pub(crate) const SCHEDULE_PROMISE: &str =
-    "Schedules a move after the turn that is running. Nothing moves until that turn finishes.";
+/// What happens to the conversation and working files after a move is confirmed.
+pub(crate) const MOVE_EFFECT: &str =
+    "OX copies the conversation and working files to the destination.";
 /// The action was written to the host, which has not reported the move yet.
 pub(crate) const WAITING_CONFIRM: &str = "Waiting for the source host to confirm the move request.";
 /// A schedule is out and the connection that could report it is gone.
-pub(crate) const RECONNECT_STATUS: &str = "Reconnect to check whether the host queued the move.";
+pub(crate) const RECONNECT_STATUS: &str = "Reconnect to check whether the host accepted the move.";
 /// The host already reports a move for this conversation, so a second one is
 /// not offered.
 pub(crate) const ALSO_MOVING: &str =
@@ -50,7 +50,7 @@ pub(crate) const ALSO_MOVING: &str =
 pub(crate) const STALE_REVIEW: &str =
     "This review belongs to a conversation that is no longer selected. Open it again.";
 /// The subscription cannot carry the action.
-pub(crate) const NOT_CONNECTED: &str = "Reconnect to the host before scheduling a move.";
+pub(crate) const NOT_CONNECTED: &str = "Reconnect to the host before requesting a move.";
 /// One schedule per review; the host refuses a second one anyway.
 pub(crate) const ALREADY_SCHEDULED: &str =
     "A move request is already in flight. Check the conversation for its status.";
@@ -205,14 +205,12 @@ pub(crate) fn guidance(destinations: &[Destination]) -> Option<String> {
     Some(NONE_AVAILABLE.into())
 }
 
-/// The source's running state, in the same words the browser uses.
+/// The source and timing to show before the operator chooses a destination.
 pub(crate) fn running_note(running: bool, source: &str) -> String {
     if running {
-        format!("This turn is still running on {source}. A schedule waits for it to finish.")
+        format!("This turn will finish on {source}. Keep it on until OX confirms the move.")
     } else {
-        format!(
-            "No turn is running on {source}. The schedule waits for a running turn, so there is nothing to schedule yet."
-        )
+        format!("Keep {source} on until OX confirms the move.")
     }
 }
 
@@ -430,8 +428,8 @@ impl Review {
         self.refusal = Some(message);
     }
 
-    /// Build the one move this review may send: the reviewed destination, a
-    /// fresh operation id, and the source host's running-turn wait.
+    /// Build a move to the reviewed destination, with a fresh operation id and
+    /// whether it should wait for the current turn.
     ///
     /// `current` says the phone still shows this review's scope, thread and
     /// paired host; `connected` says the subscription is ready. A second call
@@ -442,6 +440,7 @@ impl Review {
         current: bool,
         connected: bool,
         destination: &str,
+        after_turn: bool,
     ) -> Result<MoveSession, String> {
         let Some(binding) = self.binding.as_ref() else {
             return Err(STALE_REVIEW.into());
@@ -473,7 +472,7 @@ impl Review {
             thread: binding.thread.clone(),
             destination: destination.to_owned(),
             operation,
-            after_turn: true,
+            after_turn,
         })
     }
 
@@ -821,11 +820,11 @@ mod tests {
     #[test]
     fn the_running_note_names_the_source_and_never_promises_a_move() {
         let running = running_note(true, "Laptop");
-        assert!(running.contains("still running on Laptop"));
-        assert!(running.contains("waits for it to finish"));
+        assert!(running.contains("will finish on Laptop"));
+        assert!(running.contains("until OX confirms"));
         let idle = running_note(false, "Laptop");
-        assert!(idle.contains("No turn is running on Laptop"));
-        assert!(idle.contains("nothing to schedule yet"));
+        assert!(idle.contains("Keep Laptop on"));
+        assert!(idle.contains("until OX confirms"));
         assert!(!running.to_lowercase().contains("move to"));
     }
 
@@ -947,7 +946,7 @@ mod tests {
     fn a_deliberate_schedule_is_the_typed_move_the_browser_sends() {
         let mut review = opened(vec![row("first", "Studio")]);
         let session = review
-            .schedule(true, true, "first")
+            .schedule(true, true, "first", true)
             .expect("an available destination");
         assert_eq!(session.thread, "thread");
         assert_eq!(session.destination, "first");
@@ -977,12 +976,27 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_move_requests_the_reviewed_destination_without_waiting_for_a_turn() {
+        let mut review = opened(vec![row("first", "Studio")]);
+        let session = review
+            .schedule(true, true, "first", false)
+            .expect("an available destination");
+        assert_eq!(session.thread, "thread");
+        assert_eq!(session.destination, "first");
+        assert!(!session.after_turn);
+        assert_eq!(review.scheduled(), Some(session.operation.as_str()));
+        assert!(review.schedule(true, true, "first", false).is_err());
+    }
+
+    #[test]
     fn a_second_tap_schedules_nothing() {
         let mut review = opened(vec![row("first", "Studio")]);
-        let first = review.schedule(true, true, "first").expect("the first tap");
+        let first = review
+            .schedule(true, true, "first", true)
+            .expect("the first tap");
         assert_eq!(review.scheduled(), Some(first.operation.as_str()));
         assert_eq!(
-            review.schedule(true, true, "first").unwrap_err(),
+            review.schedule(true, true, "first", true).unwrap_err(),
             ALREADY_SCHEDULED
         );
         assert_eq!(
@@ -998,7 +1012,9 @@ mod tests {
             [(false, true, STALE_REVIEW), (true, false, NOT_CONNECTED)]
         {
             let mut review = opened(vec![row("first", "Studio")]);
-            let error = review.schedule(current, connected, "first").unwrap_err();
+            let error = review
+                .schedule(current, connected, "first", true)
+                .unwrap_err();
             assert_eq!(error, expected);
             assert!(
                 review.scheduled().is_none(),
@@ -1008,7 +1024,7 @@ mod tests {
         let mut closed = opened(vec![row("first", "Studio")]);
         closed.close();
         assert_eq!(
-            closed.schedule(true, true, "first").unwrap_err(),
+            closed.schedule(true, true, "first", true).unwrap_err(),
             STALE_REVIEW
         );
     }
@@ -1020,7 +1036,7 @@ mod tests {
         for destination in ["unknown", "blocked"] {
             let mut review = opened(vec![row("first", "Studio"), blocked.clone()]);
             assert_eq!(
-                review.schedule(true, true, destination).unwrap_err(),
+                review.schedule(true, true, destination, true).unwrap_err(),
                 NOT_OFFERED,
                 "{destination}"
             );
@@ -1029,7 +1045,7 @@ mod tests {
         let mut review = Review::default();
         review.open(binding("thread"));
         assert_eq!(
-            review.schedule(true, true, "first").unwrap_err(),
+            review.schedule(true, true, "first", true).unwrap_err(),
             REFRESH_FIRST,
             "no inventory has answered"
         );
@@ -1038,11 +1054,13 @@ mod tests {
     #[test]
     fn a_connection_that_refused_the_action_leaves_the_review_able_to_send_again() {
         let mut review = opened(vec![row("first", "Studio")]);
-        let first = review.schedule(true, true, "first").expect("the first tap");
+        let first = review
+            .schedule(true, true, "first", true)
+            .expect("the first tap");
         review.release_schedule();
         assert!(review.scheduled().is_none());
         let second = review
-            .schedule(true, true, "first")
+            .schedule(true, true, "first", true)
             .expect("the retry after a refused connection");
         assert_ne!(
             first.operation, second.operation,
@@ -1073,12 +1091,12 @@ mod tests {
             },
         );
         let mut review = opened(vec![row("first", "Studio")]);
-        let session = review.schedule(true, true, "first").expect("the tap");
+        let session = review.schedule(true, true, "first", true).expect("the tap");
         store
             .dispatch(Action::MoveSession(session.clone()))
             .unwrap();
         assert!(
-            review.schedule(true, true, "first").is_err(),
+            review.schedule(true, true, "first", true).is_err(),
             "a second tap while the first is out"
         );
 
@@ -1130,7 +1148,7 @@ mod tests {
         );
 
         let mut review = opened(vec![row("first", "Studio")]);
-        let session = review.schedule(true, true, "first").expect("the tap");
+        let session = review.schedule(true, true, "first", true).expect("the tap");
         review.sent("mobile-7".into());
         assert_eq!(review.request_id(), Some("mobile-7"));
         assert!(
@@ -1174,20 +1192,10 @@ mod tests {
 
     #[test]
     fn the_schedule_copy_names_the_turn_and_never_claims_the_move_happened() {
-        assert!(SCHEDULE_PROMISE.contains("after the turn that is running"));
-        assert!(
-            SCHEDULE_PROMISE
-                .to_lowercase()
-                .contains("nothing moves until")
-        );
+        assert!(MOVE_EFFECT.contains("conversation and working files"));
         assert!(WAITING_CONFIRM.contains("Waiting for the source host"));
         assert!(OLDER_HOST.contains("Update OX"));
-        for text in [
-            SCHEDULE_PROMISE,
-            WAITING_CONFIRM,
-            RECONNECT_STATUS,
-            ALSO_MOVING,
-        ] {
+        for text in [MOVE_EFFECT, WAITING_CONFIRM, RECONNECT_STATUS, ALSO_MOVING] {
             let lower = text.to_lowercase();
             for claim in ["submit", "move now", "start move", "is ready", "has moved"] {
                 assert!(!lower.contains(claim), "{text}");
