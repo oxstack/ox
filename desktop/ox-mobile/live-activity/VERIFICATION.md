@@ -10,6 +10,9 @@ Live Activity state.
   fields, phase transitions and timer behavior.
 - Apple Swift 6.4 type-checked both model modules, the iPhone app bridge and
   the WidgetKit extension on the Xcode 27 runner. [iPhone SDK check](https://github.com/oxstack/ox/actions/runs/46213222842/job/141191361289)
+- The Xcode 27 runner built the fixture app and WidgetKit extension for the
+  iPhone simulator. The `-OXLiveActivityFixture` launch started, updated and
+  ended a Live Activity. [Simulator check](https://github.com/oxstack/ox/actions/runs/46213458537)
 - The Linux Swift compiler could run the model tests. Compiling against the
   extracted iPhoneOS 27.1 SDK stopped in the Darwin framework headers before
   the prototype compiled. xtool 1.24.0 also stopped before building the fixture
