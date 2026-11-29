@@ -37,8 +37,9 @@
 //! The file is private: the directory must be owned by this user with no group
 //! or other bits, the file is opened without following a symlink or blocking on
 //! a FIFO, must be a regular file owned by this user with no group or other
-//! bits, and is read to at most [`MAX_BYTES`]. At most [`MAX_ENROLLMENTS`]
-//! devices are kept. A mutation validates and serializes the whole candidate
+//! bits, and is read to at most [`MAX_BYTES`]. The default enrollment limit
+//! bounds pending work after an outage and can be changed or disabled by the
+//! host operator. A mutation validates and serializes the whole candidate
 //! state first, then replaces the file atomically. A refusal or a failure
 //! before the replacement leaves the existing file and memory unchanged; a
 //! replacement already visible follows the rule above.
@@ -66,11 +67,11 @@ pub(crate) const FILE_NAME: &str = "mobile-push-enrollment.json";
 /// The format this version writes and the only one it reads.
 const VERSION: u32 = 1;
 
-/// At most this many device enrollments are kept.
-pub(crate) const MAX_ENROLLMENTS: usize = 32;
+const DEFAULT_MAX_ENROLLMENTS: usize = 32;
+const ENROLLMENT_LIMIT_ENV: &str = "OX_HOST_PUSH_MAX_ENROLLMENTS";
 
-/// The most this module reads or writes. [`MAX_ENROLLMENTS`] records with a
-/// maximum-length routing token stay under it.
+/// The most this module reads or writes. The default count of records with
+/// maximum-length routing tokens stays under it.
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
 
 /// A paired device id, validated before it is used as a map key or written.
@@ -273,7 +274,7 @@ pub(crate) enum Error {
     NotAllowed,
     /// A confirmation named an operation that is no longer current.
     Stale,
-    /// At most [`MAX_ENROLLMENTS`] devices may be enrolled.
+    /// The host's enrollment limit was reached by a new device.
     TooManyEnrollments,
     /// The operation generation would overflow.
     Exhausted,
@@ -302,7 +303,9 @@ impl fmt::Display for Error {
             Self::NotEnrolled => "the device has no push enrollment",
             Self::NotAllowed => "the push enrollment state does not allow this operation",
             Self::Stale => "the push enrollment confirmation is for an older operation",
-            Self::TooManyEnrollments => "the push enrollment state holds its maximum devices",
+            Self::TooManyEnrollments => {
+                "the push enrollment limit is full; adjust OX_HOST_PUSH_MAX_ENROLLMENTS on the host"
+            }
             Self::Exhausted => "the push enrollment generation is exhausted",
             Self::NoRandom => "the operating system random source is unavailable",
             Self::Write => "the push enrollment state could not be written",
@@ -319,6 +322,7 @@ impl std::error::Error for Error {}
 pub(crate) struct Store {
     path: PathBuf,
     records: BTreeMap<DeviceId, Record>,
+    enrollment_limit: usize,
     /// A replacement is visible but not known to be durable. Delivery stays
     /// closed until [`Store::settle`] succeeds or the store is reopened.
     unsettled: bool,
@@ -328,6 +332,14 @@ impl Store {
     /// Read the registry. A missing directory or file is an empty registry and
     /// writes nothing; a file that exists but cannot be used is refused.
     pub(crate) fn open(state_dir: &Path) -> Result<Self, Error> {
+        let enrollment_limit = std::env::var(ENROLLMENT_LIMIT_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_MAX_ENROLLMENTS);
+        Self::open_with_limit(state_dir, enrollment_limit)
+    }
+
+    fn open_with_limit(state_dir: &Path, enrollment_limit: usize) -> Result<Self, Error> {
         let path = state_dir.join(FILE_NAME);
         let records = match read(&path)? {
             Some(bytes) => parse(&bytes)?,
@@ -336,6 +348,7 @@ impl Store {
         Ok(Self {
             path,
             records,
+            enrollment_limit,
             unsettled: false,
         })
     }
@@ -356,7 +369,7 @@ impl Store {
         self.settle()?;
         let mut records = self.records.clone();
         let Some(record) = records.get(device).cloned() else {
-            if records.len() >= MAX_ENROLLMENTS {
+            if self.enrollment_limit != 0 && records.len() >= self.enrollment_limit {
                 return Err(Error::TooManyEnrollments);
             }
             records.insert(
@@ -763,9 +776,6 @@ fn parse(bytes: &[u8]) -> Result<BTreeMap<DeviceId, Record>, Error> {
     let file: File = serde_json::from_slice(bytes).map_err(|_| Error::InvalidFile)?;
     if file.version != VERSION {
         return Err(Error::UnsupportedVersion);
-    }
-    if file.enrollments.len() > MAX_ENROLLMENTS {
-        return Err(Error::TooManyEnrollments);
     }
     let mut records = BTreeMap::new();
     let mut installation_ids = BTreeSet::new();

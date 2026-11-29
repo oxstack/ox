@@ -40,7 +40,14 @@ The enrollment store keeps `mobile-push-enrollment.json` in the same state direc
 holds one enrollment per already-paired device: the relay installation id, the
 push provider, the routing token while the registration is live, an operation
 generation and any pending registration or revocation. The file is mode `0600`
-in the private state directory, at most 256 KiB, and holds at most 32 devices.
+in the private state directory and at most 256 KiB.
+
+New enrollments default to 32 entries so a relay outage cannot fill the state
+file with pending work and prevent existing devices from rotating or revoking.
+Set `OX_HOST_PUSH_MAX_ENROLLMENTS` in the host process environment and restart
+to change that limit. Set it to `0` to disable the count limit. The file-size
+bound still applies. Lowering the count keeps existing enrollments readable
+and revocable.
 
 A registration or rotation is pending, and no delivery is enabled, until the
 relay confirms it. A local revocation takes effect immediately, removes the
