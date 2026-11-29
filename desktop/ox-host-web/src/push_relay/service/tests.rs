@@ -167,6 +167,30 @@ async fn status_is_not_configured_without_a_usable_relay_file_and_enable_writes_
 }
 
 #[tokio::test]
+async fn an_open_notification_feed_cannot_keep_using_a_removed_relay() {
+    let dir = state_dir();
+    write_config(dir.path());
+    let service = Service::new(dir.path().to_path_buf());
+    let client = service.relay().await.unwrap();
+    assert!(service.still_configured_for(&client).await);
+
+    let path = dir.path().join(host_config::FILE_NAME);
+    fs::remove_file(&path).unwrap();
+    assert!(!service.still_configured_for(&client).await);
+
+    write_config(dir.path());
+    let replacement = URL_SAFE_NO_PAD.encode([8u8; 32]);
+    let contents = fs::read_to_string(&path).unwrap();
+    fs::write(&path, contents.replace(&credential(), &replacement)).unwrap();
+    assert!(!service.still_configured_for(&client).await);
+    assert!(
+        service
+            .still_configured_for(&service.relay().await.unwrap())
+            .await
+    );
+}
+
+#[tokio::test]
 async fn enable_stays_pending_until_the_relay_confirms_the_exact_generation() {
     let dir = state_dir();
     write_config(dir.path());
