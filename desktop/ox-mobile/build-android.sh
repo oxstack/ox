@@ -57,11 +57,7 @@ export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
 cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target" "${profile_args[@]}"
-gpui_dir="$(cargo metadata --locked --format-version 1 --filter-platform "$target" | python3 -c '
-import json, pathlib, sys
-packages = json.load(sys.stdin)["packages"]
-print(next(pathlib.Path(p["manifest_path"]).parent for p in packages if p["name"] == "gpui-mobile"))
-')"
+gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 android_app="$gpui_dir/example/android/gradle/app/src/main"
 java="$android_app/java/dev/gpui/mobile"
 out="$CARGO_TARGET_DIR/$target"
@@ -69,8 +65,10 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
+    android/java/dev/ox/mobile/ProviderKeyPrompt.java \
     "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \
-    android/java/dev/ox/mobile/OxKeyboardInset.java
+    android/java/dev/ox/mobile/OxKeyboardInset.java \
+    android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \

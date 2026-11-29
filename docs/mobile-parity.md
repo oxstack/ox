@@ -44,8 +44,8 @@ memory, 6 advanced configuration.
 | --- | --- | --- | --- |
 | P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link or a code (`mobile.rs` pair form, `remote.rs::pair`). There is no camera or QR scanner, and `Info.plist` has no `NSCameraUsageDescription`. |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - the invitation can be pasted into the native pair form, and `ox host pair --window` needs no code. Scanning the printed QR is not possible. The CLI remains the headless fallback for `pending` and `approve`. |
-| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent` - native host settings only show the origin, Remove paired host and Input test. |
-| P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `absent`. |
+| P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `absent` - native host settings have no account sign-in screen. |
+| P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial` - **Host settings → Providers** lists the host's registry with safe, projected fields and adds one custom endpoint with one static model through the signed typed `Edit`. It accepts no key value, imports no raw document, never contacts an endpoint, and leaves discovery off. Editing, removing, presets, capability overrides beyond the model context window, connection testing and discovery stay in the browser. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `absent`. |
 | P6 | Set the Brave Search key. `settings.js` `search()`. | native · 1 | `absent`. |
 | P7 | Choose a project, browse host folders, create a project, then pick a runtime route. `index.html` `#create` and `#folder-picker`, `app.js` `browseFolder()`, `project_picker.rs`. | native · 1 | `partial` - projects and routes are listed (`mobile.rs` `projects_screen`, `routes_screen`). The phone cannot browse or add a project, and cannot start in a project the host has not registered. |
@@ -57,16 +57,16 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `absent` - native lists threads only inside one chosen project and route (`sessions_screen`), with no cross-project catalog, search or filters. |
-| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change shows its path list, not a diff or review pane. |
+| P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `partial` - Markdown agent replies, grouped tools, planning, commands and older pages are rendered (`mobile.rs` `message_row`, `message`). A file change keeps its path summary and each file's existing patch expands in place (`file_change_message`, `file_change.rs`). |
 | P12 | Send a prompt, steer a running turn, stop it. `app.js` composer and `#stop`. | native · 2 | `present` - Send/Steer and Stop dispatch through the shared `Store` (`conversation()`, `submit()`). |
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). There is no cross-session needs bar. |
 | P14 | Keep a draft over a reconnect and an app restart. `app.js` draft records in local storage, `restoreHostDrafts()`. | native · 2 | `partial` - drafts live in the shared `Store` and are recovered on reconnect (`connect_scope` calls `recover_from`). They are not written to disk, so they do not survive an app relaunch. |
 | P15 | Composer extras: slash-command suggestions, `@` file mentions, image attachments, model picker, Enter behaviour. `index.html` composer, `composer-tools.js`, `app.js` `commandSuggestions()`. | native · 2 | `partial` - a multiline textarea sends text and the shared store parses slash commands. There is no suggestion list, file mention, image attachment or model picker. |
 | P16 | Session settings: permission mode including YOLO, model, native command, token usage and account limits. `index.html` `#session-settings`, `controls.js`. | native · 2 | `absent` - session settings and usage are pending in the native conversation. |
 | P17 | Thread actions: rename, fork, archive, find in transcript, expand details. `index.html` `#thread-actions`, `app.js`. | native · 2 | `absent`. |
-| P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `absent` - only the file-change path list is shown. |
+| P18 | Review changed files and the selected turn's diff. `app.js` `#review-pane`, `#review-content`, `fileChanges()`. | native · 2 | `partial` - a file edit's signed-transcript patch expands in place with a bounded monospace page and added/removed colours. If the item carries no patch, the same turn's projected patch is used. There is no dedicated turn-level review pane, line selection or copy. |
 | P19 | Session alerts with per-event preferences and tap-through to the thread: approvals, questions, finished turns, goals, failures. `settings.js` `notificationPreferences()`, `app.js` `registerNotifications()`, `sw.js` `push` and `notificationclick`. | native · 2 | `partial` - see N1-N2 below and gate G6. Browser Web Push remains available in the phone web app. |
-| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `absent` - the native client follows GPUI defaults and has no phone preference screen. |
+| P20 | This phone's appearance and input: theme, text size, Enter key, motion. `settings.js` `behaviorForm(true)`. | native · 2 | `partial` - **Text size** is available before pairing and in Host settings. It applies to GPUI text and is saved on this phone. The iPhone composer follows system Dynamic Type. Theme, Enter behavior, and motion settings are pending. |
 
 ### 3. Terminal
 
@@ -81,9 +81,9 @@ memory, 6 advanced configuration.
 | --- | --- | --- | --- |
 | P23 | Paired-device list, pending pairing requests, accept/decline, revoke, open a pairing window, host mode policy. `settings.js` `remote()`, `hostModePolicy()`. | native · 4 | `absent` - native can remove its own pairing (`forget()`). Host device management is pending. CLI fallback: `ox host devices`, `pending`, `approve`, `deny`, `revoke`, `policy`. |
 | P24 | Host updates: Automatic, Download only, Manual; Stable or Dev. `settings.js` `hostUpdates()`, `remote_settings.rs` `HostUpdate`. | native · 4 | `absent`; CLI fallback: `ox host update`. |
-| P25 | Host status and diagnosis. Browser shows remote-access state; `ox host doctor` is CLI/desktop only. | native · 4 | `absent`; `host-only` for the checks themselves. A native screen can run and render the same report. |
+| P25 | Host status and diagnosis. Browser shows remote-access state; `ox host doctor` is CLI/desktop only. | native · 4 | `partial` - **Host settings → Host connection** checks reachability over the paired link and shows the host name, build, protocol version, and worker count when reported. Detailed checks remain `host-only` in `ox host doctor`. |
 | P26 | Host name, placement labels, registered projects and starting mode policy. CLI `name`, `labels`, `project`, `policy`; browser exposes mode policy and worker links. | native · 4 | `absent`; CLI fallback exists. Project registration is needed by P7 before a phone-only user can start. |
-| P27 | Running processes, end one session, end all idle sessions. `index.html` `#running`, `app.js` `drawRunning()`, `endProcesses()`. | native · 4 | `absent`. |
+| P27 | Running processes, end one session, end all idle sessions. `index.html` `#running`, `app.js` `drawRunning()`, `endProcesses()`. | native · 4 | `partial` - the host's process list is drawn (`running.rs` `screen`). One idle session can be ended with transcript history kept. The phone sends the signed `Action::EndSession`, and the host decides whether the session and its workers are idle. The app redraws the host's process list. The warm draft process, a running turn, an OpenCode route and a Codex row serving several sessions offer no end, and ending all idle sessions is absent. |
 
 ### 5. Multiple hosts, workers, moves and memory
 
@@ -113,7 +113,7 @@ Issue #95 requires these native capabilities before PWA retirement.
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. `mobile-push-relay` already provides APNs and FCM transports, durable SQLite registrations, and leased dispatch. The host has a signed relay client. Native enrollment, production deployment, and verified tap-through are pending. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `absent`. | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `absent`. | G6 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in `OX_LIVE_ACTIVITY=1` simulator build has an explicit per-conversation, app-local preview driven by the replica's active turn and matching pending ask. It is not in the TestFlight build, has no push, and has not run on a device. | G7 |
 | N4 | Face ID or device passcode before terminal access and before copying keys to a host, as a setting. | `absent`. | G7 |
 
 ## Stays elsewhere, with the reason
@@ -139,9 +139,9 @@ need a real run before this document can call anything complete.
 | G4 A real iPhone: install, live host, end-to-end headless setup | `desktop/ox-mobile/Verification.txt` records device checks as pending and no working device installation. CI checks launch on the iOS 27 Simulator and an Android emulator. |
 | G5 A real Android device: keyboard, camera, notifications, distribution | CI builds a debug APK for the x86_64 emulator and checks that the app launches. There is no Android release signing or distribution path, and no physical-device run. |
 | G6 Approval push and tap-through | Verify production relay deployment and APNs/FCM credentials, native registration, delivery to physical devices, and cold-start tap-through. The iOS release pipeline can require and verify the production APNs entitlement, but an APNs-enabled pilot build still needs verification. |
-| G7 Live Activity and biometric gate | No code path. |
+| G7 Live Activity and biometric gate | The opt-in simulator build has the app-local session preview; it has not run on a device, is not in TestFlight, and there is no biometric gate. |
 | G8 Accessibility and input on both platforms | VoiceOver, TalkBack, Dynamic Type, hardware keyboard, dictation, selection and autocorrect are untested. The pinned mobile backend disables autocorrect, which is why #95 keeps the native editor question open. |
-| G9 A phone-only setup | The native client has no sign-in, provider, API-key or device-management screens. A user with only a headless host and a phone cannot yet finish setup from the phone. |
+| G9 A phone-only setup | The native client has no sign-in, API-key or device-management screens, and its provider screen only adds one endpoint and one static model. A user with only a headless host and a phone cannot yet finish setup from the phone. |
 | G10 PWA retirement | Each tier still has open native capabilities or device verification. The browser client stays available while G1–G9 are open. |
 
 ## Retirement checklist

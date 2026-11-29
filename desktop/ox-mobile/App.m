@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #include <stdio.h>
+#include <string.h>
 #import "Embedding.h"
 #import "Composer.h"
 #import "PushBridge.h"
@@ -135,6 +136,7 @@
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     gpui_ios_did_become_active(NULL);
     [(ProbeViewController *)self.window.rootViewController startFrames];
+    ox_ios_push_bridge_activated();
     fputs("OX Mobile scene active\n", stderr);
 }
 
@@ -154,4 +156,23 @@ int main(int argc, char *argv[]) {
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(ProbeAppDelegate.class));
     }
+}
+
+// Phone-private preferences for the Rust client. NSUserDefaults is the normal
+// per-app store on iOS, and nothing written here leaves the device.
+size_t ox_ios_preference_read(const char *key, char *value, size_t capacity) {
+    NSString *name = [NSString stringWithUTF8String:key];
+    NSString *stored = [[NSUserDefaults standardUserDefaults] stringForKey:name];
+    NSData *data = [stored dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length == 0 || data.length >= capacity) {
+        return 0;
+    }
+    memcpy(value, data.bytes, data.length);
+    value[data.length] = '\0';
+    return data.length;
+}
+
+void ox_ios_preference_write(const char *key, const char *value) {
+    [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithUTF8String:value]
+                                              forKey:[NSString stringWithUTF8String:key]];
 }
