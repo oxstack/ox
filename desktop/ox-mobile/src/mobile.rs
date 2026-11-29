@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+use crate::android_qr as qr;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
 #[cfg(target_os = "ios")]
@@ -123,9 +125,7 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
-    #[cfg(target_os = "ios")]
     qr_scanning: bool,
-    #[cfg(target_os = "ios")]
     _qr_events: Task<()>,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
@@ -196,7 +196,6 @@ impl Mobile {
         ];
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
-        #[cfg(target_os = "ios")]
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -272,9 +271,7 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
-            #[cfg(target_os = "ios")]
             qr_scanning: false,
-            #[cfg(target_os = "ios")]
             _qr_events: qr_events,
             #[cfg(target_os = "android")]
             keyboard_px: 0,
@@ -539,7 +536,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn open_qr_scanner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.qr_scanning {
             return;
@@ -551,7 +547,6 @@ impl Mobile {
         cx.notify();
     }
 
-    #[cfg(target_os = "ios")]
     fn scanned(&mut self, event: qr::Event, window: &mut Window, cx: &mut Context<Self>) {
         self.qr_scanning = false;
         if self.screen != Screen::Pair {
@@ -1396,7 +1391,6 @@ impl Mobile {
         let form = scroll("pair-form").child(
             "Run ox host pair on your host, or open Remote access in OX Desktop. Connect your phone to the same Tailscale network.",
         );
-        #[cfg(target_os = "ios")]
         let form = form
             .child(
                 button(
@@ -1428,8 +1422,6 @@ impl Mobile {
         )
         .disabled(self.busy)
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
-        #[cfg(target_os = "android")]
-        let pair = pair.primary();
         form.child(keyboard_on_tap(
             Input::new(&self.address).disabled(self.busy),
             self.address.read(cx).focus_handle(cx),

@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
+#[cfg(target_os = "android")]
+mod android_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -14,6 +16,8 @@ mod ios_qr;
 mod mobile;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[cfg(target_os = "android")]
+mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android"))]
