@@ -1,8 +1,8 @@
 //! Budgeted Tier-1 memory injection for first turns of native sessions and workers.
 
 use crate::runtime::{Route, Runtime};
-pub use ox_memory::store_path_for;
 use ox_memory::{DEFAULT_BRIEF_CHARS, MemoryStore, Sensitivity, canonical_project_id};
+pub use ox_memory::{normalize_text, store_path_for};
 use std::path::{Path, PathBuf};
 
 /// Host-supplied configuration for Tier-1 memory injection on a [`crate::store::Store`].
