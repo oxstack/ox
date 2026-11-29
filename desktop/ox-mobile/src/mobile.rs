@@ -110,6 +110,7 @@ enum Screen {
     Devices,
     Updates,
     HostDetails,
+    AdvancedConfiguration,
     Running,
     Claude,
     Antigravity,
@@ -302,6 +303,7 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
+    advanced_configuration: Option<Entity<crate::advanced_configuration::AdvancedConfiguration>>,
     key_transfer: KeyTransferState,
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
@@ -611,6 +613,7 @@ impl Mobile {
             #[cfg(target_os = "android")]
             android_mention_query: None,
             provider_keys: None,
+            advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
             #[cfg(target_os = "ios")]
@@ -1328,6 +1331,9 @@ impl Mobile {
         }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
+        }
+        if self.screen == Screen::AdvancedConfiguration && screen != Screen::AdvancedConfiguration {
+            self.advanced_configuration = None;
         }
         // A key transfer reply belongs to the selected destination and the
         // screen that selected it. Leaving drops the wait and the selection.
@@ -3339,6 +3345,13 @@ impl Render for Mobile {
             Screen::Devices => ("Paired devices", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::HostDetails => ("Host details", Some(Screen::Settings)),
+            Screen::AdvancedConfiguration => (
+                "Advanced configuration",
+                self.advanced_configuration
+                    .as_ref()
+                    .is_none_or(|view| !view.read(cx).editing())
+                    .then_some(Screen::Settings),
+            ),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
             Screen::Antigravity => ("Sign in to Antigravity", Some(Screen::Settings)),
@@ -3405,6 +3418,10 @@ impl Render for Mobile {
             Screen::Devices => devices::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
+            Screen::AdvancedConfiguration => self
+                .advanced_configuration
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::Claude => self.claude_screen(cx).into_any_element(),
             Screen::Antigravity => self.antigravity_screen(cx).into_any_element(),
@@ -4029,6 +4046,16 @@ impl Mobile {
         self.navigate(Screen::Providers, window, cx);
     }
 
+    fn open_advanced_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.advanced_configuration = Some(cx.new(|cx| {
+            crate::advanced_configuration::AdvancedConfiguration::new(client, window, cx)
+        }));
+        self.navigate(Screen::AdvancedConfiguration, window, cx);
+    }
+
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
@@ -4167,6 +4194,13 @@ impl Mobile {
                 button("key-transfer", "Review key transfer")
                     .disabled(self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
+            )
+            .child(
+                button("host-advanced-configuration", "Advanced configuration")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.open_advanced_configuration(window, cx);
+                    })),
             )
             .child(
                 button("settings-input-test", "Input test")
