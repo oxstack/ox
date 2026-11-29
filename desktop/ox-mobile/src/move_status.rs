@@ -57,6 +57,19 @@ pub(crate) fn read(ready: bool, mark: Option<&Value>) -> Option<Progress> {
     Some(Progress { title, detail })
 }
 
+/// Read the progress only when the host's mark names this exact operation.
+///
+/// A review that scheduled a move shows the host's own words for that move,
+/// never progress left over from an earlier one.
+pub(crate) fn read_operation(
+    ready: bool,
+    mark: Option<&Value>,
+    operation: &str,
+) -> Option<Progress> {
+    let mark = mark.filter(|mark| mark["id"].as_str() == Some(operation))?;
+    read(ready, Some(mark))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +135,25 @@ mod tests {
         ] {
             assert!(read(true, Some(&value)).is_none(), "{value}");
         }
+    }
+
+    #[test]
+    fn progress_from_another_operation_is_not_this_schedule() {
+        let value = mark("waiting");
+        let progress = read_operation(true, Some(&value), "operation-id").expect("this operation");
+        assert_eq!(progress.title, "Moves to Studio after this turn");
+        assert!(
+            read_operation(true, Some(&value), "another-operation").is_none(),
+            "an earlier move is not this review's acknowledgement"
+        );
+        assert!(read_operation(true, None, "operation-id").is_none());
+        assert!(
+            read_operation(false, Some(&value), "operation-id").is_none(),
+            "a mark from a connection that is not ready is not live"
+        );
+        assert!(
+            read_operation(true, Some(&json!({"phase": "waiting"})), "operation-id").is_none(),
+            "a mark with no operation answers nothing"
+        );
     }
 }

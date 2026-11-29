@@ -1364,11 +1364,22 @@ impl Mobile {
                                     .and_then(|id| {
                                         events.iter().find_map(|event| handoff::reply(id, event))
                                     });
+                                // Only the source host's answer to this move's
+                                // own request settles a scheduled move.
+                                let move_reply =
+                                    app.move_destinations.request_id().and_then(|id| {
+                                        events
+                                            .iter()
+                                            .find_map(|event| move_destinations::reply(id, event))
+                                    });
                                 if let Some(store) = app.store_mut() {
                                     store.drain(events, Instant::now());
                                 }
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
+                                }
+                                if let Some(reply) = move_reply {
+                                    app.move_destinations.finish(reply);
                                 }
                                 // An archived thread leaves every client's list. If it was
                                 // the open conversation, go back to the list the way the
@@ -1759,7 +1770,7 @@ impl Mobile {
     /// The opened conversation may be reviewed for a move only when the host's
     /// signed capabilities say so. This is the same test the browser's move
     /// controls use before they show the move menu.
-    fn can_review_move_destinations(&self) -> bool {
+    pub(crate) fn can_review_move_destinations(&self) -> bool {
         let Some(store) = self.store() else {
             return false;
         };

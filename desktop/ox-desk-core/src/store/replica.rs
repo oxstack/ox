@@ -259,6 +259,13 @@ impl Store {
         self.forward_id(Action::StartHandoff(start))
     }
 
+    /// Send a session move on this replica's scoped connection and return the
+    /// id of the host's signed reply. The reply says whether the source host
+    /// took the action; its progress then says what the move is doing.
+    pub fn start_replica_move(&self, session: crate::actions::MoveSession) -> io::Result<String> {
+        self.forward_id(Action::MoveSession(session))
+    }
+
     fn forward_id(&self, action: Action) -> io::Result<String> {
         let r = self
             .remote()
