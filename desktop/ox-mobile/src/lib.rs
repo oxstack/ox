@@ -31,6 +31,9 @@ mod updates;
 #[cfg(target_os = "android")]
 mod android_ime;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod file_change;
+
 pub mod push;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
