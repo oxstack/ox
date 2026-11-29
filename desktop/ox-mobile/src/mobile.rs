@@ -3,7 +3,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, file_change, handoff, keyboard_on_tap,
+    catalog, handoff, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -35,6 +35,8 @@ use ox_desk_core::{
 };
 use ox_host_web::client::PairedClient;
 use std::{collections::HashMap, io, path::PathBuf, time::Instant};
+
+use crate::file_change;
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
