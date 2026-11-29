@@ -87,6 +87,7 @@ enum Screen {
     Sessions,
     Conversation,
     TurnReview,
+    StarredModels,
     FindTranscript,
     Terminal,
     Handoff,
@@ -240,6 +241,7 @@ pub(crate) struct Mobile {
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
     providers: Option<Entity<crate::providers::Providers>>,
+    starred_models: Option<Entity<crate::starred_models::StarredModels>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
     handoff_request: Entity<InputState>,
@@ -527,6 +529,7 @@ impl Mobile {
             probe: None,
             catalog,
             providers: None,
+            starred_models: None,
             address,
             code,
             handoff_request,
@@ -1250,6 +1253,9 @@ impl Mobile {
         // either surface closes it; opening it again re-reads the active thread.
         if screen != Screen::LinkedWorkers {
             self.linked_workers_owner = None;
+        }
+        if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
+            self.starred_models = None;
         }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
@@ -3207,6 +3213,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
+            Screen::StarredModels => ("Starred models", Some(Screen::Settings)),
             Screen::Terminal => (
                 self.host_terminal
                     .as_ref()
@@ -3271,6 +3278,10 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
+            Screen::StarredModels => self
+                .starred_models
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::FindTranscript => self.find_transcript_screen(cx).into_any_element(),
             Screen::Terminal => self
                 .host_terminal
@@ -3861,6 +3872,15 @@ impl Mobile {
             })
     }
 
+    fn open_starred_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.starred_models =
+            Some(cx.new(|cx| crate::starred_models::StarredModels::new(client, window, cx)));
+        self.navigate(Screen::StarredModels, window, cx);
+    }
+
     fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -3968,6 +3988,13 @@ impl Mobile {
                 button("host-providers", "Providers")
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
+            )
+            .child(
+                button("host-starred-models", "Starred models")
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.open_starred_models(window, cx)),
+                    ),
             )
             .child(
                 button("forget-pairing", "Remove paired host")

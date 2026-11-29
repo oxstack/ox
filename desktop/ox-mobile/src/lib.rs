@@ -62,6 +62,8 @@ mod running;
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_usage;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod starred_models;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
