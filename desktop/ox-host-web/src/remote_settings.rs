@@ -66,6 +66,16 @@ enum DeviceAction {
     RevokeDevice {
         id: String,
     },
+    /// Fixed status for this caller's own paired phone.
+    NativePushStatus,
+    /// Opt in this caller's own paired phone. There is deliberately no device
+    /// field: the authenticated paired id is the only one that can be bound.
+    NativePushEnable {
+        provider: crate::push_relay::Provider,
+        routing_token: String,
+    },
+    /// Disable this caller's own paired phone and revoke it at the relay.
+    NativePushDisable,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +86,33 @@ enum BehaviorAction {
         revision: String,
         behavior: ox_desk_core::desktop_behavior::Behavior,
     },
+}
+
+/// The native push lifecycle requested by one authenticated paired phone.
+enum NativePush {
+    Status,
+    Enable {
+        provider: crate::push_relay::Provider,
+        routing_token: String,
+    },
+    Disable,
+}
+
+impl NativePush {
+    fn from_device_action(action: &DeviceAction) -> Option<Self> {
+        match action {
+            DeviceAction::NativePushStatus => Some(Self::Status),
+            DeviceAction::NativePushEnable {
+                provider,
+                routing_token,
+            } => Some(Self::Enable {
+                provider: *provider,
+                routing_token: routing_token.clone(),
+            }),
+            DeviceAction::NativePushDisable => Some(Self::Disable),
+            _ => None,
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -134,12 +171,24 @@ pub(super) async fn settings(
     let text = body.request.expose();
     let identity = login(&headers).ok_or(DENY)?;
     let device_action = serde_json::from_str::<DeviceAction>(text).ok();
+    let native_push = device_action
+        .as_ref()
+        .and_then(NativePush::from_device_action);
     {
         let mut state = app.state.lock().unwrap();
         if !state.prove_settings(&id, &body.proof.nonce, &body.proof.signature, text) {
             return Err(DENY);
         }
-        if let Some(op) = &device_action {
+        if native_push.is_some() {
+            // Native push is a phone lifecycle. A paired desktop or worker
+            // host has no provider token to enroll, and an expired or removed
+            // pairing must not reach the enrollment file at all.
+            if !state.alive(&id)
+                || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone)
+            {
+                return Err(DENY);
+            }
+        } else if let Some(op) = &device_action {
             let data = match op {
                 DeviceAction::HostUpdate { .. } => None,
                 DeviceAction::PushPreferences { change } => Some(json!(
@@ -260,11 +309,18 @@ pub(super) async fn settings(
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     Some(json!({"status":"applied"}))
                 }
+                // Handled after this lock is released.
+                DeviceAction::NativePushStatus
+                | DeviceAction::NativePushEnable { .. }
+                | DeviceAction::NativePushDisable => unreachable!("native push after proof"),
             };
             if let Some(data) = data {
                 return Ok(Json(data));
             }
         }
+    }
+    if let Some(action) = native_push {
+        return apply_native_push(&app, &id, action).await;
     }
     if let Some(DeviceAction::LookupApproval { reference }) = &device_action {
         // Bound the global-snapshot work before opening the host socket. The
@@ -456,6 +512,49 @@ fn safe_error(message: &str) -> &'static str {
     }
 }
 
+/// Answer one native push action with the fixed four-value status object.
+///
+/// The caller's paired id comes from the authenticated request, never from
+/// the body, and the service only ever writes that device's record. No reply
+/// carries a routing token, installation id, generation or error text.
+async fn apply_native_push(
+    app: &App,
+    id: &str,
+    action: NativePush,
+) -> Result<Json<Value>, ErrCode> {
+    let Some(service) = app.push_relay.clone() else {
+        return Ok(Json(json!({"status": "not_configured"})));
+    };
+    let status = match action {
+        NativePush::Status => service.status(id).await,
+        NativePush::Enable {
+            provider,
+            routing_token,
+        } => {
+            let token = crate::push_relay::RoutingToken::new(&routing_token)
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            service
+                .enable(id, provider, token)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        }
+        NativePush::Disable => service
+            .disable(id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    };
+    // The pairing may have expired or been removed while the file work or
+    // status read ran. Do not confirm anything to a device that is no longer
+    // a live paired phone; the background pass will revoke it.
+    {
+        let state = app.state.lock().unwrap();
+        if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone) {
+            return Err(DENY);
+        }
+    }
+    Ok(Json(json!({"status": status.as_str()})))
+}
+
 #[cfg(test)]
 mod memory_tests {
     use super::*;
@@ -574,6 +673,7 @@ mod lookup_tests {
             slots: Arc::new(Semaphore::new(1)),
             inventory: Default::default(),
             discovered: Default::default(),
+            push_relay: None,
         }
     }
 
