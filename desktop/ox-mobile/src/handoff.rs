@@ -61,7 +61,7 @@ pub(crate) fn default_route(scope: &Scope, routes: &[Route]) -> Option<Route> {
 
 /// Build the start request from the form. Every field but the request is
 /// fixed by this slice: local host, the chosen configured route, the stock
-/// inherited mode, and no YOLO confirmation.
+/// default mode (the saved start mode, else the source's), and no YOLO confirmation.
 pub(crate) fn start(
     binding: &Binding,
     route: &Route,

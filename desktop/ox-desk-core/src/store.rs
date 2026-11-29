@@ -108,6 +108,8 @@ pub struct Store {
     archived_threads: HashSet<String>,
     commands: commands::Catalog,
     handoff_ready: Option<commands::Handoff>,
+    /// The target of a handoff the host just confirmed, until a window takes it.
+    continued: Option<(crate::host_protocol::Scope, String)>,
     moving_threads: HashSet<String>,
     pending_codex_moves: HashMap<String, moves::CodexRelease>,
     move_writer_releases: Vec<MoveWriterRelease>,
@@ -247,6 +249,7 @@ impl Store {
             archived_threads: Default::default(),
             commands: Default::default(),
             handoff_ready: None,
+            continued: None,
             moving_threads: HashSet::new(),
             pending_codex_moves: HashMap::new(),
             move_writer_releases: Vec::new(),

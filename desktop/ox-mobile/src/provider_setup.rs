@@ -6,7 +6,7 @@
 //! through the signed typed `Edit` request. This module only builds values the
 //! protocol already defines: it accepts no key value, imports no raw document
 //! and contacts no endpoint. Existing providers keep their fields when a
-//! static model is added or edited.
+//! static model is added, edited, or removed.
 
 use ox_desk_core::settings_protocol::{
     self as protocol,
@@ -378,19 +378,7 @@ pub(crate) fn add_static_model(
     if row.models.iter().any(|saved| saved.id == model.id) {
         return Err("A static model with that ID is already saved for this provider.".into());
     }
-    Ok(protocol::Request::Edit {
-        revision: revision.to_owned(),
-        edit: Edit::Providers {
-            changes: vec![ProviderEdit {
-                row: RowEdit {
-                    original: Some(provider.to_owned()),
-                    id: Some(provider.to_owned()),
-                    fields: Changes::new(),
-                },
-                models: vec![model],
-            }],
-        },
-    })
+    Ok(static_model_request(revision, provider, model))
 }
 
 fn new_model(
@@ -455,7 +443,50 @@ pub(crate) fn edit_static_model(
     if fields.is_empty() {
         return Err("Change a model setting before saving.".into());
     }
-    Ok(protocol::Request::Edit {
+    Ok(static_model_request(
+        revision,
+        provider,
+        RowEdit {
+            original: Some(id.clone()),
+            id: Some(id.clone()),
+            fields,
+        },
+    ))
+}
+
+/// Remove one reviewed static row. The host matches the first row with this
+/// ID, so an ambiguous ID cannot identify a displayed model for removal.
+pub(crate) fn remove_static_model(
+    reviewed_revision: &str,
+    current_revision: &str,
+    providers: &[ProviderView],
+    provider: &str,
+    model: &ModelView,
+) -> Option<protocol::Request> {
+    if reviewed_revision.is_empty() || reviewed_revision != current_revision {
+        return None;
+    }
+    let id = model.id.as_ref().filter(|id| !id.is_empty())?;
+    let row = providers.iter().find(|row| row.id == provider)?;
+    let mut matches = row
+        .models
+        .iter()
+        .filter(|saved| saved.id.as_ref() == Some(id));
+    (matches.next() == Some(model) && matches.next().is_none()).then(|| {
+        static_model_request(
+            reviewed_revision,
+            provider,
+            RowEdit {
+                original: Some(id.clone()),
+                id: None,
+                fields: Changes::new(),
+            },
+        )
+    })
+}
+
+fn static_model_request(revision: &str, provider: &str, model: RowEdit) -> protocol::Request {
+    protocol::Request::Edit {
         revision: revision.to_owned(),
         edit: Edit::Providers {
             changes: vec![ProviderEdit {
@@ -464,14 +495,10 @@ pub(crate) fn edit_static_model(
                     id: Some(provider.to_owned()),
                     fields: Changes::new(),
                 },
-                models: vec![RowEdit {
-                    original: Some(id.clone()),
-                    id: Some(id.clone()),
-                    fields,
-                }],
+                models: vec![model],
             }],
         },
-    })
+    }
 }
 
 fn context_window(text: &str) -> Result<Option<i64>, String> {
@@ -874,6 +901,43 @@ mod tests {
         assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
         assert!(edit_static_model("r1", "fixture", &original, "Before", "42000", None).is_err());
         assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None).is_err());
+    }
+
+    #[test]
+    fn static_model_removal_needs_one_visible_exact_match_at_the_reviewed_revision() {
+        let snapshot = registry(json!([
+            {"id": "fixture", "fields": {}, "models": [
+                {"id": {"type": "text", "value": "vendor/model"}},
+                {"id": {"type": "private"}}
+            ]},
+            {"id": "other", "fields": {}, "models": [
+                {"id": {"type": "text", "value": "vendor/model"}}
+            ]}
+        ]));
+        assert!(!snapshot.lossless_input_modalities);
+        let mut rows = providers(&snapshot);
+        let revision = &snapshot.revisions.registry;
+        let model = rows[0].models[0].clone();
+        let request = remove_static_model(revision, revision, &rows, "fixture", &model).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "action": "edit",
+                "revision": "revision-1",
+                "edit": {"section": "providers", "changes": [{
+                    "row": {"original": "fixture", "id": "fixture", "fields": {}},
+                    "models": [{"original": "vendor/model", "id": null, "fields": {}}]
+                }]}
+            })
+        );
+        assert!(remove_static_model(revision, "changed", &rows, "fixture", &model).is_none());
+        assert!(remove_static_model("", "", &rows, "fixture", &model).is_none());
+        assert!(remove_static_model(revision, revision, &rows, "missing", &model).is_none());
+        assert!(
+            remove_static_model(revision, revision, &rows, "fixture", &rows[0].models[1]).is_none()
+        );
+        rows[0].models.push(model.clone());
+        assert!(remove_static_model(revision, revision, &rows, "fixture", &model).is_none());
     }
 
     fn input_types_snapshot(input_types: Option<Cell>, lossless: bool) -> Snapshot {

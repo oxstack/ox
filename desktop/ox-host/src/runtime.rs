@@ -519,13 +519,21 @@ else: sys.exit("unsupported")
         let dir = tempfile::tempdir().unwrap();
         let config = discovery_only(dir.path());
         // The first Hello can only be empty: nothing starred, no subscription, empty cache.
-        let first = config.prepare().unwrap();
-        assert!(first.routes.is_empty(), "{:?}", first.routes);
+        // The fixture runs with the system `python3`, so its path holds whatever else
+        // is installed there. A developer's own `agy` adds the Google account route,
+        // which is not the subject here.
+        let listed = || {
+            let mut routes = config.prepare().unwrap().routes;
+            routes.retain(|r| r.runtime != Runtime::Antigravity);
+            routes
+        };
+        let first = listed();
+        assert!(first.is_empty(), "{first:?}");
         // Discovery lands in the background; the same host then lists the alias for both
         // runtimes with no pre-existing route.
         let mut routes = vec![];
         for _ in 0..100 {
-            routes = config.prepare().unwrap().routes;
+            routes = listed();
             if !routes.is_empty() {
                 break;
             }
