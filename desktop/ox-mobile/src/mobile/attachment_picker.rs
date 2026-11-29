@@ -1,9 +1,13 @@
 use super::{Mobile, Scope, Screen, button, column};
-use crate::image_attachments;
-use gpui::{
-    Context, IntoElement, ParentElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+use crate::{
+    arcade::{self, Palette, Tone},
+    image_attachments,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui::{
+    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, rgb,
+};
+use gpui_component::Disableable as _;
 use ox_desk_core::{mentions::ImageInput, store::Connection};
 use std::sync::{
     Arc, Mutex,
@@ -232,6 +236,7 @@ impl Mobile {
             return None;
         }
         let picker_open = self.image_picker.pending.is_some();
+        let p = Palette::get(cx);
         Some(
             column()
                 .children(images.iter().enumerate().map(|(index, image)| {
@@ -241,33 +246,50 @@ impl Mobile {
                         ImageInput::Clipboard(mime, _) => {
                             mime.trim_start_matches("image/").to_uppercase()
                         }
-                        ImageInput::File(_) => "Image".to_owned(),
+                        ImageInput::File(_) => "IMAGE".to_owned(),
                     };
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(format!("Image {} · {kind}", index + 1))
-                        .child(
-                            button(("remove-attached-image", index), "Remove")
-                                .accessibility_label(format!("Remove image {}", index + 1))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if app.attachment_binding().as_ref() != Some(&binding) {
-                                        return;
-                                    }
-                                    let owner = binding.owner.as_deref();
-                                    if let Some(store) = app.store_mut()
-                                        && store
-                                            .draft_images(owner)
-                                            .get(index)
-                                            .is_some_and(|item| same_image(item, &expected))
-                                    {
-                                        store.remove_image(owner, index);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                    arcade::card(p).child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(arcade::status_pill(p, Tone::Accent, kind, cx))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.fg))
+                                            .child(format!("Image {}", index + 1)),
+                                    ),
+                            )
+                            .child(
+                                button(("remove-attached-image", index), "Remove")
+                                    .accessibility_label(format!("Remove image {}", index + 1))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if app.attachment_binding().as_ref() != Some(&binding) {
+                                            return;
+                                        }
+                                        let owner = binding.owner.as_deref();
+                                        if let Some(store) = app.store_mut()
+                                            && store
+                                                .draft_images(owner)
+                                                .get(index)
+                                                .is_some_and(|item| same_image(item, &expected))
+                                        {
+                                            store.remove_image(owner, index);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
                 }))
                 .when(budget.is_some(), |view| {
                     view.child(
@@ -284,12 +306,13 @@ impl Mobile {
                     )
                 })
                 .when_some(store.image_model_warning(owner), |view, message| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(message),
-                    )
+                    view.child(arcade::banner(
+                        p,
+                        Tone::Warning,
+                        "IMAGE WARNING",
+                        message,
+                        cx,
+                    ))
                 }),
         )
     }

@@ -17,15 +17,16 @@
 //! The Android event pump sends only enrollment controls here. A notification
 //! reference is handled by the paired approval navigation in the mobile view.
 
-use super::{Mobile, button, column};
+use super::{Mobile, button};
 use crate::approval_routing::{self, PairingHint};
 use crate::{
     android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
+    arcade::{self, Palette, Tone},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder,
+    prelude::FluentBuilder, rgb,
 };
 use gpui_component::Disableable as _;
 use ox_host_web::client::{self, PairedClient};
@@ -205,7 +206,34 @@ impl Mobile {
     }
 
     pub(super) fn android_alerts_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let alerts = &self.alerts;
+        let (pill_tone, pill_label) = if alerts.error.is_some() {
+            (Tone::Error, "ERROR")
+        } else if alerts.busy || alerts.registering || !alerts.host_checked {
+            (Tone::Accent, "CHECKING")
+        } else if alerts.on && alerts.permission == Some(NotificationPermission::Denied) {
+            (Tone::Warning, "DENIED")
+        } else {
+            match alerts.host {
+                Some(HostStatus::Enabled)
+                    if alerts.on
+                        && alerts
+                            .permission
+                            .is_some_and(NotificationPermission::allows_alerts) =>
+                {
+                    (Tone::Success, "ON")
+                }
+                Some(HostStatus::Pending) => (Tone::Warning, "PENDING"),
+                Some(HostStatus::Enabled) => (Tone::Warning, "CHECK PHONE"),
+                Some(HostStatus::Disabled) if alerts.on && alerts.registered => {
+                    (Tone::Warning, "RE-ENROLL")
+                }
+                Some(HostStatus::Disabled) if alerts.on => (Tone::Accent, "ENABLING"),
+                Some(HostStatus::NotConfigured) => (Tone::Muted, "UNCONFIGURED"),
+                _ => (Tone::Muted, "OFF"),
+            }
+        };
         let toggle = if alerts.can_disable() {
             button("turn-off-android-approval-alerts", "Turn off").on_click(cx.listener(
                 |app, _, window, cx| {
@@ -213,40 +241,78 @@ impl Mobile {
                 },
             ))
         } else {
-            button("turn-on-android-approval-alerts", "Turn on")
+            arcade::primary_keycap(button("turn-on-android-approval-alerts", "Turn on"), p)
                 .disabled(!alerts.configured() || alerts.busy)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.set_android_alerts(true, window, cx);
                 }))
         };
-        column()
-            .gap_1()
+        let status_text = alerts.status();
+        let needs_banner = alerts.error.is_some()
+            || (alerts.on && alerts.permission == Some(NotificationPermission::Denied));
+        arcade::card(p)
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Approval alerts"),
-            )
-            .child("Get a notification when this host needs your approval.")
-            .child(div().text_sm().child(alerts.status()))
-            .child(toggle)
-            .when(
-                alerts.on && alerts.permission == Some(NotificationPermission::NotRequested),
-                |view| {
-                    view.child(
-                        button("allow-android-notifications", "Allow notifications").on_click(
-                            cx.listener(|app, _, window, cx| {
-                                app.request_android_permission(window, cx);
-                            }),
-                        ),
-                    )
-                },
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(p, Tone::Accent, "APPROVAL ALERTS", cx))
+                    .child(arcade::status_pill(p, pill_tone, pill_label, cx)),
             )
             .child(
-                button("check-android-approval-alert-status", "Check again")
-                    .disabled(alerts.busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.check_android_alerts(window, cx);
-                    })),
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child("Get a notification when this host needs your approval."),
+            )
+            .when(needs_banner, |card| {
+                card.child(arcade::banner(
+                    p,
+                    pill_tone,
+                    if alerts.error.is_some() {
+                        "ALERT ERROR"
+                    } else {
+                        "ANDROID PERMISSION"
+                    },
+                    status_text,
+                    cx,
+                ))
+            })
+            .when(!needs_banner, |card| {
+                card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(toggle)
+                    .when(
+                        alerts.on
+                            && alerts.permission == Some(NotificationPermission::NotRequested),
+                        |row| {
+                            row.child(
+                                arcade::primary_keycap(
+                                    button("allow-android-notifications", "Allow notifications"),
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |app, _, window, cx| {
+                                        app.request_android_permission(window, cx);
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .child(
+                        button("check-android-approval-alert-status", "Check again")
+                            .disabled(alerts.busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.check_android_alerts(window, cx);
+                            })),
+                    ),
             )
     }
 

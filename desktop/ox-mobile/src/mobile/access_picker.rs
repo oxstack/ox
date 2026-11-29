@@ -8,13 +8,13 @@
 //! action, and the host keeps every server check, worker ceiling and YOLO rule.
 //! A standing YOLO grant for workers is deliberately not offered in this slice.
 use super::{Mobile, Screen, button};
+use crate::arcade::{self, Palette, Tone};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, relative,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    relative, rgb,
 };
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
-};
+use gpui_component::{Disableable as _, Selectable as _};
 use ox_desk_core::{
     actions::Action,
     host_protocol::Scope,
@@ -395,24 +395,24 @@ impl Mobile {
             && !waiting
             && changed
             && selected.is_some_and(|m| modes.contains(&m));
-        let muted = cx.theme().muted_foreground;
-        let mut card = super::column()
+        let p = Palette::get(cx);
+        let current_is_yolo = current.is_some_and(Access::bypasses_permissions);
+        let mut card = arcade::card(p)
             .id("session-permissions-sheet")
-            .p_2()
+            .border_color(rgb(if current_is_yolo {
+                p.warning
+            } else {
+                p.line_strong
+            }))
             .max_h(relative(0.7))
             .overflow_y_scroll()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Session permissions"),
-            );
+            .child(arcade::section_rule(p, "SESSION PERMISSIONS", cx));
         if thread.is_some() && (session.offered || next.offered) {
             card = card.child(
                 div()
                     .flex()
-                    .gap_1()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         button("permission-target-session", "This session")
                             .selected(target == Target::Session)
@@ -433,26 +433,61 @@ impl Mobile {
         }
         card = card.child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(format!(
-                    "{} · {}",
-                    target.label(),
-                    current.map_or("Host default", Access::label)
-                )),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(arcade::eyebrow(
+                    p,
+                    Tone::Muted,
+                    target.label().to_uppercase(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(current_is_yolo, |row| row.child(arcade::flame(p, 0)))
+                        .child(arcade::status_pill(
+                            p,
+                            if current_is_yolo {
+                                Tone::Warning
+                            } else {
+                                Tone::Accent
+                            },
+                            current.map_or("Host default", Access::label),
+                            cx,
+                        )),
+                ),
         );
         if !capability.enabled() && !waiting {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(capability.reason(target)),
-            );
+            card = card.child(arcade::banner(
+                p,
+                Tone::Warning,
+                "UNAVAILABLE",
+                capability.reason(target),
+                cx,
+            ));
         }
         card = card.children(modes.into_iter().enumerate().map(|(index, mode)| {
             let is_selected = selected == Some(mode);
+            let is_yolo = mode.bypasses_permissions();
+            let border = if is_selected && is_yolo {
+                p.warning
+            } else if is_selected {
+                p.accent
+            } else {
+                p.line
+            };
             super::column()
                 .gap_1()
+                .p(px(8.))
+                .rounded(px(arcade::CONTROL_RADIUS))
+                .bg(rgb(p.nav))
+                .border_1()
+                .border_color(rgb(border))
                 .child(
                     button(("permission-mode", index), mode.label())
                         .w_full()
@@ -462,53 +497,83 @@ impl Mobile {
                             cx.listener(move |app, _, _, cx| app.select_access_mode(mode, cx)),
                         ),
                 )
-                .child(div().text_xs().text_color(muted).child(mode.description()))
+                .when(is_yolo, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(arcade::flame(p, 0))
+                            .child(arcade::status_pill(
+                                p,
+                                Tone::Warning,
+                                "BYPASSES APPROVALS",
+                                cx,
+                            )),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(mode.description()),
+                )
         }));
         if limited {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Some modes are above this session's inherited ceiling."),
-            );
+            card = card.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "CEILING",
+                "Some modes are above this session's inherited ceiling.",
+                cx,
+            ));
         }
         card = card.child(
-            button("permission-apply", "Apply")
-                .primary()
+            arcade::primary_keycap(button("permission-apply", "Apply"), p)
                 .disabled(!can_apply)
                 .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
         );
         if waiting {
             card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Waiting for the host to apply the permission change."),
-                )
+                .child(arcade::banner(
+                    p,
+                    Tone::Accent,
+                    "WAITING",
+                    "Waiting for the host to apply the permission change.",
+                    cx,
+                ))
                 .child(
                     button("permission-stop-waiting", "Stop waiting")
                         .on_click(cx.listener(|app, _, _, cx| app.cancel_access_wait(cx))),
                 );
         }
         if capability.enabled() && !waiting && current.is_none() {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("The host has not reported a current mode yet."),
-            );
+            card = card.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "HOST DEFAULT",
+                "The host has not reported a current mode yet.",
+                cx,
+            ));
         }
         if let Some(problem) = self.access_picker.problem() {
-            card = card.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(problem.to_owned()),
-            );
+            card = card.child(arcade::banner(
+                p,
+                Tone::Error,
+                "PERMISSION ERROR",
+                problem.to_owned(),
+                cx,
+            ));
         }
         if let Some(feedback) = self.access_picker.feedback() {
-            card = card.child(div().text_sm().text_color(muted).child(feedback.to_owned()));
+            card = card.child(arcade::banner(
+                p,
+                Tone::Success,
+                "UPDATED",
+                feedback.to_owned(),
+                cx,
+            ));
         }
         Some(card.into_any_element())
     }
