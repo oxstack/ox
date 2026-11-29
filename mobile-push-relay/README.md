@@ -6,8 +6,30 @@ registrations and queued events for a single-container pilot. Node 22.13 or
 newer runs the local tests.
 
 ```sh
-node --test mobile-push-relay/test/*.test.js
+cd mobile-push-relay && npm ci && npm test
 ```
+
+## Running the relay
+
+`npm start` in this directory runs the production entry point: it reads the
+trusted configuration from mounted files named by `OX_RELAY_*` variables,
+opens one SQLite store, creates only the configured provider adapters, and
+serves the host API until `SIGTERM` or `SIGINT`. See [RUNNING.md](RUNNING.md)
+for the variable table, the host credential and service account formats, the
+shutdown bounds and the fixed startup failure codes.
+
+For the self-operated container, see [CONTAINER.md](CONTAINER.md). The image
+runs as a non-root user, installs only the locked production dependencies, and
+expects the state directory and credential files as explicit mounts.
+
+```sh
+npm ci
+npm start
+```
+
+There are no default live credentials and no credential discovery. The
+listener defaults to `127.0.0.1`; it writes plain HTTP, so a deployment names
+its private interface and terminates TLS at an ingress in front of it.
 
 ## APNs transport
 
@@ -63,6 +85,11 @@ the adapter with `targetField: 'fid'` and pass the installation ID as
 `routingToken`. The default `targetField: 'token'` accepts existing FCM
 registration tokens. Both send a single destination in the
 [FCM HTTP v1 message](https://firebase.google.com/docs/reference/fcm/rest/v1/projects.messages).
+
+The Android alert uses the app's `dev.ox.mobile.action.APPROVAL` intent action
+and carries only the opaque `approval_ref` in its data. The Firebase client
+handles the notification directly so the tap can carry the typed intent. The
+paired host remains responsible for looking up and authorizing the request.
 
 ## Durable event storage
 
@@ -141,8 +168,8 @@ error or skip, a fixed code (`no_adapter`, `unexpected_outcome`,
 routing token, the event reference or a provider reason or message.
 
 The other constructor settings are `maxAttempts` (5), `leaseMs` (30 seconds),
-`retryDelayMs` (5 seconds) and an injectable `now` function. Tests move `now`
-forward instead of sleeping.
+`retryDelayMs` (5 seconds), `maxFencesPerHost` (1024) and an injectable `now`
+function. Tests move `now` forward instead of sleeping.
 
 ### What the store keeps
 
@@ -150,14 +177,23 @@ The schema holds the opaque host id, the opaque paired-installation id, the
 provider (`apns` or `fcm`), the provider routing token while the registration
 is active, a registration generation, the opaque event reference, the event
 expiry, delivery state and attempts, and one fixed-window enqueue counter per
-host. It has no column for a prompt, session content, pairing private key or
-approval decision. Unknown input fields are refused, so a caller cannot
-smuggle content through the store API.
+host. The version-2 schema adds `registration_fences`, one row per
+`(host_id, installation_id)` with the newest versioned operation. A fence row
+holds only the operation (`register` or `revoke`), the version and the
+retention timestamps. A same-version `PUT` compares its provider and routing
+token against the active registration row, so neither is copied into the fence.
+A revoke fence may exist without a registration row: it is the tombstone for a
+versioned revoke of a missing binding. The registration row also gains an
+`ordered` marker, default `0` for a migrated version-1 row, that records that
+the binding has seen a versioned operation. It has no column for a prompt,
+session content, pairing private key or approval decision. Unknown input fields
+are refused, so a caller cannot smuggle content through the store API.
 
 The database file contains provider routing tokens. Protect it like any other
 credential store, and do not put it in logs or a shared backup. Errors carry a
 short code only (`open`, `schema`, `closed`); validation errors carry only a
-field name. Neither includes a token, an identifier value or a database path.
+field name, and an ordering error carries nothing at all. None includes a
+token, an identifier value or a database path.
 
 Revocation sets the registration to `revoked` and removes its routing token
 from the logical row in the same transaction as the delivery invalidation. A
@@ -166,6 +202,12 @@ binding is what stores one again. SQLite can still retain the old bytes in a
 WAL frame, a free page or a backup taken before the revocation, so treat the
 whole file and its backups as credentials until they are destroyed under the
 retention policy below.
+
+A version-1 database is migrated by adding `registration_fences` and setting
+the schema version to 2. No existing registration, delivery, generation or
+timestamp is read or rewritten, and no fence is invented for a binding that
+existed before the migration. The first versioned operation for such a binding
+starts its fence at the version that operation carries.
 
 ### Delivery semantics
 
@@ -223,9 +265,20 @@ not run a background purge, so the pilot operator chooses the retention.
   lets a very late duplicate enqueue create a new delivery and send the alert
   again.
 - Thereafter delete terminal rows in a maintenance transaction, oldest first.
-  Delete revoked registrations and their deliveries together; do not delete an
-  `active` registration that a phone still uses. `enqueue_windows` rows can be
-  dropped once their window is older than `enqueueWindowMs`.
+  Do not delete a revoked registration whose `ordered` marker is set: that row
+  is the finality record once its revoke fence is pruned. Legacy revoked rows
+  (`ordered = 0`) and their deliveries may be deleted together, and an
+  `active` registration that a phone still uses must stay. `enqueue_windows`
+  rows can be dropped once their window is older than `enqueueWindowMs`.
+- Do not delete `registration_fences` early. The store prunes only revoke
+  fences, per host, after the operation lifetime; an active register fence is
+  kept indefinitely, and a known revoked binding stays final through its
+  `ordered` registration row. An operator purge that ignores `retain_until`, or
+  that deletes an active fence, strands that versioned binding: the store
+  refuses to order a new operation against a missing version rather than risk
+  a rollback. Deleting the `ordered` row as well is what would let a legacy
+  request reopen a versioned binding. The bounded per-host count is the
+  intended growth limit, not a reason to shorten retention.
 - `VACUUM` after a large purge if the file size matters. It is a physical
   rewrite, not a substitute for the credential handling above.
 - The schedule is a deployment responsibility. Run it as the same user and
@@ -310,17 +363,103 @@ is read.
 
 | Method | Path | Body | Success |
 | --- | --- | --- | --- |
-| `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` | `200 {"status":"registered"}` |
-| `DELETE` | `/v1/registrations` | `{"installationId"}` | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
-| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+| `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` plus the optional envelope | `200 {"status":"registered"}` |
+| `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 
-`provider` is `apns` or `fcm`. `expiresAt` is epoch milliseconds on the relay
+`provider` is `apns` or `fcm`. A deployment creates adapters only for the
+providers it configured, so a registration (`PUT`) for the other
+provider is refused with `422 {"error":"provider_unavailable"}` before the
+store is touched. The check runs after authentication and does not apply to
+revocation (`DELETE`): an installation registered while that provider was
+configured can still be removed. `expiresAt` is epoch milliseconds on the relay
 clock; it must be in the future and no further ahead than
 `maxNotificationLifetimeMs`. A repeated `(host, installation, eventRef)` returns
 `duplicate` and is the same delivery, matching the store's at-least-once
 semantics. The lifetime bound keeps a queued alert from outliving the approval
 it points at; a deployment that needs longer-lived approvals raises it on
 purpose.
+
+Native alerts include `registrationVersion`, the positive safe integer echoed
+by the last confirmed registration. The store checks it against the active
+registration in the enqueue transaction. A version mismatch returns
+`409 {"error":"stale"}` without adding a delivery or consuming enqueue capacity.
+
+### Ordered registration
+
+A `PUT` or `DELETE` on `/v1/registrations` may carry two extra fields:
+
+```json
+{"version": 42, "operationExpiresAt": 1764331200000}
+```
+
+`version` is a positive safe integer; `operationExpiresAt` is epoch
+milliseconds on the relay clock. They travel together: supplying one without
+the other is `400 {"error":"bad_request"}`. `operationExpiresAt` must be
+strictly after the relay's clock inside the registration write transaction and
+no more than five minutes ahead. A request that arrives at or after its
+deadline is `409 {"error":"stale"}`; a deadline more than five minutes ahead is
+`400 {"error":"bad_request"}`.
+
+The relay keeps one fence per `(host, installation)` with the newest applied
+version and operation. A versioned request is applied only when:
+
+- its version is greater than the fence's, or
+- it is the exact operation already recorded at that version: same operation,
+  and for a `PUT` the same `provider` and `routingToken`.
+
+A `DELETE` is final: once a binding has a versioned revoke, every later `PUT`
+for that binding is refused, whatever version it carries, and even after the
+revoke fence itself is pruned. A versioned `DELETE` of a binding that does not
+exist records the tombstone first and answers the same
+`200 {"status":"revoked"}` as one that had a token to remove, so an older
+delayed `PUT` cannot create the binding and a retry is identical.
+
+All ordering losses share one answer, `409 {"error":"stale"}`: an older
+version, a same-version request with a different operation, provider or token,
+an unversioned request for a binding that has ever been versioned (not merely
+one that currently has a fence), and a `PUT` on a final revoked binding. The
+answer does not say which case applied. A versioned success echoes the request
+version:
+
+| Request | Success body |
+| --- | --- |
+| unversioned `PUT` | `{"status":"registered"}` |
+| versioned `PUT` | `{"status":"registered","version":N}` |
+| unversioned `DELETE` | `{"status":"revoked"}` or `{"status":"not_registered"}` |
+| versioned `DELETE` | `{"status":"revoked","version":N}` |
+
+The envelope is optional and independent per binding. A host may keep using
+the unversioned form for every installation it has never fenced; once it sends
+a versioned operation for one binding, every later operation for that binding
+must be versioned. Use a monotonically increasing version for each operation
+and a fresh `operationExpiresAt` on every retry; an exact retry that has
+outlived its deadline is stale just like any other late operation.
+
+### Fence retention and growth
+
+The relay keeps at most `maxFencesPerHost` fences (1024 by default) for one
+host.
+
+An active register fence is never pruned by time. A host that restarts and
+still holds an old token can compute a fresh `operationExpiresAt`, so pruning
+the fence would let that older generation roll back a live rotation. The fence
+for an active binding stays for as long as the registration row does.
+
+A revoke fence for a known binding can be pruned five minutes after its last
+accepted operation. The registration row stays `revoked` and `ordered`, with
+no routing token. It continues to refuse every register for that binding and
+keeps revoke retries idempotent without consuming a fence slot.
+
+A revoke of a missing binding keeps its tombstone indefinitely. It has no
+registration row to preserve finality, and an unversioned request has no
+operation deadline. A fresh pairing needs a new `installationId`.
+
+When the host's set is full, the new operation is refused with
+`429 {"error":"fence_capacity"}`. If a revoke fence for a known binding will
+age out, the reply carries a `Retry-After` based on the earliest such fence.
+Active bindings and missing-binding tombstones keep their slots. The
+per-host cap bounds retained fences, and an operator raises it deliberately.
 
 ### Body limits
 
@@ -353,18 +492,24 @@ a value copied from the request.
 | `404` | `{"error":"not_found"}` | unknown path or a query string |
 | `404` | `{"error":"not_registered"}` | this host has no such installation |
 | `405` | `{"error":"method_not_allowed"}` | `Allow` lists the accepted methods |
+| `409` | `{"error":"stale"}` | versioned ordering loss; the operation was not applied |
 | `410` | `{"error":"revoked"}` | the installation was revoked |
 | `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
 | `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
+| `422` | `{"error":"provider_unavailable"}` | this deployment configured no adapter for the registration's provider |
+| `429` | `{"error":"fence_capacity"}` | host fence set full; `Retry-After` only when a revoke fence will age out |
 | `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
 | `500` | `{"error":"internal"}` | unexpected handler failure |
 | `503` | `{"error":"store_unavailable"}` | the store failed or is closed |
 
 `429` carries `Retry-After` in whole seconds, derived from the store's
-`retryAfterMs`. A store error is logged nowhere and reported only as `503`; the
-handler never includes the store's message, a database path or request input.
-The handler logs nothing at all, so a rejected credential and the request that
-carried it are never written down.
+`retryAfterMs`: the remainder of the enqueue window, or the earliest revoke
+fence that will age out. When no fence will age out, `fence_capacity` omits
+`Retry-After`. A store error is
+logged nowhere and reported only as `503`; the handler never includes the
+store's message, a database path or request input. The handler logs nothing at
+all, so a rejected credential and the request that carried it are never written
+down.
 
 ## Relay service lifecycle
 
@@ -394,6 +539,13 @@ its private interface and a fixed port. `start()` resolves with the bound
 address; `address()` returns it while the listener is open and `null` before
 start and after stop. `stop()` is idempotent, and a stopped service cannot
 start again; create another one over the same store instead.
+
+The host API accepts a registration only for a provider in the adapter set the
+service built, so an APNs-only service answers an FCM registration with `422
+{"error":"provider_unavailable"}` and the reverse. That set comes from the
+adapters `PushDispatcher` validated. A standalone `createHostApi` without a
+`providers` option keeps accepting both providers, as before; pass `providers`
+to narrow it.
 
 ### Bounds and the dispatch loop
 
@@ -466,5 +618,6 @@ store and a bounded mechanism for dispatching queued work. Vercel Hobby also
 restricts use to personal, non-commercial projects. [Vercel runtime limits](https://vercel.com/docs/functions/runtimes) · [Hobby plan](https://vercel.com/docs/plans/hobby)
 
 - [Firebase Cloud Messaging HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+- [Host configuration](../docs/mobile-push-relay-host.md)
 - [Native approval notifications plan](https://github.com/oxstack/ox/issues/95)
 - [Apple APNs token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)

@@ -7,7 +7,7 @@ pub struct Content {
     pub path: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct FileChange {
     pub path: String,
     #[serde(deserialize_with = "patch_text")]

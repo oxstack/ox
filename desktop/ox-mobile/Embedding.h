@@ -1,5 +1,7 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 // Rust entry point defined by the probe.
 void gpui_ios_register_app(void);
@@ -13,3 +15,26 @@ void gpui_ios_layout_view(void *window);
 bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
+
+// The native iPhone composer exchanges UTF-8 text with the shared draft store.
+void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
+                          bool conversation, bool can_submit, bool running, const uint8_t *text, size_t text_len);
+void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
+                              const uint8_t *text, size_t text_len);
+
+// Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
+enum {
+    OXQRCodeScanResultCode = 0,
+    OXQRCodeScanResultCancelled = 1,
+    OXQRCodeScanResultDenied = 2,
+    OXQRCodeScanResultUnavailable = 3,
+    OXQRCodeScanResultFailed = 4,
+};
+
+// Payload bytes are valid only for the call.
+typedef void (*OXQRCodeScanCallback)(int result, const uint8_t *payload, size_t len);
+bool ox_mobile_is_pairing_qr(const uint8_t *payload, size_t len);
+
+// Presents the scanner from the foreground scene on the main queue. The
+// callback receives exactly one result; camera permission is requested first.
+void ox_qr_scan_start(OXQRCodeScanCallback callback);

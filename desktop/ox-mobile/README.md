@@ -8,6 +8,31 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+## Approval push bridge
+
+`src/push` and `PushBridge.m` are the private iOS adapter for approval
+alerts. The app installs the UserNotifications delegate at launch, but
+requests no authorization and no APNs token until a Rust caller calls
+`push::request_authorization`, `push::read_authorization_status` or
+`push::register_for_remote_notifications`. The caller drains typed
+authorization, registration, token-rotation and tap events with
+`push::drain_events`, or just approval taps with `push::drain_taps`.
+
+A tap carries only the relay's opaque `ox.approval_ref`, validated against
+`^[A-Za-z0-9_-]{16,128}$`; it opens no URL and makes no approval decision.
+Both the queue and the duplicate-response memory are bounded. A newer
+request makes an earlier callback stale, so a late denial cannot turn a newer
+grant into an opt-out, and a status read cannot cancel the prompt that was
+started after it. The bridge adds no APNs entitlement, so the unsigned
+simulator launch check runs without one.
+
+On iPhone, open **Host settings → Approval alerts** on a paired host.
+**Turn on** asks for iOS notification permission and enrolls with that host.
+The setting shows **On** after the host confirms enrollment. If permission is
+off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
+saves your choice on the phone and updates the current host. Use **Check
+again** after reconnecting if an update could not reach the host.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -21,15 +46,51 @@ on the host without shipping the host service or PTY implementation.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+5. Open **Settings → Host updates**. The card shows the installed version and
+   the host's own state message. Change the update mode and release channel,
+   and schedule or cancel an update; the host keeps the update itself. An
+   installation `install.sh` did not create shows its status and guidance with
+   no controls.
 
-**Input test** opens the original multiline composer and long-list fixture
-without a host. It is available on the pairing screen and in host settings.
+**Input test** opens the multiline composer and long-list fixture without a
+host. It is available on the pairing screen and in host settings. On iPhone,
+the conversation and input test use a UIKit editor. Tap the transcript to
+dismiss the keyboard. In a conversation, Return inserts a line break and
+Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+## Sign in to ChatGPT from the phone
+
+**Settings → Sign in with ChatGPT** opens the host's stock
+`ox login chatgpt --device-auth` terminal: the phone shows the reviewed
+command and folder, starts nothing until you tap Run, then shows the printed
+device page and one-time code. After a tap it opens only
+`https://auth.openai.com/codex/device` in the system browser. The app keeps
+the terminal output in memory only while the process runs, discards it when
+the process exits, and then reads the host's saved account again.
+
+The device needs terminal access: allow it in **OX Desktop → Settings →
+Remote access**, or on a headless host run `ox host devices` and then
+`ox host terminal <device> on`. Device-code sign-in also has to be enabled in
+the ChatGPT account's security settings or workspace permissions. Claude,
+Antigravity and a general terminal are later changes.
+
+## Live Activity prototype (experimental, opt-in)
+
+[`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
+prototype for a generic lock-screen and Dynamic Island status view. The default
+`build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
+simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
+builds an app bundle with the extension in a separate output directory and
+links the app-side ActivityKit bridge and its C shim into the app binary. The
+standard app binary contains none of those symbols, and no host code calls them
+yet. See its [README](live-activity/README.md) and
+[verification notes](live-activity/VERIFICATION.md).
 
 ## API keys
 
-Provider and Brave Search keys are entered in a native password field. iOS uses a secure UIKit
-alert with an ASCII keyboard and disables autocorrection, spell checking, and
+Provider and Brave Search keys are entered in a native password field. iOS uses
+a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. A row
@@ -63,6 +124,34 @@ The Android 15 x86_64 emulator smoke test covered app launch, touch
 scrolling, emoji rendering, and multiline typing with the software
 keyboard. The composer stayed above the system bars and the keyboard
 reopened on tap after dismissal. Live host testing on a phone is pending.
+
+### Build and sign an Android APK for direct distribution
+
+Build the release APK without access to the signing key. Set the version code
+to an integer greater than the previous release's code.
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+```
+
+On the signing machine, set `OX_ANDROID_SIGNING_KEYSTORE`,
+`OX_ANDROID_SIGNING_ALIAS`, `OX_ANDROID_SIGNING_STORE_PASSWORD`, and
+`OX_ANDROID_SIGNING_CERT_SHA256` from your key storage. Set
+`OX_ANDROID_SIGNING_KEY_PASSWORD` if the key uses a separate password. The
+certificate fingerprint is 64 hex characters without colons. Keep the keystore
+and passwords outside the source checkout and build job.
+The signing machine uses an installed Android SDK Build Tools set that supports
+APK signing and 16 KiB alignment.
+
+```sh
+desktop/ox-mobile/sign-android-apk.sh \
+  desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.apk OXMobile.apk
+```
+
+The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
+and publishes the signed file only after its certificate matches. This path
+produces an APK for direct distribution. [Android APK signing](https://developer.android.com/tools/apksigner)
 
 ## Run in vphone-linux
 
@@ -176,3 +265,10 @@ the APNs entitlement. [Apple's APS environment documentation](https://developer.
 - [Add an app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
 - [Upload a build](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/)
 - [Add internal TestFlight testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+
+## Parity and retirement
+
+[docs/mobile-parity.md](../../docs/mobile-parity.md) maps every phone-web
+capability to a native screen and its place in the headless-first order, or
+to a specific reason it stays on the host or desktop. It also lists the
+production gates that are still unverified.
