@@ -5,7 +5,8 @@
 //! the web settings page, and adds one custom endpoint with one static model
 //! through the signed typed `Edit` request. This module only builds values the
 //! protocol already defines: it accepts no key value, imports no raw document
-//! and contacts no endpoint.
+//! and contacts no endpoint. Existing providers keep their fields when a
+//! static model is added or edited.
 
 use ox_desk_core::settings_protocol::{
     self as protocol,
@@ -151,10 +152,7 @@ pub(crate) fn add_provider(
         }
     }
 
-    let model_id = add.model_id.trim();
-    if model_id.is_empty() {
-        return Err("Enter the upstream model ID.".into());
-    }
+    let model = new_model(&add.model_id, &add.model_name, &add.context_window)?;
 
     let mut fields = Changes::new();
     if !add.name.trim().is_empty() {
@@ -169,18 +167,6 @@ pub(crate) fn add_provider(
     // host contact the endpoint on its own before the user asked for it.
     fields.insert(Key::Discovery, Some(Cell::Bool(false)));
 
-    let mut model_fields = Changes::new();
-    model_fields.insert(Key::Id, Some(Cell::Text(model_id.to_owned())));
-    if !add.model_name.trim().is_empty() {
-        model_fields.insert(
-            Key::Name,
-            Some(Cell::Text(add.model_name.trim().to_owned())),
-        );
-    }
-    if let Some(context_window) = context_window(&add.context_window)? {
-        model_fields.insert(Key::ContextWindow, Some(Cell::Integer(context_window)));
-    }
-
     let edit = Edit::Providers {
         changes: vec![ProviderEdit {
             row: RowEdit {
@@ -188,16 +174,65 @@ pub(crate) fn add_provider(
                 id: Some(id.to_owned()),
                 fields,
             },
-            models: vec![RowEdit {
-                original: None,
-                id: Some(model_id.to_owned()),
-                fields: model_fields,
-            }],
+            models: vec![model],
         }],
     };
     Ok(protocol::Request::Edit {
         revision: revision.to_owned(),
         edit,
+    })
+}
+
+/// Append one model to the exact saved provider without resending its fields.
+pub(crate) fn add_static_model(
+    revision: &str,
+    providers: &[ProviderView],
+    provider: &str,
+    id: &str,
+    name: &str,
+    context: &str,
+) -> Result<protocol::Request, String> {
+    let row = providers
+        .iter()
+        .find(|row| row.id == provider && !revision.is_empty())
+        .ok_or("The provider list changed. Refresh it before adding a model.")?;
+    let model = new_model(id, name, context)?;
+    if row.models.iter().any(|saved| saved.id == model.id) {
+        return Err("A static model with that ID is already saved for this provider.".into());
+    }
+    Ok(protocol::Request::Edit {
+        revision: revision.to_owned(),
+        edit: Edit::Providers {
+            changes: vec![ProviderEdit {
+                row: RowEdit {
+                    original: Some(provider.to_owned()),
+                    id: Some(provider.to_owned()),
+                    fields: Changes::new(),
+                },
+                models: vec![model],
+            }],
+        },
+    })
+}
+
+fn new_model(id: &str, name: &str, context: &str) -> Result<RowEdit, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Enter the upstream model ID.".into());
+    }
+    let mut fields = Changes::new();
+    fields.insert(Key::Id, Some(Cell::Text(id.to_owned())));
+    let name = name.trim();
+    if !name.is_empty() {
+        fields.insert(Key::Name, Some(Cell::Text(name.to_owned())));
+    }
+    if let Some(context) = context_window(context)? {
+        fields.insert(Key::ContextWindow, Some(Cell::Integer(context)));
+    }
+    Ok(RowEdit {
+        original: None,
+        id: Some(id.to_owned()),
+        fields,
     })
 }
 
@@ -279,6 +314,22 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// Test the on-disk provider associated with the rendered button.
+pub(crate) fn test_saved_provider(
+    id: &str,
+    rendered_revision: &str,
+    current_revision: &str,
+    rows: &[ProviderView],
+) -> Option<protocol::Request> {
+    (!rendered_revision.is_empty()
+        && rendered_revision == current_revision
+        && rows.iter().any(|row| row.id == id))
+    .then(|| protocol::Request::TestProvider {
+        id: id.to_owned(),
+        revision: rendered_revision.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +395,21 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_test_is_bound_to_a_saved_provider_and_its_rendered_revision() {
+        let snapshot = registry(json!([{"id": "fixture", "fields": {}, "models": []}]));
+        let rows = providers(&snapshot);
+        let current = &snapshot.revisions.registry;
+        let request = test_saved_provider("fixture", current, current, &rows).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"action": "test_provider", "id": "fixture", "revision": "revision-1"})
+        );
+        assert!(test_saved_provider("unsaved", current, current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "old-revision", current, &rows).is_none());
+        assert!(test_saved_provider("fixture", "", "", &rows).is_none());
+    }
+
+    #[test]
     fn an_unreadable_registry_projects_no_rows() {
         let snapshot = snapshot(json!({
             "version": 1,
@@ -360,6 +426,76 @@ mod tests {
             "yolo_grant_projects": []
         }));
         assert!(providers(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_static_model_append_patches_only_the_exact_saved_provider() {
+        let snapshot = registry(json!([
+            {
+                "id": "fixture",
+                "fields": {
+                    "base_url": {"type": "private"},
+                    "discovery": {"type": "bool", "value": true}
+                },
+                "models": [{"id": {"type": "text", "value": "existing"}}],
+            },
+            {
+                "id": "other",
+                "fields": {},
+                "models": [{"id": {"type": "text", "value": "vendor/new"}}],
+            }
+        ]));
+        let rows = providers(&snapshot);
+        let revision = &snapshot.revisions.registry;
+        let request = add_static_model(
+            revision,
+            &rows,
+            "fixture",
+            " vendor/new ",
+            " Display ",
+            " 65536 ",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "action": "edit",
+                "revision": "revision-1",
+                "edit": {
+                    "section": "providers",
+                    "changes": [{
+                        "row": {"original": "fixture", "id": "fixture", "fields": {}},
+                        "models": [{
+                            "original": null,
+                            "id": "vendor/new",
+                            "fields": {
+                                "id": {"type": "text", "value": "vendor/new"},
+                                "name": {"type": "text", "value": "Display"},
+                                "context_window": {"type": "integer", "value": 65536},
+                            },
+                        }],
+                    }],
+                },
+            }),
+        );
+
+        for (revision, provider, id, context) in [
+            ("", "fixture", "vendor/new", ""),
+            (revision, "Fixture", "vendor/new", ""),
+            (revision, "fixture", " existing ", ""),
+            (revision, "fixture", " ", ""),
+            (revision, "fixture", "vendor/new", "0"),
+            (revision, "fixture", "vendor/new", "1.5"),
+        ] {
+            assert!(add_static_model(revision, &rows, provider, id, "", context).is_err());
+        }
+
+        let minimal = add_static_model(revision, &rows, "fixture", "vendor/new", "", "").unwrap();
+        let minimal = serde_json::to_value(minimal).unwrap();
+        assert_eq!(
+            minimal["edit"]["changes"][0]["models"][0]["fields"],
+            json!({"id": {"type": "text", "value": "vendor/new"}}),
+        );
     }
 
     #[test]

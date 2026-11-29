@@ -1,6 +1,6 @@
 // The opt-in Android Firebase pilot.
 //
-// build-android-fcm.sh supplies every path and the debug key. Nothing here
+// build-android-fcm.sh supplies the input paths and signs only the debug APK. Nothing here
 // points at a checked-in Firebase project file: the path is validated to be
 // outside the git checkout before this build runs.
 
@@ -18,9 +18,7 @@ val nativeLibsDir = requiredProperty("ox.jniLibsDir")
 val assetsDir = requiredProperty("ox.assetsDir")
 val gpuiJavaDir = requiredProperty("ox.gpuiJavaDir")
 val googleServicesJson = requiredProperty("ox.googleServicesJson")
-val keystoreFile = requiredProperty("ox.keystore")
-val keystorePassword = requiredProperty("ox.keystorePassword")
-val keyAliasValue = requiredProperty("ox.keyAlias")
+val debugKeystore = providers.gradleProperty("ox.keystore").orNull
 
 android {
     namespace = "dev.ox.mobile"
@@ -32,8 +30,8 @@ android {
         // Keep the normal APK's package, ABI and SDK range.
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.gradleProperty("ox.versionCode").getOrElse("1").toInt()
+        versionName = providers.gradleProperty("ox.versionName").getOrElse("0.1.0")
 
         ndk {
             abiFilters.clear()
@@ -42,21 +40,30 @@ android {
     }
 
     signingConfigs {
-        create("oxPilotDebug") {
-            storeFile = file(keystoreFile)
-            storePassword = keystorePassword
-            keyAlias = keyAliasValue
-            keyPassword = keystorePassword
+        if (debugKeystore != null) {
+            create("oxPilotDebug") {
+                storeFile = file(debugKeystore)
+                storePassword = requiredProperty("ox.keystorePassword")
+                keyAlias = requiredProperty("ox.keyAlias")
+                keyPassword = requiredProperty("ox.keystorePassword")
+            }
         }
     }
 
     buildTypes {
         getByName("debug") {
-            signingConfig = signingConfigs.getByName("oxPilotDebug")
+            signingConfig = signingConfigs.findByName("oxPilotDebug")
+        }
+        getByName("release") {
+            signingConfig = null
+            isDebuggable = false
         }
     }
 
     sourceSets {
+        val messagingManifest = "src/fcm/AndroidManifest.xml"
+        getByName("debug").manifest.srcFile(messagingManifest)
+        getByName("release").manifest.srcFile(messagingManifest)
         getByName("main") {
             // Build the SDK and the app from the same sources as the normal
             // APK. The manifest keeps dev.ox.mobile and the camera activity.

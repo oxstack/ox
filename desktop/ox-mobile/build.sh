@@ -89,6 +89,12 @@ qr_object="$out/QRScanner.o"
 objects+=("$qr_object")
 native_libraries+=(-framework AVFoundation)
 native_libraries+=(-framework LocalAuthentication)
+native_libraries+=(-framework UniformTypeIdentifiers)
+
+image_picker_object="$out/ImagePicker.o"
+"$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
+  -c ImagePicker.m -o "$image_picker_object"
+objects+=("$image_picker_object")
 
 key_prompt_object="$out/ProviderKeyPrompt.o"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
