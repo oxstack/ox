@@ -1,15 +1,16 @@
 use super::Draft;
 use crate::{
+    arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::{button, column, keyboard, scroll},
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
-    button::{Button, ButtonVariants as _},
+    button::Button,
     input::{Input, InputEvent, InputState},
 };
 use ox_desk_core::settings_protocol::{
@@ -208,38 +209,51 @@ impl StarredModels {
 
 impl Render for StarredModels {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let busy = self.pending.is_some();
         let loaded = self.draft.as_ref();
         let can_edit = !busy && loaded.is_some_and(|draft| draft.revision.is_some());
         let status = self.notice.as_ref().map(|(success, text)| {
-            div()
-                .text_sm()
-                .text_color(if *success {
-                    cx.theme().success
-                } else {
-                    cx.theme().danger
-                })
-                .child(text.clone())
+            arcade::banner(
+                palette,
+                if *success { Tone::Success } else { Tone::Error },
+                if *success { "SAVED" } else { "ERROR" },
+                text.clone(),
+                cx,
+            )
         });
-        let mut body = scroll("starred-models").child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Starred models appear first in model pickers on this host."),
-        );
+        let mut body = scroll("starred-models")
+            .child(arcade::section_rule(palette, "STARRED MODELS", cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Starred models appear first in model pickers on this host."),
+            );
         let mut footer = column().children(status);
 
         if let Some(draft) = loaded {
             body = body
                 .when(draft.ordered.is_empty(), |body| {
-                    body.child("No starred models.")
+                    body.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No starred models."),
+                        ),
+                    )
                 })
                 .children(draft.ordered.iter().enumerate().map(|(index, alias)| {
-                    column()
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .child(div().text_sm().whitespace_normal().child(alias.clone()))
+                    arcade::card(palette)
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .whitespace_normal()
+                                .child(alias.clone()),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -283,11 +297,7 @@ impl Render for StarredModels {
             let empty = results.peek().is_none();
             let shown = results.by_ref().take(self.catalog_limit).enumerate();
             body = body
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Available models"),
-                )
+                .child(arcade::section_rule(palette, "AVAILABLE MODELS", cx))
                 .child(keyboard_on_tap(
                     Input::new(&self.search).disabled(!can_edit),
                     focus,
@@ -322,7 +332,16 @@ impl Render for StarredModels {
                             )),
                         ),
                 )
-                .when(empty, |body| body.child("No unstarred models match."))
+                .when(empty, |body| {
+                    body.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No unstarred models match."),
+                        ),
+                    )
+                })
                 .children(shown.map(|(index, alias)| {
                     let alias = alias.to_owned();
                     button(("star-model-alias", index), alias.clone())
@@ -344,15 +363,17 @@ impl Render for StarredModels {
                     ))
                 });
             footer = footer.child(
-                button(
-                    "save-starred-models",
-                    if self.pending == Some(Job::Save) {
-                        "Saving…"
-                    } else {
-                        "Save starred models"
-                    },
+                arcade::primary_keycap(
+                    button(
+                        "save-starred-models",
+                        if self.pending == Some(Job::Save) {
+                            "Saving…"
+                        } else {
+                            "Save starred models"
+                        },
+                    ),
+                    palette,
                 )
-                .primary()
                 .disabled(!can_edit)
                 .on_click(cx.listener(|view, _, window, cx| {
                     if let Some(request) = view.draft.as_ref().and_then(Draft::save_request) {
