@@ -130,7 +130,7 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
     Shell {

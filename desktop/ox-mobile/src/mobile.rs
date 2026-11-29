@@ -2010,9 +2010,49 @@ impl Mobile {
             );
             return;
         };
-        let back = self.screen;
-        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, window, cx)));
-        self.host_terminal_back = back;
+        self.show_terminal(client, scope, None, window, cx);
+    }
+
+    fn session_terminal_target(&self) -> Option<(&str, &Scope, &str)> {
+        use ox_desk_core::runtime::Runtime;
+        let scope = self.scope.as_ref()?;
+        let thread = self.owner()?;
+        let store = self.store()?;
+        let row = store.threads().iter().find(|row| row.id == thread)?;
+        if self.screen != Screen::Conversation
+            || self.busy
+            || self.creating
+            || store.state() != &Connection::Ready
+            || store.selected() != Some(thread)
+            || !matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude)
+            || !store.has_capability(thread, "send")
+            || store.sending(Some(thread))
+            || store.has_capability(thread, "stop")
+            || store.in_terminal(thread)
+            || row.worker
+            || row.parent_thread_id.is_some()
+            || store.origin(thread).is_some()
+            || store.session_mark(thread, "move").is_some_and(|status| {
+                status["phase"]
+                    .as_str()
+                    .is_some_and(|phase| phase != "cancelled")
+            })
+        {
+            return None;
+        }
+        Some((self.client.as_ref()?.local_pairing_id(), scope, thread))
+    }
+
+    fn show_terminal(
+        &mut self,
+        client: PairedClient,
+        scope: Scope,
+        thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_terminal = Some(cx.new(|cx| Terminal::new(client, scope, thread, window, cx)));
+        self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
 
@@ -2944,7 +2984,12 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
-            Screen::Terminal => ("Host terminal", Some(self.host_terminal_back)),
+            Screen::Terminal => (
+                self.host_terminal
+                    .as_ref()
+                    .map_or("Host terminal", |terminal| terminal.read(cx).title()),
+                Some(self.host_terminal_back),
+            ),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
             Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
