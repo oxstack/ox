@@ -24,6 +24,15 @@ pub struct Remote {
     tokens: HashMap<RequestId, String>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
+    /// The mode a saved session will resume in, published by the host before
+    /// `access` is confirmed (Claude and moved history).
+    pub(super) resume_access: HashMap<String, Access>,
+    /// The modes the host negotiated for one live session (Antigravity).
+    pub(super) access_choices: HashMap<String, Vec<Access>>,
+    /// The effective next mode the host last published in its scope detail.
+    /// `Some(None)` is an explicit host "none"; a missing detail key keeps the
+    /// older local clamp for a host that never sends it.
+    pub(super) next_access: Option<Option<Access>>,
     pub(super) changing: HashSet<String>,
     pub(super) unconfirmed_options: HashMap<String, String>,
     pub(super) commands: HashMap<String, Capabilities>,
@@ -111,6 +120,9 @@ impl Store {
             tokens: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
+            resume_access: HashMap::new(),
+            access_choices: HashMap::new(),
+            next_access: None,
             commands: HashMap::new(),
             changing: HashSet::new(),
             unconfirmed_options: HashMap::new(),
@@ -132,6 +144,11 @@ impl Store {
     /// The host's immutable lineage stamp for a worker session or its fork.
     pub fn origin(&self, id: &str) -> Option<&crate::origin::Origin> {
         self.remote()?.origins.get(id)
+    }
+    /// The modes the host negotiated for one live session. An old host that
+    /// publishes none stays closed rather than falling back to the runtime list.
+    pub fn host_access_choices(&self, id: &str) -> Option<&[Access]> {
+        self.remote()?.access_choices.get(id).map(Vec::as_slice)
     }
     pub fn last_result(&self, id: &str) -> Option<&SessionResult> {
         if let Some(remote) = self.remote() {
@@ -277,6 +294,13 @@ impl Store {
     pub fn start_replica_handoff(&self, start: crate::handoff::HandoffStart) -> io::Result<String> {
         start.validate().map_err(io::Error::other)?;
         self.forward_id(Action::StartHandoff(start))
+    }
+
+    /// Send a session move on this replica's scoped connection and return the
+    /// id of the host's signed reply. The reply says whether the source host
+    /// took the action; its progress then says what the move is doing.
+    pub fn start_replica_move(&self, session: crate::actions::MoveSession) -> io::Result<String> {
+        self.forward_id(Action::MoveSession(session))
     }
 
     fn forward_id(&self, action: Action) -> io::Result<String> {
@@ -732,7 +756,22 @@ impl Store {
                     self.remote_mut().sending.remove("");
                 }
                 self.next_options = bits(&detail["default_options"]);
+                if detail.get("next_access").is_some() {
+                    let next = bits(&detail["next_access"]);
+                    self.remote_mut().next_access = Some(next);
+                }
                 self.next_preset = bits(&detail["next_access"]);
+                match detail.get("starting_ceiling") {
+                    // An old host does not publish the bound live; keep the
+                    // one its signed Hello advertised.
+                    None => {}
+                    Some(Value::Null) => self.host_start = None,
+                    Some(value) => {
+                        if let Some(level) = bits(value) {
+                            self.host_start = Some(level);
+                        }
+                    }
+                }
                 self.notice = bits(&detail["notice"]);
                 self.commands.schema = bits(&detail["commands"]);
                 self.commands.loading = detail["loading_commands"] == true;
@@ -771,6 +810,8 @@ impl Store {
                 r.commands.clear();
                 r.options.clear();
                 r.access.clear();
+                r.resume_access.clear();
+                r.access_choices.clear();
                 for session in sessions {
                     self.apply_session(session);
                 }
@@ -927,6 +968,18 @@ impl Store {
         }
         if let Some(access) = bits(&data["access"]) {
             r.access.insert(id.clone(), access);
+        } else if data.get("access").is_some_and(Value::is_null) {
+            r.access.remove(&id);
+        }
+        if let Some(access) = bits(&data["resume_access"]) {
+            r.resume_access.insert(id.clone(), access);
+        } else {
+            r.resume_access.remove(&id);
+        }
+        if let Some(choices) = bits(&data["access_choices"]) {
+            r.access_choices.insert(id.clone(), choices);
+        } else {
+            r.access_choices.remove(&id);
         }
         if let Some(opts) = bits(&data["options"]) {
             r.options.insert(id.clone(), opts);
@@ -1339,6 +1392,148 @@ mod local_command_tests {
             route: Route::CODEX_SUBSCRIPTION,
             provider: "openai".into(),
         }
+    }
+
+    #[test]
+    fn only_a_scope_that_advertises_access_offers_the_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let state = |capabilities: Vec<String>| Change::State {
+            connection: "ready".into(),
+            capabilities,
+            detail: serde_json::json!({}),
+        };
+        store.apply_change(state(vec!["start".into()])).unwrap();
+        assert!(!store.can_change_next_access());
+        store
+            .apply_change(state(vec!["start".into(), "access".into()]))
+            .unwrap();
+        assert!(store.can_change_next_access());
+    }
+
+    #[test]
+    fn a_host_session_projects_its_planned_resume_mode_and_session_choices() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access"] = serde_json::json!("yolo");
+        store.apply_host(snapshot(1, sessions.clone())).unwrap();
+        assert_eq!(
+            store.applied_access(Some("t00000")),
+            Some(crate::runtime::Access::Yolo)
+        );
+
+        sessions[0].detail["access"] = serde_json::Value::Null;
+        sessions[0].detail["resume_access"] = serde_json::json!("plan");
+        store
+            .apply_change(Change::Session {
+                session: sessions.remove(0),
+            })
+            .unwrap();
+        assert_eq!(store.applied_access(Some("t00000")), None);
+        assert_eq!(
+            store.claude_resume_access("t00000"),
+            Some(crate::runtime::Access::Plan)
+        );
+
+        let mut sessions = page(0, 1);
+        sessions[0].detail["access_choices"] = serde_json::json!(["default", "plan"]);
+        store.apply_host(snapshot(2, sessions.clone())).unwrap();
+        assert_eq!(
+            store.host_access_choices("t00000"),
+            Some(
+                &[
+                    crate::runtime::Access::Default,
+                    crate::runtime::Access::Plan
+                ][..]
+            )
+        );
+
+        // The host withdrew the negotiated list; it must not leave stale choices.
+        sessions[0].detail = serde_json::json!({});
+        store.apply_host(snapshot(3, sessions)).unwrap();
+        assert_eq!(store.host_access_choices("t00000"), None);
+        assert_eq!(store.claude_resume_access("t00000"), None);
+    }
+
+    #[test]
+    fn a_host_start_bounds_the_advertised_next_mode() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        assert_eq!(store.starting_ceiling(), None);
+        store.set_host_start(Some(crate::modes::Level::Write));
+        assert_eq!(store.starting_ceiling(), Some(crate::modes::Level::Write));
+        assert_eq!(
+            store.next_access(),
+            Some(crate::runtime::Access::Workspace),
+            "a fixed host start clamps the next conversation"
+        );
+        // A lower mode the host published for the draft still wins.
+        store.next_preset = Some(crate::runtime::Access::ReadOnly);
+        assert_eq!(store.next_access(), Some(crate::runtime::Access::ReadOnly));
+    }
+
+    #[test]
+    fn a_live_host_start_follows_the_signed_scope_detail() {
+        use crate::modes::Level;
+        use crate::runtime::Access;
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        // The signed Hello published AlwaysRead before the first scope state.
+        store.set_host_start(Some(Level::Read));
+        let state = |bound: Value, next: Value| Change::State {
+            connection: "ready".into(),
+            capabilities: vec!["start".into(), "access".into()],
+            detail: serde_json::json!({"starting_ceiling": bound, "next_access": next}),
+        };
+
+        store
+            .apply_change(state(
+                serde_json::json!("read"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+
+        // AlwaysWrite raises the bound without overwriting the host's lower
+        // chosen draft through the local clamp.
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("read_only"),
+            ))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Write));
+        assert_eq!(store.next_access(), Some(Access::ReadOnly));
+        store
+            .apply_change(state(
+                serde_json::json!("write"),
+                serde_json::json!("workspace"),
+            ))
+            .unwrap();
+        assert_eq!(store.next_access(), Some(Access::Workspace));
+
+        // Follow interface publishes an explicit null, which clears the old
+        // ceiling instead of leaving it stuck.
+        store
+            .apply_change(state(Value::Null, serde_json::json!("auto_review")))
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), None);
+        assert_eq!(store.next_access(), Some(Access::AutoReview));
+
+        // An old host that does not publish the optional field keeps what its
+        // signed Hello said.
+        store.set_host_start(Some(Level::Read));
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                detail: serde_json::json!({"next_access": "yolo"}),
+            })
+            .unwrap();
+        assert_eq!(store.starting_ceiling(), Some(Level::Read));
+        assert_eq!(
+            store.next_access(),
+            Some(Access::Yolo),
+            "an old host's published next mode is not clamped by its Hello bound"
+        );
     }
 
     #[test]
