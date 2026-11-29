@@ -51,6 +51,11 @@ again** after reconnecting if an update could not reach the host.
    and schedule or cancel an update; the host keeps the update itself. An
    installation `install.sh` did not create shows its status and guidance with
    no controls.
+6. Open **Settings → Running processes** to see the host's live sessions.
+   **End** on an idle session asks first and says its transcript history is
+   kept; the host refuses a session that started work, and the screen then
+   shows the host's own list. A running turn, the warm draft process, an
+   OpenCode route and a Codex process serving several sessions offer no end.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
