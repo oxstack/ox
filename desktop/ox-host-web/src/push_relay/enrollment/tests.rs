@@ -472,14 +472,14 @@ fn an_unsafe_state_file_or_directory_is_refused() {
 }
 
 #[test]
-fn the_state_file_and_device_count_are_bounded() {
+fn file_size_and_new_enrollment_are_bounded() {
     let (_root, dir) = host();
     write_private(&dir, &vec![b' '; MAX_BYTES + 1]);
     assert_eq!(Store::open(&dir).unwrap_err(), Error::TooLarge);
 
     let (_root, dir) = host();
-    let mut store = Store::open(&dir).unwrap();
-    for index in 0..MAX_ENROLLMENTS {
+    let mut store = Store::open_with_limit(&dir, DEFAULT_MAX_ENROLLMENTS).unwrap();
+    for index in 0..DEFAULT_MAX_ENROLLMENTS {
         let phone = device(&format!("phone-{index:02}"));
         let token = format!("routing-token-{index:02}");
         assert_eq!(
@@ -504,31 +504,25 @@ fn the_state_file_and_device_count_are_bounded() {
     assert!(store.view(&overflow).is_none());
     assert_eq!(read(&dir), full);
 
-    let enrollments = (0..=MAX_ENROLLMENTS)
-        .map(|index| {
-            (
-                format!("phone-{index:02}"),
-                Stored {
-                    installation_id: format!("installation-{index:02}"),
-                    provider: Provider::Apns,
-                    routing_token: Some(format!("routing-token-{index:02}")),
-                    generation: 1,
-                    pending: Some(Pending {
-                        operation: Operation::Register,
-                        generation: 1,
-                    }),
-                    revoked: false,
-                },
-            )
-        })
-        .collect();
-    let document = serde_json::to_vec(&File {
-        version: VERSION,
-        enrollments,
-    })
-    .unwrap();
-    write_private(&dir, &document);
-    assert_eq!(Store::open(&dir).unwrap_err(), Error::TooManyEnrollments);
+    let mut larger = Store::open_with_limit(&dir, DEFAULT_MAX_ENROLLMENTS + 1).unwrap();
+    assert_eq!(
+        larger.enroll(
+            &overflow,
+            Provider::Apns,
+            &routing("routing-token-overflow")
+        ),
+        Ok(Enrollment::Register)
+    );
+    // Lowering the limit keeps existing records readable and revocable.
+    let mut smaller = Store::open_with_limit(&dir, 1).unwrap();
+    assert!(smaller.view(&overflow).is_some());
+    assert!(smaller.revoke(&overflow).is_ok());
+
+    let mut unlimited = Store::open_with_limit(&dir, 0).unwrap();
+    assert_eq!(
+        unlimited.enroll(&device("new-phone"), Provider::Apns, &routing("new-token")),
+        Ok(Enrollment::Register)
+    );
 }
 
 #[test]
