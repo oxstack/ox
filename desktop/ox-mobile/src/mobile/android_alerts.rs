@@ -113,9 +113,6 @@ pub(super) struct Alerts {
     registering: bool,
     permission_attempt: Option<Attempt>,
     registration_attempt: Option<Attempt>,
-    /// The local unregistration still in flight, if any. A new registration
-    /// waits for it so a late unregister cannot delete the new installation.
-    unregistration_attempt: Option<Attempt>,
     revocation: Revocation,
     /// Owns the single in-flight host request and its busy flag.
     enrollment: u64,
@@ -242,11 +239,7 @@ impl Mobile {
                 alerts.on = intent.on;
                 alerts.permission = Some(android_fcm::notification_permission());
             }
-            Ok(None) => {
-                // A record for another pairing is stale. Removing it keeps a
-                // later re-pairing from seeing an older opt-in.
-                let _ = Intent::clear();
-            }
+            Ok(None) => {}
             Err(_) => {
                 alerts.error = Some("Could not read approval alert settings on this phone.");
             }
@@ -264,7 +257,6 @@ impl Mobile {
 
     /// Invalidate every pending alert task before a pairing is removed.
     pub(super) fn clear_android_alerts(&mut self) {
-        let _ = Intent::clear();
         self.alerts = Alerts::default();
     }
 
@@ -310,7 +302,7 @@ impl Mobile {
                             self.alerts.error =
                                 Some("This Android build could not register for approval alerts.");
                         }
-                    } else if self.accept_unregistration_attempt(operation) {
+                    } else if self.alert_installation_cleanup.finish(operation) {
                         // The local opt-out stands even when the Firebase
                         // unregistration failed. It no longer blocks the
                         // current intent, so continue it.
@@ -318,7 +310,7 @@ impl Mobile {
                     }
                 }
                 Event::Unregistered { operation } => {
-                    if !self.accept_unregistration_attempt(operation) {
+                    if !self.alert_installation_cleanup.finish(operation) {
                         continue;
                     }
                     // The local unregistration finished. Continue whatever
@@ -334,7 +326,7 @@ impl Mobile {
                     if self.alerts.on
                         && !self.alerts.busy
                         && self.alerts.registration_attempt.is_none()
-                        && self.alerts.unregistration_attempt.is_none()
+                        && !self.alert_installation_cleanup.pending()
                     {
                         self.check_android_alerts(window, cx);
                     }
@@ -381,13 +373,14 @@ impl Mobile {
             self.prompt_or_sync_android(window, cx);
         } else {
             self.alerts.revocation.begin();
-            // Stop the local Firebase registration as well as host delivery.
-            // The completion is correlated with this operation; a failure
-            // here is irrelevant to the new opt-out.
-            let operation = android_fcm::next_operation();
-            self.alerts.unregistration_attempt =
-                Some(Attempt::new(pairing.clone(), generation, operation));
-            android_fcm::unregister(operation);
+            // Firebase unregister applies to every host on this phone.
+            // The signed disable below always applies to this pairing.
+            if Intent::may_unregister(&pairing) {
+                let operation = android_fcm::next_operation();
+                if self.alert_installation_cleanup.begin(operation) {
+                    android_fcm::unregister(operation);
+                }
+            }
             self.sync_android_alerts(window, cx);
         }
         cx.notify();
@@ -497,20 +490,6 @@ impl Mobile {
         }
     }
 
-    fn accept_unregistration_attempt(&mut self, operation: u64) -> bool {
-        let Some(client) = self.client.as_ref() else {
-            return false;
-        };
-        let binding = client.local_pairing_id().to_owned();
-        match self.alerts.unregistration_attempt.as_ref() {
-            Some(attempt) if attempt.belongs_to(&binding, operation) => {
-                self.alerts.unregistration_attempt = None;
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn sync_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.alerts.busy {
             return;
@@ -555,7 +534,7 @@ impl Mobile {
         } else if !self.alerts.registered
             && !self.alerts.registering
             && self.alerts.registration_attempt.is_none()
-            && self.alerts.unregistration_attempt.is_none()
+            && !self.alert_installation_cleanup.pending()
         {
             let Some(binding) = self
                 .client

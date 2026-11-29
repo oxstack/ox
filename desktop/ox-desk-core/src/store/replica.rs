@@ -296,6 +296,21 @@ impl Store {
             .insert(id.clone(), (owner, draft, seen));
         Ok(id)
     }
+    /// Ask the source host to cancel an existing session move.
+    pub fn cancel_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::CancelMove(operation))
+    }
+
+    /// Ask the source host to check an existing session move.
+    pub fn check_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::CheckMove(operation))
+    }
+
+    /// Ask the source host to retry an existing session move.
+    pub fn retry_replica_move(&self, operation: String) -> io::Result<String> {
+        self.forward_id(Action::RetryMove(operation))
+    }
+
     /// Send an action that has no approval token and return its request id.
     /// Start a handoff on this replica's scoped connection and return the id
     /// of the signed reply. Other notices on the connection are unrelated.
@@ -309,6 +324,12 @@ impl Store {
     /// took the action; its progress then says what the move is doing.
     pub fn start_replica_move(&self, session: crate::actions::MoveSession) -> io::Result<String> {
         self.forward_id(Action::MoveSession(session))
+    }
+
+    /// Send one validated worker launch and return its signed reply's request ID.
+    pub fn start_replica_worker(&self, start: crate::origin::WorkerStart) -> io::Result<String> {
+        start.validate().map_err(io::Error::other)?;
+        self.forward_id(Action::StartWorker(start))
     }
 
     fn forward_id(&self, action: Action) -> io::Result<String> {

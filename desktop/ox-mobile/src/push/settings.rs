@@ -10,7 +10,7 @@ use serde_json::json;
 use std::io;
 
 const SERVICE: &str = "dev.ox.mobile.approval-alerts";
-const ACCOUNT: &str = "intent";
+const LEGACY_ACCOUNT: &str = "intent";
 const NOT_FOUND: i32 = -25300;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,22 +21,26 @@ pub(crate) enum Intent {
 
 impl Intent {
     pub(crate) fn load(client: &PairedClient) -> io::Result<Option<Self>> {
-        match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(bytes) => Self::decode(client.local_pairing_id(), &bytes),
-            Err(error) if error.code() == NOT_FOUND => Ok(None),
-            Err(_) => Err(io::Error::other(
-                "Could not read the phone's alert preference.",
-            )),
+        let pairing_id = client.local_pairing_id();
+        if let Some(intent) = read_intent(&account(pairing_id), pairing_id)? {
+            return Ok(Some(intent));
         }
+        let Some(intent) = read_intent(LEGACY_ACCOUNT, pairing_id)? else {
+            return Ok(None);
+        };
+        intent.save(client)?;
+        let _ = remove_account(LEGACY_ACCOUNT);
+        Ok(Some(intent))
     }
 
     pub(crate) fn save(self, client: &PairedClient) -> io::Result<()> {
+        let pairing_id = client.local_pairing_id();
         let value = match self {
             Self::On => '1',
             Self::Off => '0',
         };
-        let record = format!("{}:{value}", client.local_pairing_id());
-        set_generic_password(SERVICE, ACCOUNT, record.as_bytes())
+        let record = format!("{pairing_id}:{value}");
+        set_generic_password(SERVICE, &account(pairing_id), record.as_bytes())
             .map_err(|_| io::Error::other("Could not save the phone's alert preference."))
     }
 
@@ -55,14 +59,37 @@ impl Intent {
     }
 }
 
-pub(crate) fn clear_intent() -> io::Result<()> {
-    match delete_generic_password(SERVICE, ACCOUNT) {
+fn account(pairing_id: &str) -> String {
+    format!("intent-{pairing_id}")
+}
+
+fn read_intent(account: &str, pairing_id: &str) -> io::Result<Option<Intent>> {
+    match get_generic_password(SERVICE, account) {
+        Ok(bytes) => Intent::decode(pairing_id, &bytes),
+        Err(error) if error.code() == NOT_FOUND => Ok(None),
+        Err(_) => Err(io::Error::other(
+            "Could not read the phone's alert preference.",
+        )),
+    }
+}
+
+fn remove_account(account: &str) -> io::Result<()> {
+    match delete_generic_password(SERVICE, account) {
         Ok(()) => Ok(()),
         Err(error) if error.code() == NOT_FOUND => Ok(()),
         Err(_) => Err(io::Error::other(
             "Could not clear the phone's alert preference.",
         )),
     }
+}
+
+/// Remove only the intent for the removed pairing.
+pub(crate) fn clear_intent(pairing_id: &str) -> io::Result<()> {
+    remove_account(&account(pairing_id))?;
+    if matches!(read_intent(LEGACY_ACCOUNT, pairing_id), Ok(Some(_))) {
+        remove_account(LEGACY_ACCOUNT)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

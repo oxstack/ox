@@ -18,6 +18,8 @@ void gpui_ios_will_resign_active(void *app);
 
 bool ox_terminal_auth_required(void);
 void ox_terminal_auth_set_required(bool required);
+bool ox_key_transfer_auth_required(void);
+void ox_key_transfer_auth_set_required(bool required);
 void ox_device_authenticate(int32_t reason, void *context,
                             void (*reply)(void *context, int32_t result));
 

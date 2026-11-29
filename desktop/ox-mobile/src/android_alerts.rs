@@ -24,6 +24,7 @@ use std::{
 pub(crate) const MAX_RECORD_BYTES: usize = 512;
 const HEADER: &str = "ox-approval-alerts-v1";
 const FILE_NAME: &str = "approval-alerts.record";
+const PAIRINGS_DIR: &str = "approval-alerts";
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -35,11 +36,20 @@ pub(crate) fn initialize(directory: Option<PathBuf>) {
     }
 }
 
-fn path() -> io::Result<PathBuf> {
+fn directory() -> io::Result<&'static Path> {
     DIRECTORY
         .get()
-        .map(|directory| directory.join(FILE_NAME))
+        .map(PathBuf::as_path)
         .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
+}
+
+fn pairing_path(root: &Path, pairing: &str) -> io::Result<PathBuf> {
+    if !valid_pairing(pairing) {
+        return Err(io::Error::other(
+            "The local pairing identifier for approval alerts is invalid.",
+        ));
+    }
+    Ok(root.join(PAIRINGS_DIR).join(format!("{pairing}.record")))
 }
 
 /// The fixed status a signed native-push host action can answer.
@@ -96,14 +106,32 @@ impl Attempt {
     pub(crate) fn matches(&self, binding: &str, generation: u64, operation: u64) -> bool {
         self.binding == binding && self.generation == generation && self.operation == operation
     }
+}
 
-    /// Match a cleanup completion. An unregistration started before the
-    /// preference turned back on is still the operation that must finish
-    /// before a new registration may start, so the generation it began under
-    /// no longer matters. The operation id keeps it from matching another
-    /// request.
-    pub(crate) fn belongs_to(&self, binding: &str, operation: u64) -> bool {
-        self.binding == binding && self.operation == operation
+/// Firebase registration is shared by the phone's saved hosts. Hold an
+/// unregistration across host switches so a new registration waits for it.
+#[derive(Default)]
+pub(crate) struct InstallationCleanup(Option<u64>);
+
+impl InstallationCleanup {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn begin(&mut self, operation: u64) -> bool {
+        if self.pending() {
+            return false;
+        }
+        self.0 = Some(operation);
+        true
+    }
+
+    pub(crate) fn finish(&mut self, operation: u64) -> bool {
+        if self.0 != Some(operation) {
+            return false;
+        }
+        self.0 = None;
+        true
     }
 }
 
@@ -112,10 +140,9 @@ pub(crate) const REVOCATION_RETRIES: u8 = 4;
 
 /// The host revocation an opt-out still owes.
 ///
-/// The local preference is written first, so the phone stops showing alerts
-/// even if the host call fails. A bounded number of retries are allowed; once
-/// they run out, the saved opt-out is still read on the next bind and the
-/// status check revokes again.
+/// The local preference is written first. If the signed disable fails, the
+/// app retries it a bounded number of times. The saved opt-out also drives
+/// the next status check when this pairing is opened again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Revocation {
     pending: bool,
@@ -157,19 +184,79 @@ pub(crate) struct Intent {
 }
 
 impl Intent {
-    /// Load this pairing's preference. A record written for another pairing is
-    /// stale and reads as no preference.
+    /// Read this pairing's record, migrating a matching older one in place.
     pub(crate) fn load(pairing: &str) -> io::Result<Option<Self>> {
-        Self::load_at(&path()?, pairing)
+        Self::load_for(directory()?, pairing)
     }
 
-    /// Replace this pairing's preference atomically.
     pub(crate) fn save(&self, pairing: &str) -> io::Result<()> {
-        self.save_at(&path()?, pairing)
+        let root = directory()?;
+        self.save_at(&pairing_path(root, pairing)?, pairing)
     }
 
-    pub(crate) fn clear() -> io::Result<()> {
-        clear_at(&path()?)
+    pub(crate) fn clear(pairing: &str) -> io::Result<()> {
+        Self::clear_for(directory()?, pairing)
+    }
+
+    /// Keep the installation registered if another pairing uses it. An
+    /// unreadable record or a legacy record is also a reason to preserve it.
+    pub(crate) fn may_unregister(pairing: &str) -> bool {
+        matches!(
+            directory().and_then(|root| Self::may_unregister_for(root, pairing)),
+            Ok(true)
+        )
+    }
+
+    fn load_for(root: &Path, pairing: &str) -> io::Result<Option<Self>> {
+        let path = pairing_path(root, pairing)?;
+        let stored = Self::load_at(&path, pairing)?;
+        if stored.is_some() {
+            return Ok(stored);
+        }
+        let legacy = root.join(FILE_NAME);
+        let Some(intent) = Self::load_at(&legacy, pairing)? else {
+            return Ok(None);
+        };
+        intent.save_at(&path, pairing)?;
+        let _ = clear_at(&legacy);
+        Ok(Some(intent))
+    }
+
+    fn clear_for(root: &Path, pairing: &str) -> io::Result<()> {
+        clear_at(&pairing_path(root, pairing)?)?;
+        let legacy = root.join(FILE_NAME);
+        if matches!(Self::load_at(&legacy, pairing), Ok(Some(_))) {
+            clear_at(&legacy)?;
+        }
+        Ok(())
+    }
+
+    fn may_unregister_for(root: &Path, pairing: &str) -> io::Result<bool> {
+        if !valid_pairing(pairing) || root.join(FILE_NAME).try_exists()? {
+            return Ok(false);
+        }
+        let files = match fs::read_dir(root.join(PAIRINGS_DIR)) {
+            Ok(files) => files,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        for file in files {
+            let file = file?;
+            let name = file.file_name();
+            let Some(other) = name.to_str().and_then(|name| name.strip_suffix(".record")) else {
+                continue;
+            };
+            if other == pairing || !valid_pairing(other) {
+                continue;
+            }
+            if !matches!(
+                Self::load_at(&file.path(), other)?,
+                Some(Self { on: false, .. })
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn load_at(path: &Path, pairing: &str) -> io::Result<Option<Self>> {
@@ -350,6 +437,65 @@ mod tests {
     }
 
     #[test]
+    fn the_legacy_record_migrates_only_to_its_matching_pairing() {
+        let root = TempDir::new();
+        let original = Intent {
+            generation: 7,
+            on: true,
+        };
+        original.save_at(&root.file(), PAIRING).unwrap();
+        assert_eq!(Intent::load_for(&root.0, OTHER).unwrap(), None);
+        assert!(root.file().exists());
+        assert_eq!(Intent::load_for(&root.0, PAIRING).unwrap(), Some(original));
+        assert!(!root.file().exists());
+        assert_eq!(Intent::load_for(&root.0, PAIRING).unwrap(), Some(original));
+        assert!(pairing_path(&root.0, "../escape").is_err());
+    }
+
+    #[test]
+    fn turning_off_one_pairing_keeps_the_other_opt_in_and_firebase_registration() {
+        let root = TempDir::new();
+        let enabled = Intent {
+            generation: 2,
+            on: true,
+        };
+        let disabled = Intent {
+            generation: 3,
+            on: false,
+        };
+        enabled
+            .save_at(&pairing_path(&root.0, OTHER).unwrap(), OTHER)
+            .unwrap();
+        disabled
+            .save_at(&pairing_path(&root.0, PAIRING).unwrap(), PAIRING)
+            .unwrap();
+        assert!(!Intent::may_unregister_for(&root.0, PAIRING).unwrap());
+
+        Intent::clear_for(&root.0, PAIRING).unwrap();
+        assert_eq!(Intent::load_for(&root.0, PAIRING).unwrap(), None);
+        assert_eq!(Intent::load_for(&root.0, OTHER).unwrap(), Some(enabled));
+        assert!(!Intent::may_unregister_for(&root.0, PAIRING).unwrap());
+
+        disabled
+            .save_at(&pairing_path(&root.0, OTHER).unwrap(), OTHER)
+            .unwrap();
+        assert!(Intent::may_unregister_for(&root.0, PAIRING).unwrap());
+    }
+
+    #[test]
+    fn clearing_a_pairing_does_not_delete_another_pairings_legacy_record() {
+        let root = TempDir::new();
+        let original = Intent {
+            generation: 4,
+            on: true,
+        };
+        original.save_at(&root.file(), OTHER).unwrap();
+        assert!(!Intent::may_unregister_for(&root.0, PAIRING).unwrap());
+        Intent::clear_for(&root.0, PAIRING).unwrap();
+        assert_eq!(Intent::load_for(&root.0, OTHER).unwrap(), Some(original));
+    }
+
+    #[test]
     fn a_preference_round_trips_with_its_generation() {
         let dir = TempDir::new();
         let path = dir.file();
@@ -508,21 +654,19 @@ mod tests {
             !attempt.matches(PAIRING, 4, 8),
             "a completion from a later operation does not belong to this attempt"
         );
-        assert!(
-            attempt.belongs_to(PAIRING, 7),
-            "a cleanup completion still belongs to the operation that started it"
-        );
-        assert!(!attempt.belongs_to(PAIRING, 8));
-        assert!(!attempt.belongs_to(OTHER, 7));
     }
 
     #[test]
-    fn a_cleanup_completion_is_matched_without_its_generation() {
-        let unregistration = Attempt::new(PAIRING.to_owned(), 3, 12);
-        // The user turned the preference back on, which advances the
-        // generation while the local unregistration is still in flight.
-        assert!(unregistration.belongs_to(PAIRING, 12));
-        assert!(!unregistration.matches(PAIRING, 4, 12));
+    fn shared_installation_cleanup_waits_for_the_exact_operation() {
+        let mut cleanup = InstallationCleanup::default();
+        assert!(!cleanup.pending());
+        assert!(cleanup.begin(12));
+        assert!(!cleanup.begin(13));
+        assert!(!cleanup.finish(13));
+        assert!(cleanup.pending());
+        assert!(cleanup.finish(12));
+        assert!(!cleanup.pending());
+        assert!(!cleanup.finish(12));
     }
 
     #[test]
