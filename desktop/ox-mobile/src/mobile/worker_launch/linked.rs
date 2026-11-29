@@ -8,18 +8,24 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
     input::Textarea,
 };
-use ox_desk_core::{origin::WorkerMode, runtime::Route};
+use ox_desk_core::{
+    origin::{WorkerMode, WorkerNeeds},
+    runtime::Route,
+};
 use std::io;
 use uuid::Uuid;
 
 const OLDER_HOST: &str =
     "This host does not list linked worker hosts. Update OX on the host, then try again.";
 
+mod hardware;
+
 pub(super) struct LinkedForm {
     pub review: worker_launch::Review,
     host: Option<Uuid>,
     route: Option<Route>,
     mode: WorkerMode,
+    hardware_open: bool,
     _load: Option<Task<()>>,
 }
 
@@ -30,18 +36,44 @@ impl Default for LinkedForm {
             host: None,
             route: None,
             mode: WorkerMode::Session,
+            hardware_open: false,
             _load: None,
         }
     }
 }
 
 impl LinkedForm {
+    fn clear_selection(&mut self) {
+        self.host = None;
+        self.route = None;
+        self.mode = WorkerMode::Session;
+    }
+
+    pub(super) fn invalidate_inventory(&mut self) {
+        self.review.clear_inventory();
+        self.clear_selection();
+        self._load = None;
+    }
+
+    pub(super) fn clear_hardware(&mut self) {
+        self.set_needs(WorkerNeeds::default());
+        self.hardware_open = false;
+    }
+
+    fn set_needs(&mut self, needs: WorkerNeeds) -> bool {
+        if !self.review.set_needs(needs) {
+            return false;
+        }
+        self.clear_selection();
+        true
+    }
+
     pub(super) fn choice(&self) -> Option<worker_launch::Choice> {
         let (snapshot, inventory) = self.review.snapshot()?;
         let host = self.host?;
         let route = self.route.as_ref()?;
         inventory
-            .destination(host)?
+            .matching_destination(host, self.review.needs())?
             .routes
             .contains(route)
             .then(|| worker_launch::Choice {
@@ -49,11 +81,18 @@ impl LinkedForm {
                 host,
                 route: route.clone(),
                 mode: self.mode,
+                needs: self.review.needs().cloned(),
             })
     }
 }
 
 impl Mobile {
+    pub(super) fn supports_worker_hardware(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| worker_launch::supports_hardware(&session.caps))
+    }
+
     pub(super) fn supports_linked_placement(&self) -> bool {
         self.session
             .as_ref()
@@ -87,7 +126,8 @@ impl Mobile {
             return;
         }
         let binding = form.binding.clone();
-        let mut linked = LinkedForm::default();
+        let linked = form.linked.get_or_insert_with(LinkedForm::default);
+        linked.clear_selection();
         let generation = linked.review.begin();
         let task = cx.background_spawn(async move {
             remote::worker_hosts(
@@ -121,7 +161,6 @@ impl Mobile {
                 }
             });
         }));
-        form.linked = Some(linked);
         form.error = None;
         cx.notify();
     }
@@ -208,13 +247,26 @@ impl Mobile {
         if inventory.incomplete {
             view = view.child("Some linked hosts could not be checked.");
         }
+        if self.supports_worker_hardware() {
+            view = view.child(self.worker_hardware_controls(linked, snapshot, inventory, cx));
+        }
         if inventory.destinations.is_empty() && !inventory.incomplete {
             return view.child("This host has no linked worker hosts.");
+        }
+        let needs = linked.review.needs();
+        if needs.is_some()
+            && !inventory
+                .destinations
+                .iter()
+                .any(|row| row.unavailable.is_none() && row.matches_hardware(needs))
+        {
+            return view.child("No available linked hosts match these requirements. Change the requirements or check hosts again.");
         }
         view = view.children(
             inventory
                 .destinations
                 .iter()
+                .filter(|row| row.matches_hardware(needs))
                 .enumerate()
                 .map(|(index, row)| {
                     let id = row.id;
@@ -233,7 +285,10 @@ impl Mobile {
                                     .review
                                     .snapshot()
                                     .is_some_and(|(current, inventory)| {
-                                        current == snapshot && inventory.destination(id).is_some()
+                                        current == snapshot
+                                            && inventory
+                                                .matching_destination(id, linked.review.needs())
+                                                .is_some()
                                     })
                                 && linked.host != Some(id)
                             {
@@ -246,7 +301,10 @@ impl Mobile {
                 }),
         );
 
-        let Some(host) = linked.host.and_then(|id| inventory.destination(id)) else {
+        let Some(host) = linked
+            .host
+            .and_then(|id| inventory.matching_destination(id, needs))
+        else {
             return view;
         };
         let id = host.id;
@@ -268,9 +326,11 @@ impl Mobile {
                                     && linked.review.snapshot().is_some_and(
                                         |(current, inventory)| {
                                             current == snapshot
-                                                && inventory.destination(id).is_some_and(|host| {
-                                                    host.routes.contains(&route)
-                                                })
+                                                && inventory
+                                                    .matching_destination(id, linked.review.needs())
+                                                    .is_some_and(|host| {
+                                                        host.routes.contains(&route)
+                                                    })
                                         },
                                     )
                                 {
@@ -304,6 +364,7 @@ impl Mobile {
                 host.name,
                 choice.route.label()
             )))
+            .when_some(choice.needs.as_ref(), |view, needs| view.child(format!("Requires {}", hardware::summary(needs))))
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
                 "OX sends the task and a project snapshot to this host. The snapshot can include current working changes. The source host may also include a project memory brief.",
             ))
