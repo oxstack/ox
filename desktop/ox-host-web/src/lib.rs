@@ -3,6 +3,8 @@
 pub mod access;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod admin;
+#[cfg(any(feature = "client", feature = "server"))]
+pub mod approval_ref;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod bridge;
 #[cfg(feature = "client")]

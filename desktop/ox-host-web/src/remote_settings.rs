@@ -45,6 +45,10 @@ enum DeviceAction {
     DenyPending {
         id: String,
     },
+    /// Read-only address for one tapped approval. Only a phone may ask.
+    LookupApproval {
+        reference: String,
+    },
     EditWorkerLink {
         id: String,
         before: crate::admin::WorkerGrant,
@@ -199,6 +203,17 @@ pub(super) async fn settings(
                     state.deny_pending(id);
                     Some(json!({"status":"denied"}))
                 }
+                DeviceAction::LookupApproval { reference } => {
+                    if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
+                        return Err(DENY);
+                    }
+                    if !crate::approval_ref::is_ref(reference) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    // The signed request is authentic; the lookup itself runs
+                    // outside the state lock and rechecks the device after.
+                    None
+                }
                 DeviceAction::PairDevice => Some(
                     serde_json::to_value(
                         state.device_invite(&id).map_err(|_| StatusCode::CONFLICT)?,
@@ -250,6 +265,23 @@ pub(super) async fn settings(
                 return Ok(Json(data));
             }
         }
+    }
+    if let Some(DeviceAction::LookupApproval { reference }) = &device_action {
+        // Bound the global-snapshot work before opening the host socket. The
+        // shared helper slots keep a phone from multiplying host connections.
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let data = match super::approval_lookup::lookup(&app, reference).await {
+            Ok(data) => data,
+            // A host that is offline, slow or speaking another version gets
+            // one fixed answer; no OS error or reference crosses the boundary.
+            Err(_) => json!({"error": super::approval_lookup::OFFLINE}),
+        };
+        if !app.state.lock().unwrap().alive(&id) {
+            return Err(DENY);
+        }
+        return Ok(Json(data));
     }
     if let Ok(action) = serde_json::from_str::<super::worker_links::Action>(text) {
         return super::worker_links::apply(app, id, action).await;
@@ -482,6 +514,259 @@ mod memory_tests {
                 .unwrap(),
             result
         );
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::state::Purpose;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use ox_desk_core::host_protocol::{Client, Cursor, Server, VERSION};
+    use p256::{
+        ecdsa::{Signature, SigningKey, signature::Signer},
+        elliptic_curve::rand_core::OsRng,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+    use tokio::{io::BufReader, net::UnixListener, sync::Semaphore};
+
+    const LOGIN: &str = "owner@example.test";
+    const ORIGIN: &str = "https://machine.test.ts.net:8443";
+
+    fn sign(key: &SigningKey, message: &str) -> String {
+        let signature: Signature = key.sign(message.as_bytes());
+        B64.encode(signature.to_bytes())
+    }
+
+    fn public(key: &SigningKey) -> String {
+        B64.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+    }
+
+    fn pair(
+        state: &mut crate::state::State,
+        key: &SigningKey,
+        label: &str,
+        class: crate::admin::DeviceClass,
+    ) -> (String, String) {
+        let invite = state.invite(Some(LOGIN.into()), false).unwrap();
+        let code = invite.url.split_once("#pair=").unwrap().1;
+        let cookie = state
+            .pair(LOGIN, code, &public(key), &sign(key, code), label, class)
+            .unwrap();
+        let id = state.identity(LOGIN, &cookie).unwrap();
+        (id, cookie)
+    }
+
+    fn app(dir: &Path, host: PathBuf) -> App {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut state = crate::state::State::load(dir).unwrap();
+        state.set_origin(Some(ORIGIN.into()), 0).unwrap();
+        App {
+            jobs: None,
+            moves: None,
+            state: Arc::new(Mutex::new(state)),
+            host: Arc::new(host),
+            slots: Arc::new(Semaphore::new(1)),
+            inventory: Default::default(),
+            discovered: Default::default(),
+        }
+    }
+
+    fn headers(cookie: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("tailscale-user-login", LOGIN.parse().unwrap());
+        headers.insert(
+            "cookie",
+            format!("__Host-ox-device={cookie}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn signed(app: &App, id: &str, key: &SigningKey, request: &str) -> Envelope {
+        let nonce = app
+            .state
+            .lock()
+            .unwrap()
+            .challenge(id, Purpose::Settings)
+            .unwrap();
+        let digest = B64.encode(Sha256::digest(request.as_bytes()));
+        Envelope {
+            proof: Proof {
+                nonce: nonce.clone(),
+                signature: sign(key, &format!("{nonce}.{digest}")),
+            },
+            request: request.to_owned().into(),
+        }
+    }
+
+    fn reference() -> String {
+        crate::approval_ref::ask_ref(&"0a".repeat(16)).unwrap()
+    }
+
+    async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
+        settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    #[tokio::test]
+    async fn only_a_phone_may_look_up_a_tapped_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(
+                &mut state,
+                &phone_key,
+                "Phone",
+                crate::admin::DeviceClass::Phone,
+            )
+        };
+        let (desktop, desktop_cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(
+                &mut state,
+                &desktop_key,
+                "Desktop",
+                crate::admin::DeviceClass::Desktop,
+            )
+        };
+        let request = json!({"action":"lookup_approval","reference":reference()}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, &request),
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        // The phone gets past the class check; this host is offline, so it gets
+        // the one fixed error rather than a transport detail.
+        let reply = call(
+            app.clone(),
+            &phone_cookie,
+            signed(&app, &phone, &phone_key, &request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["error"], super::super::approval_lookup::OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reference_is_rejected_and_no_reference_reaches_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let request = r#"{"action":"lookup_approval","reference":"not-a-reference"}"#;
+        assert_eq!(
+            call(app.clone(), &cookie, signed(&app, &id, &key, request),)
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        // A valid reference on an offline host produces a fixed message that
+        // does not repeat the reference.
+        let reference = reference();
+        let request = json!({"action":"lookup_approval","reference":reference}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        let message = reply["error"].as_str().unwrap();
+        assert_eq!(message, super::super::approval_lookup::OFFLINE);
+        assert!(!message.contains(&reference));
+    }
+
+    /// A host that answers the lookup handshake, then waits so the test can
+    /// revoke the device while the request is in flight.
+    async fn serve(
+        socket: PathBuf,
+        connected: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            assert!(matches!(
+                serde_json::from_slice::<Client>(
+                    &crate::bridge::line(&mut reader, &mut buf).await.unwrap()
+                )
+                .unwrap(),
+                Client::Hello { .. }
+            ));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec![],
+                    routes: vec![],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = connected.send(());
+            let _ = release.await;
+            buf.clear();
+            assert!(matches!(
+                serde_json::from_slice::<Client>(
+                    &crate::bridge::line(&mut reader, &mut buf).await.unwrap()
+                )
+                .unwrap(),
+                Client::Subscribe { scope: None, .. }
+            ));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Snapshot {
+                    cursor: Cursor {
+                        epoch: "fixture".into(),
+                        seq: 1,
+                    },
+                    scopes: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn the_device_is_checked_again_after_the_async_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let (connected, accepted) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        serve(socket, connected, released).await;
+        let request = json!({"action":"lookup_approval","reference":reference()}).to_string();
+        let envelope = signed(&app, &id, &key, &request);
+        let task_app = app.clone();
+        let task = tokio::spawn(async move { call(task_app, &cookie, envelope).await });
+        accepted.await.unwrap();
+        app.state.lock().unwrap().revoke(&id).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err(), DENY);
     }
 }
 
