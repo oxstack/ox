@@ -4,6 +4,7 @@ use crate::{
     devices, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
+    updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -40,6 +41,7 @@ enum Screen {
     Conversation,
     Settings,
     Devices,
+    Updates,
     InputTest,
 }
 
@@ -80,7 +82,8 @@ pub(crate) struct Mobile {
     _subscriptions: Vec<Subscription>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) devices: devices::Devices,
-    origin: String,
+    pub(crate) origin: String,
+    pub(crate) updates: updates::Updates,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -97,6 +100,13 @@ pub(crate) struct Mobile {
     error: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    /// Software-keyboard height in physical pixels; zero while it is hidden.
+    /// Only the Android host needs this: an edge-to-edge window no longer
+    /// resizes for the keyboard. See `crate::android_ime`.
+    #[cfg(target_os = "android")]
+    keyboard_px: i32,
+    #[cfg(target_os = "android")]
+    _keyboard_events: Option<Task<()>>,
 }
 
 impl Mobile {
@@ -170,6 +180,7 @@ impl Mobile {
             client: None,
             devices: devices::Devices::default(),
             origin: String::new(),
+            updates: updates::Updates::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -189,7 +200,32 @@ impl Mobile {
             error: None,
             request: None,
             events: None,
+            #[cfg(target_os = "android")]
+            keyboard_px: 0,
+            #[cfg(target_os = "android")]
+            _keyboard_events: None,
         };
+        #[cfg(target_os = "android")]
+        {
+            // The keyboard inset arrives from the window-insets callback, which
+            // has no GPUI integration of its own.
+            let (bottom, changes) = crate::android_ime::watch();
+            app.keyboard_px = bottom;
+            app._keyboard_events = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bottom) = changes.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, cx| {
+                            app.keyboard_px = bottom;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+            crate::android_ime::install();
+        }
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -346,8 +382,17 @@ impl Mobile {
         cx.notify();
     }
 
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        // An update reply belongs to the screen that asked. Leaving it drops
+        // the wait, and coming back asks the host again.
+        if self.screen == Screen::Updates && screen != Screen::Updates {
+            self.updates.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -395,6 +440,7 @@ impl Mobile {
         self.origin = origin;
         self.client = Some(client);
         self.devices = devices::Devices::default();
+        self.updates.reset();
         self.folders = None;
         self.browsing_unavailable = false;
         self.navigate(Screen::Projects, window, cx);
@@ -761,6 +807,7 @@ impl Mobile {
                     Ok(warning) => {
                         app.client = None;
                         app.devices = devices::Devices::default();
+                        app.updates.reset();
                         app.session = None;
                         app.events = None;
                         app.scope = None;
@@ -818,6 +865,7 @@ impl Render for Mobile {
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Devices => ("Paired devices", Some(Screen::Settings)),
+            Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -851,13 +899,25 @@ impl Render for Mobile {
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Devices => devices::screen(self, cx).into_any_element(),
+            Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
         #[cfg(target_os = "android")]
-        let insets = window.insets().effective();
+        let insets = {
+            // The host reports the system bars only; keep the content above the
+            // software keyboard as well, which an edge-to-edge window no longer
+            // does by itself.
+            let insets = window.insets().effective();
+            gpui::Edges {
+                bottom: insets
+                    .bottom
+                    .max(px(self.keyboard_px as f32 / window.scale_factor())),
+                ..insets
+            }
+        };
         #[cfg(target_os = "ios")]
         let insets = {
             // UIKit already confines the GPUI view to the safe area and keyboard guide.
@@ -1152,6 +1212,12 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(button("host-updates", "Host updates").on_click(cx.listener(
+                |app, _, window, cx| {
+                    app.navigate(Screen::Updates, window, cx);
+                    updates::refresh(app, window, cx);
+                },
+            )))
             .child(
                 button("paired-devices", "Paired devices").on_click(cx.listener(
                     |app, _, window, cx| {

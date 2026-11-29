@@ -69,11 +69,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/apk/lib/$abi" "$work/apk/assets/fonts"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
-    "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java"
+    "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \
+    android/java/dev/ox/mobile/OxKeyboardInset.java
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \
-    --min-sdk-version 28 --target-sdk-version 34 --version-code "$version_code" --version-name "$version_name" \
+    --min-sdk-version 28 --target-sdk-version 36 --version-code "$version_code" --version-name "$version_name" \
     -o "$work/resources.apk"
 cp "$work/dex/classes.dex" "$work/apk/"
 cp "$out/$profile/libox_mobile.so" "$work/apk/lib/$abi/"
