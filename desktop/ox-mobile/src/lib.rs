@@ -62,6 +62,8 @@ mod session_usage;
 mod storage;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod terminal;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 
