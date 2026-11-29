@@ -105,6 +105,7 @@ impl Mobile {
         self.linked_worker_request = Some(id);
         self.busy = true;
         self.notice = None;
+        self.error = None;
         let pending_source = source.clone();
         let pending_target = target.clone();
         let lookup = cx.background_spawn(async move {
@@ -141,7 +142,7 @@ impl Mobile {
                             );
                             return;
                         }
-                        Err(notice) => app.notice = Some(notice.into()),
+                        Err(message) => app.error = Some(message.into()),
                     }
                 }
                 app.linked_worker_request = None;
@@ -168,7 +169,7 @@ impl Mobile {
     }
 
     pub(super) fn linked_worker_unavailable(&mut self, cx: &mut Context<Self>) {
-        self.notice = Some(UNAVAILABLE.into());
+        self.error = Some(UNAVAILABLE.into());
         cx.notify();
     }
 
