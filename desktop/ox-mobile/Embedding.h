@@ -16,6 +16,11 @@ bool gpui_ios_request_frame(void *window);
 void gpui_ios_did_become_active(void *app);
 void gpui_ios_will_resign_active(void *app);
 
+bool ox_terminal_auth_required(void);
+void ox_terminal_auth_set_required(bool required);
+void ox_device_authenticate(int32_t reason, void *context,
+                            void (*reply)(void *context, int32_t result));
+
 // The native iPhone composer exchanges UTF-8 text with the shared draft store.
 // A row's `insert` is non-empty only for an @ file mention: tapping it sets the
 // whole draft to that exact text instead of replacing the draft with `command`.

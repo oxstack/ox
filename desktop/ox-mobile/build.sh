@@ -18,12 +18,24 @@ live_activity="${OX_LIVE_ACTIVITY:-0}"
 case "$live_activity" in
   0) ;;
   1)
-    if [[ "$(uname)" != Darwin || "$platform" != iphonesimulator ]]; then
-      echo "OX_LIVE_ACTIVITY=1 is supported only for a Darwin simulator build." >&2
+    # The widget, the bridge and the C shim are Swift. Only a Darwin host with
+    # the Xcode Swift toolchain can compile them, for the simulator or for the
+    # arm64 device. The default build keeps working everywhere else.
+    if [[ "$(uname)" != Darwin ]]; then
+      echo "OX_LIVE_ACTIVITY=1 needs a Darwin host with the Xcode Swift toolchain." >&2
       exit 2
     fi
     ;;
   *) echo "Set OX_LIVE_ACTIVITY to 0 or 1." >&2; exit 2 ;;
+esac
+
+# The generated extension plist states the platform of the target it was
+# compiled for, instead of assuming the simulator.
+plist_platform=
+case "$platform" in
+  iphoneos) plist_platform=device ;;
+  iphonesimulator) plist_platform=simulator ;;
+  *) echo "Unsupported plist platform for $platform" >&2; exit 2 ;;
 esac
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$probe_dir/target}"
@@ -76,6 +88,7 @@ qr_object="$out/QRScanner.o"
   -c QRScanner.m -o "$qr_object"
 objects+=("$qr_object")
 native_libraries+=(-framework AVFoundation)
+native_libraries+=(-framework LocalAuthentication)
 
 key_prompt_object="$out/ProviderKeyPrompt.o"
 "$compiler" -target "$triple" -isysroot "$SDKROOT" -fobjc-arc -Werror \
@@ -102,20 +115,28 @@ fi
 # Objective-C code calls them yet; this slice adds the code and its symbols,
 # not a runtime call site.
 app_bridge_link_flags=()
+activity_link_flags=()
 if [[ "$live_activity" == 1 ]]; then
+  if [[ "$platform" == iphoneos ]]; then
+    activity_link_flags=(-Xlinker -no_adhoc_codesign)
+  fi
   modules="$out/live-activity/modules"
-  swift_target="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET-simulator"
+  # The Swift target is the same triple the Objective-C and Rust steps use: the
+  # simulator keeps its -simulator suffix, the arm64 device build has none. The
+  # module and static-library directory hangs off this target's own output, so a
+  # device build never reuses a simulator archive.
+  swift_target="$triple"
   mkdir -p "$modules/module-cache"
   flags=(-parse-as-library -swift-version 6 -sdk "$SDKROOT" -target "$swift_target" \
     -I "$modules" -L "$modules" -module-cache-path "$modules/module-cache")
-  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionActivity \
+  xcrun --sdk "$platform" swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionActivity \
     -emit-module-path "$modules/OXSessionActivity.swiftmodule" \
     -o "$modules/libOXSessionActivity.a" live-activity/Sources/OXSessionActivity/*.swift
-  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionLiveActivity \
+  xcrun --sdk "$platform" swiftc "${flags[@]}" -emit-library -static -emit-module -module-name OXSessionLiveActivity \
     -emit-module-path "$modules/OXSessionLiveActivity.swiftmodule" \
     -o "$modules/libOXSessionLiveActivity.a" live-activity/Sources/OXSessionLiveActivity/*.swift
   # Only the C shim, never the standalone fixture app with its @main entry.
-  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-library -static -module-name OXLiveActivityCShim \
+  xcrun --sdk "$platform" swiftc "${flags[@]}" -emit-library -static -module-name OXLiveActivityCShim \
     -o "$modules/libOXLiveActivityCShim.a" \
     live-activity/Sources/OXLiveActivityPrototype/OXLiveActivityCShim.swift
   app_bridge_link_flags=(
@@ -140,11 +161,14 @@ if [[ "$(uname)" == Darwin ]]; then
   if [[ "$live_activity" == 1 ]]; then
     # Link with the Swift driver so the app binary carries the ActivityKit
     # bridge, the C shim and the Swift runtime they need. -u keeps each shim
-    # entry point through -dead_strip while no Objective-C code calls it.
-    xcrun --sdk iphonesimulator swiftc -target "$triple" -sdk "$SDKROOT" \
+    # entry point through -dead_strip while no Objective-C code calls it. The
+    # SDK and target are the ones this build selected, so the same command
+    # links the simulator app and the arm64 device app.
+    xcrun --sdk "$platform" swiftc -target "$triple" -sdk "$SDKROOT" \
       "${objects[@]}" -Xlinker -force_load -Xlinker "$archive" -Xlinker -dead_strip \
       "${native_libraries[@]}" -framework UIKit -framework Foundation -framework QuartzCore -framework UserNotifications \
       ${app_bridge_link_flags[@]+"${app_bridge_link_flags[@]}"} \
+      ${activity_link_flags[@]+"${activity_link_flags[@]}"} \
       ${simulator_link_flags[@]+"${simulator_link_flags[@]}"} -o "$binary"
   else
     "$compiler" -target "$triple" -isysroot "$SDKROOT" \
@@ -161,14 +185,22 @@ cp Info.plist "$app/Info.plist"
 if [[ "$live_activity" == 1 ]]; then
   extension="$app/PlugIns/OXLiveActivityWidget.appex"
   mkdir -p "$extension"
-  python3 live-activity/scripts/extension-info.py \
+  # The extension plist declares the platform it was built for and keeps the
+  # app's derived identifier and versions, so the same code serves the
+  # simulator bundle and the unsigned device bundle.
+  python3 live-activity/scripts/extension-info.py --platform "$plist_platform" \
     "$app/Info.plist" live-activity/Support/OXLiveActivityWidget-Info.plist \
     "$extension/Info.plist"
-  xcrun --sdk iphonesimulator swiftc "${flags[@]}" -emit-executable -module-name OXLiveActivityWidget \
+  xcrun --sdk "$platform" swiftc "${flags[@]}" -emit-executable -module-name OXLiveActivityWidget \
+    ${activity_link_flags[@]+"${activity_link_flags[@]}"} \
     -lOXSessionActivity -o "$extension/OXLiveActivityWidget" \
     live-activity/Sources/OXLiveActivityWidget/*.swift
 fi
 if [[ "$(uname)" == Darwin && "$platform" == iphonesimulator ]]; then
+  # Ad hoc signing belongs to the simulator bundle alone: it has no profile or
+  # identity, and only it embeds the simulator entitlements above. The arm64
+  # device package this build can produce stays unsigned for a later signed
+  # release path.
   if [[ "$live_activity" == 1 ]]; then
     codesign --force --sign - "$extension"
   fi

@@ -11,14 +11,15 @@ import android.os.Handler;
 import android.os.Looper;
 
 /**
- * Android 13+ notification permission state for the future settings screen.
+ * Android 13+ notification permission state for the settings screen.
  *
- * <p>{@link #status(Activity)} never prompts. {@link #request(Activity)}
- * schedules one small transparent Activity, returns immediately and reports
- * the outcome through {@code nativeOnResult}. One ticket is in flight; a
- * stale, rotated or destroyed Activity can neither complete a later prompt
- * nor leave a worker thread blocked on a prompt that never answers. A bounded
- * timeout reports {@link #UNKNOWN}.</p>
+ * <p>{@link #status(Activity)} never prompts. {@link #request(Activity, long)}
+ * carries the monotonic operation Rust allocated, schedules one small
+ * transparent Activity, returns immediately and reports the outcome through
+ * {@code nativeOnResult(operation, result)}. One ticket is in flight; a stale,
+ * rotated or destroyed Activity can neither complete a later prompt nor leave
+ * a worker thread blocked on a prompt that never answers. A bounded timeout
+ * reports {@link #UNKNOWN} under the operation that started the request.</p>
  */
 public final class OXNotificationPermission {
     static final int NOT_REQUIRED = 0;
@@ -39,9 +40,11 @@ public final class OXNotificationPermission {
 
     static final class Request {
         final long ticket;
+        final long operation;
 
-        Request(long ticket) {
+        Request(long ticket, long operation) {
             this.ticket = ticket;
+            this.operation = operation;
         }
     }
 
@@ -69,13 +72,14 @@ public final class OXNotificationPermission {
     }
 
     /**
-     * Ask for the permission through one ticket-bound prompt. This can be
-     * called from any thread and returns without waiting for the user.
+     * Ask for the permission through one ticket-bound prompt under the
+     * operation Rust allocated. This can be called from any thread and
+     * returns without waiting for the user.
      */
-    public static void request(Activity activity) {
+    public static void request(Activity activity, long operation) {
         int current = status(activity);
         if (current == NOT_REQUIRED || current == GRANTED) {
-            report(current);
+            report(operation, current);
             return;
         }
 
@@ -84,16 +88,17 @@ public final class OXNotificationPermission {
             if (pending != null) {
                 request = null;
             } else {
-                request = new Request(++nextTicket);
+                request = new Request(++nextTicket, operation);
                 pending = request;
             }
         }
         if (request == null) {
-            report(UNKNOWN);
+            report(operation, UNKNOWN);
             return;
         }
 
-        if (!MAIN.postDelayed(() -> complete(request.ticket, UNKNOWN), REQUEST_TIMEOUT_MS)) {
+        if (!MAIN.postDelayed(
+                () -> complete(request.ticket, UNKNOWN), REQUEST_TIMEOUT_MS)) {
             complete(request.ticket, UNKNOWN);
             return;
         }
@@ -125,29 +130,33 @@ public final class OXNotificationPermission {
     /**
      * Complete only the prompt this ticket started. A timeout, a destroyed
      * Activity, a retry and a stale result all leave a newer prompt alone.
+     * The operation Rust allocated is read from the pending ticket, so the
+     * completion carries the id of the request that actually started it.
      */
     static void complete(long ticket, int result) {
+        long operation;
         synchronized (OXNotificationPermission.class) {
             if (pending == null || pending.ticket != ticket) return;
+            operation = pending.operation;
             pending = null;
         }
-        report(result);
+        report(operation, result);
     }
 
-    private static void report(int result) {
+    private static void report(long operation, int result) {
         // These outcomes can be decided while Rust is still in the JNI call
         // that entered request(); report after that call has returned, and do
         // every native callback from the main thread.
         MAIN.post(() -> {
             try {
-                nativeOnResult(result);
+                nativeOnResult(operation, result);
             } catch (UnsatisfiedLinkError ignored) {
                 // See the static initializer.
             }
         });
     }
 
-    private static native void nativeOnResult(int result);
+    private static native void nativeOnResult(long operation, int result);
 
     private OXNotificationPermission() {}
 }

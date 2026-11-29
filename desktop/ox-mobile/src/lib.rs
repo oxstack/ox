@@ -6,6 +6,8 @@ mod provider_key_prompt;
 mod provider_keys;
 
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
+mod android_alerts;
+#[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
@@ -19,6 +21,8 @@ mod composer_mentions;
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
+#[cfg(target_os = "ios")]
+mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -73,11 +77,17 @@ mod destination_review;
 mod move_destinations;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod catalog_rows;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
 pub(crate) mod live_activity;
 
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod project_memory;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_details;
@@ -132,6 +142,8 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    #[cfg(feature = "android-fcm")]
+    android_alerts::initialize(app.internal_data_path());
     preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     #[cfg(feature = "android-fcm")]

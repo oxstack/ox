@@ -24,6 +24,10 @@ pub(crate) enum Kind {
 pub(crate) struct Line {
     pub text: String,
     pub kind: Kind,
+    /// The row begins a line of the patch. A row that continues a line split
+    /// at [`BYTES_PER_LINE`] is `false`, so a copy can rejoin the fragments
+    /// without inventing a line break inside the original line.
+    pub starts_line: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -31,6 +35,23 @@ pub(crate) struct Page {
     pub lines: Vec<Line>,
     /// The patch has more display rows after this page.
     pub more: bool,
+}
+
+impl Page {
+    /// The exact visible bytes of this page, with a line break only where a
+    /// visible row starts a new source line. A first row that is the middle of
+    /// a split line, or a last row that is only its beginning, contributes just
+    /// its visible bytes. A page with no visible bytes has nothing to copy.
+    pub(crate) fn plain(&self) -> Option<String> {
+        let mut text = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            if index > 0 && line.starts_line {
+                text.push('\n');
+            }
+            text.push_str(&line.text);
+        }
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 /// Whether the host's signed transcript carried any patch text at all.
@@ -53,6 +74,7 @@ pub(crate) fn page<'a>(
         for raw in diff.lines() {
             let kind = kind(raw);
             let mut rest = raw;
+            let mut starts_line = true;
             loop {
                 let end = rest.floor_char_boundary(rest.len().min(BYTES_PER_LINE));
                 if skip > 0 {
@@ -64,8 +86,10 @@ pub(crate) fn page<'a>(
                     lines.push(Line {
                         text: rest[..end].to_owned(),
                         kind,
+                        starts_line,
                     });
                 }
+                starts_line = false;
                 rest = &rest[end..];
                 if rest.is_empty() {
                     break;
@@ -206,5 +230,51 @@ mod tests {
                 .collect::<String>(),
             format!("+{body}+tail")
         );
+    }
+
+    #[test]
+    fn copied_text_keeps_line_order_signs_and_whitespace() {
+        let diff = "@@ -1 +1 @@\n-old \n+new\t\n context  \n";
+        let text = page([diff], 0, PAGE_LINES).plain().unwrap();
+        assert_eq!(text, "@@ -1 +1 @@\n-old \n+new\t\n context  ");
+        assert!(!text.ends_with('\n'));
+
+        let blank = page(["+\n\n-\n"], 0, PAGE_LINES).plain().unwrap();
+        assert_eq!(blank, "+\n\n-");
+    }
+
+    #[test]
+    fn a_split_line_is_rejoined_without_an_invented_break() {
+        let diff = format!("+{}\n-next\n", "x".repeat(600));
+        let whole = page([diff.as_str()], 0, usize::MAX);
+        assert_eq!(
+            whole.plain().unwrap(),
+            format!("+{}\n-next", "x".repeat(600))
+        );
+
+        let first_row = page([diff.as_str()], 0, 1);
+        assert!(first_row.lines[0].starts_line);
+        assert_eq!(first_row.plain().unwrap().len(), BYTES_PER_LINE);
+        assert!(!first_row.plain().unwrap().contains('\n'));
+
+        let continuation = page([diff.as_str()], 1, 1);
+        assert!(!continuation.lines[0].starts_line);
+        assert_eq!(
+            continuation.plain().unwrap(),
+            "x".repeat(601 - BYTES_PER_LINE)
+        );
+
+        let through_next_line = page([diff.as_str()], 0, 3);
+        assert_eq!(
+            through_next_line.plain().unwrap(),
+            format!("+{}\n-next", "x".repeat(600))
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_visible_bytes_has_nothing_to_copy() {
+        assert_eq!(page([""], 0, PAGE_LINES).plain(), None);
+        assert_eq!(page(["+a\n+b\n"], PAGE_LINES, PAGE_LINES).plain(), None);
+        assert_eq!(page(["\n\n"], 0, PAGE_LINES).plain(), Some("\n".into()));
     }
 }
