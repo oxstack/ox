@@ -46,6 +46,11 @@ again** after reconnecting if an update could not reach the host.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+5. Open **Settings → Host updates**. The card shows the installed version and
+   the host's own state message. Change the update mode and release channel,
+   and schedule or cancel an update; the host keeps the update itself. An
+   installation `install.sh` did not create shows its status and guidance with
+   no controls.
 
 **Input test** opens the original multiline composer and long-list fixture
 without a host. It is available on the pairing screen and in host settings.

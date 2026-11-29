@@ -8,6 +8,7 @@ mod mobile;
 mod probe;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+mod updates;
 
 pub mod push;
 

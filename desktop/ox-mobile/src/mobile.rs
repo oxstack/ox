@@ -2,6 +2,7 @@ use crate::{
     keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
+    updates,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -38,6 +39,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    Updates,
     InputTest,
 }
 
@@ -57,8 +59,9 @@ pub(crate) struct Mobile {
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
-    client: Option<PairedClient>,
-    origin: String,
+    pub(crate) client: Option<PairedClient>,
+    pub(crate) origin: String,
+    pub(crate) updates: updates::Updates,
     directory: Directory,
     folders: Option<Folders>,
     browsing_unavailable: bool,
@@ -138,6 +141,7 @@ impl Mobile {
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
+            updates: updates::Updates::default(),
             directory: Directory {
                 projects: vec![],
                 routes: vec![],
@@ -194,13 +198,22 @@ impl Mobile {
         }
     }
 
-    fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
+    pub(crate) fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
         self.error = Some(error.to_string());
         cx.notify();
     }
 
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
+        // An update reply belongs to the screen that asked. Leaving it drops
+        // the wait, and coming back asks the host again.
+        if self.screen == Screen::Updates && screen != Screen::Updates {
+            self.updates.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -247,6 +260,7 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        self.updates.reset();
         self.folders = None;
         self.browsing_unavailable = false;
         #[cfg(target_os = "ios")]
@@ -602,6 +616,7 @@ impl Mobile {
                 match result {
                     Ok(warning) => {
                         app.client = None;
+                        app.updates.reset();
                         #[cfg(target_os = "ios")]
                         {
                             app.notifications = notifications::Notifications::default();
@@ -637,15 +652,15 @@ fn keyboard(event: &InputEvent) {
     }
 }
 
-fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).label(label).h(px(44.))
 }
 
-fn column() -> gpui::Div {
+pub(crate) fn column() -> gpui::Div {
     div().flex().flex_col().min_h_0().gap_2()
 }
 
-fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     column().id(id).flex_1().overflow_y_scroll()
 }
 
@@ -659,6 +674,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
         };
         let header = div()
@@ -691,6 +707,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
                 .probe
                 .clone()
@@ -991,7 +1008,13 @@ impl Mobile {
         let view = scroll("host-settings").child(self.origin.clone());
         #[cfg(target_os = "ios")]
         let view = view.child(self.notification_controls(cx));
-        view.child(
+        view.child(button("host-updates", "Host updates").on_click(cx.listener(
+            |app, _, window, cx| {
+                app.navigate(Screen::Updates, window, cx);
+                updates::refresh(app, window, cx);
+            },
+        )))
+        .child(
             button("forget-pairing", "Remove paired host")
                 .danger()
                 .disabled(self.busy)
