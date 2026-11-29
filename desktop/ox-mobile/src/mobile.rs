@@ -355,28 +355,28 @@ impl Mobile {
         let task = cx.background_spawn(async move { remote::folders(client, path, after) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, _window, cx| {
                 app.busy = false;
-                if app.screen != Screen::Folders {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(folders) => {
-                        app.browsing_unavailable = false;
-                        match (&mut app.folders, append) {
-                            (Some(listing), true) if listing.path == folders.path => {
-                                listing.folders.extend(folders.folders);
-                                listing.more = folders.more;
+                if app.screen == Screen::Folders {
+                    match result {
+                        Ok(folders) => {
+                            app.browsing_unavailable = false;
+                            match (&mut app.folders, append) {
+                                (Some(listing), true) if listing.path == folders.path => {
+                                    listing.folders.extend(folders.folders);
+                                    listing.more = folders.more;
+                                }
+                                _ => app.folders = Some(folders),
                             }
-                            _ => app.folders = Some(folders),
+                        }
+                        Err(error) => {
+                            app.browsing_unavailable = error.kind() == io::ErrorKind::Unsupported;
+                            app.failure(error, cx);
                         }
                     }
-                    Err(error) => {
-                        app.browsing_unavailable = error.kind() == io::ErrorKind::Unsupported;
-                        app.failure(error, cx);
-                    }
                 }
+                #[cfg(target_os = "ios")]
+                app.pump_tap(_window, cx);
                 cx.notify();
             });
         }));
@@ -437,7 +437,10 @@ impl Mobile {
                             cx.notify();
                             return;
                         }
-                        return app.failure(error, cx);
+                        app.failure(error, cx);
+                        #[cfg(target_os = "ios")]
+                        app.pump_tap(window, cx);
+                        return;
                     }
                 };
                 let resolved = Scope {
@@ -764,6 +767,8 @@ impl Mobile {
                     }
                     Err(error) => app.failure(error, cx),
                 }
+                #[cfg(target_os = "ios")]
+                app.pump_tap(window, cx);
                 cx.notify();
             });
         }));
