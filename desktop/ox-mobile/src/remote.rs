@@ -6,6 +6,7 @@ use ox_desk_core::{
     store::{Store, replica::ReplicaTransport},
 };
 use ox_host_web::client::{self, Credential, Invitation, PairedClient};
+use serde::Deserialize;
 use std::{
     io::{self, BufReader},
     net::Shutdown,
@@ -56,6 +57,31 @@ pub(crate) fn remove(client: PairedClient) -> io::Result<Option<String>> {
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
+}
+
+/// One page of the host's new-project picker, as `browse_folders` answers it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Folders {
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    pub folders: Vec<String>,
+    pub more: bool,
+}
+
+/// Browse the host's folders through the same signed settings request the web
+/// phone and desktop use. The host decides which folders a phone may see.
+pub(crate) fn folders(
+    client: PairedClient,
+    path: Option<PathBuf>,
+    after: Option<String>,
+) -> io::Result<Folders> {
+    let request = serde_json::json!({
+        "action": "browse_folders",
+        "path": path,
+        "after": after,
+    });
+    let reply = client::runtime()?.block_on(client.settings(request))?;
+    serde_json::from_value(reply).map_err(io::Error::other)
 }
 
 pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
