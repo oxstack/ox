@@ -71,6 +71,20 @@ def extension_info(app_info, template, platform):
         CFBundleSupportedPlatforms=[supported_platform],
         MinimumOSVersion=str(app_info.get("MinimumOSVersion", "17.0")),
     )
+    if platform == "device":
+        for key in (
+            "BuildMachineOSBuild",
+            "DTPlatformBuild",
+            "DTPlatformName",
+            "DTPlatformVersion",
+            "DTSDKBuild",
+            "DTSDKName",
+            "DTXcode",
+            "DTXcodeBuild",
+            "UIDeviceFamily",
+        ):
+            if key in app_info:
+                info[key] = app_info[key]
     return info
 
 

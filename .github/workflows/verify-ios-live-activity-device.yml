@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/verify-ios-live-activity-device.yml
       - desktop/ox-mobile/build.sh
+      - desktop/ox-mobile/build-testflight.sh
       - desktop/ox-mobile/live-activity/**
 
 permissions:
@@ -26,12 +27,14 @@ jobs:
       - name: Build and inspect the device bundle
         env:
           OX_LIVE_ACTIVITY: "1"
+          OX_IOS_BUNDLE_ID: dev.ox.mobile.ci
+          OX_IOS_BUILD_NUMBER: "42.2"
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/ox-ios-live-activity"
           xcrun --sdk iphoneos --show-sdk-version
           desktop/ox-mobile/live-activity/scripts/check.sh
-          desktop/ox-mobile/build.sh aarch64-apple-ios
+          desktop/ox-mobile/build-testflight.sh "$RUNNER_TEMP/unsigned-iphone-live-activity.zip"
           app="$CARGO_TARGET_DIR/aarch64-apple-ios/live-activity/OXGPUIProbe.app"
           widget="$app/PlugIns/OXLiveActivityWidget.appex"
           for executable in "$app/OXGPUIProbe" "$widget/OXLiveActivityWidget"; do
@@ -48,7 +51,24 @@ jobs:
           plutil -lint "$app/Info.plist" "$widget/Info.plist"
           test ! -e "$app/embedded.mobileprovision"
           test ! -e "$widget/embedded.mobileprovision"
-          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/unsigned-iphone-live-activity.zip"
+          python3 - "$RUNNER_TEMP/unsigned-iphone-live-activity.zip" <<'PY'
+          import os
+          import plistlib
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as bundle:
+              root = "OXGPUIProbe.app/"
+              app = plistlib.loads(bundle.read(root + "Info.plist"))
+              extension = root + "PlugIns/OXLiveActivityWidget.appex/"
+              widget = plistlib.loads(bundle.read(extension + "Info.plist"))
+              assert widget["CFBundleIdentifier"] == os.environ["OX_IOS_BUNDLE_ID"] + ".LiveActivityWidget"
+              assert app["NSSupportsLiveActivities"] is True
+              assert widget["CFBundleVersion"] == app["CFBundleVersion"] == os.environ["OX_IOS_BUILD_NUMBER"]
+              assert widget["CFBundleShortVersionString"] == app["CFBundleShortVersionString"]
+              assert widget["DTSDKName"] == app["DTSDKName"]
+              assert widget["UIDeviceFamily"] == app["UIDeviceFamily"]
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-iphone-live-activity
