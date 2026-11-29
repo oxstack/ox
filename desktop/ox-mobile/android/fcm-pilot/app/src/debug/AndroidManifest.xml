@@ -21,6 +21,17 @@
             android:name="firebase_messaging_installation_id_enabled"
             android:value="true" />
 
+        <!-- A cold notification tap starts the existing exported GPUI activity
+             through the relay's click_action. This overlay adds only that
+             action filter; the base manifest keeps its launcher filter and
+             the normal no-config APK never sees this file. -->
+        <activity android:name="dev.gpui.mobile.GpuiInputActivity">
+            <intent-filter>
+                <action android:name="dev.ox.mobile.action.APPROVAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- The subclass receives onRegistered(String) only after an explicit
              register() call. It never displays a notification. -->
         <service
