@@ -62,6 +62,10 @@ again** after reconnecting if an update could not reach the host.
    shows the host's own list. A running turn, the warm draft process, an
    OpenCode route and a Codex process serving several sessions offer no end.
 
+OX Mobile upgrades its saved pairing on launch. Returning to an older build
+requires pairing again. If the saved record is unreadable, **Reset pairing
+data** clears it from this phone so you can pair again.
+
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
 the conversation and input test use a UIKit editor. Tap the transcript to
@@ -73,6 +77,9 @@ this phone, revokes another device, and approves or declines a device waiting
 in an open pairing window.
 
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
+
+Type `/` in the composer to see the commands available for the current
+conversation. Tap a suggestion to put it in the draft, then tap **Send**.
 
 ## Sign in to ChatGPT from the phone
 
@@ -87,8 +94,19 @@ the process exits, and then reads the host's saved account again.
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
 `ox host terminal <device> on`. Device-code sign-in also has to be enabled in
-the ChatGPT account's security settings or workspace permissions. Claude,
-Antigravity and a general terminal are later changes.
+the ChatGPT account's security settings or workspace permissions. Antigravity
+and a general terminal are later changes.
+
+**Settings → Sign in with Claude** does the same for the host's stock
+`ox login claude`: review the command, tap Run, then open only the official
+Claude sign-in page the terminal printed. The phone accepts the same page as
+the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
+`platform.claude.com` or `console.anthropic.com`, or the stock endpoint
+`https://claude.com/cai/oauth/authorize`. When Claude Code asks for a
+code, paste it into the masked field; it is cleared when sent, when you go
+back and when the sign-in restarts. The terminal output, sign-in page and
+pasted code stay in memory only while the process runs and are discarded when
+it exits.
 
 ## Providers on the host
 
@@ -125,10 +143,10 @@ standard app binary and Android build contain none of those symbols or control.
 See its [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
-## Provider API keys
+## API keys
 
-Provider keys are entered in a native password field. iOS uses a secure UIKit
-alert with an ASCII keyboard and disables autocorrection, spell checking, and
+Provider and Brave Search keys are entered in a native password field. iOS uses
+a secure UIKit alert with an ASCII keyboard and disables autocorrection, spell checking, and
 AutoFill. Android uses a password dialog and asks the keyboard to skip
 suggestions and personalized learning. **Save key** sends the value to the
 selected host in a signed settings request. **Cancel** clears the field. The
@@ -270,16 +288,59 @@ AGP's range, the minimum age, the `Last-Modified` age gate, missing or
 malformed checksums and relative cache roots), so the rules are covered
 without a network or Gradle.
 
-This slice packages the SDK only. It adds no token or tap bridge, no Java
-service, no deployment and no live Firebase call during the build or checks.
+The pilot also contains the optional Rust/Java adapter. It is compiled only
+with the `android-fcm` Cargo feature, which `build-android-fcm.sh` enables
+after the normal no-config APK has been built. The normal APK and emulator
+check keep the existing manifest, Java host and permission set; none of the
+Firebase Java classes are on their source path.
+
+Registration is explicit. `android_fcm::register()` and
+`android_fcm::unregister()` are the only callers of
+`FirebaseMessaging.register()`/`unregister()`. The pilot manifest keeps
+`firebase_messaging_auto_init_enabled` off and enables
+`firebase_messaging_installation_id_enabled`, which the pinned 26.0.2
+installation-ID API requires. A service subclass receives
+`onRegistered(String)`; that value is a Firebase installation ID, not the
+legacy registration token. No legacy-token API is present, the identifier is
+bounded and redacted from `Debug`, and neither side logs it.
+
+Rust receives typed events (`Registered`, `Unregistered`,
+`RegistrationFailed`, `NotificationPermission`, `ApprovalRef`) through a
+bounded inbox, matching the GPUI activity/JNI style used by the QR bridge.
+`android_fcm::events()` is the single subscription; a future settings screen
+consumes it with `recv_async` or `try_recv`, which read the inbox directly.
+Publishing only signals a one-slot wake channel, so a slow receiver cannot
+strand the newest event, and subscribing again replaces the previous
+subscription: the old one reports disconnected and events still buffered go
+to the replacement. `android_fcm::notification_permission()` reads the
+Android 13+ state and `android_fcm::request_notification_permission()` asks
+Java to show the system prompt. Java keeps one ticket-bound request in flight,
+reports its result through a native callback and reports `Unknown` on a
+bounded timeout or Activity destruction, so no worker waits on a prompt that
+may never answer. The prompt runs in a small pilot-only transparent Activity
+because the shared GPUI host does not forward `onRequestPermissionsResult`.
+
+An explicit launch intent with action `dev.ox.mobile.action.APPROVAL` and a
+String extra `dev.ox.mobile.extra.APPROVAL_REF` is captured at app start.
+Only the canonical 43-character base64url spelling of a 32-byte SHA-256 value
+is accepted, matching the host lookup; the pilot keeps a deduplicated 16-entry
+store. Other extras, notification bodies and malformed refs are ignored.
+Nothing acts on an approval, displays a notification or opens host settings,
+and the static checks use synthetic configuration only.
+
 The pilot's debug manifest disables automatic Messaging registration, so
-launching it does not contact Firebase; a later change must opt in explicitly.
+launching it does not register with Firebase. A later change must call
+`register()` explicitly. No Firebase network request runs during the build or
+the checks.
 
 `desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
 rejects checked-in project JSON, service-account keys and signing keys, checks
-the pinned versions and verifies with synthetic fixtures that the guard accepts
-only a `dev.ox.mobile` app configuration outside the checkout. Gradle resolves
-the pinned artifacts from `google()` and `mavenCentral()` on first use.
+the pinned versions, verifies the explicit adapter activation and the
+unchanged no-config build, and verifies with synthetic fixtures that the guard
+accepts only a `dev.ox.mobile` app configuration outside the checkout. Gradle
+resolves the pinned artifacts from `google()` and `mavenCentral()` on first
+use. `tests/android_fcm_events.rs` exercises the typed parsers, deduplication
+and bounded queues on the host without loading Firebase.
 
 ## Run in vphone-linux
 
