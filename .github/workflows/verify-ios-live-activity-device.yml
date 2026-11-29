@@ -6,6 +6,8 @@ on:
       - .github/workflows/verify-ios-live-activity-device.yml
       - desktop/ox-mobile/build.sh
       - desktop/ox-mobile/build-testflight.sh
+      - desktop/ox-mobile/ios_provisioning.py
+      - desktop/ox-mobile/sign-testflight.sh
       - desktop/ox-mobile/live-activity/**
 
 permissions:

@@ -8,6 +8,7 @@ set -euo pipefail
 
 unsigned="${1:?Usage: sign-testflight.sh unsigned.zip signed.ipa}"
 output="${2:?Specify the signed .ipa output path}"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 umask 077
 work="$(mktemp -d)"
 keychain="$work/ios.keychain-db"
@@ -42,13 +43,31 @@ profile="$app/embedded.mobileprovision"
 printf '%s' "$APPLE_IOS_APP_STORE_PROFILE_BASE64" | base64 --decode > "$profile"
 security cms -D -i "$profile" > "$work/profile.plist"
 
+widget="$app/PlugIns/OXLiveActivityWidget.appex"
+widget_info=
+if [[ -e "$widget" || -L "$widget" ]]; then
+    : "${APPLE_IOS_LIVE_ACTIVITY_PROFILE_BASE64:?Missing App Store Connect Live Activity profile}"
+    if [[ ! -d "$widget" || -L "$widget" || -L "$app/PlugIns" ]]; then
+        echo "The Live Activity widget must be a directory inside the app." >&2
+        exit 1
+    fi
+    widget_profile="$widget/embedded.mobileprovision"
+    if [[ -e "$widget_profile" || -L "$widget_profile" ]]; then
+        echo "The unsigned Live Activity widget already contains a profile." >&2
+        exit 1
+    fi
+    printf '%s' "$APPLE_IOS_LIVE_ACTIVITY_PROFILE_BASE64" | base64 --decode > "$widget_profile"
+    security cms -D -i "$widget_profile" > "$work/widget-profile.plist"
+    widget_info="$widget/Info.plist"
+fi
+
 printf '%s' "$APPLE_IOS_DISTRIBUTION_P12_BASE64" | base64 --decode > "$work/distribution.p12"
 # Export just the matching identity for import. A .p12 can include repeated
 # certificates or intermediates that cause a duplicate-item import failure.
 /usr/bin/openssl pkcs12 -in "$work/distribution.p12" -nodes \
   -passin env:APPLE_IOS_DISTRIBUTION_P12_PASSWORD -out "$work/distribution.pem"
 
-identity="$(python3 - "$app/Info.plist" "$work" <<'PY'
+identity="$(python3 -B - "$app/Info.plist" "$work" "$script_dir" "$widget_info" <<'PY'
 import datetime
 import hashlib
 import os
@@ -60,32 +79,33 @@ import sys
 from pathlib import Path
 
 
+sys.path.insert(0, sys.argv[3])
+from ios_provisioning import distribution_entitlements, live_activity_signing
+
 bundle = os.environ["OX_IOS_BUNDLE_ID"]
 work = Path(sys.argv[2])
 app = plistlib.loads(Path(sys.argv[1]).read_bytes())
 profile = plistlib.loads((work / "profile.plist").read_bytes())
+if app["CFBundleIdentifier"] != bundle:
+    sys.exit(f"The app must match the App Store Connect bundle identifier {bundle}.")
 entitlements = profile["Entitlements"]
-if app["CFBundleIdentifier"] != bundle or not any(
-    entitlements.get("application-identifier") == f"{prefix}.{bundle}"
-    for prefix in profile["ApplicationIdentifierPrefix"]
-):
-    sys.exit(f"The app and App Store Connect profile must both match {bundle}.")
-if (
-    profile.get("ProvisionedDevices")
-    or profile.get("ProvisionsAllDevices")
-    or entitlements.get("get-task-allow")
-    or not entitlements.get("beta-reports-active")
-):
-    sys.exit("Use an App Store Connect distribution profile for TestFlight.")
-if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
-    sys.exit("The App Store Connect profile has expired.")
+now = datetime.datetime.now(datetime.timezone.utc)
+try:
+    signing_entitlements = distribution_entitlements(bundle, profile, now)
+    profile_certificates = set(profile["DeveloperCertificates"])
+    if sys.argv[4]:
+        widget = plistlib.loads(Path(sys.argv[4]).read_bytes())
+        widget_profile = plistlib.loads((work / "widget-profile.plist").read_bytes())
+        widget_entitlements, profile_certificates = live_activity_signing(
+            app, widget, profile, widget_profile, now
+        )
+        (work / "widget-entitlements.plist").write_bytes(plistlib.dumps(widget_entitlements))
+except ValueError as error:
+    sys.exit(str(error))
 
 require_apns = os.environ.get("OX_IOS_REQUIRE_PRODUCTION_APNS", "")
 if require_apns not in ("", "0", "1"):
     sys.exit("Set OX_IOS_REQUIRE_PRODUCTION_APNS to 0 or 1.")
-keys = ("application-identifier", "com.apple.developer.team-identifier",
-        "get-task-allow", "beta-reports-active")
-signing_entitlements = {key: entitlements[key] for key in keys if key in entitlements}
 if require_apns == "1":
     if entitlements.get("aps-environment") != "production":
         sys.exit("The APNs pilot requires an App Store Connect profile with aps-environment=production.")
@@ -103,7 +123,6 @@ keys_by_public_key = {
 }
 if not keys_by_public_key:
     sys.exit("The iOS distribution .p12 contains no private key.")
-profile_certificates = set(profile["DeveloperCertificates"])
 for certificate in certificates:
     cert_der = ssl.PEM_cert_to_DER_cert(certificate.decode())
     if cert_der not in profile_certificates:
@@ -153,6 +172,11 @@ if ! grep -qiF "$identity" "$work/identities"; then
     exit 1
 fi
 
+if [[ -n "$widget_info" ]]; then
+    codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlement-der \
+      --entitlements "$work/widget-entitlements.plist" "$widget"
+    codesign --verify --strict --verbose=2 "$widget"
+fi
 codesign --force --sign "$identity" --keychain "$keychain" --generate-entitlement-der \
   --entitlements "$work/entitlements.plist" "$app"
 codesign --verify --strict --verbose=2 "$app"
