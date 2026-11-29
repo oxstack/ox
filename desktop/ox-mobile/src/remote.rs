@@ -108,12 +108,11 @@ pub(crate) fn remove(
 ) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     let next = crate::credentials::remove(&pairing)?;
-    // The alert preference is one record on the phone, tagged with the
-    // credential it belongs to. Removing this host clears it only once the
-    // removal is durable, and only when the record is this host's, so another
-    // saved host keeps its own choice.
+    // Clear only this pairing's alert preference after durable removal.
     #[cfg(target_os = "ios")]
     let _ = crate::push::settings::clear_intent(client.local_pairing_id());
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    let _ = crate::android_alerts::Intent::clear(client.local_pairing_id());
     Ok((
         next,
         revoked.err().map(|_| {

@@ -370,6 +370,8 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     alerts: android_alerts::Alerts,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    alert_installation_cleanup: crate::android_alerts::InstallationCleanup,
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
 }
 
@@ -616,6 +618,8 @@ impl Mobile {
             tap_task: None,
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             alerts: android_alerts::Alerts::default(),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            alert_installation_cleanup: crate::android_alerts::InstallationCleanup::default(),
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
         };
@@ -2818,8 +2822,8 @@ impl Mobile {
             );
             return;
         };
-        // Drop the alert opt-in and every in-flight enrollment before the
-        // pairing changes, so no completion can bind the removed device.
+        // Drop the in-flight enrollment before removal. The local opt-in is
+        // removed only once the credential is gone.
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         self.clear_android_alerts();
         self.busy = true;
@@ -2854,9 +2858,8 @@ impl Mobile {
                         app.error = warning;
                     }
                     Err(error) => {
-                        // The pairing is still usable. Reload the (now off)
-                        // alert preference instead of leaving the card stuck
-                        // in its unbound "checking" state.
+                        // The pairing is still usable. Reload its alert preference
+                        // instead of leaving the card in its unbound checking state.
                         #[cfg(all(target_os = "android", feature = "android-fcm"))]
                         app.bind_android_alerts(window, cx);
                         app.failure(error, cx);
