@@ -59,12 +59,13 @@ dismiss the keyboard. In a conversation, Return inserts a line break and
 Command-Return submits from a hardware keyboard.
 [Verification.txt](Verification.txt) records the original Linux and vphone checks.
 
-## Live Activity prototype (experimental, not built)
+## Live Activity prototype (experimental, opt-in)
 
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
-prototype for a generic lock-screen and Dynamic Island status view. It is not
-part of the current `build.sh`, TestFlight or signing path, and no CI lane
-builds it. The current Linux SDK cannot compile Swift or WidgetKit; see its
+prototype for a generic lock-screen and Dynamic Island status view. The default
+`build.sh`, TestFlight, signing and CI paths do not build it. On a Darwin
+simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
+builds an app bundle with the extension in a separate output directory. See its
 [README](live-activity/README.md) and
 [verification notes](live-activity/VERIFICATION.md).
 
