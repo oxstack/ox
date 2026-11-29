@@ -81,7 +81,7 @@ memory, 6 advanced configuration.
 | --- | --- | --- | --- |
 | P23 | Paired-device list, pending pairing requests, accept/decline, revoke, open a pairing window, host mode policy. `settings.js` `remote()`, `hostModePolicy()`. | native · 4 | `absent` - native can remove its own pairing (`forget()`). Host device management is pending. CLI fallback: `ox host devices`, `pending`, `approve`, `deny`, `revoke`, `policy`. |
 | P24 | Host updates: Automatic, Download only, Manual; Stable or Dev. `settings.js` `hostUpdates()`, `remote_settings.rs` `HostUpdate`. | native · 4 | `absent`; CLI fallback: `ox host update`. |
-| P25 | Host status and diagnosis. Browser shows remote-access state; `ox host doctor` is CLI/desktop only. | native · 4 | `absent`; `host-only` for the checks themselves. A native screen can run and render the same report. |
+| P25 | Host status and diagnosis. Browser shows remote-access state; `ox host doctor` is CLI/desktop only. | native · 4 | `partial` - **Host settings → Host connection** follows `WatchHost` on the paired link and shows reachability, host profile name, build and protocol version, and the worker count. A host without `host_status` falls back to its hello. Detailed checks remain `host-only` in `ox host doctor`. |
 | P26 | Host name, placement labels, registered projects and starting mode policy. CLI `name`, `labels`, `project`, `policy`; browser exposes mode policy and worker links. | native · 4 | `absent`; CLI fallback exists. Project registration is needed by P7 before a phone-only user can start. |
 | P27 | Running processes, end one session, end all idle sessions. `index.html` `#running`, `app.js` `drawRunning()`, `endProcesses()`. | native · 4 | `absent`. |
 

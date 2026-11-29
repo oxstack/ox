@@ -3,7 +3,7 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::{
-    catalog, keyboard_on_tap,
+    catalog, host_connection, keyboard_on_tap,
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -45,6 +45,7 @@ enum Screen {
     Sessions,
     Conversation,
     Settings,
+    Connection,
     Updates,
     Running,
     InputTest,
@@ -88,6 +89,7 @@ pub(crate) struct Mobile {
     _subscriptions: Vec<Subscription>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
+    pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     directory: Directory,
@@ -205,6 +207,7 @@ impl Mobile {
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
+            host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
             running: running::Running::default(),
             directory: Directory {
@@ -435,6 +438,11 @@ impl Mobile {
         if self.screen == Screen::Running && screen != Screen::Running {
             self.running.cancel();
         }
+        // The connection status follows a live link. Leaving the screen closes
+        // it, so no later sample lands on another screen.
+        if self.screen == Screen::Connection && screen != Screen::Connection {
+            self.host_connection.cancel();
+        }
         self.screen = screen;
         self.error = None;
         cx.notify();
@@ -544,6 +552,7 @@ impl Mobile {
     ) {
         self.origin = origin;
         self.client = Some(client);
+        self.host_connection.reset();
         self.updates.reset();
         self.running.reset();
         self.folders = None;
@@ -1031,6 +1040,7 @@ impl Mobile {
                     Ok(warning) => {
                         app.catalog.stop();
                         app.client = None;
+                        app.host_connection.reset();
                         app.updates.reset();
                         app.running.reset();
                         app.session = None;
@@ -1090,6 +1100,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -1125,6 +1136,7 @@ impl Render for Mobile {
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
+            Screen::Connection => host_connection::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::Running => running::screen(self, cx).into_any_element(),
             Screen::InputTest => self
@@ -1484,6 +1496,14 @@ impl Mobile {
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll("host-settings")
             .child(self.origin.clone())
+            .child(
+                button("host-connection", "Host connection").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.navigate(Screen::Connection, window, cx);
+                        host_connection::refresh(app, window, cx);
+                    },
+                )),
+            )
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {
                     app.navigate(Screen::Updates, window, cx);
