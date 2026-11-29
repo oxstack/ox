@@ -6,6 +6,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
     OXComposerSubmit,
     OXComposerStop,
+    OXComposerAttach,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -27,9 +28,10 @@ enum {
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
-           enterSends:(BOOL)enterSends
-          attachments:(BOOL)attachments
-                 text:(NSString *)text
+          enterSends:(BOOL)enterSends
+         attachments:(BOOL)attachments
+           canAttach:(BOOL)canAttach
+                text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
 @end
 
@@ -63,6 +65,7 @@ static __weak OXComposer *composer;
     UIView *_topHairline;
     UITextView *_editor;
     UILabel *_placeholder;
+    UIButton *_attach;
     UIButton *_send;
     UIButton *_stop;
     UIStackView *_actions;
@@ -85,6 +88,7 @@ static __weak OXComposer *composer;
     BOOL _canSubmit;
     BOOL _enterSends;
     BOOL _hasAttachments;
+    BOOL _canAttach;
     BOOL _mentionRows;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
@@ -195,10 +199,32 @@ static __weak OXComposer *composer;
     _stop.accessibilityLabel = @"Stop turn";
     [_stop addTarget:self action:@selector(stop) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButtonConfiguration *attachConfig = [UIButtonConfiguration filledButtonConfiguration];
+    attachConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    attachConfig.background.cornerRadius = 6;
+    attachConfig.background.strokeWidth = 1;
+    attachConfig.background.strokeColor = OXCLineStrong();
+    attachConfig.baseBackgroundColor = OXCRaised();
+    attachConfig.baseForegroundColor = OXCAccent();
+    attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 10, 10, 10);
+    UIImageSymbolConfiguration *symbolConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+    UIImage *attachImage =
+        [UIImage systemImageNamed:@"photo.badge.plus" withConfiguration:symbolConfig]
+        ?: [UIImage systemImageNamed:@"plus" withConfiguration:symbolConfig];
+    attachConfig.image = attachImage;
+    _attach = [UIButton buttonWithConfiguration:attachConfig primaryAction:nil];
+    _attach.accessibilityLabel = @"Attach photo";
+    _attach.hidden = YES;
+    [_attach setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_attach setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                             forAxis:UILayoutConstraintAxisHorizontal];
+    [_attach addTarget:self action:@selector(attach) forControlEvents:UIControlEventTouchUpInside];
+
     _actions = [[UIStackView alloc] initWithArrangedSubviews:@[_stop, _send]];
     _actions.spacing = 8;
     [_actions setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_editor, _actions]];
+    _footer = [[UIStackView alloc] initWithArrangedSubviews:@[_attach, _editor, _actions]];
     _footer.spacing = 8;
     _footer.alignment = UIStackViewAlignmentBottom;
     _footer.translatesAutoresizingMaskIntoConstraints = NO;
@@ -230,9 +256,13 @@ static __weak OXComposer *composer;
     // When a stack hides the composer or its buttons, UIKit gives them a
     // zero-size constraint. Let those views collapse without breaking layout.
     NSLayoutConstraint *footerBottom = [_content.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
+    NSLayoutConstraint *attachHeight = [_attach.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    NSLayoutConstraint *attachWidth = [_attach.widthAnchor constraintGreaterThanOrEqualToConstant:44];
     NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     footerBottom.priority = UILayoutPriorityRequired - 1;
+    attachHeight.priority = UILayoutPriorityRequired - 1;
+    attachWidth.priority = UILayoutPriorityRequired - 1;
     sendHeight.priority = UILayoutPriorityRequired - 1;
     stopHeight.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
@@ -246,6 +276,8 @@ static __weak OXComposer *composer;
         [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:10],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:12],
+        attachHeight,
+        attachWidth,
         sendHeight,
         stopHeight,
         _editorHeight,
@@ -281,6 +313,13 @@ static __weak OXComposer *composer;
     if (_footer.axis != axis) {
         _footer.axis = axis;
         _footer.alignment = largeText ? UIStackViewAlignmentFill : UIStackViewAlignmentBottom;
+        if (largeText && _attach.superview != _actions) {
+            [_footer removeArrangedSubview:_attach];
+            [_actions insertArrangedSubview:_attach atIndex:0];
+        } else if (!largeText && _attach.superview != _footer) {
+            [_actions removeArrangedSubview:_attach];
+            [_footer insertArrangedSubview:_attach atIndex:0];
+        }
     }
     [self updateEditorHeight];
     if (_showingInputTest && !_reportedInputTest && !self.hidden && self.window
@@ -327,6 +366,7 @@ static __weak OXComposer *composer;
 
 - (void)updateActions {
     _placeholder.hidden = _editor.text.length != 0;
+    _attach.enabled = _canAttach && _pendingSubmit == 0;
     _send.enabled = _canSubmit && _pendingSubmit == 0 && _editor.markedTextRange == nil &&
         (_hasAttachments ||
          [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0);
@@ -466,9 +506,10 @@ static __weak OXComposer *composer;
          conversation:(BOOL)conversation
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
-           enterSends:(BOOL)enterSends
-          attachments:(BOOL)attachments
-                 text:(NSString *)text
+          enterSends:(BOOL)enterSends
+         attachments:(BOOL)attachments
+           canAttach:(BOOL)canAttach
+                text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions {
     if (_epoch != epoch) {
         if (!visible) {
@@ -498,6 +539,8 @@ static __weak OXComposer *composer;
     _canSubmit = canSubmit;
     _enterSends = enterSends;
     _hasAttachments = attachments;
+    _canAttach = canAttach;
+    _attach.hidden = !conversation || !canAttach;
     _stop.hidden = !running;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
@@ -587,6 +630,17 @@ static __weak OXComposer *composer;
     [self emit:OXComposerStop text:nil];
 }
 
+- (void)attach {
+    if (!_attach.enabled) {
+        return;
+    }
+    UIImpactFeedbackGenerator *haptic =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
+    [_editor resignFirstResponder];
+    [self emit:OXComposerAttach text:nil];
+}
+
 // The editor's colours are dynamic OX Arcade colours, so the view's interface
 // style decides its contrast. Following it explicitly keeps the message box
 // legible when the app's Light or Dark choice differs from the phone's.
@@ -609,7 +663,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)emit:(OXComposerAction)action text:(NSString *)text {
-    if (action != OXComposerStop) {
+    if (action != OXComposerStop && action != OXComposerAttach) {
         // A new edit invalidates suggestions for the previous draft until Rust
         // renders this revision.
         ++_revision;
@@ -625,7 +679,8 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends, bool attachments,
+                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool attachments, bool can_attach,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
     NSString *value = [[NSString alloc] initWithBytes:text length:text_len encoding:NSUTF8StringEncoding];
@@ -653,8 +708,9 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
-                      canSubmit:can_submit running:running enterSends:enter_sends attachments:attachments
-                            text:value ?: @"" suggestions:rows];
+                      canSubmit:can_submit running:running enterSends:enter_sends
+                    attachments:attachments canAttach:can_attach
+                           text:value ?: @"" suggestions:rows];
     });
 }
 

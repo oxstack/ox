@@ -10,6 +10,7 @@ pub(crate) enum Action {
     Edit(String),
     Submit(String),
     Stop,
+    Attach,
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -27,6 +28,7 @@ pub(crate) struct Controls {
     pub running: bool,
     pub enter_sends: bool,
     pub attachments: bool,
+    pub can_attach: bool,
 }
 
 struct Presentation {
@@ -82,6 +84,7 @@ unsafe extern "C" {
         running: bool,
         enter_sends: bool,
         attachments: bool,
+        can_attach: bool,
         text: *const u8,
         text_len: usize,
         suggestions: *const FfiSuggestion,
@@ -160,6 +163,7 @@ pub(crate) fn show(
                 controls.running,
                 controls.enter_sends,
                 controls.attachments,
+                controls.can_attach,
                 text.as_ptr(),
                 text.len(),
                 if wire.is_empty() {
@@ -241,6 +245,7 @@ unsafe extern "C" fn ox_mobile_composer_event(
             }
         }
         2 => Action::Stop,
+        3 => Action::Attach,
         _ => return,
     };
     EVENTS.with_borrow(|events| {

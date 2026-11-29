@@ -616,6 +616,7 @@ mod gpui_impl {
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap(px(8.))
             .pt(px(8.))
@@ -735,6 +736,7 @@ mod gpui_impl {
         div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(4.))
             .px(px(10.))
             .py(px(8.))

@@ -31,6 +31,13 @@ use std::{
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectStatus {
+    NeedsApproval,
+    Live,
+    Idle,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingOpen {
     pub(crate) scope: Scope,
@@ -124,6 +131,30 @@ impl Catalog {
     /// Whether a catalog watch or startup handshake is currently active.
     pub(crate) fn is_active(&self) -> bool {
         self.watch.is_some() || self.startup.is_some()
+    }
+
+    /// Live status summary for a project directory across all its routes.
+    pub(crate) fn project_status(&self, project: &std::path::Path) -> ProjectStatus {
+        let mut live = false;
+        for (scope, ids) in &self.waiting {
+            if scope.project == project && ids.iter().any(|id| !self.archived_id(scope, id)) {
+                return ProjectStatus::NeedsApproval;
+            }
+        }
+        for (scope, sessions) in &self.sessions {
+            if scope.project == project
+                && sessions.iter().any(|(id, row)| {
+                    !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
+                })
+            {
+                live = true;
+            }
+        }
+        if live {
+            ProjectStatus::Live
+        } else {
+            ProjectStatus::Idle
+        }
     }
 
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
