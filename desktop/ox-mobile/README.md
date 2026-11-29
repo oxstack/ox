@@ -39,6 +39,15 @@ simulator launch check runs without one.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.
+5. Open **Settings → Host updates**. The card shows the installed version and
+   the host's own state message. Change the update mode and release channel,
+   and schedule or cancel an update; the host keeps the update itself. An
+   installation `install.sh` did not create shows its status and guidance with
+   no controls.
+
+OX Mobile upgrades its saved pairing on launch. Returning to an older build
+requires pairing again. If the saved record is unreadable, **Reset pairing
+data** clears it from this phone so you can pair again.
 
 **Input test** opens the multiline composer and long-list fixture without a
 host. It is available on the pairing screen and in host settings. On iPhone,
