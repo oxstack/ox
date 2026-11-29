@@ -54,6 +54,45 @@ scrolling, emoji rendering, and multiline typing with the software
 keyboard. The composer stayed above the system bars and the keyboard
 reopened on tap after dismissal. Live host testing on a phone is pending.
 
+## Opt-in Android Firebase pilot
+
+The normal Android build above stays config-free. A separately configured
+pilot can additionally package the official Firebase Messaging SDK for a
+Firebase Android app with package `dev.ox.mobile`. The project JSON is never
+part of the checkout or git; pass it by absolute path from outside the repo:
+
+```sh
+export OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json
+desktop/ox-mobile/build-android-fcm.sh x86_64-linux-android
+```
+
+The script first rebuilds the normal APK with `build-android.sh`, so the
+no-config path still has to work, then assembles
+`desktop/ox-mobile/target/x86_64-linux-android/OXMobile-fcm-debug.apk`. It
+keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
+`extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
+the selected ABI is packaged.
+
+The pilot is an isolated Gradle project in `android/fcm-pilot`. It pins
+Gradle 8.14.3 (downloaded once and checked against its published SHA-256),
+Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
+`com.google.firebase:firebase-messaging:26.0.2`. That published AAR exposes
+`FirebaseMessaging.register()`/`unregister()` and
+`FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0
+artifacts expose only `getToken()`/`onNewToken()`. Caches live under
+`desktop/ox-mobile/target/`, not `/tmp`.
+
+This slice packages the SDK only. It adds no token or tap bridge, no Java
+service, no deployment and no live Firebase call during the build or checks.
+The pilot's debug manifest disables automatic Messaging registration, so
+launching it does not contact Firebase; a later change must opt in explicitly.
+
+`desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
+rejects checked-in project JSON, service-account keys and signing keys, checks
+the pinned versions and verifies with synthetic fixtures that the guard accepts
+only a `dev.ox.mobile` app configuration outside the checkout. Gradle resolves
+the pinned artifacts from `google()` and `mavenCentral()` on first use.
+
 ## Run in vphone-linux
 
 The original `OXGPUIProbe-vphone.ipa` contains the input fixture.

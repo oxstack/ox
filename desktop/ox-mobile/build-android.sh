@@ -32,11 +32,7 @@ export RUST_FONTCONFIG_DLOPEN=on
 CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pwd)"
 
 cargo rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target"
-gpui_dir="$(cargo metadata --locked --format-version 1 --filter-platform "$target" | python3 -c '
-import json, pathlib, sys
-packages = json.load(sys.stdin)["packages"]
-print(next(pathlib.Path(p["manifest_path"]).parent for p in packages if p["name"] == "gpui-mobile"))
-')"
+gpui_dir="$(android/gpui-mobile-dir.sh "$target")"
 android_app="$gpui_dir/example/android/gradle/app/src/main"
 java="$android_app/java/dev/gpui/mobile"
 out="$CARGO_TARGET_DIR/$target"

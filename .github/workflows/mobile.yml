@@ -82,6 +82,8 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_21_X64"
           unset ANDROID_NDK_HOME
           desktop/ox-mobile/build-android.sh x86_64-linux-android
+      - name: Check the opt-in Firebase pilot packaging
+        run: desktop/ox-mobile/check-android-fcm.sh
       - name: Launch OX Mobile in a headless emulator
         env:
           ANDROID_SERIAL: emulator-5554
