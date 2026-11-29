@@ -934,10 +934,10 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        self.session_actions.navigate();
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
             self.flush_drafts();
         }
+        self.session_actions.navigate();
         if self.screen == Screen::Catalog && screen != Screen::Catalog {
             if self.catalog.pending().is_some() {
                 self.request = None;
@@ -1245,9 +1245,8 @@ impl Mobile {
     /// Open one ordinary subscription.
     ///
     /// When `tap` is set, the new subscription stays provisional: the host's
-    /// exact scope snapshot is applied to its own store and the tapped ask is
-    /// checked there before the app's session, scope or screen moves. A stale,
-    /// cancelled or expired tap drops that connection and leaves the current
+    /// exact scope snapshot is checked before the app's session, scope or
+    /// screen moves. A stale, cancelled or expired tap leaves the current
     /// screen and draft untouched.
     fn connect(
         &mut self,
@@ -1334,12 +1333,11 @@ impl Mobile {
                         cx,
                     );
                 }
-                // The first frame `remote::subscribe` read is queued, not
-                // applied. For a tap, apply this exact scope's snapshot to the
-                // provisional store and compare the live ask before anything
-                // in the app changes.
+                // A tap verifies the exact live ask before taking any drafts
+                // from the active session. Keep its first snapshot until the
+                // replacement store has those drafts and restore markers.
                 #[cfg(target_os = "ios")]
-                if let Some((generation, thread)) = tap {
+                let tap_snapshot = if let Some((generation, thread)) = tap {
                     if !app.tap.bound_to(*generation, &binding) {
                         app.pump_tap(window, cx);
                         cx.notify();
@@ -1351,15 +1349,21 @@ impl Mobile {
                         cx.notify();
                         return;
                     };
-                    let exact = remote::is_scope_snapshot(&first, &resolved);
-                    session.store.drain(vec![first], Instant::now());
-                    if !exact || !app.tap.advance(*generation, TapPhase::Verifying) {
+                    let live = match tap::snapshot_reference(&first, &resolved, thread.as_deref()) {
+                        Ok(live) => live,
+                        Err(notice) => {
+                            app.tap.settle(*generation, notice);
+                            app.pump_tap(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if !app.tap.advance(*generation, TapPhase::Verifying) {
                         app.tap.settle(*generation, tap::Notice::Unreachable);
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
                     }
-                    let live = store_in_view_ref(&session.store, thread.as_deref());
                     if app.tap.confirm(*generation, live.as_deref()) != Some(true) {
                         // Superseded, cancelled or the ask is gone: drop the
                         // provisional connection and keep the original screen.
@@ -1367,7 +1371,10 @@ impl Mobile {
                         cx.notify();
                         return;
                     }
-                }
+                    Some(first)
+                } else {
+                    None
+                };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -1391,9 +1398,18 @@ impl Mobile {
                     app.question_fields = None;
                     app.question_subscriptions.clear();
                 }
+                #[cfg(target_os = "ios")]
+                let tap_draft_changed = tap_snapshot.is_some_and(|first| {
+                    session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
+                        != 0
+                });
                 app.events = None;
                 app.session = Some(session);
                 app.scope = Some(resolved);
+                #[cfg(target_os = "ios")]
+                if tap_draft_changed {
+                    app.schedule_draft_save(window, cx);
+                }
                 // The subscription this form sent through is gone. Its reply
                 // cannot arrive on the new one, so the form must not act.
                 app.handoff = None;
