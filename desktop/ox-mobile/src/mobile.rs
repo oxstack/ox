@@ -4,6 +4,7 @@ use crate::ios_composer;
 use crate::ios_qr as qr;
 use crate::{
     catalog, handoff, keyboard_on_tap,
+    preferences::{self, TextSize},
     probe::Probe,
     remote::{self, Directory, Folders, Session},
     running, updates,
@@ -17,7 +18,7 @@ use gpui::{
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Theme,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     text::TextView,
@@ -103,6 +104,8 @@ pub(crate) struct Mobile {
     _subscriptions: Vec<Subscription>,
     pub(crate) client: Option<PairedClient>,
     pub(crate) origin: String,
+    /// This phone's choice, applied to the GPUI theme's base font size.
+    text_size: TextSize,
     pub(crate) updates: updates::Updates,
     pub(crate) running: running::Running,
     directory: Directory,
@@ -136,6 +139,7 @@ pub(crate) struct Mobile {
 
 impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let text_size = preferences::load_text_size();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Host address or invitation link"));
         let code = cx.new(|cx| {
@@ -231,6 +235,7 @@ impl Mobile {
             _subscriptions: subscriptions,
             client: None,
             origin: String::new(),
+            text_size,
             updates: updates::Updates::default(),
             running: running::Running::default(),
             directory: Directory {
@@ -282,6 +287,11 @@ impl Mobile {
             }));
             crate::android_ime::install();
         }
+        // Root copies the theme's base font size into the window's rem size
+        // before every frame, so every `text_xs`/`text_sm`/`text_lg` style in
+        // the app follows this choice. Setting it before the first render also
+        // means a large-text user never sees a frame at the default size.
+        Theme::update(cx, |theme| theme.font_size = px(text_size.base_font_px()));
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
@@ -1232,6 +1242,16 @@ impl Mobile {
         }));
         cx.notify();
     }
+
+    fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
+        if self.text_size == size {
+            return;
+        }
+        self.text_size = size;
+        Theme::update(cx, |theme| theme.font_size = px(size.base_font_px()));
+        preferences::save_text_size(size);
+        cx.notify();
+    }
 }
 
 pub(crate) fn keyboard(event: &InputEvent) {
@@ -1268,7 +1288,7 @@ impl Render for Mobile {
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
-            Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Settings => ("Settings", Some(Screen::Projects)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::Running => ("Running processes", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -1662,7 +1682,46 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text_size_note = if cfg!(target_os = "ios") {
+            "Applies immediately. The message box follows the iPhone's system text size."
+        } else {
+            "Applies immediately to OX Mobile text, including the message box."
+        };
         scroll("host-settings")
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Phone"),
+            )
+            .child(div().text_sm().child("Text size"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text_size_note),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(TextSize::ALL.map(|size| {
+                        let selected = self.text_size == size;
+                        button(("phone-text-size", size.key()), size.label())
+                            .selected(selected)
+                            .toggled(selected)
+                            .accessibility_label(size.accessibility_label())
+                            .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
+                    })),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Host"),
+            )
             .child(self.origin.clone())
             .child(button("host-updates", "Host updates").on_click(cx.listener(
                 |app, _, window, cx| {

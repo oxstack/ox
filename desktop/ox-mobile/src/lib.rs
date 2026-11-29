@@ -12,6 +12,8 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -73,6 +75,7 @@ fn android_main(app: android_activity::AndroidApp) {
     );
     jni::install_panic_hook();
     credentials::android::initialize(app.internal_data_path());
+    preferences::initialize_android_storage(app.internal_data_path());
     jni::init_platform(&app);
     let platform = jni::shared_platform().expect("Android GPUI platform");
     gpui::Application::with_platform(platform.into_rc())
