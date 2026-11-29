@@ -24,6 +24,7 @@ use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
     host_protocol::Scope,
+    origin::{LinkedWorkerSummary, linked_worker_roster},
     runtime::RequestId,
     store::{Connection, Store, replica::ReplicaDrafts},
     transcript::{Row, item::Item},
@@ -42,6 +43,7 @@ enum Screen {
     Catalog,
     Sessions,
     Conversation,
+    LinkedWorkers,
     Settings,
     Updates,
     InputTest,
@@ -92,6 +94,10 @@ pub(crate) struct Mobile {
     project: Option<PathBuf>,
     scope: Option<Scope>,
     session: Option<Session>,
+    /// The conversation whose linked-worker list is open. The list itself is
+    /// always read from the live store; this only remembers which thread the
+    /// user opened it for so an authority change can close it.
+    linked_workers_owner: Option<String>,
     drafts: HashMap<Scope, ReplicaDrafts>,
     creating: bool,
     list: ListState,
@@ -193,6 +199,7 @@ impl Mobile {
             project: None,
             scope: None,
             session: None,
+            linked_workers_owner: None,
             drafts: HashMap::new(),
             creating: false,
             list,
@@ -396,6 +403,11 @@ impl Mobile {
                 self.busy = false;
             }
             self.catalog.stop();
+        }
+        // The linked-worker list belongs to the conversation in front. Leaving
+        // either surface closes it; opening it again re-reads the active thread.
+        if !matches!(screen, Screen::Conversation | Screen::LinkedWorkers) {
+            self.linked_workers_owner = None;
         }
         window.blur(cx);
         // An update reply belongs to the screen that asked. Leaving it drops
@@ -750,6 +762,15 @@ impl Mobile {
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner().map(str::to_owned);
+        // The authoritative thread changed under the open list (a different
+        // conversation was selected or the connection was replaced). Close it
+        // rather than keep showing another thread's workers.
+        if self.linked_workers_owner.is_some() && self.linked_workers_owner != owner {
+            self.linked_workers_owner = None;
+            if self.screen == Screen::LinkedWorkers {
+                self.navigate(Screen::Conversation, window, cx);
+            }
+        }
         let (len, prepended) = owner
             .as_deref()
             .and_then(|id| self.store()?.transcript(id))
@@ -1004,6 +1025,7 @@ impl Render for Mobile {
             Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
+            Screen::LinkedWorkers => ("Linked workers", Some(Screen::Conversation)),
             Screen::Settings => ("Host settings", Some(Screen::Projects)),
             Screen::Updates => ("Host updates", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
@@ -1038,6 +1060,7 @@ impl Render for Mobile {
             Screen::Catalog => self.catalog.screen(cx).into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(cx).into_any_element(),
+            Screen::LinkedWorkers => self.linked_workers_screen(cx).into_any_element(),
             Screen::Settings => self.settings_screen(cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::InputTest => self
@@ -1408,10 +1431,82 @@ impl Mobile {
             .into_any_element()
     }
 
+    /// The active conversation's linked-worker roster. It comes only from the
+    /// signed `linked_workers` host mark of the thread selected in the store,
+    /// and entries this build cannot decode are skipped.
+    fn linked_workers(&self) -> Vec<LinkedWorkerSummary> {
+        let Some(owner) = self.owner() else {
+            return Vec::new();
+        };
+        self.store()
+            .and_then(|store| store.session_mark(owner, "linked_workers"))
+            .map(linked_worker_roster)
+            .unwrap_or_default()
+    }
+
+    /// Read-only list of the work this conversation dispatched to linked hosts.
+    /// It shows a compact title, the existing status label and the route; it
+    /// never exposes phone targets, target scopes, IDs or paths.
+    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = scroll("linked-workers");
+        if self.linked_workers_owner.as_deref() != self.owner() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation changed. Open Linked workers again."),
+            );
+        }
+        let workers = self.linked_workers();
+        if workers.is_empty() {
+            return view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This conversation has no linked workers."),
+            );
+        }
+        view.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "{} linked worker{}",
+                    workers.len(),
+                    if workers.len() == 1 { "" } else { "s" }
+                )),
+        )
+        .children(workers.iter().map(|worker| {
+            let title = worker
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Worker");
+            let meta = format!("{} · {}", worker.status_label(), worker.route.label());
+            column()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(meta),
+                )
+        }))
+    }
+
     fn conversation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
+        let linked_count = self.linked_workers().len();
         let title = owner
             .and_then(|id| store?.threads().iter().find(|thread| thread.id == id))
             .map_or(
@@ -1443,6 +1538,17 @@ impl Mobile {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(title.to_owned()),
             )
+            .when(linked_count > 0, |view| {
+                view.child(
+                    button("linked-workers", format!("Linked workers ({linked_count})"))
+                        .accessibility_label("Linked workers")
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            let owner = app.owner().map(str::to_owned);
+                            app.linked_workers_owner = owner;
+                            app.navigate(Screen::LinkedWorkers, window, cx);
+                        })),
+                )
+            })
             .child(self.connection(cx))
             .when_some(store.and_then(Store::notice), |view, notice| {
                 view.child(
