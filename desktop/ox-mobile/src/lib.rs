@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "ios", target_os = "android", test))]
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+mod catalog;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod devices;
