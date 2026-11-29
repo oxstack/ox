@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import { InvalidInputError, StoreError } from './errors.js';
 import { Status } from './outcome.js';
+import { isCanonicalBase64Url32 } from './values.js';
 
 const DEFAULT_BATCH_LIMIT = 10;
 const MAX_BATCH_LIMIT = 100;
 const BATCH_FIELDS = new Set(['limit', 'hostId']);
+const PAIRING_HINT_DOMAIN = 'ox.push_pairing_hint.v1\0';
 const STORE_METHODS = [
   'claimDeliveries',
   'validateLease',
@@ -234,10 +237,15 @@ export class PushDispatcher {
     onSend();
     let outcome;
     try {
+      const installationId = lease.installationId;
+      const pairingHint = isCanonicalBase64Url32(installationId)
+        ? createHash('sha256').update(PAIRING_HINT_DOMAIN).update(installationId).digest('base64url')
+        : undefined;
       outcome = await adapter.send({
         routingToken: lease.routingToken,
         approvalRef: lease.eventRef,
         expiresAt: lease.expiresAt,
+        ...(pairingHint === undefined ? {} : { pairingHint }),
       });
     } catch {
       // The provider may or may not have accepted the alert. At-least-once

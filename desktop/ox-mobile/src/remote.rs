@@ -1,8 +1,8 @@
-use crate::host_status::ConnectionOverview;
+use crate::{host_status::ConnectionOverview, move_open};
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
-        Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
+        Change, Client, ProcessView, ProjectQuery, Scope, Server, VERSION, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -21,7 +21,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::session_end::{self, Attempt, BulkAttempt, Target};
@@ -113,6 +113,49 @@ pub(crate) fn select(pairing: &str) -> io::Result<(String, PairedClient, String)
     Ok((origin, client, identity))
 }
 
+/// Resolve an exact canonical destination locally. Reading it does not record a
+/// different active host or contact either host.
+pub(crate) fn move_pairing(origin: &str) -> io::Result<Option<MovePairing>> {
+    hosts()?
+        .into_iter()
+        .find(|host| host.origin == origin)
+        .map(|host| {
+            let credential = crate::credentials::credential(&host.pairing)?;
+            if credential.origin() != origin {
+                return Err(moved_unavailable());
+            }
+            Ok(MovePairing {
+                pairing: host.pairing,
+                identity: credential.identity(),
+            })
+        })
+        .transpose()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MovePairing {
+    pub pairing: String,
+    pub identity: String,
+}
+
+impl MovePairing {
+    fn credential(&self, origin: &str) -> io::Result<Credential> {
+        let credential = crate::credentials::credential(&self.pairing)?;
+        if credential.origin() != origin || credential.identity() != self.identity {
+            return Err(moved_unavailable());
+        }
+        Ok(credential)
+    }
+
+    pub fn still_saved(&self, origin: &str) -> bool {
+        self.credential(origin).is_ok()
+    }
+}
+
+pub(crate) fn moved_unavailable() -> io::Error {
+    io::Error::other("Could not open the moved conversation on this paired host.")
+}
+
 /// Explicitly discard pairing data this build cannot read. Only the Pair
 /// screen calls this, after a decode failure.
 pub(crate) fn reset() -> io::Result<bool> {
@@ -188,6 +231,7 @@ pub(crate) fn operator(client: PairedClient, request: OpenTerminal) -> io::Resul
     client::runtime()?.block_on(client.operator(request))
 }
 
+#[derive(Clone)]
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
@@ -341,6 +385,7 @@ struct Link {
     overview: ConnectionOverview,
     /// The host's fixed starting bound, if its Hello advertised one.
     host_start: Option<ox_desk_core::modes::Level>,
+    host_id: Option<String>,
 }
 
 /// The request id for the one process listing this phone asks for. The host
@@ -592,6 +637,7 @@ impl Link {
                         .and_then(|host| host.resources.as_ref())
                         .map(|resources| resources.running_workers),
                 );
+                let host_id = host.as_ref().and_then(|host| host.id.clone());
                 Ok(Self {
                     socket,
                     input,
@@ -604,6 +650,7 @@ impl Link {
                     },
                     overview,
                     host_start,
+                    host_id,
                 })
             }
             Server::Error { message, .. } => Err(io::Error::other(message)),
@@ -635,10 +682,36 @@ pub(crate) fn subscribe(
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
     scope.project =
         client::runtime()?.block_on(client.choose_project(&scope.project, &scope.route))?;
-    let mut link = Link::open(&client)?;
-    if !ox_desk_core::host_protocol::supports_route(link.version, &scope.route) {
-        return Err(io::Error::other("Update the OX host to use this route."));
+    subscribe_link(Link::open(&client)?, scope, None)
+}
+
+pub(crate) struct MovedSession {
+    pub session: (Session, Receiver<LinkEvent>),
+    pub client: PairedClient,
+    pub directory: Directory,
+}
+
+/// Open only the exact receipt scope on the paired destination. The signed
+/// Hello and the verified snapshot must come from this same stream.
+pub(crate) fn subscribe_move(
+    receipt: &move_open::Receipt,
+    saved: &MovePairing,
+) -> io::Result<MovedSession> {
+    let (_, client) = paired_client(&saved.credential(&receipt.origin)?)?;
+    let link = Link::open(&client)?;
+    if !receipt.matches_host(link.host_id.as_deref()) {
+        return Err(moved_unavailable());
     }
+    let directory = link.directory.clone();
+    let session = subscribe_link(link, receipt.scope.clone(), Some(receipt))?;
+    Ok(MovedSession {
+        session,
+        client,
+        directory,
+    })
+}
+
+fn request_snapshot(link: &mut Link, scope: &Scope) -> io::Result<()> {
     write_frame(
         &mut link.socket,
         &Client::Subscribe {
@@ -646,12 +719,74 @@ pub(crate) fn subscribe(
             after: None,
             terminal: false,
         },
-    )?;
+    )
+}
+
+fn moved_snapshot(
+    link: &mut Link,
+    receipt: &move_open::Receipt,
+    mut frame: Server,
+) -> io::Result<Server> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let connection = match &frame {
+            Server::Snapshot { .. } => {
+                let snapshot = receipt.snapshot(&frame).ok_or_else(moved_unavailable)?;
+                if snapshot.connection == "ready" {
+                    return if receipt.has_thread(snapshot) {
+                        Ok(frame)
+                    } else {
+                        Err(moved_unavailable())
+                    };
+                }
+                Some(snapshot.connection.as_str())
+            }
+            Server::Delta { scope, changes, .. }
+                if move_open::same_scope(scope, &receipt.scope) =>
+            {
+                changes.iter().rev().find_map(|change| match change {
+                    Change::State { connection, .. } => Some(connection.as_str()),
+                    _ => None,
+                })
+            }
+            Server::Error { .. } | Server::Delta { .. } => return Err(moved_unavailable()),
+            _ => None,
+        };
+        match connection {
+            // A receipt can name a route whose runtime has to start. Ask for
+            // a fresh exact snapshot after readiness, so queued deltas and
+            // rows from the connecting snapshot cannot authorize the open.
+            Some("ready") => request_snapshot(link, &receipt.scope)?,
+            Some("connecting") | None => {}
+            Some(_) => return Err(moved_unavailable()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(moved_unavailable());
+        }
+        link.socket.set_read_timeout(Some(remaining))?;
+        frame = read_frame(&mut link.input)?;
+    }
+}
+
+fn subscribe_link(
+    mut link: Link,
+    scope: Scope,
+    receipt: Option<&move_open::Receipt>,
+) -> io::Result<(Session, Receiver<LinkEvent>)> {
+    if !ox_desk_core::host_protocol::supports_route(link.version, &scope.route) {
+        return Err(io::Error::other("Update the OX host to use this route."));
+    }
+    request_snapshot(&mut link, &scope)?;
     // Validate the first host frame with a timeout before starting the idle stream.
     let first = read_frame(&mut link.input)?;
     if let Server::Error { message, .. } = first {
         return Err(io::Error::other(message));
     }
+    let first = match receipt {
+        Some(receipt) => moved_snapshot(&mut link, receipt, first)?,
+        None => first,
+    };
     link.socket.set_read_timeout(None)?;
     let close = link.socket.try_clone()?;
     let (events, incoming) = flume::bounded::<LinkEvent>(256);

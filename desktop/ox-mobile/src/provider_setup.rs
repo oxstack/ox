@@ -12,6 +12,8 @@ use ox_desk_core::settings_protocol::{
     self as protocol,
     model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
 };
+use std::net::IpAddr;
+use url::Url;
 
 /// The wire protocols the host accepts for a provider, in the order the screen
 /// offers them.
@@ -50,6 +52,113 @@ pub(crate) struct NewProvider {
     pub model_id: String,
     pub model_name: String,
     pub context_window: String,
+}
+
+impl NewProvider {
+    pub(crate) fn is_empty(&self) -> bool {
+        [
+            &self.id,
+            &self.name,
+            &self.base_url,
+            &self.wire_api,
+            &self.env_key,
+            &self.model_id,
+            &self.model_name,
+            &self.context_window,
+        ]
+        .into_iter()
+        .all(String::is_empty)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderPreset {
+    pub label: String,
+    pub draft: NewProvider,
+}
+
+/// Prefill only the settings this form can represent. In particular a
+/// catalog URL or adapter override could change where or how OX contacts
+/// a provider, so a template that supplies one does not fit this form.
+pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
+    snapshot
+        .presets
+        .iter()
+        .filter_map(|(label, row)| {
+            if !valid_provider_id(&row.id)
+                || row.fields.keys().any(|key| {
+                    !matches!(
+                        key,
+                        Key::Name
+                            | Key::BaseUrl
+                            | Key::WireApi
+                            | Key::CredentialEnv
+                            | Key::Discovery
+                    )
+                })
+            {
+                return None;
+            }
+            let base_url = text(&row.fields, Key::BaseUrl)?;
+            let url = Url::parse(&base_url).ok()?;
+            let host = url.host_str()?;
+            let loopback = host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if host == "your-endpoint"
+                || !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return None;
+            }
+            let wire_api = match row.fields.get(&Key::WireApi) {
+                None => "responses",
+                Some(Cell::Text(wire)) if WIRE_CHOICES.contains(&wire.as_str()) => wire,
+                _ => return None,
+            };
+            let env_key = text(&row.fields, Key::CredentialEnv)
+                .filter(|key| valid_env_name(key) && !reserved_env_name(key))
+                .unwrap_or_default();
+            let mut draft = NewProvider {
+                id: row.id.clone(),
+                name: text(&row.fields, Key::Name).unwrap_or_default(),
+                base_url,
+                wire_api: wire_api.to_owned(),
+                env_key,
+                ..NewProvider::default()
+            };
+            if let [model] = row.models.as_slice() {
+                draft.model_id = text(model, Key::Id)
+                    .filter(|id| {
+                        // The built-in Custom template uses this example ID.
+                        (row.id != "custom" || id != "my-model")
+                            && !id.is_empty()
+                            && id.len() <= 200
+                            && !id.starts_with('-')
+                            && !id.chars().any(|ch| {
+                                ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\\')
+                            })
+                    })
+                    .unwrap_or_default();
+            }
+            let label = label.trim();
+            let label =
+                if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                    row.id.as_str()
+                } else {
+                    label
+                };
+            Some(ProviderPreset {
+                label: label.to_owned(),
+                draft,
+            })
+        })
+        .collect()
 }
 
 /// Project the host's registry into safe rows, in file order.
@@ -147,7 +256,7 @@ pub(crate) fn add_provider(
                     .into(),
             );
         }
-        if matches!(env_key, "CODEOX_TOKEN" | "OX_GATEWAY_KEY") {
+        if reserved_env_name(env_key) {
             return Err("That environment variable is reserved by OX. Choose another name.".into());
         }
     }
@@ -314,6 +423,10 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn reserved_env_name(name: &str) -> bool {
+    matches!(name, "CODEOX_TOKEN" | "OX_GATEWAY_KEY")
+}
+
 /// Test the on-disk provider associated with the rendered button.
 pub(crate) fn test_saved_provider(
     id: &str,
@@ -359,6 +472,141 @@ mod tests {
             "issues": [],
             "yolo_grant_projects": []
         }))
+    }
+
+    #[test]
+    fn older_read_rows_without_presets_still_loads_the_registry() {
+        let mut wire = serde_json::to_value(registry(json!([{
+            "id":"saved", "fields":{}, "models":[]
+        }])))
+        .unwrap();
+        wire.as_object_mut().unwrap().remove("presets");
+        let old = snapshot(wire);
+        assert_eq!(providers(&old)[0].id, "saved");
+        assert!(presets(&old).is_empty());
+    }
+
+    fn preset(id: &str, base_url: &str) -> ProviderRow {
+        ProviderRow {
+            id: id.into(),
+            fields: [
+                (Key::BaseUrl, Cell::Text(base_url.into())),
+                (Key::WireApi, Cell::Text("responses".into())),
+                (Key::CredentialEnv, Cell::Text("EXAMPLE_API_KEY".into())),
+                (Key::Discovery, Cell::Bool(true)),
+            ]
+            .into(),
+            models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn presets_with_connection_options_the_form_cannot_preserve_are_omitted() {
+        let source = "https://models.example.invalid/v1";
+        let mut catalog = preset("catalog", source);
+        catalog
+            .fields
+            .insert(Key::ModelsUrl, Cell::Text(format!("{source}/catalog")));
+        let mut versioned = preset("versioned", source);
+        versioned
+            .fields
+            .insert(Key::AnthropicVersion, Cell::Text("2026-10-21".into()));
+        let mut private = preset("private", source);
+        private.fields.insert(Key::BaseUrl, Cell::Private);
+        let mut unknown_wire = preset("unknown-wire", source);
+        unknown_wire
+            .fields
+            .insert(Key::WireApi, Cell::Text("future-api".into()));
+        let mut snapshot = registry(json!([]));
+        snapshot.presets = [
+            catalog,
+            versioned,
+            private,
+            unknown_wire,
+            preset("placeholder", "https://YOUR-ENDPOINT/v1"),
+            preset(
+                "user-info",
+                "https://fixture:private@models.example.invalid/v1",
+            ),
+            preset("query", "https://models.example.invalid/v1?key=private"),
+            preset("fragment", "https://models.example.invalid/v1#private"),
+            preset("remote-http", "http://models.example.invalid/v1"),
+            preset("loopback", "http://127.0.0.1:9/v1"),
+            preset("ready", source),
+        ]
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+        let choices = presets(&snapshot);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|p| p.draft.id.as_str())
+                .collect::<Vec<_>>(),
+            ["loopback", "ready"]
+        );
+    }
+
+    #[test]
+    fn preset_drafts_only_copy_visible_valid_names_and_a_single_real_model() {
+        let mut snapshot = registry(json!([]));
+        let model = |id: Cell| Values::from([(Key::Id, id)]);
+        let mut ready = preset("ready", "https://models.example.invalid/v1");
+        ready.models.push(model(Cell::Text("fixture/given".into())));
+        let mut custom = preset("custom", "http://127.0.0.1:9/v1");
+        custom.models.push(model(Cell::Text("my-model".into())));
+        custom
+            .fields
+            .insert(Key::CredentialEnv, Cell::Text("OX_GATEWAY_KEY".into()));
+        let mut multiple = ready.clone();
+        multiple.id = "multiple".into();
+        multiple
+            .models
+            .push(model(Cell::Text("fixture/another".into())));
+        multiple.fields.insert(Key::CredentialEnv, Cell::Private);
+        let mut hidden_model = ready.clone();
+        hidden_model.id = "hidden-model".into();
+        hidden_model.models = vec![model(Cell::Private)];
+        hidden_model
+            .fields
+            .insert(Key::CredentialEnv, Cell::Text("sk-fixture-private".into()));
+        snapshot.presets = [ready, custom, multiple, hidden_model]
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let choices = presets(&snapshot);
+        assert_eq!(choices[0].draft.model_id, "fixture/given");
+        assert_eq!(choices[0].draft.env_key, "EXAMPLE_API_KEY");
+        for preset in &choices[1..] {
+            assert!(preset.draft.env_key.is_empty());
+            assert!(preset.draft.model_id.is_empty());
+            assert!(add_provider("r1", &[], &preset.draft).is_err());
+        }
+        let request =
+            serde_json::to_value(add_provider("r1", &[], &choices[0].draft).unwrap()).unwrap();
+        assert_eq!(
+            request["edit"]["changes"][0]["row"]["fields"]["discovery"],
+            json!({"type":"bool", "value":false})
+        );
+    }
+
+    #[test]
+    fn any_user_draft_field_including_the_default_wire_prevents_prefill() {
+        assert!(NewProvider::default().is_empty());
+        assert!(
+            !NewProvider {
+                model_name: " ".into(),
+                ..NewProvider::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !NewProvider {
+                wire_api: "responses".into(),
+                ..NewProvider::default()
+            }
+            .is_empty()
+        );
     }
 
     #[test]

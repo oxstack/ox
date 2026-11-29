@@ -44,6 +44,7 @@ mod ios_qr;
 mod key_transfer;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
+mod move_open;
 mod move_status;
 #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
 mod native_pairing;
@@ -178,5 +179,5 @@ fn android_main(app: android_activity::AndroidApp) {
         .run(launch);
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod image_attachments;

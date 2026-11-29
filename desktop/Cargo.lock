@@ -5145,6 +5145,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "uuid",
  "web-push-native",
  "zbus 5.19.0",
 ]
@@ -5182,6 +5183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "url",
  "uuid",
 ]
 

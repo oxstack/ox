@@ -602,6 +602,7 @@ fi
 grep -F -A 1 "dev.ox.mobile.OXCloudMessagingService" <<<"$manifest_tree" |
     manifest_bool exported false >/dev/null || die "the pilot has no private Firebase messaging service callback"
 grep -Fq "dev.ox.mobile.OXNotificationPermissionActivity" <<<"$manifest_tree" || die "the pilot has no notification permission activity"
+grep -Fq "dev.ox.mobile.OXImagePickerActivity" <<<"$manifest_tree" || die "the pilot APK lost the image picker activity"
 grep -Fq "dev.ox.mobile.OXQrScannerActivity" <<<"$manifest_tree" || die "the pilot APK lost the QR scanner activity"
 # The overlay adds the relay's exact click_action to the existing exported GPUI
 # activity, beside the launcher filter the base manifest still owns. The

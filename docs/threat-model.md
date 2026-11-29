@@ -173,8 +173,11 @@ headers and bodies as untrusted.
   state, generation and event expiry again before dispatch.
 - The relay holds routing tokens, opaque installation and event references,
   and delivery timestamps and status. APNs and FCM receive the routing token,
-  a fixed generic alert and an opaque event reference. Session titles,
-  prompts, commands, decisions and pairing keys stay on the paired path.
+  a fixed generic alert and an opaque event reference. For current
+  installations they also receive an opaque pairing hint derived from the
+  installation ID. It is stable for an enrollment and can link its alerts.
+  Session titles, prompts, commands, decisions and pairing keys stay on the
+  paired path.
 - A notification tap fetches the current approval from the paired host. An
   alert can arrive twice, after revocation or after resolution because the
   provider may already have accepted the send. The host checks the pairing

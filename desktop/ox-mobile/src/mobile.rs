@@ -11,7 +11,7 @@ use crate::key_transfer;
 use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
-    move_destinations, move_status,
+    move_destinations, move_open, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
@@ -72,8 +72,7 @@ use crate::{
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
-#[cfg(target_os = "ios")]
-mod ios_attachments;
+mod attachment_picker;
 #[cfg(target_os = "ios")]
 mod notifications;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -133,11 +132,37 @@ enum Screen {
 enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
+    Moved(MovedOpen),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
         thread: Option<String>,
     },
+}
+
+#[derive(Clone)]
+struct MoveSource {
+    pairing: String,
+    identity: String,
+    scope: Scope,
+    thread: String,
+    receipt: move_open::Receipt,
+}
+
+impl PartialEq for MoveSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.pairing == other.pairing
+            && self.identity == other.identity
+            && move_open::same_scope(&self.scope, &other.scope)
+            && self.thread == other.thread
+            && self.receipt == other.receipt
+    }
+}
+
+struct MovedOpen {
+    generation: u64,
+    source: MoveSource,
+    saved: remote::MovePairing,
 }
 
 #[cfg(target_os = "ios")]
@@ -323,6 +348,11 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
+    move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
+    move_offer_generation: u64,
+    move_offer_task: Option<Task<()>>,
+    /// A moved conversation opens without selecting a new startup host.
+    temporary_host: bool,
     #[cfg(target_os = "ios")]
     composer_owner: ComposerOwner,
     #[cfg(target_os = "ios")]
@@ -341,9 +371,7 @@ pub(crate) struct Mobile {
     _appearance_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
-    #[cfg(target_os = "ios")]
-    image_picker: ios_attachments::Picker,
-    #[cfg(target_os = "ios")]
+    image_picker: attachment_picker::Picker,
     _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
     question_subscriptions: Vec<Subscription>,
@@ -436,6 +464,12 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    no_saved_pairing: bool,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    native_pairing_entry: i64,
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    _native_pairing_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
@@ -505,9 +539,8 @@ impl Mobile {
                 }
             })
         };
-        #[cfg(target_os = "ios")]
         let image_picker_events = {
-            let events = ios_attachments::events();
+            let events = attachment_picker::events();
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(event) = events.recv_async().await {
                     if this
@@ -568,7 +601,10 @@ impl Mobile {
                 ) && this.enter_key == EnterKey::Send
                     && this.screen == Screen::Conversation
                     && this.can_submit()
-                    && !input.read(cx).value().trim().is_empty()
+                    && (!input.read(cx).value().trim().is_empty()
+                        || this
+                            .store()
+                            .is_some_and(|store| !store.draft_images(this.owner()).is_empty()))
                     && input.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     })
@@ -654,6 +690,22 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        let native_pairing_events = {
+            let openings = crate::native_pairing::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(ticket) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.open_native_pairing(ticket, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             appearance,
@@ -687,6 +739,10 @@ impl Mobile {
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
+            move_offer: None,
+            move_offer_generation: 0,
+            move_offer_task: None,
+            temporary_host: false,
             #[cfg(target_os = "ios")]
             composer_owner: ComposerOwner::Hidden,
             #[cfg(target_os = "ios")]
@@ -701,9 +757,7 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
-            #[cfg(target_os = "ios")]
-            image_picker: ios_attachments::Picker::default(),
-            #[cfg(target_os = "ios")]
+            image_picker: attachment_picker::Picker::default(),
             _image_picker_events: image_picker_events,
             question_fields: None,
             question_subscriptions: Vec::new(),
@@ -772,6 +826,12 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            no_saved_pairing: false,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            native_pairing_entry: 0,
+            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            _native_pairing_events: native_pairing_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
@@ -856,7 +916,14 @@ impl Mobile {
                     Ok(Some((pairing, origin, client, identity))) => {
                         app.connected(pairing, origin, client, identity, window, cx)
                     }
-                    Ok(None) => cx.notify(),
+                    Ok(None) => {
+                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        {
+                            app.no_saved_pairing = true;
+                            app.sync_native_pairing_entry();
+                        }
+                        cx.notify();
+                    }
                     Err(error) => app.load_failed(error, cx),
                 }
             });
@@ -1115,6 +1182,82 @@ impl Mobile {
             store.state() == &Connection::Ready,
             store.session_mark(owner, "move"),
         )
+    }
+
+    fn move_source(&self) -> Option<MoveSource> {
+        let store = self.store()?;
+        if self.screen != Screen::Conversation || store.state() != &Connection::Ready {
+            return None;
+        }
+        let thread = self.owner()?;
+        let receipt = move_open::receipt(store.session_mark(thread, "move")?)?;
+        if receipt.origin == self.origin {
+            return None;
+        }
+        Some(MoveSource {
+            pairing: self.pairing.clone()?,
+            identity: self.client.as_ref()?.local_pairing_id().to_owned(),
+            scope: self.scope.clone()?,
+            thread: thread.to_owned(),
+            receipt,
+        })
+    }
+
+    fn clear_move_offer(&mut self) {
+        self.move_offer = None;
+        self.move_offer_task = None;
+        self.move_offer_generation = self.move_offer_generation.wrapping_add(1);
+    }
+
+    /// Read saved pairings locally as the mark changes. The destination is
+    /// contacted only when the user taps the action.
+    fn refresh_move_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.move_source();
+        if self.move_offer.as_ref().map(|(source, _)| source) == source.as_ref() {
+            return;
+        }
+        self.clear_move_offer();
+        let Some(source) = source else {
+            return;
+        };
+        let generation = self.move_offer_generation;
+        self.move_offer = Some((source.clone(), None));
+        let origin = source.receipt.origin.clone();
+        let lookup = cx.background_spawn(async move { remote::move_pairing(&origin) });
+        self.move_offer_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = lookup.await.ok().flatten();
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.move_offer_generation == generation
+                    && app.move_source().as_ref() == Some(&source)
+                {
+                    app.move_offer = Some((source, saved));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn open_moved(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, Some(saved))) = self.move_offer.clone() else {
+            return;
+        };
+        if self.busy
+            || generation != self.move_offer_generation
+            || self.move_source().as_ref() != Some(&source)
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.connect(
+            source.receipt.scope.clone(),
+            SessionOpen::Moved(MovedOpen {
+                generation,
+                source,
+                saved,
+            }),
+            window,
+            cx,
+        );
     }
 
     #[cfg(target_os = "ios")]
@@ -1453,7 +1596,9 @@ impl Mobile {
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            self.clear_move_offer();
             self.flush_drafts();
+            self.image_picker.invalidate();
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
@@ -1562,8 +1707,13 @@ impl Mobile {
             self.worker_links = None;
         }
         self.screen = screen;
+        if screen == Screen::Conversation {
+            self.refresh_move_offer(window, cx);
+        }
         self.error = None;
         self.notice = None;
+        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        self.sync_native_pairing_entry();
         if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
         }
@@ -1660,8 +1810,13 @@ impl Mobile {
                             error
                         };
                         #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-                        if _native_form {
-                            crate::native_pairing::show_error(&error.to_string());
+                        {
+                            app.sync_native_pairing_entry();
+                            if _native_form {
+                                crate::native_pairing::show_error(
+                                    "Check the host address and pairing code, then try again.",
+                                );
+                            }
                         }
                         app.failure(error, cx);
                     }
@@ -1732,21 +1887,9 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Flush and drop the host being left first: its pending draft save is
-        // written to its own file and neither can run under the new host.
-        self.abandon_host(window, cx);
-        // One app-private file per local pairing, still gated by the
-        // per-credential identity envelope inside it.
-        self.drafts
-            .retain(|key, _| key.pairing != pairing || key.credential == identity);
-        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
-        self.pairing = Some(pairing);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let alert_pairing = client.local_pairing_id().to_owned();
-        self.origin = origin;
-        self.client = Some(client);
-        self.pair_back = None;
-        self.unreadable_storage = false;
+        self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1763,6 +1906,28 @@ impl Mobile {
                 self.follow_tap(reference.as_str(), window, cx);
             }
         }
+    }
+
+    fn adopt_host(
+        &mut self,
+        pairing: String,
+        origin: String,
+        client: PairedClient,
+        identity: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Flush and drop the previous host first, while its drafts still have
+        // their original pairing and credential identity.
+        self.abandon_host(window, cx);
+        self.drafts
+            .retain(|key, _| key.pairing != pairing || key.credential == identity);
+        self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.pairing = Some(pairing);
+        self.origin = origin;
+        self.client = Some(client);
+        self.pair_back = None;
+        self.unreadable_storage = false;
     }
 
     fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
@@ -1784,6 +1949,8 @@ impl Mobile {
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.temporary_host = false;
+        self.clear_move_offer();
         self.key_transfer.reset();
         self.flush_drafts();
         self.draft_save = None;
@@ -1902,7 +2069,10 @@ impl Mobile {
         if self.busy {
             return;
         }
-        if self.pairing.as_deref() == Some(pairing.as_str()) && self.client.is_some() {
+        if self.pairing.as_deref() == Some(pairing.as_str())
+            && self.client.is_some()
+            && !self.temporary_host
+        {
             self.navigate(Screen::Projects, window, cx);
             return;
         }
@@ -2064,12 +2234,30 @@ impl Mobile {
         self.error = None;
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let subscribing = scope.clone();
-        let task = cx.background_spawn(async move { remote::subscribe(client, subscribing) });
+        let target = match &intent {
+            SessionOpen::Moved(opening) => {
+                Some((opening.source.receipt.clone(), opening.saved.clone()))
+            }
+            _ => None,
+        };
+        let task = cx.background_spawn(async move {
+            if let Some((receipt, saved)) = target {
+                remote::subscribe_move(&receipt, &saved)
+                    .map(|moved| (moved.session, Some((moved.client, moved.directory))))
+                    .map_err(|_| remote::moved_unavailable())
+            } else {
+                remote::subscribe(client, subscribing).map(|subscription| (subscription, None))
+            }
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 let opened = match &intent {
                     SessionOpen::Catalog(opened) => Some(opened),
+                    _ => None,
+                };
+                let moved = match &intent {
+                    SessionOpen::Moved(moved) => Some(moved),
                     _ => None,
                 };
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2092,6 +2280,13 @@ impl Mobile {
                     return;
                 }
                 app.busy = false;
+                if moved.is_some_and(|moved| {
+                    moved.generation != app.move_offer_generation
+                        || app.move_source().as_ref() != Some(&moved.source)
+                }) {
+                    cx.notify();
+                    return;
+                }
                 // The pairing can be removed while the subscription opens. A
                 // session from the old host must not replace the pairing
                 // screen, and no completion from it may navigate.
@@ -2103,7 +2298,7 @@ impl Mobile {
                     cx.notify();
                     return;
                 }
-                let (mut session, incoming) = match result {
+                let ((mut session, incoming), target) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
                         if from_catalog {
@@ -2185,6 +2380,32 @@ impl Mobile {
                 } else {
                     None
                 };
+                let moved_snapshot =
+                    if let (Some(moved), Some((client, directory))) = (moved, target) {
+                        let receipt = &moved.source.receipt;
+                        if !move_open::same_scope(&receipt.scope, &resolved)
+                            || !moved.saved.still_saved(&receipt.origin)
+                        {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        }
+                        let Ok(first) = incoming.try_recv() else {
+                            return app.failure(remote::moved_unavailable(), cx);
+                        };
+                        app.adopt_host(
+                            moved.saved.pairing.clone(),
+                            receipt.origin.clone(),
+                            client,
+                            moved.saved.identity.clone(),
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = true;
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                        Some(first)
+                    } else {
+                        None
+                    };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                 }
@@ -2214,18 +2435,18 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
+                let first = moved_snapshot;
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                let tap_draft_changed = tap_snapshot.is_some_and(|first| {
+                let first = first.or(tap_snapshot);
+                let draft_changed = first.is_some_and(|first| {
                     session.store.drain(vec![first], Instant::now()).surfaces() & Changed::DRAFT
                         != 0
                 });
                 app.events = None;
-                #[cfg(target_os = "ios")]
                 app.image_picker.invalidate();
                 app.session = Some(session);
                 app.scope = Some(resolved);
-                #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if tap_draft_changed {
+                if draft_changed {
                     app.schedule_draft_save(window, cx);
                 }
                 // The subscription this form sent through is gone. Its reply
@@ -2236,6 +2457,7 @@ impl Mobile {
                 app.move_destinations.close();
                 app.move_review_task = None;
                 app.move_control_connection_replaced();
+                app.clear_move_offer();
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting && !from_tap {
@@ -2355,6 +2577,9 @@ impl Mobile {
                         }
                     }
                 }));
+                if let Some(moved) = moved {
+                    app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
                 app.refresh_conversation(window, cx);
                 #[cfg(any(
                     target_os = "ios",
@@ -2448,6 +2673,7 @@ impl Mobile {
     }
 
     fn refresh_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_move_offer(window, cx);
         let owner = self.owner().map(str::to_owned);
         // The authoritative thread changed under the open list (a different
         // conversation was selected or the connection was replaced). Close it
@@ -2486,6 +2712,9 @@ impl Mobile {
                     self.list.remeasure_items(index..index + 1);
                 }
             }
+        }
+        if owner != self.list_owner {
+            self.image_picker.invalidate();
         }
         self.list_owner = owner.clone();
         self.list_len = len;
@@ -2923,7 +3152,6 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "ios")]
         self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
@@ -3264,6 +3492,14 @@ impl Mobile {
     }
 
     fn follow_tap(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Push carries an opaque reference without a host address. The moved
+        // conversation has not selected a new host for approval alerts.
+        if self.temporary_host {
+            self.notice =
+                Some("Choose the alert’s host in Paired hosts to review pending approvals.".into());
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone().filter(|_| self.screen != Screen::Pair) else {
             return;
         };
@@ -3900,17 +4136,43 @@ impl Mobile {
     }
 
     #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
-    fn open_native_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+    fn sync_native_pairing_entry(&mut self) {
+        let eligible = self.no_saved_pairing
+            && self.screen == Screen::Pair
+            && self.client.is_none()
+            && self.pair_back.is_none()
+            && !self.unreadable_storage;
+        if eligible && self.native_pairing_entry == 0 {
+            self.native_pairing_entry = crate::native_pairing::next_entry();
+            crate::native_pairing::set_entry(self.native_pairing_entry);
+        } else if !eligible && self.native_pairing_entry != 0 {
+            self.native_pairing_entry = 0;
+            crate::native_pairing::set_entry(0);
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    fn open_native_pairing(&mut self, ticket: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.qr_scanning
+            || self.screen != Screen::Pair
+            || (ticket != 0 && self.native_pairing_entry != ticket)
+        {
             return;
         }
+        let epoch = self.pairing_epoch;
         self.busy = true;
-        let prompt = cx.background_spawn(async { crate::native_pairing::prompt() });
+        window.blur(cx);
+        let prompt = cx.background_spawn(async move { crate::native_pairing::prompt(ticket) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = prompt.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
-                if let Some((address, code)) = result {
+                if let Some((address, code)) = result
+                    && app.screen == Screen::Pair
+                    && app.pairing_epoch == epoch
+                    && (ticket == 0 || app.native_pairing_entry == ticket)
+                {
                     app.pair_values(address, code, true, window, cx);
                 }
                 cx.notify();
@@ -4008,7 +4270,7 @@ impl Mobile {
         let form = form.child(
             button("native-pairing", "Try Android pairing form")
                 .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(window, cx))),
+                .on_click(cx.listener(|app, _, window, cx| app.open_native_pairing(0, window, cx))),
         );
         form
     }
@@ -5576,8 +5838,10 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
-        let can_send =
-            self.can_submit() && store.is_some_and(|store| !store.draft(owner).trim().is_empty());
+        let can_send = self.can_submit()
+            && store.is_some_and(|store| {
+                !store.draft(owner).trim().is_empty() || !store.draft_images(owner).is_empty()
+            });
         #[cfg(target_os = "android")]
         let suggestions = {
             let input = self.composer.read(cx);
@@ -5725,7 +5989,24 @@ impl Mobile {
                         )
                         .when_some(self.move_control_buttons(cx), |card, buttons| {
                             card.child(buttons)
-                        }),
+                        })
+                        .when_some(
+                            self.move_offer.as_ref().and_then(|(source, saved)| {
+                                saved.as_ref()?;
+                                (self.move_source().as_ref() == Some(source))
+                                    .then_some(source.receipt.name.as_str())
+                            }),
+                            |progress, name| {
+                                let generation = self.move_offer_generation;
+                                progress.child(
+                                    button("open-moved-conversation", format!("Open on {name}"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.open_moved(generation, window, cx)
+                                        })),
+                                )
+                            },
+                        ),
                 )
             })
             .when(self.can_start_worker(), |view| {
@@ -5790,14 +6071,13 @@ impl Mobile {
             )
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
-                #[cfg(target_os = "ios")]
                 let controls: Vec<AnyElement> = self
                     .attachment_controls(cx)
                     .map(IntoElement::into_any_element)
                     .into_iter()
                     .collect();
                 #[cfg(target_os = "android")]
-                let mut controls: Vec<AnyElement> = Vec::new();
+                let mut controls = controls;
                 #[cfg(target_os = "android")]
                 if !suggestions.is_empty() {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
