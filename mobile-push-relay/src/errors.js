@@ -39,6 +39,22 @@ export class StoreError extends Error {
   }
 }
 
+const SERVICE_ERROR_CODES = new Set(['listen', 'started', 'stopped']);
+
+/**
+ * The relay service could not start, or a lifecycle call came in the wrong
+ * order. The code is fixed, so a listen failure never repeats the address and
+ * a lifecycle misuse never repeats the state it was in.
+ */
+export class ServiceError extends Error {
+  constructor(code = 'listen') {
+    const reason = SERVICE_ERROR_CODES.has(code) ? code : 'listen';
+    super(`relay service failed: ${reason}`);
+    this.name = 'ServiceError';
+    this.code = reason;
+  }
+}
+
 /** Keep only recognized provider and runtime codes. */
 export function safeCode(value) {
   return sanitizeReason(value);
