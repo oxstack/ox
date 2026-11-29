@@ -246,6 +246,7 @@ pub(crate) struct Mobile {
     handoff: Option<HandoffForm>,
     /// The open read-only destination review and the one request that owns it.
     pub(crate) move_destinations: move_destinations::Review,
+    move_control: Option<move_controls::MoveControlState>,
     pub(crate) move_review_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     composer: Entity<TextareaState>,
@@ -509,6 +510,7 @@ impl Mobile {
             handoff_request,
             handoff: None,
             move_destinations: move_destinations::Review::default(),
+            move_control: None,
             move_review_task: None,
             #[cfg(target_os = "android")]
             composer,
@@ -1736,6 +1738,7 @@ impl Mobile {
                 // A destination review belongs to the connection that read it.
                 app.move_destinations.close();
                 app.move_review_task = None;
+                app.move_control_connection_replaced();
                 if from_catalog {
                     app.creating = false;
                 } else if !reconnecting && !from_tap {
@@ -1757,6 +1760,7 @@ impl Mobile {
                             .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
                         if app
                             .update_in(cx, |app, window, cx| {
+                                app.apply_move_control_reply(&events);
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
                                     app.store().and_then(Store::selected).map(str::to_owned);
@@ -4600,7 +4604,10 @@ impl Mobile {
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(move_progress.detail),
-                        ),
+                        )
+                        .when_some(self.move_control_buttons(cx), |card, buttons| {
+                            card.child(buttons)
+                        }),
                 )
             })
             .when_some(self.session_actions_sheet(cx), |view, sheet| {
@@ -5449,3 +5456,5 @@ mod access_picker;
 mod model_picker;
 mod session_actions;
 mod usage;
+
+mod move_controls;

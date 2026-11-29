@@ -9,6 +9,36 @@ pub(crate) struct Progress {
     pub detail: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Control {
+    Cancel,
+    Check,
+    Retry,
+}
+
+pub(crate) struct Controls<'a> {
+    pub(crate) operation: &'a str,
+    pub(crate) actions: &'static [Control],
+}
+
+/// The actions offered by the browser for these same signed host phases.
+pub(crate) fn controls(ready: bool, mark: Option<&Value>) -> Option<Controls<'_>> {
+    use Control::{Cancel, Check, Retry};
+    if !ready {
+        return None;
+    }
+    let mark = mark?;
+    let operation = mark["id"].as_str()?;
+    uuid::Uuid::parse_str(operation).ok()?;
+    let actions: &[Control] = match mark["phase"].as_str()? {
+        "waiting" | "waiting_for_workers" | "preparing" => &[Cancel],
+        "checking" | "ready" => &[Check],
+        "failed" => &[Retry, Cancel],
+        _ => return None,
+    };
+    Some(Controls { operation, actions })
+}
+
 /// Read only a known phase and destination label from the active replica.
 pub(crate) fn read(ready: bool, mark: Option<&Value>) -> Option<Progress> {
     if !ready {
@@ -82,6 +112,32 @@ mod tests {
             "destination": {"id": "host-id", "name": "Studio", "origin": "https://hidden"},
             "receipt": {"operation": "operation-id", "host": "host-id", "thread": "thread-id"}
         })
+    }
+
+    #[test]
+    fn controls_require_known_phases_and_the_exact_host_operation() {
+        let operation = "17af6140-d07e-455f-8be0-45c2081851b2";
+        for (phase, actions) in [
+            ("waiting", &[Control::Cancel][..]),
+            ("waiting_for_workers", &[Control::Cancel][..]),
+            ("preparing", &[Control::Cancel][..]),
+            ("failed", &[Control::Retry, Control::Cancel][..]),
+            ("checking", &[Control::Check][..]),
+            ("ready", &[Control::Check][..]),
+        ] {
+            let mut signed = mark(phase);
+            assert!(controls(true, Some(&signed)).is_none());
+            signed["id"] = json!(operation);
+            assert!(controls(false, Some(&signed)).is_none());
+            let got = controls(true, Some(&signed)).unwrap();
+            assert_eq!(got.operation, operation);
+            assert_eq!(got.actions, actions);
+        }
+        for phase in ["closing", "cancelled", "unknown"] {
+            let mut signed = mark(phase);
+            signed["id"] = json!(operation);
+            assert!(controls(true, Some(&signed)).is_none());
+        }
     }
 
     #[test]
