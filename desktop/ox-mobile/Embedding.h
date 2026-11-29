@@ -35,6 +35,10 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
 void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
                               const uint8_t *text, size_t text_len);
 
+// The phone's light or dark appearance changed while OX Mobile is on screen.
+// Rust re-reads it on its own turn, and only acts on the System choice.
+void ox_mobile_appearance_changed(void);
+
 // Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
 enum {
     OXQRCodeScanResultCode = 0,
