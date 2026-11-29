@@ -13,6 +13,8 @@ mod android_qr;
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod devices;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -57,6 +59,9 @@ mod file_change;
 pub(crate) mod live_activity;
 
 pub mod push;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod host_details;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use gpui::{
