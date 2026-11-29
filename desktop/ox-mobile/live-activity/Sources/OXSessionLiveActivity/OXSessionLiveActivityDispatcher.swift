@@ -26,8 +26,8 @@ public enum OXSessionLiveActivityRequest: Equatable, Sendable {
 /// the main actor, so without this queue a second request could interleave with
 /// an `await`; with one drain it cannot. A request submitted before `end`
 /// therefore either ran before `end` or was overwritten by it and never runs
-/// after it. A request submitted after `end` is newer and does run after it,
-/// so the last phase the caller requested is the one that is applied last.
+/// after it. A newer request can replace a pending `end` so the last
+/// requested phase wins.
 ///
 /// At most two requests exist at once: the one being applied and the latest
 /// pending request. Intermediate updates are coalesced away, which bounds the
@@ -59,7 +59,7 @@ public final class OXSessionLiveActivityDispatcher<Request: Sendable>: @unchecke
     /// This exists for tests; the app does not need it because `submit` never
     /// blocks. With no concurrent `submit` it returns after the last request
     /// has been applied.
-    public func waitUntilIdle() async {
+    func waitUntilIdle() async {
         await mailbox.waitUntilIdle()
     }
 
