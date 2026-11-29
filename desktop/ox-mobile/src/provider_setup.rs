@@ -13,6 +13,8 @@ use ox_desk_core::settings_protocol::{
     model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
 };
 
+pub(crate) mod display_name;
+
 /// The wire protocols the host accepts for a provider, in the order the screen
 /// offers them.
 pub(crate) const WIRE_CHOICES: [&str; 3] = ["responses", "chat_completions", "anthropic_messages"];
