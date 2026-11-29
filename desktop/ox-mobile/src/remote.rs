@@ -24,6 +24,8 @@ use std::{
     time::Duration,
 };
 
+use crate::session_end::{self, Attempt, Target};
+
 pub(crate) fn cached_client() -> io::Result<Option<(String, PairedClient)>> {
     let credential = crate::credentials::load()?;
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -205,6 +207,11 @@ pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
             "This host does not offer a process list. Update OX on the host, then try again.",
         ));
     }
+    processes_on(&mut link)
+}
+
+/// Read the host's processes on an open link.
+fn processes_on(link: &mut Link) -> io::Result<Vec<ProcessView>> {
     write_frame(
         &mut link.socket,
         &Client::ListProcesses {
@@ -220,6 +227,94 @@ pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
                 return Err(io::Error::other(message));
             }
             _ => {}
+        }
+    }
+}
+
+/// End one idle session over the same signed paired-device link the listing
+/// uses, then read the host's list again on that link.
+///
+/// The phone sends the typed `Action::EndSession` the web phone sends, after
+/// subscribing to the exact route on this connection, which is what the host's
+/// bridge requires before it forwards an action. The host refuses a busy
+/// thread and one with no live process; nothing here forces either, and the
+/// returned list is the only thing the screen may draw.
+pub(crate) fn end_session(client: PairedClient, target: Target) -> Attempt {
+    let mut link = match Link::open(&client) {
+        Ok(link) => link,
+        Err(error) => {
+            return Attempt {
+                outcome: Err(error),
+                processes: None,
+            };
+        }
+    };
+    if !link.caps.iter().any(|cap| cap == "processes") {
+        return Attempt {
+            outcome: Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This host does not offer a process list. Update OX on the host, then try again.",
+            )),
+            processes: None,
+        };
+    }
+    let outcome = match end_thread(&mut link, &target) {
+        Ended::Acknowledged => Ok(()),
+        Ended::Refused(message) => Err(io::Error::other(message)),
+        // The socket is gone, so asking for the list on it would only wait out
+        // the read timeout. The screen asks the host again on a fresh link.
+        Ended::Lost(error) => {
+            return Attempt {
+                outcome: Err(error),
+                processes: None,
+            };
+        }
+    };
+    Attempt {
+        outcome,
+        processes: processes_on(&mut link).ok(),
+    }
+}
+
+/// How one end request ended on this link. A host refusal leaves the link
+/// usable, so the process list can still be read from it.
+enum Ended {
+    Acknowledged,
+    Refused(String),
+    Lost(io::Error),
+}
+
+fn end_thread(link: &mut Link, target: &Target) -> Ended {
+    // The bridge forwards an action only for the scope this connection has
+    // subscribed to. Because the subscribe and the action share one socket,
+    // a refused subscribe arrives first as `Server::Error`, which the reply
+    // matcher returns as the reason.
+    if let Err(error) = write_frame(
+        &mut link.socket,
+        &Client::Subscribe {
+            scope: Some(target.scope.clone()),
+            after: None,
+            terminal: false,
+        },
+    ) {
+        return Ended::Lost(error);
+    }
+    let id = match getrandom::u64() {
+        Ok(nonce) => format!("mobile-end-{nonce:016x}"),
+        Err(error) => return Ended::Lost(io::Error::other(error)),
+    };
+    if let Err(error) = write_frame(&mut link.socket, &target.request(&id)) {
+        return Ended::Lost(error);
+    }
+    loop {
+        let frame = match read_frame(&mut link.input) {
+            Ok(frame) => frame,
+            Err(error) => return Ended::Lost(error),
+        };
+        match session_end::reply(&id, &frame) {
+            session_end::Reply::Done => return Ended::Acknowledged,
+            session_end::Reply::Refused(message) => return Ended::Refused(message),
+            session_end::Reply::Ignored => {}
         }
     }
 }
