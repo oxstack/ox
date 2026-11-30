@@ -1,4 +1,4 @@
-//! Which live sessions the catalog draws, and in what order.
+//! Which active sessions the Activity tab draws, and in what order.
 //!
 //! The screen keeps the filter chips, the sort choice and the search box as
 //! local state for the current catalog. This module is the pure part of that:
@@ -35,7 +35,7 @@ impl Filter {
     /// A name a screen reader can read without seeing the other chips.
     pub(crate) const fn accessibility_label(self) -> &'static str {
         match self {
-            Self::All => "Show all live sessions",
+            Self::All => "Show all active sessions",
             Self::Running => "Show running sessions",
             Self::NeedsApproval => "Show sessions that need approval",
         }
@@ -115,7 +115,7 @@ pub(crate) fn order(rows: &mut [Row], sort: Sort) {
 /// What the list says when it has no row to draw.
 pub(crate) fn empty_message(filter: Filter, searching: bool) -> &'static str {
     match (filter, searching) {
-        (Filter::All, false) => "No live sessions right now. Start one from a project.",
+        (Filter::All, false) => "No active sessions right now. Start one from Home.",
         (Filter::All, true) => "No sessions match this search.",
         (Filter::Running, false) => "No sessions are running right now.",
         (Filter::Running, true) => "No running sessions match this search.",
@@ -212,7 +212,7 @@ mod tests {
     fn empty_message_names_an_applied_filter() {
         assert_eq!(
             empty_message(Filter::All, false),
-            "No live sessions right now. Start one from a project."
+            "No active sessions right now. Start one from Home."
         );
         assert_eq!(
             empty_message(Filter::All, true),
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(
             spoken,
             [
-                "Show all live sessions",
+                "Show all active sessions",
                 "Show running sessions",
                 "Show sessions that need approval",
             ]

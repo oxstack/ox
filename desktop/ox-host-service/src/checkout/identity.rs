@@ -5,11 +5,112 @@ use std::path::Path;
 use url::{Host, Url};
 
 pub fn repository_id(project: &Path) -> Option<String> {
+    identity(&origin(project)?)
+}
+
+fn origin(project: &Path) -> Option<String> {
     let origin = line(run(git(project).args(["remote", "get-url", "origin"])).ok()?).ok()?;
-    identity(origin.to_str()?)
+    Some(origin.to_str()?.to_owned())
+}
+
+/// A repository as a person names it and as hosts match it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// Such as `github.com/owner/repo`, without credentials, scheme or `.git`.
+    pub display: String,
+    /// The same identity `repository_id` gives a checkout of it.
+    pub id: String,
+}
+
+/// The repository of a checkout's `origin` remote.
+pub fn origin_repository(project: &Path) -> Option<Repository> {
+    remote_repository(&origin(project)?)
+}
+
+/// Reads what a person typed for a repository: `owner/repo` (on GitHub),
+/// `host/owner/repo`, an https, ssh or git URL, or an scp-style `git@host:owner/repo`.
+pub fn repository(input: &str) -> Option<Repository> {
+    remote_repository(&typed(input)?)
+}
+
+/// The remote a typed repository names.
+fn typed(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.contains("://") || input.contains(':') {
+        return Some(input.to_owned());
+    }
+    let parts: Vec<_> = input.trim_end_matches('/').split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || matches!(*p, "." | ".."))
+    {
+        return None;
+    }
+    match parts.as_slice() {
+        [owner, _] if !owner.contains('.') => Some(format!("https://github.com/{input}")),
+        [host, _, ..] if host.contains('.') => Some(format!("https://{input}")),
+        _ => None,
+    }
+}
+
+/// Whether `display`, typed back in, names the repository with identity `id`.
+fn reads_back(display: &str, id: &str) -> bool {
+    typed(display).and_then(|r| identity(&r)).as_deref() == Some(id)
+}
+
+/// The display is the short `host/path` where that reads back as the same repository,
+/// and otherwise keeps the scheme, port, SSH login or absolute scp path that tells it
+/// apart, so saving the shown text again does not change the identity. Passwords, HTTP
+/// user names and the whole query never appear: any of them can be a credential. A
+/// remote whose query is part of its identity therefore does not read back; the edit
+/// path keeps its identity by leaving an unchanged display as saved.
+fn remote_repository(remote: &str) -> Option<Repository> {
+    let parsed = parse(remote)?;
+    let id = digest(&parsed);
+    let short = format!("{}/{}", parsed.host, parsed.path);
+    let display = [short.clone(), full(&parsed, remote.contains("://"))]
+        .into_iter()
+        .find(|d| reads_back(d, &id))
+        .unwrap_or_else(|| full(&parsed, remote.contains("://")));
+    Some(Repository { display, id })
+}
+
+/// Everything identity-bearing in `parsed`, as a URL or in scp form.
+fn full(parsed: &Parsed, url_form: bool) -> String {
+    let Parsed {
+        url,
+        absolute_scp,
+        host,
+        port,
+        path,
+    } = parsed;
+    let login = match (url.scheme(), url.username()) {
+        ("ssh", name) if !matches!(name, "" | "git") => format!("{name}@"),
+        _ => String::new(),
+    };
+    if !url_form {
+        let root = if *absolute_scp { "/" } else { "" };
+        return format!("{login}{host}:{root}{path}");
+    }
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    // No query: any parameter can carry a credential (`?api_key=…`), and the display
+    // is saved and sent to paired clients.
+    format!("{}://{login}{host}{port}/{path}", url.scheme())
+}
+
+struct Parsed {
+    url: Url,
+    absolute_scp: bool,
+    host: Host,
+    port: Option<u16>,
+    path: String,
 }
 
 pub(super) fn identity(remote: &str) -> Option<String> {
+    Some(digest(&parse(remote)?))
+}
+
+fn parse(remote: &str) -> Option<Parsed> {
     if remote.chars().any(char::is_control) {
         return None;
     }
@@ -65,6 +166,29 @@ pub(super) fn identity(remote: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
+    // GitHub identifies an owner and repository case-insensitively.
+    let path = if matches!(&host, Host::Domain(h) if h == "github.com") {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_owned()
+    };
+    Some(Parsed {
+        absolute_scp,
+        host,
+        port,
+        path,
+        url,
+    })
+}
+
+fn digest(parsed: &Parsed) -> String {
+    let Parsed {
+        url,
+        absolute_scp,
+        host,
+        port,
+        path,
+    } = parsed;
     // On a generic SSH server a named login can select a different home repository.
     let user = match (url.scheme(), url.username()) {
         ("ssh", name) if !matches!(name, "" | "git") => name,
@@ -73,15 +197,9 @@ pub(super) fn identity(remote: &str) -> Option<String> {
     let port = port
         .map(|p| format!("{}:{p}", url.scheme()))
         .unwrap_or_default();
-    // GitHub identifies an owner and repository case-insensitively.
-    let path = if matches!(&host, Host::Domain(h) if h == "github.com") {
-        std::borrow::Cow::Owned(path.to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    };
     // An explicit absolute scp path can name a different checkout from the
     // home-relative namespace used by the usual git@host:owner/repo form.
-    let namespace = if absolute_scp {
+    let namespace = if *absolute_scp {
         "absolute-scp"
     } else {
         "repository"
@@ -99,7 +217,7 @@ pub(super) fn identity(remote: &str) -> Option<String> {
             digest.update(field.as_bytes());
         }
     }
-    Some(format!("{:x}", digest.finalize()))
+    format!("{:x}", digest.finalize())
 }
 
 #[cfg(test)]
@@ -142,5 +260,113 @@ mod tests {
         ] {
             assert!(identity(path).is_none());
         }
+    }
+
+    #[test]
+    fn typed_repositories_match_their_checkouts() {
+        let ox = identity("git@github.com:oxstack/ox.git").unwrap();
+        for typed in [
+            "oxstack/ox",
+            "OxStack/OX",
+            "github.com/oxstack/ox",
+            "https://github.com/oxstack/ox.git",
+            "git@github.com:oxstack/ox.git",
+            "ssh://git@github.com/oxstack/ox",
+            " oxstack/ox/ ",
+        ] {
+            assert_eq!(
+                repository(typed),
+                Some(Repository {
+                    display: "github.com/oxstack/ox".into(),
+                    id: ox.clone(),
+                }),
+                "{typed}"
+            );
+        }
+        let other = repository("https://git.example.test:8443/Team/Tool.git").unwrap();
+        // `host:8443/...` would read back as an scp path, so the port keeps its scheme.
+        assert_eq!(other.display, "https://git.example.test:8443/Team/Tool");
+        assert_eq!(
+            Some(other.id),
+            identity("https://git.example.test:8443/Team/Tool")
+        );
+        assert_eq!(
+            repository("git.example.test/Team/Tool").unwrap().display,
+            "git.example.test/Team/Tool"
+        );
+        for bad in [
+            "",
+            "ox",
+            "/tmp/ox",
+            "../ox",
+            "a//b",
+            "./a/b",
+            "file:///tmp/ox",
+            "localhost/a/b",
+        ] {
+            assert_eq!(repository(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_display_reads_back_as_the_same_repository() {
+        for typed in [
+            "oxstack/ox",
+            "github.com/OxStack/OX",
+            "git.example.test/Team/Tool",
+            "https://github.com/oxstack/ox.git",
+            "https://git.example.test:8443/Team/Tool",
+            "http://git.example.test:8080/Team/Tool",
+            "https://user:secret@git.example.test/Team/Tool?token=t",
+            "ssh://git@git.example.test:2222/Team/Tool.git",
+            "ssh://deploy@git.example.test/Team/Tool",
+            "ssh://deploy@git.example.test:2222/Team/Tool",
+            "git://git.example.test:9419/Team/Tool",
+            "git@github.com:oxstack/ox.git",
+            "git@git.example.test:Team/Tool.git",
+            "guest@git.example.test:Team/Tool",
+            "git@git.example.test:/srv/Team/Tool.git",
+            "git@git.example.test:8443/Team/Tool",
+            "git@[2001:db8::1]:Team/Tool",
+            "https://[2001:db8::1]:8443/Team/Tool",
+        ] {
+            let first = repository(typed).unwrap_or_else(|| panic!("{typed}"));
+            let again = repository(&first.display).unwrap_or_else(|| panic!("{}", first.display));
+            assert_eq!(again, first, "{typed} -> {}", first.display);
+            for secret in ["secret", "token=", "access_token"] {
+                assert!(!first.display.contains(secret), "{}", first.display);
+            }
+        }
+        // A query can carry a credential under any name, so none of it is displayed,
+        // even where it is part of the identity.
+        for (remote, display) in [
+            (
+                "https://git.example.test/repo?api_key=SECRET",
+                "https://git.example.test/repo",
+            ),
+            (
+                "https://git.example.test:8443/Team/Tool?repository=elsewhere&access_token=t",
+                "https://git.example.test:8443/Team/Tool",
+            ),
+            (
+                "https://PAT@git.example.test/Team/Tool?private_token=SECRET",
+                "https://git.example.test/Team/Tool",
+            ),
+        ] {
+            let shown = remote_repository(remote).unwrap().display;
+            assert_eq!(shown, display, "{remote}");
+        }
+        assert_eq!(
+            repository("ssh://deploy@git.example.test/Team/Tool")
+                .unwrap()
+                .display,
+            "ssh://deploy@git.example.test/Team/Tool"
+        );
+        assert_eq!(
+            repository("git@git.example.test:/srv/Tool")
+                .unwrap()
+                .display,
+            "git.example.test:/srv/Tool"
+        );
     }
 }

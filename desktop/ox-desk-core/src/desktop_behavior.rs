@@ -19,6 +19,7 @@ pub enum ThemeSource {
 }
 /// Who answers the approvals and questions of a worker an agent started.
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerApprovals {
     /// The parent agent answers what the host's policy lets it; the rest waits

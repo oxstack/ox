@@ -18,6 +18,10 @@ enum Target {
         text: String,
     },
     Refresh,
+    /// A thread in a folder the host makes for it, outside every project.
+    NewThread,
+    NewProject,
+    RepairProjects,
     LocalTerminal,
     Memory,
     Project(PathBuf, Route),
@@ -368,6 +372,27 @@ impl Host {
                 "Review saved project preferences and memories on this computer".into(),
                 Target::Memory,
             );
+        }
+        if let Some(defined) = &self.discovery.defined {
+            if defined.scratch {
+                add(
+                    "New thread".into(),
+                    "Start a session without a project or folder".into(),
+                    Target::NewThread,
+                );
+            }
+            add(
+                "New project".into(),
+                "Define a project: a name, a repository and its folders".into(),
+                Target::NewProject,
+            );
+            if defined.error.is_some() && defined.repair {
+                add(
+                    "Repair projects file".into(),
+                    crate::defined::REPAIR_COPY.into(),
+                    Target::RepairProjects,
+                );
+            }
         }
         if self.discovery.pending == 0 {
             add(
@@ -789,6 +814,18 @@ impl Host {
             Target::Refresh => {
                 self.close_palette(window, cx);
                 self.start_discovery(cx);
+            }
+            Target::NewThread => {
+                self.close_palette(window, cx);
+                self.new_thread(window, cx);
+            }
+            Target::NewProject => {
+                self.close_palette(window, cx);
+                self.open_project_editor(None, Vec::new(), cx);
+            }
+            Target::RepairProjects => {
+                self.close_palette(window, cx);
+                self.repair_projects(cx);
             }
             Target::Saved(project, scope, id) => {
                 self.close_palette(window, cx);

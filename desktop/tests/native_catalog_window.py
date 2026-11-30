@@ -72,6 +72,13 @@ def run(gui, codex, claude, root, failure_image=None):
                               + f'exec {shlex.quote(str(claude))} "$@"\n')
         executable.chmod(0o755)
         stack.enter_context(session_host(gui.with_name("ox-host"),root,env))
+        # Beta is a project defined on the host, so the sidebar groups its sessions under
+        # the project instead of a header per folder.
+        host = gui.with_name("ox-host")
+        subprocess.run([host, "project", "create", "Beta", beta], env=env, check=True,
+                       capture_output=True, timeout=30)
+        defined = json.loads(subprocess.run([host, "project", "list", "--json"], env=env, check=True,
+                                            capture_output=True, text=True, timeout=30).stdout)
         with subprocess.Popen([gui, "--desk-stats", alpha], env=env) as app, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
             window = None
             try:
@@ -81,7 +88,7 @@ def run(gui, codex, claude, root, failure_image=None):
                 window.wait(lambda s: s["connected"], "active project")
                 window.word("Larch")
                 window.word("Willow")
-                folder = f"project-folder-{beta}"
+                folder = f"project-defined-{defined[0]['id']}"
                 window.control(folder)
                 window.press("threads-recent")
                 window.wait(lambda s: any(c["id"].startswith("day-") for c in s["layout"])

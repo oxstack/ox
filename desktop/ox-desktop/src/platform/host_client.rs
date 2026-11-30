@@ -557,6 +557,117 @@ impl HostLink {
             )),
         }
     }
+    /// The host's defined projects now, or None when it does not define projects.
+    pub(crate) fn defined_projects(&self) -> io::Result<Option<crate::defined::Defined>> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECTS)
+        {
+            return Ok(None);
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        write_frame(
+            &mut stream,
+            &Client::Discover {
+                id: "defined".into(),
+                projects: Some(ox_desk_core::host_protocol::ProjectQuery::List),
+            },
+        )?;
+        loop {
+            match read_frame(&mut input)? {
+                Server::DiscoveredEnd { id, directory, .. } if id == "defined" => {
+                    return Ok(Some(crate::defined::Defined::listed(directory, &caps)));
+                }
+                Server::Error { message, .. } => return Err(io::Error::other(message)),
+                _ => (),
+            }
+        }
+    }
+    /// Change the host's defined projects. Returns every project after the edit; a refusal
+    /// is the host's sentence for the user.
+    /// Send a project edit made against `revision`. A paired host takes it only as a signed
+    /// settings request, as its bridge refuses the plain frame from devices; this computer's
+    /// own host takes the frame on its socket. A refusal is the host's sentence.
+    pub(crate) fn edit_project(
+        &self,
+        edit: ox_desk_core::host_protocol::ProjectEdit,
+        revision: Option<u64>,
+    ) -> io::Result<crate::defined::Edited> {
+        match (self.edit_path(), self) {
+            (EditPath::Signed, Self::Remote(host)) => {
+                let reply = ox_host_web::client::runtime()?
+                    .block_on(host.client()?.edit_project(&edit, revision))?;
+                Ok(crate::defined::Edited {
+                    projects: reply.projects,
+                    notes: reply.notes,
+                    revision: reply.revision,
+                })
+            }
+            _ => self.edit_project_frame(edit, revision),
+        }
+    }
+    pub(crate) fn edit_path(&self) -> EditPath {
+        match self {
+            Self::Remote(_) => EditPath::Signed,
+            Self::Local => EditPath::Frame,
+        }
+    }
+    fn edit_project_frame(
+        &self,
+        edit: ox_desk_core::host_protocol::ProjectEdit,
+        revision: Option<u64>,
+    ) -> io::Result<crate::defined::Edited> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECTS)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update this host to define projects.",
+            ));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let id = format!("edit-{:016x}", getrandom::u64().map_err(io::Error::other)?);
+        write_frame(
+            &mut stream,
+            &Client::EditProject {
+                id: id.clone(),
+                edit,
+                revision,
+            },
+        )?;
+        loop {
+            if let Some(reply) = edit_reply(&id, read_frame(&mut input)?) {
+                return reply;
+            }
+        }
+    }
+    /// Ask the host for a new folder of its own for a thread outside every project.
+    pub(crate) fn new_scratch(&self) -> io::Result<PathBuf> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::SCRATCH)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update this host to start a thread without a project.",
+            ));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let id = format!(
+            "scratch-{:016x}",
+            getrandom::u64().map_err(io::Error::other)?
+        );
+        write_frame(&mut stream, &Client::NewScratch { id: id.clone() })?;
+        loop {
+            if let Some(reply) = scratch_reply(&id, read_frame(&mut input)?) {
+                return reply;
+            }
+        }
+    }
     pub(crate) fn discover(&self) -> io::Result<CatalogResult> {
         self.discover_rows(false)
     }
@@ -593,6 +704,48 @@ impl HostLink {
                 _ => (),
             }
         }
+    }
+}
+/// The answer to the scratch request `id`, or None for any other frame.
+fn scratch_reply(id: &str, frame: Server) -> Option<io::Result<PathBuf>> {
+    match frame {
+        Server::Scratch { id: reply, path } if reply == id => Some(Ok(path)),
+        Server::Error {
+            id: Some(reply),
+            message,
+        } if reply == id => Some(Err(io::Error::other(message))),
+        Server::Error { id: None, message } => Some(Err(io::Error::other(message))),
+        _ => None,
+    }
+}
+/// The answer to the project edit `id`, or None for any other frame.
+/// How a project edit reaches a host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EditPath {
+    /// A signed settings request through the paired host's bridge.
+    Signed,
+    /// A `Client::EditProject` frame on this computer's host socket.
+    Frame,
+}
+fn edit_reply(id: &str, frame: Server) -> Option<io::Result<crate::defined::Edited>> {
+    match frame {
+        Server::Projects {
+            id: reply,
+            projects,
+            notes,
+            revision,
+            ..
+        } if reply == id => Some(Ok(crate::defined::Edited {
+            projects,
+            notes,
+            revision,
+        })),
+        Server::Error {
+            id: Some(reply),
+            message,
+        } if reply == id => Some(Err(io::Error::other(message))),
+        Server::Error { id: None, message } => Some(Err(io::Error::other(message))),
+        _ => None,
     }
 }
 /// A sidebar reuses its process-list connection. Each new protocol handshake reads
@@ -724,6 +877,76 @@ pub(crate) use session_moves::{MoveDestination, MovePhase, MoveStatus};
 mod process_monitor_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_project_edit_takes_its_own_answer_and_surfaces_the_hosts_sentence() {
+        let frame = |json: serde_json::Value| serde_json::from_value::<Server>(json).unwrap();
+        let ours = frame(
+            serde_json::json!({"type":"projects","id":"e1","project":"p1",
+            "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}),
+        );
+        assert_eq!(
+            edit_reply("e1", ours).unwrap().unwrap().projects[0].id,
+            "p1"
+        );
+        let repaired = frame(
+            serde_json::json!({"type":"projects","id":"r1","projects":[],
+            "notes":["Kept the old file as projects.json.broken."]}),
+        );
+        let repaired = edit_reply("r1", repaired).unwrap().unwrap();
+        assert_eq!(
+            repaired.notes,
+            ["Kept the old file as projects.json.broken."]
+        );
+        assert_eq!(repaired.revision, None);
+        let counted =
+            frame(serde_json::json!({"type":"projects","id":"e3","projects":[],"revision":9}));
+        assert_eq!(
+            edit_reply("e3", counted).unwrap().unwrap().revision,
+            Some(9)
+        );
+        let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
+        assert!(edit_reply("e1", other).is_none());
+        let refused = frame(serde_json::json!({"type":"error","id":"e1",
+            "message":"/w/ox already belongs to OX. A folder can be in one project only."}));
+        assert_eq!(
+            edit_reply("e1", refused).unwrap().unwrap_err().to_string(),
+            "/w/ox already belongs to OX. A folder can be in one project only."
+        );
+        let elsewhere = frame(serde_json::json!({"type":"error","id":"x","message":"no"}));
+        assert!(edit_reply("e1", elsewhere).is_none());
+        assert!(edit_reply("e1", frame(serde_json::json!({"type":"ack","id":"e1"}))).is_none());
+        let made =
+            frame(serde_json::json!({"type":"scratch","id":"s1","path":"/home/me/.ox/scratch/1"}));
+        assert_eq!(
+            scratch_reply("s1", made).unwrap().unwrap(),
+            PathBuf::from("/home/me/.ox/scratch/1")
+        );
+        let refused = frame(serde_json::json!({"type":"error","id":"s1","message":"Disk full."}));
+        assert_eq!(
+            scratch_reply("s1", refused)
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
+            "Disk full."
+        );
+        let other = frame(serde_json::json!({"type":"scratch","id":"s2","path":"/x"}));
+        assert!(scratch_reply("s1", other).is_none());
+    }
+
+    #[test]
+    fn a_paired_host_gets_signed_project_edits_and_this_computer_the_frame() {
+        assert_eq!(HostLink::Local.edit_path(), EditPath::Frame);
+        let paired: super::super::hosts::SavedHost = serde_json::from_value(serde_json::json!({
+            "id": "0123abcd-0123-4abc-8def-0123456789ab",
+            "name": "Studio",
+            "origin": "https://studio.example.ts.net",
+            "key_id": "fixture",
+            "storage": "Keychain"
+        }))
+        .unwrap();
+        assert_eq!(HostLink::Remote(paired).edit_path(), EditPath::Signed);
+    }
 
     #[test]
     fn the_desktop_declares_itself_only_to_a_host_that_negotiates_it() {
