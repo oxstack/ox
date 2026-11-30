@@ -59,9 +59,11 @@ fn reads_back(display: &str, id: &str) -> bool {
 }
 
 /// The display is the short `host/path` where that reads back as the same repository,
-/// and otherwise keeps the scheme, port, SSH login, absolute scp path or query that
-/// tells it apart, so saving the shown text again never changes the identity.
-/// Passwords and token parameters, which never count toward the identity, are left out.
+/// and otherwise keeps the scheme, port, SSH login or absolute scp path that tells it
+/// apart, so saving the shown text again does not change the identity. Passwords, HTTP
+/// user names and the whole query never appear: any of them can be a credential. A
+/// remote whose query is part of its identity therefore does not read back; the edit
+/// path keeps its identity by leaving an unchanged display as saved.
 fn remote_repository(remote: &str) -> Option<Repository> {
     let parsed = parse(remote)?;
     let id = digest(&parsed);
@@ -69,7 +71,7 @@ fn remote_repository(remote: &str) -> Option<Repository> {
     let display = [short.clone(), full(&parsed, remote.contains("://"))]
         .into_iter()
         .find(|d| reads_back(d, &id))
-        .unwrap_or(short);
+        .unwrap_or_else(|| full(&parsed, remote.contains("://")));
     Some(Repository { display, id })
 }
 
@@ -91,20 +93,9 @@ fn full(parsed: &Parsed, url_form: bool) -> String {
         return format!("{login}{host}:{root}{path}");
     }
     let port = port.map(|p| format!(":{p}")).unwrap_or_default();
-    let query: Vec<_> = url
-        .query_pairs()
-        .filter(|(k, _)| !matches!(k.as_ref(), "access_token" | "token"))
-        .collect();
-    let query = if query.is_empty() {
-        String::new()
-    } else {
-        let mut q = url::form_urlencoded::Serializer::new(String::from("?"));
-        for (k, v) in &query {
-            q.append_pair(k, v);
-        }
-        q.finish()
-    };
-    format!("{}://{login}{host}{port}/{path}{query}", url.scheme())
+    // No query: any parameter can carry a credential (`?api_key=…`), and the display
+    // is saved and sent to paired clients.
+    format!("{}://{login}{host}{port}/{path}", url.scheme())
 }
 
 struct Parsed {
@@ -327,7 +318,6 @@ mod tests {
             "https://git.example.test:8443/Team/Tool",
             "http://git.example.test:8080/Team/Tool",
             "https://user:secret@git.example.test/Team/Tool?token=t",
-            "https://git.example.test/Team/Tool?repository=elsewhere&access_token=t",
             "ssh://git@git.example.test:2222/Team/Tool.git",
             "ssh://deploy@git.example.test/Team/Tool",
             "ssh://deploy@git.example.test:2222/Team/Tool",
@@ -346,6 +336,25 @@ mod tests {
             for secret in ["secret", "token=", "access_token"] {
                 assert!(!first.display.contains(secret), "{}", first.display);
             }
+        }
+        // A query can carry a credential under any name, so none of it is displayed,
+        // even where it is part of the identity.
+        for (remote, display) in [
+            (
+                "https://git.example.test/repo?api_key=SECRET",
+                "https://git.example.test/repo",
+            ),
+            (
+                "https://git.example.test:8443/Team/Tool?repository=elsewhere&access_token=t",
+                "https://git.example.test:8443/Team/Tool",
+            ),
+            (
+                "https://PAT@git.example.test/Team/Tool?private_token=SECRET",
+                "https://git.example.test/Team/Tool",
+            ),
+        ] {
+            let shown = remote_repository(remote).unwrap().display;
+            assert_eq!(shown, display, "{remote}");
         }
         assert_eq!(
             repository("ssh://deploy@git.example.test/Team/Tool")
