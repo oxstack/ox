@@ -6,7 +6,8 @@ on:
       - 'mobile-push-worker/**'
       - '.github/workflows/mobile-push-worker.yml'
   push:
-    branches: [main]
+    # TEMPORARY: one deployment of this head from the branch. Removed in the next commit.
+    branches: [main, claude/native-push-events]
     paths:
       - 'mobile-push-worker/**'
       - '.github/workflows/mobile-push-worker.yml'
