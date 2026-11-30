@@ -84,7 +84,7 @@ test('a valid alert is signed and forwarded with the fixed copy', async () => {
   const { url, init } = provider.calls[0];
   assert.equal(url, `https://api.push.apple.com/3/device/${TOKEN}`);
   assert.equal(init.method, 'POST');
-  assert.equal(init.redirect, 'error');
+  assert.equal(init.redirect, 'manual');
   assert.equal(init.headers['apns-topic'], 'dev.ox.mobile');
   assert.equal(init.headers['apns-push-type'], 'alert');
   assert.equal(init.headers['apns-priority'], '10');

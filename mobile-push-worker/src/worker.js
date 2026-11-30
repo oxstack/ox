@@ -90,7 +90,9 @@ export async function handle(request, env, deps = {}) {
         'content-type': 'application/json',
       },
       body: JSON.stringify(buildApnsPayload(alert.eventRef, alert.pairingHint)),
-      redirect: 'error',
+      // Workers accept only 'follow' and 'manual'. A redirect is returned as it
+      // is and refused below like any other unexpected answer.
+      redirect: 'manual',
       signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, remainingMs)),
     });
   } catch {
