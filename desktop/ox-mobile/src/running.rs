@@ -11,16 +11,18 @@
 //! asked.
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, scroll},
+    mobile::{Mobile, button, column, scroll_rows::ScrollRows},
     remote,
     session_end::{self, Target},
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, rgb,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Task,
+    Window, div, list, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
-use ox_desk_core::host_protocol::ProcessView;
+use ox_desk_core::host_protocol::{ProcessView, Scope};
+
+type ProcessKey = (Scope, String, i64, Option<String>);
 
 /// What a bulk end produced, so the guard on the reply can decide from it.
 enum BulkOutcome {
@@ -37,6 +39,9 @@ enum BulkOutcome {
 pub(crate) struct Running {
     /// The host's last reply. `None` until one request has succeeded.
     processes: Option<Vec<ProcessView>>,
+    list: ScrollRows<ProcessKey>,
+    idle_count: usize,
+    has_idle: bool,
     busy: bool,
     /// What the host's own list says about the last end attempt.
     note: Option<String>,
@@ -54,6 +59,25 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    fn set_processes(&mut self, processes: Vec<ProcessView>) {
+        self.idle_count = session_end::idle_targets(&processes).len();
+        self.has_idle = processes.iter().any(|row| Target::idle(row).is_some());
+        self.list.replace(
+            processes
+                .iter()
+                .map(|process| {
+                    (
+                        process.scope.clone(),
+                        process.kind.clone(),
+                        process.started_at,
+                        process.threads.first().cloned(),
+                    )
+                })
+                .collect(),
+        );
+        self.processes = Some(processes);
+    }
+
     /// Stop waiting for a reply. The next load starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
@@ -70,6 +94,10 @@ impl Running {
         self.ending = false;
         self.bulk_ending = false;
         self.processes = None;
+        self.list.replace(Vec::new());
+        self.list.scroll_to_start();
+        self.idle_count = 0;
+        self.has_idle = false;
         self.note = None;
     }
 }
@@ -101,7 +129,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
             match result {
                 Ok(processes) => {
                     app.running.note = None;
-                    app.running.processes = Some(processes);
+                    app.running.set_processes(processes);
                 }
                 Err(error) => app.failure(error, cx),
             }
@@ -151,7 +179,7 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
             }
             let note = session_end::end_note(&target, &attempt);
             match attempt.processes {
-                Some(processes) => app.running.processes = Some(processes),
+                Some(processes) => app.running.set_processes(processes),
                 None => refresh(app, window, cx),
             }
             if let Some(note) = note {
@@ -236,7 +264,7 @@ fn end_idle(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
             }
             match outcome {
                 BulkOutcome::NoIdle(processes) => {
-                    app.running.processes = Some(processes);
+                    app.running.set_processes(processes);
                     app.running.note = Some(
                         "None of the idle sessions shown are still idle on the host. The list is updated."
                             .into(),
@@ -245,7 +273,7 @@ fn end_idle(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
                 BulkOutcome::Attempt(sent, attempt) => {
                     let note = session_end::bulk_note(shown, &sent, &attempt);
                     match attempt.processes {
-                        Some(processes) => app.running.processes = Some(processes),
+                        Some(processes) => app.running.set_processes(processes),
                         // No list came back: ask the host again rather than
                         // removing a card on our own.
                         None => refresh(app, window, cx),
@@ -279,23 +307,50 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+pub(crate) fn screen(app: &Mobile, cx: &Context<Mobile>) -> impl IntoElement {
+    let view = cx.weak_entity();
+    list(app.running.list.list.clone(), move |index, window, cx| {
+        let Some(entity) = view.upgrade() else {
+            return div().into_any_element();
+        };
+        let app = entity.read(cx);
+        if index == 0 {
+            return header(app, &entity, window, cx).into_any_element();
+        }
+        app.running
+            .processes
+            .as_ref()
+            .and_then(|rows| rows.get(index - 1))
+            .map_or_else(
+                || div().into_any_element(),
+                |process| {
+                    column()
+                        .pb_2()
+                        .child(card(app, process, index, &entity, window, cx))
+                        .into_any_element()
+                },
+            )
+    })
+    .min_h_0()
+    .flex_1()
+}
+
+fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::Div {
     let busy = app.running.busy;
     let ending = app.running.ending;
     let bulk_ending = app.running.bulk_ending;
     let processes = app.running.processes.as_ref();
-    let idle_count = processes
-        .map(|rows| session_end::idle_targets(rows).len())
-        .unwrap_or(0);
+    let idle_count = app.running.idle_count;
     let note = app.running.note.clone();
-    scroll("running-processes")
+    column()
+        .pb_2()
         .child(
             button(
                 "refresh-running",
                 if busy { "Refreshing…" } else { "Refresh" },
             )
             .disabled(busy || ending)
-            .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
+            .on_click(window.listener_for(entity, |app, _, window, cx| refresh(app, window, cx))),
         )
         .when(idle_count > 0 || bulk_ending, |view| {
             let label = if bulk_ending {
@@ -313,7 +368,9 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 button("end-idle-sessions", label)
                     .danger()
                     .disabled(busy || ending)
-                    .on_click(cx.listener(|app, _, window, cx| end_idle(app, window, cx))),
+                    .on_click(
+                        window.listener_for(entity, |app, _, window, cx| end_idle(app, window, cx)),
+                    ),
             )
         })
         .when_some(note, |view, note| {
@@ -324,17 +381,16 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     .child(note),
             )
         })
-        .when(
-            processes.is_some_and(|rows| rows.iter().any(|row| Target::idle(row).is_some())),
-            |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Ending a session also ends its idle workers. Transcript history is kept."),
-                )
-            },
-        )
+        .when(app.running.has_idle, |view| {
+            view.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Ending a session also ends its idle workers. Transcript history is kept.",
+                    ),
+            )
+        })
         .when(processes.is_some_and(Vec::is_empty), |view| {
             view.child(
                 div()
@@ -343,19 +399,19 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     .child("No processes are running on this host."),
             )
         })
-        .children(
-            processes
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(index, process)| card(app, process, index, cx)),
-        )
 }
 
 /// One card per host process: its project, whether it is busy, and the runtime
 /// and model it serves. Only a card that is one idle session offers an end,
 /// and it sends nothing until the in-page confirmation is approved.
-fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobile>) -> gpui::Div {
+fn card(
+    app: &Mobile,
+    process: &ProcessView,
+    index: usize,
+    entity: &Entity<Mobile>,
+    window: &Window,
+    cx: &App,
+) -> gpui::Div {
     let palette = Palette::get(cx);
     let (status, tone) = if process.running {
         ("RUNNING", Tone::Success)
@@ -415,7 +471,7 @@ fn card(app: &Mobile, process: &ProcessView, index: usize, cx: &mut Context<Mobi
         button(("end-session", index), "End")
             .danger()
             .disabled(app.running.ending || app.running.busy)
-            .on_click(cx.listener(move |app, _, window, cx| {
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 if app.running.host_generation == host_generation {
                     end(app, window, cx, target.clone());
                 }

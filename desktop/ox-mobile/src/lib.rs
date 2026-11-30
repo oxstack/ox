@@ -28,6 +28,8 @@ mod composer_mentions;
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod defined_projects;
 #[cfg(target_os = "ios")]
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -55,6 +57,8 @@ mod move_open;
 mod move_status;
 #[cfg(target_os = "android")]
 mod native_pairing;
+#[cfg(any(target_os = "android", test))]
+mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]

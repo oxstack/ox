@@ -248,7 +248,7 @@ Checks and next steps
   ox host name [NAME]     Show or change the name shown on paired devices.
   ox host push [on|off]   Show or change push alerts to paired phones. Use service ORIGIN for another service.
   ox host policy          Show the host mode policy. Use set POLICY to change it.
-  ox host project add DIR  Keep a checkout available on a headless host. Use list or remove DIR to manage it.
+  ox host project add DIR  Define a project for a checkout on this host. See ox host project --help.
   ox host labels set big  Set placement labels used to identify this host.
   ox host update dev      Follow development builds. Use stable for releases.
   ox host devices         List device IDs for ox host revoke <device-id>.

@@ -1,3 +1,5 @@
+#[path = "project_edits.rs"]
+mod project_edits;
 #[path = "project_picker.rs"]
 mod project_picker;
 use crate::{
