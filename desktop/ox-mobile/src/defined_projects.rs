@@ -257,6 +257,28 @@ pub(crate) fn rename(project: &str, name: &str) -> Result<ProjectEdit, String> {
     Ok(edit)
 }
 
+/// A rename, only when the typed name differs from the one the form opened
+/// with. Saving an untouched field would put back a name another device has
+/// changed since.
+pub(crate) fn rename_if_changed(
+    project: &str,
+    opened: &str,
+    typed: &str,
+) -> Option<Result<ProjectEdit, String>> {
+    (typed.trim() != opened.trim()).then(|| rename(project, typed))
+}
+
+/// A repository change, only when the typed value differs from the one the
+/// form opened with (blank clears it).
+pub(crate) fn repository_if_changed(
+    project: &str,
+    opened: Option<&str>,
+    typed: &str,
+) -> Option<ProjectEdit> {
+    (repository(typed).as_deref() != opened.map(str::trim).filter(|r| !r.is_empty()))
+        .then(|| set_repository(project, typed))
+}
+
 /// Sets the repository, or clears it when `text` is blank.
 pub(crate) fn set_repository(project: &str, text: &str) -> ProjectEdit {
     let mut edit = update(project);
@@ -274,6 +296,9 @@ fn with_folders(project: &str, folders: Vec<PathBuf>) -> ProjectEdit {
     edit
 }
 
+/// Adds `folder` to the project's folders as the host last reported them. Built
+/// when the person taps, from the phone's freshest copy, so after a refusal and
+/// refresh a second tap adds to whatever other devices saved meanwhile.
 pub(crate) fn add_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
     if project.folders.iter().any(|f| f == folder) {
         return Err(format!(
@@ -287,7 +312,13 @@ pub(crate) fn add_folder(project: &Project, folder: &Path) -> Result<ProjectEdit
     Ok(with_folders(&project.id, folders))
 }
 
-pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
+/// Removes `folder` from the project's folders as the host last reported them.
+/// `None` when the folder is already gone, such as when another device removed
+/// it: there is nothing left to do, and that is not an error.
+pub(crate) fn remove_folder(
+    project: &Project,
+    folder: &Path,
+) -> Result<Option<ProjectEdit>, String> {
     let folders: Vec<_> = project
         .folders
         .iter()
@@ -295,14 +326,14 @@ pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectE
         .cloned()
         .collect();
     if folders.len() == project.folders.len() {
-        return Err(format!("{} is not in {}.", folder.display(), project.name));
+        return Ok(None);
     }
     if folders.is_empty() {
         return Err(
             "A project needs at least one folder. Add another first, or delete the project.".into(),
         );
     }
-    Ok(with_folders(&project.id, folders))
+    Ok(Some(with_folders(&project.id, folders)))
 }
 
 pub(crate) fn pin(project: &Project, pinned: bool) -> ProjectEdit {
@@ -720,10 +751,10 @@ mod tests {
         assert!(remove_folder(&p, Path::new("/a")).is_err(), "not the last");
         let two = project("p1", &["/a", "/b"]);
         assert_eq!(
-            json(&remove_folder(&two, Path::new("/a")).unwrap()),
+            json(&remove_folder(&two, Path::new("/a")).unwrap().unwrap()),
             serde_json::json!({"type":"update","project":"p1","folders":["/b"]})
         );
-        assert!(remove_folder(&two, Path::new("/c")).is_err());
+        assert_eq!(remove_folder(&two, Path::new("/c")), Ok(None));
         assert_eq!(
             json(&pin(&p, true)),
             serde_json::json!({"type":"pin","project":"p1","pinned":true})
@@ -891,6 +922,39 @@ mod tests {
         assert!(saved.placement.is_none_or(|p| !p.named.contains_key("gpu")));
         // Nothing changed: the host's fresh rules go back unchanged.
         assert_eq!(opened.rebase(&opened, Some(&fresh)).unwrap(), fresh);
+    }
+
+    #[test]
+    fn folder_edits_apply_to_the_freshest_list_and_scalars_only_when_changed() {
+        // The phone held [A] and tapped "Add" for B while another device added C.
+        // The host refused the stale edit and the phone read the list again; the
+        // edit a retry builds comes from that fresh list, so C stays.
+        let fresh = project("p1", &["/a", "/c"]);
+        let json = |e: &ProjectEdit| serde_json::to_value(e).unwrap();
+        assert_eq!(
+            json(&add_folder(&fresh, Path::new("/b")).unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/a","/c","/b"]})
+        );
+        // Removing a folder another device already removed asks nothing of the host.
+        assert_eq!(remove_folder(&fresh, Path::new("/b")), Ok(None));
+        assert_eq!(
+            json(&remove_folder(&fresh, Path::new("/a")).unwrap().unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/c"]})
+        );
+        // An untouched name or repository is never sent, so it cannot put back a
+        // value another device changed since the form opened.
+        assert!(rename_if_changed("p1", "OX", " OX ").is_none());
+        assert_eq!(
+            json(&rename_if_changed("p1", "OX", "OX Mobile").unwrap().unwrap()),
+            serde_json::json!({"type":"update","project":"p1","name":"OX Mobile"})
+        );
+        assert!(repository_if_changed("p1", Some("github.com/o/r"), "github.com/o/r ").is_none());
+        assert!(repository_if_changed("p1", None, "  ").is_none());
+        assert_eq!(
+            json(&repository_if_changed("p1", Some("github.com/o/r"), "").unwrap()),
+            serde_json::json!({"type":"update","project":"p1","repository":null})
+        );
+        assert!(repository_if_changed("p1", None, "o/r").is_some());
     }
 
     #[test]

@@ -75,6 +75,9 @@ struct DetailForm {
     project: String,
     name: Field,
     repository: Field,
+    /// The values the fields opened with; only a changed field is sent.
+    opened_name: String,
+    opened_repository: Option<String>,
 }
 
 /// The open project's worker rules. Choices live in `draft`; text fields are
@@ -325,6 +328,8 @@ impl Mobile {
     ) {
         let detail = DetailForm {
             project: project.id.clone(),
+            opened_name: project.name.clone(),
+            opened_repository: project.repository.clone(),
             name: Field::new("Project name", &project.name, window, cx),
             repository: Field::new(
                 "owner/repo or repository URL",
@@ -1270,7 +1275,10 @@ impl Mobile {
                                             "That project is no longer on the host.".to_owned()
                                         })
                                         .and_then(|p| defined::remove_folder(p, &remove));
-                                    app.send_edit(edit, After::Stay, window, cx);
+                                    // Already gone: another device removed it.
+                                    if let Some(edit) = edit.transpose() {
+                                        app.send_edit(edit, After::Stay, window, cx);
+                                    }
                                 })),
                         ),
                     )
@@ -1363,18 +1371,16 @@ impl Mobile {
                             button("project-rename", "Save name")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    let name = app
-                                        .projects_ui
-                                        .detail
-                                        .as_ref()
-                                        .map(|form| form.name.text(cx))
-                                        .unwrap_or_default();
-                                    app.send_edit(
-                                        defined::rename(&rename_id, &name),
-                                        After::Stay,
-                                        window,
-                                        cx,
-                                    );
+                                    let edit = app.projects_ui.detail.as_ref().and_then(|form| {
+                                        defined::rename_if_changed(
+                                            &rename_id,
+                                            &form.opened_name,
+                                            &form.name.text(cx),
+                                        )
+                                    });
+                                    if let Some(edit) = edit {
+                                        app.send_edit(edit, After::Stay, window, cx);
+                                    }
                                 })),
                         ),
                     )
@@ -1392,18 +1398,16 @@ impl Mobile {
                             button("project-repository", "Save repository")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    let text = app
-                                        .projects_ui
-                                        .detail
-                                        .as_ref()
-                                        .map(|form| form.repository.text(cx))
-                                        .unwrap_or_default();
-                                    app.send_edit(
-                                        Ok(defined::set_repository(&repo_id, &text)),
-                                        After::Stay,
-                                        window,
-                                        cx,
-                                    );
+                                    let edit = app.projects_ui.detail.as_ref().and_then(|form| {
+                                        defined::repository_if_changed(
+                                            &repo_id,
+                                            form.opened_repository.as_deref(),
+                                            &form.repository.text(cx),
+                                        )
+                                    });
+                                    if let Some(edit) = edit {
+                                        app.send_edit(Ok(edit), After::Stay, window, cx);
+                                    }
                                 })),
                         ),
                     ),
