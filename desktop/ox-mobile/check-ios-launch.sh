@@ -46,6 +46,7 @@ for runtime in reversed(runtimes):
 sys.exit("An iOS 27 runtime with a supported iPhone is required.")
 ')"
 read -r type runtime <<< "$config"
+printf 'iOS simulator device type: %s (%s)\n' "$type" "$runtime"
 device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
 "${simctl[@]}" boot "$device"
 "${simctl[@]}" bootstatus "$device" -b
@@ -89,8 +90,9 @@ check_launch() {
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
 check_launch settings 'OX Mobile Settings opened and drew after a tap' --settings-test
+check_launch approval-notice 'OX Mobile approval notice presented' --approval-notice-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
 check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
 check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
 check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
-echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, and verified OX Arcade gallery screens.'
+echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, presented the approval notice, and verified OX Arcade gallery screens.'

@@ -282,3 +282,21 @@ test('requests that overlap on a cold start share one provider token', async () 
   assert.equal(tokens.size, 1);
   assert.equal(writes, 1);
 });
+
+test('an alert that expires while the provider token is fetched is not sent', async () => {
+  const provider = apns();
+  const environment = env();
+  let clock = NOW;
+  const get = environment.TOKENS.get.bind(environment.TOKENS);
+  environment.TOKENS.get = async (...args) => {
+    clock += 1000;
+    return get(...args);
+  };
+  const response = await handle(post(alert({ expiresAt: NOW + 500 })), environment, {
+    fetch: provider.fetch,
+    now: () => clock,
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { status: 'expired' });
+  assert.equal(provider.calls.length, 0);
+});
