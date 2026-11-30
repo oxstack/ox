@@ -182,6 +182,9 @@ function readConfig(env) {
   return { key, keyId, teamId, topic };
 }
 
+/** One refresh at a time in an isolate: requests that overlap share it. */
+const refreshing = new Map();
+
 async function providerToken(config, kv, now) {
   const fresh = (issuedAtMs) => {
     const age = now() - issuedAtMs;
@@ -190,6 +193,17 @@ async function providerToken(config, kv, now) {
   if (memory.token && memory.keyId === config.keyId && fresh(memory.issuedAtMs)) {
     return memory.token;
   }
+  let refresh = refreshing.get(config.keyId);
+  if (!refresh) {
+    refresh = refreshProviderToken(config, kv, now, fresh).finally(() => {
+      refreshing.delete(config.keyId);
+    });
+    refreshing.set(config.keyId, refresh);
+  }
+  return refresh;
+}
+
+async function refreshProviderToken(config, kv, now, fresh) {
   const stored = kv ? await kv.get(kvKey(config), 'json').catch(() => null) : null;
   if (stored && typeof stored.token === 'string' && fresh(stored.issuedAtMs)) {
     Object.assign(memory, { token: stored.token, issuedAtMs: stored.issuedAtMs, keyId: config.keyId });
