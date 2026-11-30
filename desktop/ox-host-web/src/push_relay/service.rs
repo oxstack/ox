@@ -320,13 +320,11 @@ impl Service {
     /// again just before a send. `None` while a registration or revocation is
     /// pending, while the record is revoked, or while the state is not known
     /// to be durable.
-    pub(crate) async fn current_delivery(&self, device: &str) -> Option<(InstallationId, u64)> {
+    pub(crate) async fn current_delivery(&self, device: &str) -> Option<enrollment::Delivery> {
         let device = device_id(device)?;
         self.file(move |store| {
             store.settle()?;
-            Ok(store
-                .delivery(&device)
-                .map(|delivery| (delivery.installation_id().clone(), delivery.generation())))
+            Ok(store.delivery(&device))
         })
         .await
         .ok()

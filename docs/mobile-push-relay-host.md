@@ -8,8 +8,9 @@ directory, usually `$XDG_STATE_HOME/ox/host` on Linux, falling back to
 is `~/Library/Application Support/ox/host`.
 
 The file must be a regular file owned by your user with no group or other
-permissions. It must not be a symlink and must be at most 4096 bytes. It has
-exactly two string fields:
+permissions. It must not be a symlink and must be at most 4096 bytes. For a
+self-operated relay ([`mobile-push-relay`](../mobile-push-relay/README.md)) it
+has exactly two string fields:
 
 ```json
 {
@@ -22,6 +23,23 @@ exactly two string fields:
   trailing slash.
 - `credential` is the relay's 32-byte bearer value, written as 43 base64url
   characters.
+
+For the stateless push worker
+([`mobile-push-worker`](../mobile-push-worker/README.md)) it has the origin
+alone:
+
+```json
+{
+  "origin": "https://push.example"
+}
+```
+
+The worker keeps no registration and gives a host no credential. With this
+form the host settles an enrollment or a revocation in its own state file
+without a request, and sends the phone's provider, routing token and pairing
+hint with each alert to `POST /v2/push`, in place of the installation id. The
+rest of this document applies to both forms unless it names the relay's
+registration.
 
 Create the file with mode `0600`, for example:
 

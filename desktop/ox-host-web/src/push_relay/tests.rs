@@ -25,7 +25,7 @@ fn event() -> EventRef {
 fn client_with(origin: &str, http: reqwest::Client) -> Client {
     let config = Config::new(origin, &credential()).unwrap();
     let authorization = HeaderValue::from_str(&format!("Bearer {}", credential())).unwrap();
-    Client::with_http(config, authorization, http)
+    Client::with_http(config, Some(authorization), http)
 }
 
 #[test]
@@ -581,4 +581,157 @@ async fn queue_carries_the_confirmed_registration_version_when_set() {
             "registrationVersion"
         ]
     );
+}
+
+fn fixture_http(dir: &Path, port: u16) -> reqwest::Client {
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(dir.join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap()
+}
+
+fn stateless_client(http: reqwest::Client) -> Client {
+    let config = Config::stateless("https://relay.fixture.test").unwrap();
+    Client::with_http(config, None, http)
+}
+
+fn routed(expires: i64) -> Notification {
+    Notification::new(
+        InstallationId::new("installation-fixture").unwrap(),
+        event(),
+        expires,
+    )
+    .unwrap()
+    .with_registration_version(7)
+    .unwrap()
+    .with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        Some("pairing-hint-fixture".to_owned()),
+    )
+}
+
+#[test]
+fn a_configuration_without_a_credential_is_stateless() {
+    let stateless = Config::stateless("https://relay.example").unwrap();
+    let with_credential = Config::new("https://relay.example", &credential()).unwrap();
+    assert_eq!(
+        Config::stateless("http://relay.example").unwrap_err(),
+        ConfigError::Origin
+    );
+    let client = Client::new(stateless.clone()).unwrap();
+    assert!(client.is_stateless());
+    assert!(client.matches_config(&stateless));
+    assert!(!client.matches_config(&with_credential));
+    let client = Client::new(with_credential.clone()).unwrap();
+    assert!(!client.is_stateless());
+    assert!(client.matches_config(&with_credential));
+    assert!(!client.matches_config(&stateless));
+}
+
+#[tokio::test]
+async fn a_stateless_worker_gets_the_route_with_each_alert_and_no_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 200, "body": {"status": "delivered"}},
+        {"status": 410, "body": {"status": "invalid_token", "reason": "Unregistered"}},
+        {"status": 422, "body": {"status": "expired"}},
+        {"status": 429, "body": {"status": "rate_limited"}},
+        {"status": 503, "body": {"status": "transient", "reason": "provider_unavailable"}},
+        {"status": 502, "body": {"status": "provider_rejected", "reason": "bad_request"}},
+        {"status": 400, "body": {"status": "invalid_request"}},
+        {"status": 200, "body": {"status": "queued"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = stateless_client(fixture_http(dir.path(), port));
+    let id = InstallationId::new("installation-fixture").unwrap();
+
+    // Registering and revoking are local: neither reaches the server, whose
+    // scenario holds only the alerts below.
+    assert_eq!(
+        client.register_versioned(&installation(), 1).await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert_eq!(
+        client.revoke_versioned(&id, 2).await,
+        Ok(RevocationStatus::Revoked)
+    );
+
+    // An alert without a route has nowhere to go and is not sent.
+    let bare = Notification::new(id, event(), unix_ms() + 60_000).unwrap();
+    assert_eq!(client.queue(&bare).await, Err(Error::BadRequest));
+
+    let alert = routed(unix_ms() + 60_000);
+    assert_eq!(client.queue(&alert).await, Ok(QueueStatus::Queued));
+    assert_eq!(client.queue(&alert).await, Err(Error::InvalidToken));
+    assert_eq!(client.queue(&alert).await, Err(Error::Expired));
+    assert_eq!(
+        client.queue(&alert).await,
+        Err(Error::RateLimited { retry_after: None })
+    );
+    assert_eq!(client.queue(&alert).await, Err(Error::NotDelivered));
+    assert_eq!(client.queue(&alert).await, Err(Error::NotDelivered));
+    assert_eq!(client.queue(&alert).await, Err(Error::BadRequest));
+    assert_eq!(client.queue(&alert).await, Err(Error::UnexpectedResponse));
+    assert!(server.wait().unwrap().success());
+
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    for record in &records {
+        assert_eq!(record["method"], "POST");
+        assert_eq!(record["path"], "/v2/push");
+        assert_eq!(record["authorization"], Value::Null);
+    }
+    let body = record_body(&records[0]);
+    assert_eq!(
+        body,
+        json!({
+            "provider": "apns",
+            "routingToken": "routing-token-fixture",
+            "eventRef": "event-reference-0123456789",
+            "expiresAt": alert.expires_at(),
+            "pairingHint": "pairing-hint-fixture",
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_relay_with_a_credential_is_never_sent_the_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([{"status": 202, "body": {"status": "queued"}}]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    assert_eq!(
+        client.queue(&routed(unix_ms() + 60_000)).await,
+        Ok(QueueStatus::Queued)
+    );
+    assert!(server.wait().unwrap().success());
+    let record: Value = serde_json::from_str(
+        std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["path"], "/v1/notifications");
+    assert!(!record["body"].as_str().unwrap().contains("routing-token"));
+    assert!(!record["body"].as_str().unwrap().contains("pairing-hint"));
+}
+
+#[test]
+fn a_routed_notification_does_not_print_its_token() {
+    let text = format!("{:?}", routed(1));
+    assert!(!text.contains("routing-token-fixture"), "{text}");
+    assert!(!text.contains("pairing-hint-fixture"), "{text}");
 }

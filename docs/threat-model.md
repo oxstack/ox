@@ -195,6 +195,19 @@ headers and bodies as untrusted.
   alerts if compromised. The phone and host still authenticate each other
   for approval access and decisions.
 
+A host configured with an origin and no credential uses the stateless push
+worker instead of a relay with a datastore.
+
+- The worker keeps no registration, host identity or delivery record. It
+  holds the APNs key and, in a key-value store, the current APNs provider
+  token. It sees a phone's routing token for the length of one request.
+- It takes no host credential: the routing token is the capability. Whoever
+  holds a phone's token can send that phone the fixed generic alert, at the
+  rate the operator's limit allows. The alert text cannot be chosen by the
+  caller, and a tap still fetches the approval over the paired path.
+- Revocation is the host deleting the routing token. Nothing remains at the
+  worker to revoke or to leak.
+
 ### The release pipeline
 
 - The signing certificate and the App Store Connect key are in the
