@@ -8,12 +8,82 @@ use ox_desk_core::{
     links::LinkEvent,
     runtime::Route,
     store::{Profile, Store},
+    transcript::ItemKey,
 };
+use serde_json::{Value, json};
 use std::cell::Cell;
 
 const SESSIONS: usize = 1_000;
 const TOOLS: usize = 1_000;
 const THREAD: &str = "fixture-0";
+const ACTIVE_TURN: &str = "active-turn";
+
+fn active_item(id: &str, role: &str, text: &str, detail: Value) -> TimelineItem {
+    TimelineItem {
+        turn: ACTIVE_TURN.into(),
+        id: id.into(),
+        role: role.into(),
+        text: text.into(),
+        detail,
+        revision: 1,
+    }
+}
+
+fn activity_items() -> [TimelineItem; 6] {
+    let command = format!(
+        "/usr/bin/bash -lc '{}'",
+        "cargo test --locked --workspace && ".repeat(16) + "cargo fmt --all -- --check"
+    );
+    let summary = "Checking the transcript at phone width.";
+    [
+        active_item(
+            "short-reply",
+            "assistant",
+            "- Short bullet.\n  - Run `cargo test --locked`.\n- Final bullet.",
+            Value::Null,
+        ),
+        active_item(
+            "empty-reasoning",
+            "thinking",
+            " ",
+            json!({"Reasoning": {"summary": [" "]}}),
+        ),
+        active_item(
+            "summary",
+            "thinking",
+            summary,
+            json!({"Reasoning": {"summary": [summary]}}),
+        ),
+        active_item(
+            "progress",
+            "assistant",
+            "I found the layout problem and am checking the fix.",
+            json!({"update": true}),
+        ),
+        active_item(
+            "command",
+            "tool",
+            &command,
+            json!({"item": {"CommandExecution": {
+                "command": command,
+                "status": "inProgress"
+            }}}),
+        ),
+        active_item(
+            "reply",
+            "assistant",
+            concat!(
+                "- The conversation should keep the whole sentence readable even on a narrow ",
+                "phone and show the rest of this bullet on another line.\n",
+                "  - Run `cargo test --locked` to check that inline code and the words after it ",
+                "also fit within the conversation.\n",
+                "- The final bullet should also remain visible."
+            ),
+            Value::Null,
+        ),
+    ]
+}
+
 thread_local! {
     static BUILT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -72,7 +142,7 @@ impl Mobile {
                     .collect(),
                 asks: vec![],
                 transcripts: [(THREAD.into(), Timeline {
-                    detail: serde_json::json!({"ready": true}),
+                    detail: json!({"ready": true, "active": ACTIVE_TURN}),
                     items: (0..TOOLS).map(|index| TimelineItem {
                         turn: "tool-heavy-turn".into(),
                         id: format!("tool-{index}"),
@@ -82,13 +152,26 @@ impl Mobile {
                         detail: serde_json::json!({
                             "item": {"ToolCall": {"tool": format!("Tool {index}"), "status": "complete"}}
                         }),
-                    }).collect(),
+                    }).chain(activity_items()).collect(),
                 })].into(),
                 detail: serde_json::json!({"ready": true}),
             }],
         })));
         assert_eq!(store.threads().len(), SESSIONS);
-        assert_eq!(store.transcript(THREAD).unwrap().len(), TOOLS);
+        let transcript = store.transcript(THREAD).unwrap();
+        assert_eq!(transcript.len(), TOOLS + 5);
+        for (offset, id) in ["short-reply", "summary", "progress", "command", "reply"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                transcript.row_index(&ItemKey {
+                    turn: ACTIVE_TURN.into(),
+                    item: id.into()
+                }),
+                Some(TOOLS + offset),
+            );
+        }
         store.dispatch(Action::SelectThread(THREAD.into())).unwrap();
         self.scope = Some(scope);
         self.session = Some(remote::Session::scroll_fixture(store));
@@ -136,7 +219,7 @@ impl Mobile {
                         cx.notify();
                     });
                     window.refresh();
-                    window.on_next_frame(|_, _| {
+                    window.on_next_frame(move |window, cx| {
                         let (count, furthest) = BUILT.with(|built| built.take().unwrap());
                         assert!(
                             (1..TOOLS / 4).contains(&count),
@@ -146,9 +229,32 @@ impl Mobile {
                             furthest >= TOOLS / 2,
                             "the middle of the transcript never rendered"
                         );
-                        eprintln!(
-                            "OX Mobile virtual Sessions and transcript rendered and scrolled"
-                        );
+                        let list = view.upgrade().unwrap().read(cx).list.clone();
+                        list.scroll_to(ListOffset {
+                            item_ix: TOOLS,
+                            offset_in_item: px(0.),
+                        });
+                        window.refresh();
+                        window.on_next_frame(move |_, _| {
+                            let row_height = |offset| {
+                                list.bounds_for_item(TOOLS + offset)
+                                    .expect("active transcript row must be laid out")
+                                    .size
+                                    .height
+                            };
+                            assert!(row_height(1) > px(0.), "missing reasoning summary");
+                            assert!(row_height(2) > px(0.), "missing progress message");
+                            assert!(row_height(3) < px(88.), "command details are open by default");
+                            let (short, long) = (row_height(0), row_height(4));
+                            assert!(
+                                long > short + px(32.),
+                                "long Markdown bullets must wrap beyond the short ones ({long:?} vs {short:?})"
+                            );
+                            eprintln!("OX Mobile active transcript rendered with a multiline Markdown reply");
+                            eprintln!(
+                                "OX Mobile virtual Sessions and transcript rendered and scrolled"
+                            );
+                        });
                     });
                 });
             });

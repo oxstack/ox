@@ -43,6 +43,9 @@ pub struct Transcript {
     pub usage: Option<crate::usage::TokenUsage>,
     order: VecDeque<Row>,
     entries: HashMap<ItemKey, Entry>,
+    // A summary-part notification can arrive before any visible text. Keep its
+    // place in the summary without creating a transcript row or splitting tools.
+    pending_summaries: HashMap<ItemKey, Vec<String>>,
     front: i64,
     remeasure: HashSet<i64>,
     cursors: HashSet<String>,
@@ -198,6 +201,10 @@ impl Transcript {
                 snapshot_turns.insert(turn.id.clone());
             }
             for row in turn.items.into_iter().rev() {
+                if row.item.is_blank_reasoning() {
+                    // A blank history item cannot account for any buffered text.
+                    continue;
+                }
                 let key = ItemKey {
                     turn: turn.id.clone(),
                     item: row.id,
@@ -374,6 +381,8 @@ impl Transcript {
                 }
             }
             Change::TurnCompleted { error, interrupted } => {
+                self.pending_summaries
+                    .retain(|key, _| key.turn != event.turn);
                 if self.active_turn.as_ref() == Some(&event.turn) {
                     self.active_turn = None;
                 }
@@ -420,10 +429,21 @@ impl Transcript {
         completed: bool,
         output: Option<String>,
     ) {
-        self.reviews
-            .turn(&turn, false)
-            .observe_item(&id, &item, false);
         let key = ItemKey { turn, item: id };
+        if item.is_blank_reasoning() {
+            if completed {
+                self.pending_summaries.remove(&key);
+            }
+            // A blank completion can follow a streamed public summary. Keep
+            // the text already displayed and sent to replicas.
+            return;
+        }
+        if matches!(item, Item::Reasoning { .. }) {
+            self.pending_summaries.remove(&key);
+        }
+        self.reviews
+            .turn(&key.turn, false)
+            .observe_item(&key.item, &item, false);
         let output_key = output.as_ref().map(|_| key.clone());
         if completed && let Some(entry) = self.entries.get_mut(&key) {
             self.remeasure.insert(entry.position);
@@ -450,6 +470,18 @@ impl Transcript {
             self.reviews.turn(&turn, false).plan_text.push_str(&text);
         }
         let key = ItemKey { turn, item };
+        let initial_summary = if let DeltaTarget::Summary(index) = target
+            && !self.entries.contains_key(&key)
+        {
+            if text.trim().is_empty() {
+                let summary = self.pending_summaries.entry(key).or_default();
+                append_summary(summary, index, &text);
+                return;
+            }
+            self.pending_summaries.remove(&key).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let entry = self.live_entry(key, || match target {
             DeltaTarget::Agent => Item::AgentMessage {
                 text: String::new(),
@@ -459,7 +491,7 @@ impl Transcript {
                 text: String::new(),
             },
             DeltaTarget::Summary(_) => Item::Reasoning {
-                summary: Vec::new(),
+                summary: initial_summary,
             },
             DeltaTarget::Command => Item::CommandExecution {
                 cwd: None,
@@ -486,16 +518,19 @@ impl Transcript {
                 .push_str(&text),
             (Item::FileChange { .. }, DeltaTarget::File) => entry.output.push_str(&text),
             (Item::Reasoning { summary }, DeltaTarget::Summary(index)) => {
-                let index = index.min(summary.len());
-                if index == summary.len() {
-                    summary.push(text);
-                } else {
-                    summary[index].push_str(&text);
-                }
+                append_summary(summary, index, &text);
             }
             _ => return,
         }
         entry.revision += 1;
+    }
+}
+
+fn append_summary(summary: &mut Vec<String>, index: usize, text: &str) {
+    if let Some(part) = summary.get_mut(index) {
+        part.push_str(text);
+    } else {
+        summary.push(text.to_owned());
     }
 }
 
@@ -517,6 +552,72 @@ mod tests {
     use super::*;
     use crate::codex::{activity::Activity, names::Notice};
     use serde_json::json;
+
+    #[test]
+    fn summaries_only_take_up_space_when_text_arrives() {
+        let mut transcript = Transcript::default();
+        let item = |notice, id, summary| {
+            Activity::decode(
+                notice,
+                json!({"threadId":"t","turnId":"turn","item":{
+                    "id":id,"type":"reasoning","summary":summary,"content":["private"]
+                }}),
+            )
+            .unwrap()
+        };
+        let delta = |notice, index, text| {
+            Activity::decode(
+                notice,
+                json!({"threadId":"t","turnId":"turn","itemId":"visible",
+                    "summaryIndex":index,"delta":text}),
+            )
+            .unwrap()
+        };
+        transcript.apply_activity(item(Notice::Started, "visible", json!([])));
+        transcript.apply_activity(delta(Notice::ReasoningPart, 0, ""));
+        transcript.apply_activity(delta(Notice::ReasoningSummary, 0, " "));
+        transcript.apply_activity(item(Notice::Completed, "hidden", json!(["\n"])));
+        assert!(transcript.is_empty());
+        transcript.apply_activity(delta(Notice::ReasoningPart, 1, ""));
+        transcript.apply_activity(delta(Notice::ReasoningSummary, 1, "Checking"));
+        transcript.apply_activity(delta(Notice::ReasoningSummary, 1, " the tests"));
+        transcript.apply_activity(item(Notice::Completed, "visible", json!([])));
+        assert_eq!(transcript.len(), 1);
+        let Some(Row::Message(key)) = transcript.row(0) else {
+            panic!("expected a reasoning row");
+        };
+        assert!(matches!(&transcript.entry(key).unwrap().item,
+            Item::Reasoning { summary } if summary == &[" ", "Checking the tests"]));
+    }
+
+    #[test]
+    fn blank_history_summary_leaves_buffered_public_text_visible() {
+        let mut transcript = Transcript::default();
+        transcript.before_resume.push(
+            Activity::decode(
+                Notice::ReasoningSummary,
+                json!({"threadId":"t","turnId":"turn","itemId":"r","delta":"Reviewing"}),
+            )
+            .unwrap(),
+        );
+        transcript
+            .add_history(
+                serde_json::from_value(json!({"data":[{"id":"turn","status":"inProgress","items":[
+                    {"id":"r","type":"reasoning","summary":[],"content":["private"]},
+                    {"id":"blank","type":"reasoning","summary":["  "]},
+                    {"id":"old","type":"reasoning","summary":["Earlier progress"]}
+                ]}]}))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(transcript.len(), 2);
+        let Some(Row::Message(key)) = transcript.row(1) else {
+            panic!("expected a reconstructed reasoning row");
+        };
+        assert_eq!(key.item, "r");
+        assert!(matches!(&transcript.entry(key).unwrap().item,
+            Item::Reasoning { summary } if summary == &["Reviewing"]));
+    }
 
     #[test]
     fn only_live_terminal_events_record_a_result() {

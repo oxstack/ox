@@ -9,14 +9,14 @@ use crate::{
     small,
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::button::Button;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{ActiveTheme, menu::ContextMenuExt};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::host_protocol::{Scope, SessionResult};
 use ox_desk_core::store::Connection;
 use ox_desk_core::{
-    transcript::item::Item,
+    transcript::item::{Item, reasoning_parts},
     transcript::{ItemKey, Row},
 };
 use std::collections::HashSet;
@@ -48,7 +48,7 @@ pub(super) struct TranscriptView {
     /// Tool items whose long output is shown in full instead of head and tail.
     show_all: HashSet<ItemKey>,
     all_expanded: bool,
-    hide_thinking: bool,
+    pub(super) hide_thinking: bool,
     find: Option<tools::Find>,
     prepended: usize,
     following: bool,
@@ -493,34 +493,36 @@ impl Workbench {
                     frame = frame.border_l_2().border_color(rgb(p.accent));
                 }
                 let element = match &entry.item {
-                    Item::Reasoning { summary } if summary.is_empty() || view.hide_thinking => {
-                        div()
-                    }
+                    Item::Reasoning { .. } if view.hide_thinking => div(),
                     Item::Reasoning { summary } => {
                         let expanded = view.all_expanded ^ view.expanded.contains(key);
-                        let key = key.clone();
-                        let body = if expanded {
-                            summary.join("\n\n")
-                        } else {
-                            summary
-                                .first()
-                                .and_then(|s| s.lines().next())
-                                .unwrap_or("Thinking")
-                                .to_owned()
-                        };
-                        frame.child(
-                            div()
-                                .id(SharedString::from(format!("reasoning-{index}")))
-                                .cursor_pointer()
-                                .italic()
-                                .text_size(p.text(Step::Meta))
-                                .text_color(rgb(p.muted))
-                                .when(!expanded, |d| d.truncate())
-                                .child(body)
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.toggle_row(&owner, index, &key, cx)
-                                })),
-                        )
+                        let body = reasoning_parts(summary).collect::<Vec<_>>().join("\n\n");
+                        let first = body.lines().next().unwrap_or_default();
+                        let long = first != body || body.len() > 240;
+                        let binding = key.clone();
+                        frame
+                            .child(small(p, "Reasoning summary"))
+                            .when(long && !expanded, |frame| {
+                                frame.child(div().min_w_0().truncate().child(first.to_owned()))
+                            })
+                            .when(expanded || !long, |frame| {
+                                frame.child(markdown(id, key, body))
+                            })
+                            .when(long, |frame| {
+                                frame.child(
+                                    Button::new(("reasoning", index))
+                                        .ghost()
+                                        .compact()
+                                        .label(if expanded {
+                                            "Show less"
+                                        } else {
+                                            "Read summary"
+                                        })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.toggle_row(&owner, index, &binding, cx)
+                                        })),
+                                )
+                            })
                     }
                     Item::UserMessage { content } => {
                         let mut text = content
@@ -579,7 +581,7 @@ impl Workbench {
                         )
                     }
                     Item::AgentMessage { text, is_update } => frame
-                        .child(small(p, if *is_update { "Update" } else { runtime }))
+                        .child(small(p, if *is_update { "Progress" } else { runtime }))
                         .child(view.message(
                             key,
                             entry.revision,
