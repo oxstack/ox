@@ -617,6 +617,27 @@ mod android {
         }
     }
 
+    pub fn show_approval_notice(message: &'static str) {
+        use gpui_mobile::android::jni as bridge;
+
+        let _ = bridge::with_env(|env| {
+            let activity = bridge::activity(env)?;
+            let class = bridge::find_app_class(env, "dev.ox.mobile.OXApprovalNotice")?;
+            let message = env.new_string(message).map_err(|error| error.to_string())?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("show"),
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+                &[JValue::Object(&activity), JValue::Object(message.as_ref())],
+            )
+            .map_err(|error| {
+                env.exception_clear();
+                error.to_string()
+            })?;
+            Ok(())
+        });
+    }
+
     fn call_cloud_method(method: &'static str, operation: u64) -> Result<(), String> {
         gpui_mobile::android::jni::with_env(|env| {
             let class =
@@ -798,7 +819,7 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     capture_launch_intent, discard_pending_taps, events, notification_permission, register,
-    request_notification_permission, unregister,
+    request_notification_permission, show_approval_notice, unregister,
 };
 
 #[cfg(test)]
