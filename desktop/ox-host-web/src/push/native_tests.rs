@@ -96,6 +96,9 @@ struct Queue {
     lifetime: Duration,
     /// A stateless worker, which has copy for session events.
     sessions: bool,
+    /// The setting moved to a stateless worker since the feed opened.
+    sessions_after_refresh: bool,
+    refreshed: AtomicUsize,
 }
 
 impl Queue {
@@ -106,6 +109,8 @@ impl Queue {
             on_call: Mutex::new(None),
             lifetime: Duration::from_secs(600),
             sessions: false,
+            sessions_after_refresh: false,
+            refreshed: AtomicUsize::new(0),
         }
     }
 
@@ -137,7 +142,12 @@ impl QueueRelay for Queue {
     }
 
     fn session_events(&self) -> bool {
-        self.sessions
+        self.sessions || self.refreshed.load(Ordering::SeqCst) > 0 && self.sessions_after_refresh
+    }
+
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.refreshed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
     }
 
     fn queue<'a>(
@@ -980,4 +990,22 @@ async fn a_relay_with_a_credential_is_sent_asks_only() {
     )
     .await;
     assert_eq!(kinds, [Some(Kind::Approval)]);
+}
+
+#[tokio::test]
+async fn a_service_changed_while_the_feed_is_open_decides_the_next_session_event() {
+    use push_relay::Kind;
+    // The feed opened on a relay with a credential; the operator then chose
+    // a stateless worker. The first finished session is already sent.
+    let queue = Queue {
+        sessions_after_refresh: true,
+        ..Queue::new()
+    };
+    let kinds = kinds_sent(
+        &[],
+        queue,
+        vec![(Event::Session(NotificationKind::Finished), false)],
+    )
+    .await;
+    assert_eq!(kinds, [Some(Kind::Finished)]);
 }

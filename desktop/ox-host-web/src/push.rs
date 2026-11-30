@@ -540,6 +540,11 @@ trait QueueRelay: Send + Sync {
     fn session_events(&self) -> bool {
         false
     }
+    /// Follow a setting that changed since the last send, so the two answers
+    /// above describe the service the next alert goes to.
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
     fn queue<'a>(
         &'a self,
         notification: &'a Notification,
@@ -573,6 +578,12 @@ impl QueueRelay for ConfiguredQueueRelay {
 
     fn session_events(&self) -> bool {
         self.client.lock().unwrap().is_stateless()
+    }
+
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.current().await;
+        })
     }
 
     fn queue<'a>(
@@ -660,6 +671,7 @@ async fn native_notifications<F>(
     F: Future<Output = bool>,
 {
     while let Some(ask) = rx.recv().await {
+        relay.refresh().await;
         if !ask.live() || (ask.done.is_none() && !relay.session_events()) {
             continue;
         }
