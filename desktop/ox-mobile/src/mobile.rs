@@ -4653,6 +4653,10 @@ impl Render for Mobile {
                             .child(scene.label()),
                     )
             });
+        #[cfg(target_os = "ios")]
+        let alert_offer = self.alert_offer(cx);
+        #[cfg(not(target_os = "ios"))]
+        let alert_offer: Option<AnyElement> = None;
         let bottom_bar = self.bottom_nav_bar(palette, insets, cx);
         let body_bottom = if bottom_bar.is_some() {
             padding
@@ -4709,6 +4713,7 @@ impl Render for Mobile {
                             cx,
                         ))
                     })
+                    .when_some(alert_offer, |root, offer| root.child(offer))
                     .child(body),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
