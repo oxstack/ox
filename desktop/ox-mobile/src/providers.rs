@@ -7,6 +7,7 @@
 //! tests and validates changes. API key values stay on the host.
 use crate::provider_setup::ProviderPreset;
 use crate::{
+    arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::keyboard,
     provider_setup::{
@@ -76,6 +77,7 @@ struct ModelEditor {
     target: ModelTarget,
     revision: String,
     name: Entity<InputState>,
+    alias: Option<Entity<InputState>>,
     context: Entity<InputState>,
     input_types: Option<InputTypes>,
     _subscriptions: Vec<Subscription>,
@@ -341,9 +343,14 @@ impl Providers {
                 .unwrap_or_default();
             context.update(cx, |input, cx| input.set_value(tokens, window, cx));
         }
-        let id_input = match &target {
-            ModelTarget::Existing(_) => None,
-            ModelTarget::New(input) => Some(input),
+        let (id_input, alias) = match &target {
+            ModelTarget::Existing(model) => (
+                None,
+                model.alias.editable_value().map(|alias| {
+                    cx.new(|cx| InputState::new(window, cx).default_value(alias.to_owned()))
+                }),
+            ),
+            ModelTarget::New(input) => (Some(input), None),
         };
         let input_types = match &target {
             ModelTarget::Existing(model) => model.input_types.choice(),
@@ -354,6 +361,7 @@ impl Providers {
         let subscriptions = [&name, &context]
             .into_iter()
             .chain(id_input)
+            .chain(alias.as_ref())
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
                     keyboard(event);
@@ -366,6 +374,7 @@ impl Providers {
             target,
             revision: revision.to_owned(),
             name,
+            alias,
             context,
             input_types,
             _subscriptions: subscriptions,
@@ -388,6 +397,7 @@ impl Providers {
         }
         let name = editor.name.read(cx).value();
         let context = editor.context.read(cx).value();
+        let alias = editor.alias.as_ref().map(|input| input.read(cx).value());
         let (request, notice) = match &editor.target {
             ModelTarget::Existing(original) => (
                 provider_setup::edit_static_model(
@@ -397,6 +407,7 @@ impl Providers {
                     name.as_ref(),
                     context.as_ref(),
                     editor.input_types,
+                    alias.as_deref(),
                 ),
                 format!(
                     "Updated {} on the host.",
@@ -636,6 +647,7 @@ impl Providers {
         };
         let stale = self.revision != editor.revision;
         let fields_disabled = self.busy || stale;
+        let error = self.message.as_ref().filter(|message| !message.success);
         let removable = match &editor.target {
             ModelTarget::Existing(model) if self.model_removal_request(editor).is_some() => {
                 Some(model.clone())
@@ -665,6 +677,25 @@ impl Providers {
                 ))
             })
             .child(field("Display name", &editor.name, fields_disabled, cx))
+            .when(id_input.is_none(), |form| match &editor.alias {
+                Some(alias) => form
+                    .child(field("Model alias (optional)", alias, fields_disabled, cx))
+                    .child(hint(
+                        "Leave blank for the default alias. Enter keys in Provider API keys.",
+                        cx,
+                    ))
+                    .when(
+                        matches!(&editor.target, ModelTarget::Existing(model)
+                            if model.alias.editable_value().is_some_and(|alias| !alias.is_empty())),
+                        |form| {
+                            form.child(hint(
+                                "Favorites and existing sessions keep the alias they saved.",
+                                cx,
+                            ))
+                        },
+                    ),
+                None => form.child(hint("The model alias is managed on the host.", cx)),
+            })
             .child(field(
                 "Context window (optional)",
                 &editor.context,
@@ -672,6 +703,15 @@ impl Providers {
                 cx,
             ))
             .child(self.model_input_types(editor, fields_disabled, cx))
+            .when_some(error, |form, message| {
+                form.child(arcade::banner(
+                    Palette::get(cx),
+                    Tone::Error,
+                    "MODEL SETTINGS",
+                    message.text.clone(),
+                    cx,
+                ))
+            })
             .child(
                 button("save-static-model", "Save model settings")
                     .primary()
@@ -869,6 +909,12 @@ impl Render for Providers {
                 .child(catalog.clone());
         }
         let busy = self.busy;
+        let message = self.message.as_ref().filter(|message| {
+            message.success
+                || self.model_editor.is_none()
+                || !self.loaded
+                || !self.registry_readable
+        });
         let mut view = scroll("providers")
             .child(
                 div()
@@ -876,7 +922,7 @@ impl Render for Providers {
                     .text_color(cx.theme().muted_foreground)
                     .child("API keys stay on the host. Connection tests use the provider settings saved there."),
             )
-            .when_some(self.message.as_ref(), |view, message| {
+            .when_some(message, |view, message| {
                 view.child(
                     div()
                         .text_sm()
