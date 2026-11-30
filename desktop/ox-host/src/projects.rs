@@ -420,7 +420,13 @@ fn apply(
             if let Some(name) = name {
                 p.name = rules::name(&name)?;
             }
-            if let Some(typed) = typed {
+            // The shown repository sent back unchanged keeps what was saved: it is not
+            // read again, so an identity its display cannot express is never lost.
+            let unchanged = typed.as_ref().is_some_and(|t| {
+                t.as_deref().map(str::trim).filter(|t| !t.is_empty()) == p.repository.as_deref()
+                    && p.repository.is_some()
+            });
+            if let Some(typed) = typed.filter(|_| !unchanged) {
                 let resolved = match typed.as_deref().map(str::trim) {
                     Some(typed) if !typed.is_empty() => Some(repository(typed)?),
                     _ => None,
@@ -1493,6 +1499,63 @@ mod tests {
             Some(ox_desk_core::desktop_behavior::WorkerApprovals::Operator)
         );
         assert_eq!(load(&state).unwrap().revision, first.revision + 1);
+    }
+
+    #[test]
+    fn sending_the_shown_repository_back_keeps_its_identity() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        // A saved identity its display cannot express, such as one an older OX wrote.
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!({"version": 2, "projects": [{
+                "id": "p1", "name": "OX", "folders": [ox],
+                "repository": "git.example.test:8443/Team/Tool", "repository_id": "saved-id"
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let set = |repo: &str| {
+            edit(
+                &state,
+                update(
+                    "p1",
+                    Change {
+                        repository: Some(Some(repo.into())),
+                        ..Change::default()
+                    },
+                ),
+            )
+            .unwrap()
+            .1
+            .remove(0)
+        };
+        let p = set(" git.example.test:8443/Team/Tool ");
+        assert_eq!(p.repository_id.as_deref(), Some("saved-id"));
+        assert_eq!(
+            p.repository.as_deref(),
+            Some("git.example.test:8443/Team/Tool")
+        );
+        cli(
+            &state,
+            &["set-repo", "OX", "git.example.test:8443/Team/Tool"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            read(&state).unwrap()[0].repository_id.as_deref(),
+            Some("saved-id")
+        );
+        // A different value is read and saved.
+        let p = set("https://git.example.test:8443/Team/Tool");
+        let expected =
+            ox_host_service::checkout::repository("https://git.example.test:8443/Team/Tool")
+                .unwrap();
+        assert_eq!(p.repository_id, Some(expected.id.clone()));
+        assert_eq!(p.repository, Some(expected.display.clone()));
+        // And its new display, sent back, keeps that identity.
+        let p = set(&expected.display);
+        assert_eq!(p.repository_id, Some(expected.id));
     }
 
     #[test]

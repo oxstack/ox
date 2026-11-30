@@ -30,9 +30,14 @@ pub fn origin_repository(project: &Path) -> Option<Repository> {
 /// Reads what a person typed for a repository: `owner/repo` (on GitHub),
 /// `host/owner/repo`, an https, ssh or git URL, or an scp-style `git@host:owner/repo`.
 pub fn repository(input: &str) -> Option<Repository> {
+    remote_repository(&typed(input)?)
+}
+
+/// The remote a typed repository names.
+fn typed(input: &str) -> Option<String> {
     let input = input.trim();
     if input.contains("://") || input.contains(':') {
-        return remote_repository(input);
+        return Some(input.to_owned());
     }
     let parts: Vec<_> = input.trim_end_matches('/').split('/').collect();
     if parts
@@ -42,26 +47,64 @@ pub fn repository(input: &str) -> Option<Repository> {
         return None;
     }
     match parts.as_slice() {
-        [owner, _] if !owner.contains('.') => {
-            remote_repository(&format!("https://github.com/{input}"))
-        }
-        [host, _, ..] if host.contains('.') => remote_repository(&format!("https://{input}")),
+        [owner, _] if !owner.contains('.') => Some(format!("https://github.com/{input}")),
+        [host, _, ..] if host.contains('.') => Some(format!("https://{input}")),
         _ => None,
     }
 }
 
+/// Whether `display`, typed back in, names the repository with identity `id`.
+fn reads_back(display: &str, id: &str) -> bool {
+    typed(display).and_then(|r| identity(&r)).as_deref() == Some(id)
+}
+
+/// The display is the short `host/path` where that reads back as the same repository,
+/// and otherwise keeps the scheme, port, SSH login, absolute scp path or query that
+/// tells it apart, so saving the shown text again never changes the identity.
+/// Passwords and token parameters, which never count toward the identity, are left out.
 fn remote_repository(remote: &str) -> Option<Repository> {
     let parsed = parse(remote)?;
-    let mut display = parsed.host.to_string();
-    if let Some(port) = parsed.port {
-        display.push_str(&format!(":{port}"));
+    let id = digest(&parsed);
+    let short = format!("{}/{}", parsed.host, parsed.path);
+    let display = [short.clone(), full(&parsed, remote.contains("://"))]
+        .into_iter()
+        .find(|d| reads_back(d, &id))
+        .unwrap_or(short);
+    Some(Repository { display, id })
+}
+
+/// Everything identity-bearing in `parsed`, as a URL or in scp form.
+fn full(parsed: &Parsed, url_form: bool) -> String {
+    let Parsed {
+        url,
+        absolute_scp,
+        host,
+        port,
+        path,
+    } = parsed;
+    let login = match (url.scheme(), url.username()) {
+        ("ssh", name) if !matches!(name, "" | "git") => format!("{name}@"),
+        _ => String::new(),
+    };
+    if !url_form {
+        let root = if *absolute_scp { "/" } else { "" };
+        return format!("{login}{host}:{root}{path}");
     }
-    display.push('/');
-    display.push_str(&parsed.path);
-    Some(Repository {
-        display,
-        id: digest(&parsed),
-    })
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    let query: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, _)| !matches!(k.as_ref(), "access_token" | "token"))
+        .collect();
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        let mut q = url::form_urlencoded::Serializer::new(String::from("?"));
+        for (k, v) in &query {
+            q.append_pair(k, v);
+        }
+        q.finish()
+    };
+    format!("{}://{login}{host}{port}/{path}{query}", url.scheme())
 }
 
 struct Parsed {
@@ -250,7 +293,8 @@ mod tests {
             );
         }
         let other = repository("https://git.example.test:8443/Team/Tool.git").unwrap();
-        assert_eq!(other.display, "git.example.test:8443/Team/Tool");
+        // `host:8443/...` would read back as an scp path, so the port keeps its scheme.
+        assert_eq!(other.display, "https://git.example.test:8443/Team/Tool");
         assert_eq!(
             Some(other.id),
             identity("https://git.example.test:8443/Team/Tool")
@@ -271,5 +315,49 @@ mod tests {
         ] {
             assert_eq!(repository(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_display_reads_back_as_the_same_repository() {
+        for typed in [
+            "oxstack/ox",
+            "github.com/OxStack/OX",
+            "git.example.test/Team/Tool",
+            "https://github.com/oxstack/ox.git",
+            "https://git.example.test:8443/Team/Tool",
+            "http://git.example.test:8080/Team/Tool",
+            "https://user:secret@git.example.test/Team/Tool?token=t",
+            "https://git.example.test/Team/Tool?repository=elsewhere&access_token=t",
+            "ssh://git@git.example.test:2222/Team/Tool.git",
+            "ssh://deploy@git.example.test/Team/Tool",
+            "ssh://deploy@git.example.test:2222/Team/Tool",
+            "git://git.example.test:9419/Team/Tool",
+            "git@github.com:oxstack/ox.git",
+            "git@git.example.test:Team/Tool.git",
+            "guest@git.example.test:Team/Tool",
+            "git@git.example.test:/srv/Team/Tool.git",
+            "git@git.example.test:8443/Team/Tool",
+            "git@[2001:db8::1]:Team/Tool",
+            "https://[2001:db8::1]:8443/Team/Tool",
+        ] {
+            let first = repository(typed).unwrap_or_else(|| panic!("{typed}"));
+            let again = repository(&first.display).unwrap_or_else(|| panic!("{}", first.display));
+            assert_eq!(again, first, "{typed} -> {}", first.display);
+            for secret in ["secret", "token=", "access_token"] {
+                assert!(!first.display.contains(secret), "{}", first.display);
+            }
+        }
+        assert_eq!(
+            repository("ssh://deploy@git.example.test/Team/Tool")
+                .unwrap()
+                .display,
+            "ssh://deploy@git.example.test/Team/Tool"
+        );
+        assert_eq!(
+            repository("git@git.example.test:/srv/Tool")
+                .unwrap()
+                .display,
+            "git.example.test:/srv/Tool"
+        );
     }
 }
