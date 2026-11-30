@@ -76,6 +76,9 @@ fn valid_upload(image: &ox_desk_core::mentions::ImageInput) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
         })
 }
+/// Why the bridge does not forward a project edit, for the client that sent one.
+pub(crate) const EDIT_PROJECT_SIGNED: &str = "Project edits change host settings, so they need a signed settings request. Update this app, then try again.";
+
 #[derive(Default)]
 pub(crate) struct Access {
     class: crate::admin::DeviceClass,
@@ -185,6 +188,13 @@ impl Access {
                 Some(id.clone()),
                 "This checkout or route is no longer available on this host.".into(),
             ));
+        }
+        if let Client::EditProject { id, .. } = req
+            && self.ready
+            && !id.is_empty()
+            && id.len() <= 96
+        {
+            return Some((Some(id.clone()), EDIT_PROJECT_SIGNED.into()));
         }
         if let Client::Subscribe {
             scope: Some(scope), ..
@@ -307,15 +317,10 @@ impl Access {
             }
             // A read-only listing of the host's live processes, answered by `Server::Processes`.
             Client::ListProcesses { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
-            // A paired phone or desktop is the same user as the host's own desktop, so it
-            // manages project definitions, worker rules included, and asks for scratch
-            // folders exactly as that desktop does. The host validates every edit and
-            // answers this connection only.
-            Client::EditProject { id, .. } | Client::NewScratch { id }
-                if self.ready && id.len() <= 96 && !id.is_empty() =>
-            {
-                true
-            }
+            // A new empty scratch folder, like opening a session, is not configuration.
+            // Project edits are, so they travel as signed settings requests
+            // (`project_edits.rs`) and `invalid` answers this frame with where to send it.
+            Client::NewScratch { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
             Client::Subscribe {
                 scope, terminal, ..
             } if self.ready && !terminal => {
@@ -560,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_device_edits_projects_and_asks_for_scratch_folders_after_the_hello() {
+    fn project_edits_need_a_signed_request_and_scratch_folders_follow_the_hello() {
         use ox_desk_core::host_protocol::{ProjectEdit, ProjectWorkers};
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(
@@ -588,18 +593,27 @@ mod tests {
             host: None,
         })
         .unwrap();
-        let edit = |id: &str| Client::EditProject {
+        let rules = |id: &str| Client::EditProject {
             id: id.into(),
             edit: ProjectEdit::Update {
                 project: "p1".into(),
                 name: None,
-                repository: Some(None),
-                folders: Some(vec!["/w/ox".into()]),
+                repository: None,
+                folders: None,
                 workers: Some(ProjectWorkers {
                     yolo_grant: Some(true),
                     ..Default::default()
                 }),
             },
+            revision: None,
+        };
+        let pin = || Client::EditProject {
+            id: "e2".into(),
+            edit: ProjectEdit::Pin {
+                project: "p1".into(),
+                pinned: true,
+            },
+            revision: Some(3),
         };
         let scratch = |id: &str| Client::NewScratch { id: id.into() };
         for class in [
@@ -610,18 +624,21 @@ mod tests {
                 class,
                 ..Access::default()
             };
-            assert!(!a.permit(&app, &edit("e1")), "refused before the hello");
-            assert!(!a.permit(&app, &scratch("s1")));
+            assert!(!a.permit(&app, &scratch("s1")), "refused before the hello");
             assert!(a.permit(&app, &Client::Hello { version: VERSION }));
             a.host(&app, &hello).unwrap();
-            // Every edit, worker rules included, goes to the host, which validates it.
-            assert!(a.permit(&app, &edit("e1")));
             assert!(a.permit(&app, &scratch("s1")));
-            assert!(!a.permit(&app, &edit("")), "an empty id cannot be answered");
-            assert!(!a.permit(&app, &edit(&"x".repeat(97))));
             assert!(!a.permit(&app, &scratch("")));
+            // No project edit is forwarded unsigned, worker rules least of all. The
+            // client is told where to send it and the socket stays open.
+            for edit in [rules("e1"), pin()] {
+                assert!(!a.permit(&app, &edit));
+                let (id, message) = a.invalid(&app, &edit).unwrap();
+                assert!(id.is_some());
+                assert_eq!(message, EDIT_PROJECT_SIGNED);
+            }
             assert!(
-                a.invalid(&app, &edit("")).is_none(),
+                a.invalid(&app, &rules("")).is_none(),
                 "a malformed request closes the socket like other protocol violations"
             );
         }

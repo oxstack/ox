@@ -745,6 +745,7 @@ mod tests {
             project: Some("p1".into()),
             projects: vec![project("p1", &["/a"])],
             notes: vec![],
+            revision: None,
         };
         assert!(
             matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1")

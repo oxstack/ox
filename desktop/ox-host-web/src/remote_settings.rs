@@ -395,6 +395,14 @@ pub(super) async fn settings(
         }
         return Ok(Json(data));
     }
+    // Project definitions, worker rules included, are host configuration: the
+    // signature above covers this exact edit, and the session host applies it.
+    if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        return super::project_edits::apply(&app, &id, request).await;
+    }
     if let Ok(action) = serde_json::from_str::<super::worker_links::Action>(text) {
         return super::worker_links::apply(app, id, action).await;
     }
@@ -1136,6 +1144,113 @@ mod lookup_tests {
             .await
             .unwrap();
         });
+    }
+
+    /// A session host that stores projects: it answers one hello and one edit,
+    /// and hands the test the edit it received.
+    async fn serve_projects(socket: PathBuf) -> tokio::task::JoinHandle<Client> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            let hello: Client =
+                serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
+                    .unwrap();
+            assert!(matches!(hello, Client::Hello { .. }));
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec!["projects".into()],
+                    routes: vec![],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let edit: Client =
+                serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
+                    .unwrap();
+            let Client::EditProject { id, .. } = &edit else {
+                panic!("an edit");
+            };
+            crate::bridge::write(
+                &mut writer,
+                &Server::Projects {
+                    id: id.clone(),
+                    project: Some("p1".into()),
+                    projects: vec![],
+                    notes: vec!["kept".into()],
+                    revision: Some(4),
+                },
+            )
+            .await
+            .unwrap();
+            edit
+        })
+    }
+
+    #[tokio::test]
+    async fn a_signed_worker_rule_edit_reaches_the_host_once() {
+        use ox_desk_core::host_protocol::{ProjectEdit, ProjectWorkers};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let host = serve_projects(socket).await;
+        let edit = ProjectEdit::Update {
+            project: "p1".into(),
+            name: None,
+            repository: None,
+            folders: None,
+            workers: Some(ProjectWorkers {
+                yolo_grant: Some(true),
+                ..Default::default()
+            }),
+        };
+        let request = json!({"action":"edit_project","edit":edit,"revision":3}).to_string();
+        let envelope = signed(&app, &id, &key, &request);
+        let replay = Envelope {
+            proof: Proof {
+                nonce: envelope.proof.nonce.clone(),
+                signature: envelope.proof.signature.clone(),
+            },
+            request: request.clone().into(),
+        };
+        // A signature for other text does not carry this edit.
+        let mut tampered = signed(&app, &id, &key, &request);
+        tampered.request = request.replace("true", "false").into();
+        assert_eq!(
+            call(app.clone(), &cookie, tampered).await.unwrap_err(),
+            DENY
+        );
+        let reply = call(app.clone(), &cookie, envelope).await.unwrap().0;
+        assert_eq!(
+            reply,
+            json!({"project":"p1","projects":[],"notes":["kept"],"revision":4})
+        );
+        let Client::EditProject {
+            edit: received,
+            revision,
+            ..
+        } = host.await.unwrap()
+        else {
+            panic!("an edit");
+        };
+        assert_eq!(received, edit, "the host gets the edit exactly as signed");
+        assert_eq!(revision, Some(3));
+        // The challenge was used up: the same signed request is refused.
+        assert_eq!(call(app.clone(), &cookie, replay).await.unwrap_err(), DENY);
+        // The client helper reads the same answer.
+        let reply: crate::client::ProjectEditReply = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.revision, Some(4));
     }
 
     #[tokio::test]

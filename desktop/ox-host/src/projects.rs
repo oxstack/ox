@@ -7,7 +7,7 @@
 use ox_desk_core::{
     host_protocol::{Project, ProjectEdit},
     projects as rules,
-    state_file::try_update_preference_at,
+    state_file::write_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -38,6 +38,9 @@ struct Stored {
 #[derive(Debug, Serialize, Deserialize)]
 struct Current {
     version: u32,
+    /// Raised by every saved edit, so a client can tell its view is out of date.
+    #[serde(default)]
+    revision: u64,
     projects: Vec<Stored>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -63,25 +66,24 @@ impl<'de> Deserialize<'de> for OnDisk {
     }
 }
 impl OnDisk {
-    fn empty() -> Self {
-        OnDisk::Current(Current {
-            version: VERSION,
-            projects: Vec::new(),
-            extra: Map::new(),
-        })
-    }
-    fn into_current(self) -> Current {
+    /// The saved form. `resolve` reads each legacy folder's `origin` remote, which runs
+    /// git, so only a listing or the first save asks for it, never the engine thread.
+    fn into_current(self, resolve: bool) -> Current {
         match self {
             OnDisk::Current(mut current) => {
                 current.version = current.version.max(VERSION);
+                for stored in &mut current.projects {
+                    stored.project.yolo_grant_folders.clear();
+                }
                 current
             }
             OnDisk::Legacy(paths) => Current {
                 version: VERSION,
+                revision: 0,
                 projects: rules::dedup_folders(paths)
                     .into_iter()
                     .map(|path| Stored {
-                        project: legacy(path),
+                        project: legacy(path, resolve),
                         extra: Map::new(),
                     })
                     .collect(),
@@ -93,13 +95,12 @@ impl OnDisk {
 
 /// A registered path from before projects had names. The id depends only on the path,
 /// so it stays the same on every read until an edit saves it.
-fn legacy(path: PathBuf) -> Project {
+fn legacy(path: PathBuf, resolve: bool) -> Project {
     let mut digest = Sha256::new();
     digest.update(b"ox-project-v1\0");
     digest.update(path.as_os_str().as_encoded_bytes());
     let id = format!("{:x}", digest.finalize())[..32].to_owned();
-    let repository = path
-        .is_dir()
+    let repository = (resolve && path.is_dir())
         .then(|| ox_host_service::checkout::origin_repository(&path))
         .flatten();
     Project {
@@ -126,26 +127,80 @@ fn unreadable(path: &Path, e: io::Error) -> io::Error {
     }
 }
 
-/// The projects defined on this host. A file OX cannot read is an error.
+/// Parses the file's bytes and checks the rules every saved set of projects keeps.
+fn parse(path: &Path, bytes: &[u8], resolve: bool) -> io::Result<Current> {
+    let disk: OnDisk = serde_json::from_slice(bytes).map_err(|e| unreadable(path, e.into()))?;
+    let current = disk.into_current(resolve);
+    let projects: Vec<_> = current.projects.iter().map(|s| s.project.clone()).collect();
+    rules::validate(&projects).map_err(|e| {
+        io::Error::other(format!("OX cannot use {}: {e} {REPAIR}", path.display()))
+    })?;
+    Ok(current)
+}
+
+/// The saved projects and the file's revision.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Snapshot {
+    pub projects: Vec<Project>,
+    pub revision: u64,
+}
+
+fn snapshot(current: &Current) -> Snapshot {
+    Snapshot {
+        projects: current.projects.iter().map(|s| s.project.clone()).collect(),
+        revision: current.revision,
+    }
+}
+
+/// The projects defined on this host. A file OX cannot read or use is an error.
 pub(crate) fn read(dir: &Path) -> io::Result<Vec<Project>> {
+    load(dir).map(|s| s.projects)
+}
+
+/// The projects and revision, without running git. Kept in memory until the file is
+/// replaced or changed (its device, inode, size and modification time), so the engine
+/// may ask on every launch and status without reading the file again.
+pub(crate) fn load(dir: &Path) -> io::Result<Snapshot> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (u64, u64, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (Key, Result<Snapshot, String>)>>> =
+        OnceLock::new();
     let path = dir.join(FILE);
-    let file = match fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
         Err(e) => return Err(e),
     };
-    let disk: OnDisk = serde_json::from_reader(io::BufReader::new(file))
-        .map_err(|e| unreadable(&path, e.into()))?;
-    Ok(disk
-        .into_current()
-        .projects
-        .into_iter()
-        .map(|s| s.project)
-        .map(|mut p| {
-            p.yolo_grant_folders.clear();
-            p
-        })
-        .collect())
+    let key = (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, hit)) = cache.lock().unwrap().get(&path)
+        && *k == key
+    {
+        return hit.clone().map_err(io::Error::other);
+    }
+    let result = match fs::read(&path) {
+        Ok(bytes) => parse(&path, &bytes, false).map(|c| snapshot(&c)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
+        Err(e) => return Err(e),
+    }
+    .map_err(|e| e.to_string());
+    cache
+        .lock()
+        .unwrap()
+        .insert(path, (key, result.clone()));
+    result.map_err(io::Error::other)
+}
+
+/// `load` with each legacy folder's repository read from git. For a listing, off the
+/// engine thread.
+fn load_resolved(dir: &Path) -> io::Result<Snapshot> {
+    let path = dir.join(FILE);
+    match fs::read(&path) {
+        Ok(bytes) => parse(&path, &bytes, true).map(|c| snapshot(&c)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Fills each project's `yolo_grant_folders`: the host's `yolo_grant_projects` entries
@@ -174,36 +229,101 @@ fn annotate_with(granted: &[PathBuf], projects: &mut [Project]) {
     }
 }
 
-/// Applies an edit and saves it. Returns the project created or changed and every project.
-pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
-    edit_with_notes(dir, edit).map(|(changed, projects, _)| (changed, projects))
+/// What a saved edit reports.
+#[derive(Debug)]
+pub(crate) struct Saved {
+    /// The project created or changed; None after a delete or a repair.
+    pub changed: Option<String>,
+    pub projects: Vec<Project>,
+    /// Sentences a repair reports. Empty for every other edit.
+    pub notes: Vec<String>,
+    pub revision: u64,
 }
 
-/// `edit`, with the sentences a repair reports.
-pub(crate) fn edit_with_notes(
+/// The refusal for an edit made against an older view of the projects.
+pub(crate) const STALE: &str = "Projects changed on the host. Refresh and try again.";
+
+/// Runs `change` on the saved projects under the file lock every writer takes, and saves
+/// the result with the next revision when it returns true. Nothing is written otherwise.
+fn locked<R>(
     dir: &Path,
-    edit: ProjectEdit,
-) -> io::Result<(Option<String>, Vec<Project>, Vec<String>)> {
-    if matches!(edit, ProjectEdit::Repair {}) {
-        return repair::repair(dir).map(|(projects, notes)| (None, projects, notes));
-    }
+    change: impl FnOnce(&mut Current) -> io::Result<(bool, R)>,
+) -> io::Result<(R, Snapshot)> {
     let path = dir.join(FILE);
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut current = match fs::read(&path) {
+        Ok(bytes) => parse(&path, &bytes, true)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Current {
+            version: VERSION,
+            revision: 0,
+            projects: Vec::new(),
+            extra: Map::new(),
+        },
+        Err(e) => return Err(e),
+    };
+    let (write, result) = change(&mut current)?;
+    if write {
+        current.revision += 1;
+        write_json(&path, &OnDisk::Current(Current {
+            version: current.version,
+            revision: current.revision,
+            projects: current.projects.clone(),
+            extra: current.extra.clone(),
+        }))?;
+    }
+    Ok((result, snapshot(&current)))
+}
+
+/// Applies an edit and saves it. Returns the project created or changed and every project.
+pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
+    edit_at(dir, edit, None).map(|s| (s.changed, s.projects))
+}
+
+/// Applies an edit made against `revision`, when given, and saves it.
+pub(crate) fn edit_at(dir: &Path, edit: ProjectEdit, revision: Option<u64>) -> io::Result<Saved> {
+    if matches!(edit, ProjectEdit::Repair {}) {
+        return repair::repair(dir);
+    }
+    edit_from(dir, revision, move |_| Ok(Some(edit)))
+}
+
+/// Builds an edit from the projects as saved, under the file lock, and applies it. So a
+/// change read from the projects and written back cannot undo a concurrent edit.
+pub(crate) fn edit_from(
+    dir: &Path,
+    revision: Option<u64>,
+    build: impl FnOnce(&[Project]) -> io::Result<Option<ProjectEdit>>,
+) -> io::Result<Saved> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    try_update_preference_at(&path, OnDisk::empty, |disk: OnDisk| {
-        let mut current = disk.into_current();
-        for stored in &mut current.projects {
-            stored.project.yolo_grant_folders.clear();
+    let (changed, snapshot) = locked(dir, |current| {
+        if revision.is_some_and(|r| r != current.revision) {
+            return Err(io::Error::other(STALE));
         }
+        let projects: Vec<_> = current.projects.iter().map(|s| s.project.clone()).collect();
+        let Some(edit) = build(&projects)? else {
+            return Ok((false, None));
+        };
         let changed = apply(&mut current.projects, edit, now, || {
             uuid::Uuid::new_v4().simple().to_string()
         })
         .map_err(io::Error::other)?;
-        let projects = current.projects.iter().map(|s| s.project.clone()).collect();
-        Ok((OnDisk::Current(current), (changed, projects, Vec::new())))
+        Ok((true, changed))
+    })?;
+    Ok(Saved {
+        changed,
+        projects: snapshot.projects,
+        notes: Vec::new(),
+        revision: snapshot.revision,
     })
-    .map_err(|e| unreadable(&path, e))
 }
 
 fn folder(path: &Path) -> Result<PathBuf, String> {
@@ -386,15 +506,17 @@ pub(crate) fn listing(
     state_dir: &Path,
     scopes: BTreeSet<PathBuf>,
 ) -> (ox_desk_core::host_protocol::ProjectDirectory, Vec<String>) {
-    let (projects, errors) = match read(state_dir) {
-        Ok(projects) => (projects, Vec::new()),
-        Err(e) => (Vec::new(), vec![e.to_string()]),
+    let (snapshot, errors) = match load_resolved(state_dir) {
+        Ok(snapshot) => (Some(snapshot), Vec::new()),
+        Err(e) => (None, vec![e.to_string()]),
     };
+    let revision = snapshot.as_ref().map(|s| s.revision);
+    let mut projects = snapshot.map(|s| s.projects).unwrap_or_default();
     let mut directory = build(config, &projects, scopes, None);
-    let mut projects = projects;
     annotate(config, &mut projects);
     directory.projects = projects;
     directory.projects_error = errors.first().cloned();
+    directory.projects_revision = revision;
     (directory, errors)
 }
 
@@ -428,6 +550,7 @@ fn build(
         routes,
         projects: Vec::new(),
         projects_error: None,
+        projects_revision: None,
     }
 }
 
@@ -489,15 +612,23 @@ fn absolute(path: &str) -> io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
+/// An edit built from the projects as saved, under the file lock.
+type Build<'a> = Box<dyn FnOnce(&[Project]) -> io::Result<Option<ProjectEdit>> + 'a>;
+
 pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let find = |key: &str| -> io::Result<Project> {
-        rules::find(&read(dir)?, key)
+    let find = |projects: &[Project], key: &str| -> io::Result<Project> {
+        rules::find(projects, key)
             .cloned()
             .map_err(io::Error::other)
     };
-    let edit = match args.as_slice() {
-        [] | ["list"] => None,
+    // The project whose worker rules are printed after the edit, if any.
+    let mut workers_of: Option<String> = None;
+    let build: Build = match args.as_slice() {
+        [] | ["list"] => {
+            print!("{}", summary(&read(dir)?));
+            return Ok(());
+        }
         ["list", "--json"] => {
             println!("{}", serde_json::to_string_pretty(&read(dir)?)?);
             return Ok(());
@@ -506,39 +637,54 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
+        ["repair"] => {
+            let saved = repair::repair(dir)?;
+            for note in &saved.notes {
+                println!("{note}");
+            }
+            if saved.notes.is_empty() {
+                println!("The projects file is readable. Nothing to repair.");
+            }
+            print!("{}", summary(&saved.projects));
+            return Ok(());
+        }
         ["add", path] => {
             let path = folder(&absolute(path)?).map_err(io::Error::other)?;
-            if read(dir)?.iter().any(|p| p.folders.contains(&path)) {
-                None
-            } else {
-                Some(ProjectEdit::Create {
-                    name: rules::folder_name(&path),
-                    repository: None,
-                    folders: vec![path],
-                })
-            }
+            Box::new(move |projects| {
+                Ok((!projects.iter().any(|p| p.folders.contains(&path))).then(|| {
+                    ProjectEdit::Create {
+                        name: rules::folder_name(&path),
+                        repository: None,
+                        folders: vec![path],
+                    }
+                }))
+            })
         }
         ["remove", path] => {
             let path = absolute(path)?;
             let path = path.canonicalize().unwrap_or(path);
-            read(dir)?
-                .into_iter()
-                .find(|p| p.folders.contains(&path))
-                .map(|p| {
-                    if p.folders.len() == 1 {
-                        ProjectEdit::Delete { project: p.id }
-                    } else {
-                        update(
-                            p.id,
-                            Change {
-                                folders: Some(
-                                    p.folders.into_iter().filter(|f| *f != path).collect(),
-                                ),
-                                ..Change::default()
-                            },
-                        )
-                    }
-                })
+            Box::new(move |projects| {
+                Ok(projects
+                    .iter()
+                    .find(|p| p.folders.contains(&path))
+                    .map(|p| {
+                        if p.folders.len() == 1 {
+                            ProjectEdit::Delete {
+                                project: p.id.clone(),
+                            }
+                        } else {
+                            update(
+                                p.id.clone(),
+                                Change {
+                                    folders: Some(
+                                        p.folders.iter().filter(|f| **f != path).cloned().collect(),
+                                    ),
+                                    ..Change::default()
+                                },
+                            )
+                        }
+                    }))
+            })
         }
         ["create", name, rest @ ..] => {
             let (repository, paths) = match rest {
@@ -548,115 +694,120 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
             if paths.is_empty() || paths.iter().any(|p| p.starts_with('-')) {
                 return Err(io::Error::other(USAGE));
             }
-            Some(ProjectEdit::Create {
+            let edit = ProjectEdit::Create {
                 name: name.to_string(),
                 repository,
                 folders: paths
                     .iter()
                     .map(|p| absolute(p))
                     .collect::<io::Result<_>>()?,
-            })
+            };
+            Box::new(move |_| Ok(Some(edit)))
         }
-        ["rename", project, name] => Some(update(
-            find(project)?.id,
-            Change {
-                name: Some(name.to_string()),
-                ..Change::default()
-            },
-        )),
+        ["rename", project, name] => Box::new(move |projects| {
+            Ok(Some(update(
+                find(projects, project)?.id,
+                Change {
+                    name: Some(name.to_string()),
+                    ..Change::default()
+                },
+            )))
+        }),
         ["add-folder" | "remove-folder", project, paths @ ..] if !paths.is_empty() => {
-            let p = find(project)?;
+            let adding = args[0] == "add-folder";
             let paths = paths
                 .iter()
                 .map(|p| absolute(p))
                 .collect::<io::Result<Vec<_>>>()?;
-            let folders = if args[0] == "add-folder" {
-                p.folders.iter().cloned().chain(paths).collect()
-            } else {
-                let paths: Vec<_> = paths
-                    .into_iter()
-                    .map(|p| p.canonicalize().unwrap_or(p))
-                    .collect();
-                p.folders
-                    .iter()
-                    .filter(|f| !paths.contains(f))
-                    .cloned()
-                    .collect()
-            };
-            Some(update(
-                p.id,
+            Box::new(move |projects| {
+                let p = find(projects, project)?;
+                let folders = if adding {
+                    p.folders.iter().cloned().chain(paths).collect()
+                } else {
+                    let paths: Vec<_> = paths
+                        .into_iter()
+                        .map(|p| p.canonicalize().unwrap_or(p))
+                        .collect();
+                    p.folders
+                        .iter()
+                        .filter(|f| !paths.contains(f))
+                        .cloned()
+                        .collect()
+                };
+                Ok(Some(update(
+                    p.id,
+                    Change {
+                        folders: Some(folders),
+                        ..Change::default()
+                    },
+                )))
+            })
+        }
+        ["set-repo", project, repo] => Box::new(move |projects| {
+            Ok(Some(update(
+                find(projects, project)?.id,
                 Change {
-                    folders: Some(folders),
+                    repository: Some((*repo != "--clear").then(|| repo.to_string())),
                     ..Change::default()
                 },
-            ))
-        }
-        ["set-repo", project, repo] => Some(update(
-            find(project)?.id,
-            Change {
-                repository: Some((*repo != "--clear").then(|| repo.to_string())),
-                ..Change::default()
-            },
-        )),
-        [action @ ("pin" | "unpin"), project] => Some(ProjectEdit::Pin {
-            project: find(project)?.id,
-            pinned: *action == "pin",
+            )))
         }),
-        ["delete", project] => Some(ProjectEdit::Delete {
-            project: find(project)?.id,
+        [action @ ("pin" | "unpin"), project] => Box::new(move |projects| {
+            Ok(Some(ProjectEdit::Pin {
+                project: find(projects, project)?.id,
+                pinned: *action == "pin",
+            }))
         }),
-        ["repair"] => {
-            let (projects, notes) = repair::repair(dir)?;
-            for note in &notes {
-                println!("{note}");
-            }
-            if notes.is_empty() {
-                println!("The projects file is readable. Nothing to repair.");
-            }
-            print!("{}", summary(&projects));
-            return Ok(());
-        }
+        ["delete", project] => Box::new(move |projects| {
+            Ok(Some(ProjectEdit::Delete {
+                project: find(projects, project)?.id,
+            }))
+        }),
         ["workers", project, rest @ ..] => {
-            let p = find(project)?;
-            let mut workers = p.workers.clone().unwrap_or_default();
-            match rest {
-                [] | ["show"] => {
-                    print!("{}", crate::project_workers::show(p.workers.as_ref()));
-                    return Ok(());
-                }
-                ["--json"] | ["show", "--json"] => {
+            if let [] | ["show"] | ["--json"] | ["show", "--json"] = rest {
+                let p = find(&read(dir)?, project)?;
+                if rest.contains(&"--json") {
+                    let workers = p.workers.clone().unwrap_or_default();
                     println!("{}", serde_json::to_string_pretty(&workers)?);
-                    return Ok(());
+                } else {
+                    print!("{}", crate::project_workers::show(p.workers.as_ref()));
                 }
-                ["set", key, value] => crate::project_workers::set(&mut workers, key, value),
-                ["unset", key] => crate::project_workers::unset(&mut workers, key),
-                _ => return Err(io::Error::other(USAGE)),
+                return Ok(());
             }
-            .map_err(io::Error::other)?;
-            let (_, projects) = self::edit(
-                dir,
-                update(
-                    p.id.clone(),
+            let change = match rest {
+                ["set", key, value] => (*key, Some(*value)),
+                ["unset", key] => (*key, None),
+                _ => return Err(io::Error::other(USAGE)),
+            };
+            workers_of = Some(project.to_string());
+            Box::new(move |projects| {
+                let p = find(projects, project)?;
+                let mut workers = p.workers.clone().unwrap_or_default();
+                match change {
+                    (key, Some(value)) => crate::project_workers::set(&mut workers, key, value),
+                    (key, None) => crate::project_workers::unset(&mut workers, key),
+                }
+                .map_err(io::Error::other)?;
+                Ok(Some(update(
+                    p.id,
                     Change {
                         workers: Some(workers),
                         ..Change::default()
                     },
-                ),
-            )?;
-            let saved = projects.iter().find(|q| q.id == p.id);
-            print!(
-                "{}",
-                crate::project_workers::show(saved.and_then(|q| q.workers.as_ref()))
-            );
-            return Ok(());
+                )))
+            })
         }
         _ => return Err(io::Error::other(USAGE)),
     };
-    let projects = match edit {
-        Some(e) => self::edit(dir, e)?.1,
-        None => read(dir)?,
-    };
-    print!("{}", summary(&projects));
+    let saved = edit_from(dir, None, build)?;
+    match workers_of {
+        Some(project) => {
+            let p = find(&saved.projects, &project)
+                .or_else(|_| saved.changed.as_deref().map_or(Err(io::Error::other(USAGE)), |id| find(&saved.projects, id)))?;
+            print!("{}", crate::project_workers::show(p.workers.as_ref()));
+        }
+        None => print!("{}", summary(&saved.projects)),
+    }
     Ok(())
 }
 

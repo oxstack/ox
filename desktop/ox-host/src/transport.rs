@@ -318,6 +318,7 @@ mod tests {
                 routes,
                 projects: vec![],
                 projects_error: None,
+            projects_revision: None,
             }),
         };
         assert!(

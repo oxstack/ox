@@ -615,6 +615,7 @@ impl HostLink {
             &Client::EditProject {
                 id: id.clone(),
                 edit,
+                revision: None,
             },
         )?;
         loop {

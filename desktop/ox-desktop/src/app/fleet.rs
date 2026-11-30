@@ -969,6 +969,7 @@ mod tests {
             routes: vec![scope.route.clone()],
             projects: vec![],
             projects_error: None,
+            projects_revision: None,
         })));
         host.receive(CatalogEvent::Disconnected(io::ErrorKind::UnexpectedEof));
         host.receive(CatalogEvent::Reset);

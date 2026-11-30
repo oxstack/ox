@@ -183,6 +183,11 @@ pub enum Client {
     EditProject {
         id: String,
         edit: ProjectEdit,
+        /// The `revision` the client last saw. When it differs from the host's, the edit
+        /// is refused with "Projects changed on the host. Refresh and try again." and
+        /// nothing changes. Omit it to apply the edit to whatever the host has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// Make a new empty folder for a session that belongs to no project. Send only to a
     /// host that lists `SCRATCH`. Answered by `Server::Scratch` or
@@ -353,6 +358,10 @@ pub struct ProjectDirectory {
     /// accepts `ProjectEdit::Repair`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_error: Option<String>,
+    /// The revision of the host's projects file, raised by every saved edit. 0 before the
+    /// first save. Filled with `projects` for `ProjectQuery::List`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_revision: Option<u64>,
 }
 
 /// Hosts that report `ProjectDirectory::projects_error` and accept `ProjectEdit::Repair`.
@@ -634,6 +643,10 @@ pub enum Server {
         /// and what was dropped from each project. Empty for every other edit.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        /// The projects file's revision after this edit. A reply with a lower revision
+        /// than one already seen is out of date.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// A new empty scratch folder on the host, listed as an unassigned checkout from now
     /// on. Answers `Client::NewScratch`.

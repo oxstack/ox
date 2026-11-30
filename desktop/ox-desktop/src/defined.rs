@@ -42,6 +42,7 @@ impl Defined {
             routes: Vec::new(),
             projects: Vec::new(),
             projects_error: None,
+            projects_revision: None,
         });
         Self {
             projects: directory.projects,
@@ -668,6 +669,7 @@ mod tests {
             serde_json::to_value(ox_desk_core::host_protocol::Client::EditProject {
                 id: "e".into(),
                 edit,
+                revision: None,
             })
             .unwrap()["edit"]
                 .clone()

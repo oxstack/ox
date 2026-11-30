@@ -1123,6 +1123,7 @@ mod tests {
             }],
             projects: vec![],
             projects_error: None,
+            projects_revision: None,
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];

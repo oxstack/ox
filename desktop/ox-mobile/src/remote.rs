@@ -479,6 +479,7 @@ pub(crate) fn edit_project(
         &Client::EditProject {
             id: id.clone(),
             edit,
+            revision: None,
         },
     )?;
     loop {

@@ -1446,7 +1446,11 @@ impl Engine {
                 };
                 self.reply(id, frame)
             }
-            Client::EditProject { id: key, edit } => {
+            Client::EditProject {
+                id: key,
+                edit,
+                revision,
+            } => {
                 // Saving can wait on the file lock and reading a remote spawns git,
                 // so neither runs on the engine thread.
                 let state_dir = self.state_dir.clone();
