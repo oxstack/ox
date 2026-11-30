@@ -1799,6 +1799,10 @@ impl Host {
     pub(crate) fn project_route(&self, path: &std::path::Path) -> Option<Route> {
         self.recent.saved_route(path)
     }
+    /// The route of the session shown now, which a new thread starts on.
+    pub(crate) fn active_route(&self, cx: &App) -> Route {
+        self.panes[self.active].read(cx).route.clone()
+    }
     pub(crate) fn sidebar_state(&self) -> &SidebarState {
         &self.sidebar
     }
@@ -3096,14 +3100,21 @@ impl Host {
                                 .clone()
                                 .unwrap_or_else(|| menu_folders[0].clone());
                             let h = host.clone();
-                            menu = menu.item(crate::kit::menu_item("New session in project").on_click(
-                                move |_, window, cx| {
-                                    let _ = h.update(cx, |s, cx| {
-                                        let route = s.recent.route(&new_in);
-                                        s.request_project_draft(new_in.clone(), route, window, cx);
-                                    });
-                                },
-                            ));
+                            menu = menu.item(
+                                crate::kit::menu_item("New session in project").on_click(
+                                    move |_, window, cx| {
+                                        let _ = h.update(cx, |s, cx| {
+                                            let route = s.recent.route(&new_in);
+                                            s.request_project_draft(
+                                                new_in.clone(),
+                                                route,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            );
                             let (h, pid) = (host.clone(), menu_id.clone());
                             menu = menu.item(
                                 crate::kit::menu_item(if proj_pinned {
@@ -3141,32 +3152,40 @@ impl Host {
                                     });
                                 },
                             ));
-                            let (h, pid, pf) = (host.clone(), menu_id.clone(), menu_folders.clone());
-                            menu = menu.submenu("Project colour", window, cx, move |mut sub, _, _| {
-                                for choice in AccentColor::ALL
-                                    .into_iter()
-                                    .map(Some)
-                                    .chain(std::iter::once(None))
-                                {
-                                    let (h, pid, pf) = (h.clone(), pid.clone(), pf.clone());
-                                    if choice.is_none() {
-                                        sub = sub.separator();
+                            let (h, pid, pf) =
+                                (host.clone(), menu_id.clone(), menu_folders.clone());
+                            menu =
+                                menu.submenu("Project colour", window, cx, move |mut sub, _, _| {
+                                    for choice in AccentColor::ALL
+                                        .into_iter()
+                                        .map(Some)
+                                        .chain(std::iter::once(None))
+                                    {
+                                        let (h, pid, pf) = (h.clone(), pid.clone(), pf.clone());
+                                        if choice.is_none() {
+                                            sub = sub.separator();
+                                        }
+                                        sub =
+                                            sub.item(
+                                                crate::kit::menu_item(
+                                                    choice.map_or("No colour", |c| c.label()),
+                                                )
+                                                .checked(proj_color == choice)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = h.update(cx, |s, cx| {
+                                                        s.sidebar
+                                                            .set_defined_color(&pid, &pf, choice);
+                                                        s.save_sidebar(cx);
+                                                    });
+                                                }),
+                                            );
                                     }
-                                    sub = sub.item(
-                                        crate::kit::menu_item(choice.map_or("No colour", |c| c.label()))
-                                            .checked(proj_color == choice)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = h.update(cx, |s, cx| {
-                                                    s.sidebar.set_defined_color(&pid, &pf, choice);
-                                                    s.save_sidebar(cx);
-                                                });
-                                            }),
-                                    );
-                                }
-                                sub
-                            });
+                                    sub
+                                });
                             menu = menu.separator();
-                            for (label, delta) in [("Move project up", -1), ("Move project down", 1)] {
+                            for (label, delta) in
+                                [("Move project up", -1), ("Move project down", 1)]
+                            {
                                 let (h, pid) = (host.clone(), menu_id.clone());
                                 menu = menu.item(crate::kit::menu_item(label).on_click(
                                     move |_, _, cx| {
@@ -3208,8 +3227,17 @@ impl Host {
                     waiting,
                 } => {
                     let host = cx.weak_entity();
+                    let scratch = self.discovery.defined.as_ref().is_some_and(|d| d.scratch);
                     let menu: crate::kit::RowMenuBuilder =
-                        std::rc::Rc::new(move |menu, _, _| {
+                        std::rc::Rc::new(move |mut menu, _, _| {
+                            if scratch {
+                                let h = host.clone();
+                                menu = menu.item(crate::kit::menu_item("New thread").on_click(
+                                    move |_, w, cx| {
+                                        let _ = h.update(cx, |s, cx| s.new_thread(w, cx));
+                                    },
+                                ));
+                            }
                             let h = host.clone();
                             menu.item(crate::kit::menu_item("New project…").on_click(
                                 move |_, _, cx| {
@@ -4072,6 +4100,7 @@ impl Host {
                     ),
                 ),
             )
+            .children(self.defined_actions(p, gutter, cx))
             .child(
                 div().pt(px(SPACE_S)).px(gutter).child(
                     crate::platform::layout_probe::mark_element(

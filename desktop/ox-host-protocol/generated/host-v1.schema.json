@@ -1523,6 +1523,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "Make a new empty folder for a session that belongs to no project. Send only to a\nhost that lists `SCRATCH`. Answered by `Server::Scratch` or\n`Server::Error { id: Some(id) }`. The client then opens the folder like any other.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "new_scratch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The parent-agent tools of such a gateway.",
           "properties": {
             "call": {
@@ -2523,6 +2541,13 @@
               "type": "null"
             }
           ]
+        },
+        "yolo_grant_folders": {
+          "description": "Reported by the host, never stored: entries of the host's `[workers]\nyolo_grant_projects` (in `codeox.toml`) that lie inside this project's folders.\nThey grant YOLO to sessions working in exactly that folder, whatever\n`workers.yolo_grant` says. Read-only; an edit ignores it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -2702,6 +2727,33 @@
         }
       ]
     },
+    "ProjectPlacement": {
+      "description": "A project's placement rules, the same keys as `[workers.placement]` in `codeox.toml`.",
+      "properties": {
+        "default": {
+          "description": "A host selector for workers that name no rule, such as a host name or `label:big`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "named": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Rules a request names with `placement`. `default` and `os` are not rule names.",
+          "type": "object"
+        },
+        "os": {
+          "description": "The operating system workers need, such as `linux` or `macos`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ProjectQuery": {
       "description": "A checkout query revalidates a specific known path after a user selects it.",
       "oneOf": [
@@ -2725,9 +2777,119 @@
         }
       ]
     },
+    "ProjectResults": {
+      "description": "Where a remote worker's results are kept: a branch, a ref, or on the tailnet.",
+      "enum": [
+        "branch",
+        "ref",
+        "tailnet"
+      ],
+      "type": "string"
+    },
     "ProjectWorkers": {
       "additionalProperties": true,
-      "description": "Worker rules for a project. Reserved: no field is defined yet, and the fields a newer\nhost or client writes are kept unchanged through every edit.",
+      "description": "Worker rules for a project. They govern the OX workers started from a session whose\nworking directory the project owns (`crate::projects::owner`). Every field is optional;\na missing field leaves the host's behaviour as it is without project rules. Fields a\nnewer host or client writes are kept unchanged through every edit.\n\nPrecedence for each setting: an explicit value in the worker request, then this rule,\nthen the repository's `codeox.toml`, then the host's global configuration or\nenvironment, then the built-in default.",
+      "properties": {
+        "allowed_routes": {
+          "description": "Guardrail, opt-in: the only routes an agent may start workers on. Never empty when\nset. A worker the operator starts from a client is not limited by it.",
+          "items": {
+            "$ref": "#/$defs/Route"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "approvals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerApprovals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who answers worker approvals and questions. Replaces the Desktop preference\nfor this project."
+        },
+        "default_max_minutes": {
+          "description": "Wall-clock limit in minutes, 1 to 10080, for a worker whose request sets none.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "default_route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Advice for the agent: the route to use when the task does not call for another.\nReported with the worker hosts; never enforced."
+        },
+        "max_per_parent": {
+          "description": "Guardrail, opt-in: how many workers one parent session may have running at once.\nReplaces `OX_WORKER_MAX_PER_PARENT` for this project. 1 or more.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Guardrail, opt-in: the most permissive mode an agent's worker may get. A worker\nthat inherits is lowered to it; a request above it is refused. A worker the\noperator starts from a client is not limited by it."
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectPlacement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where workers run when the request names no host and no hardware needs. Each key\nreplaces the same key of the repository's `[workers.placement]`."
+        },
+        "result_max_age_days": {
+          "description": "Days a remote worker's result is kept before it may be removed. 1 or more.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "results": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectResults"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a remote worker's results are kept."
+        },
+        "yolo_grant": {
+          "description": "True grants YOLO to the workers and handoffs of every session in the project's\nfolders and their subdirectories, like `yolo_grant_projects` does for one exact\nfolder. False or missing leaves `yolo_grant_projects` to decide; it never removes\na grant from that list.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "Question": {
@@ -3433,6 +3595,27 @@
           "type": "object"
         },
         {
+          "description": "A new empty scratch folder on the host, listed as an unassigned checkout from now\non. Answers `Client::NewScratch`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "const": "scratch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "type": [
@@ -3646,6 +3829,21 @@
         "detail"
       ],
       "type": "object"
+    },
+    "WorkerApprovals": {
+      "description": "Who answers the approvals and questions of a worker an agent started.",
+      "oneOf": [
+        {
+          "const": "parent",
+          "description": "The parent agent answers what the host's policy lets it; the rest waits\nfor a person.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "Every request waits for a person.",
+          "type": "string"
+        }
+      ]
     },
     "WorkerMode": {
       "enum": [

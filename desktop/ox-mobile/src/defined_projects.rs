@@ -7,8 +7,8 @@
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
-        PROJECT_WORKER_RULES, PROJECTS, Project, SCRATCH, ProjectEdit, ProjectPlacement, ProjectResults,
-        ProjectWorkers, Scope, Server,
+        PROJECT_WORKER_RULES, PROJECTS, Project, ProjectEdit, ProjectPlacement, ProjectResults,
+        ProjectWorkers, SCRATCH, Scope, Server,
     },
     modes::Level,
     projects,
@@ -136,6 +136,12 @@ pub(crate) fn subtitle(project: &Project) -> String {
         0 | 1 => base,
         n => format!("{base} · {n} folders"),
     }
+}
+
+/// How many of `total` recent threads Home shows after "Show more" asked for
+/// `requested`: at least the first page, never more than there are.
+pub(crate) fn recent_shown(total: usize, requested: usize) -> usize {
+    RECENT_PAGE.max(requested).min(total)
 }
 
 /// The state of `project`: the most urgent state of every scope whose folder it
@@ -267,7 +273,11 @@ fn with_folders(project: &str, folders: Vec<PathBuf>) -> ProjectEdit {
 
 pub(crate) fn add_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
     if project.folders.iter().any(|f| f == folder) {
-        return Err(format!("{} is already in {}.", folder.display(), project.name));
+        return Err(format!(
+            "{} is already in {}.",
+            folder.display(),
+            project.name
+        ));
     }
     let mut folders = project.folders.clone();
     folders.push(folder.to_path_buf());
@@ -421,10 +431,7 @@ impl RulesDraft {
             if name.is_empty() || selector.is_empty() {
                 return Err("A placement rule needs both a name and a host selector.".into());
             }
-            if named
-                .insert(name.to_owned(), selector.to_owned())
-                .is_some()
-            {
+            if named.insert(name.to_owned(), selector.to_owned()).is_some() {
                 return Err(format!("There are two placement rules called {name}."));
             }
         }
@@ -553,7 +560,10 @@ mod tests {
         ];
         assert_eq!(status(&projects, "ox", scopes), Status::Live);
         assert_eq!(status(&projects, "docs", scopes), Status::NeedsApproval);
-        let more = [at("/w/ox/src", Status::NeedsApproval), at("/w/ox-web", Status::Live)];
+        let more = [
+            at("/w/ox/src", Status::NeedsApproval),
+            at("/w/ox-web", Status::Live),
+        ];
         assert_eq!(status(&projects, "ox", more), Status::NeedsApproval);
         assert_eq!(status(&projects, "ox", []), Status::Idle);
         assert_eq!(session_status("running", true), Status::NeedsApproval);
@@ -582,6 +592,11 @@ mod tests {
         // The live row wins over history; between two history rows the newer one.
         assert_eq!(got, [("t3", 8, false), ("t2", 7, false), ("t1", 3, true)]);
         assert!(recent_unassigned(&projects, [recent("/w/ox", "x", 1, false)]).is_empty());
+        // Home shows a first page and offers the rest behind "Show more".
+        assert_eq!(recent_shown(3, 0), 3);
+        assert_eq!(recent_shown(30, 0), RECENT_PAGE);
+        assert_eq!(recent_shown(30, 2 * RECENT_PAGE), 2 * RECENT_PAGE);
+        assert_eq!(recent_shown(10, 2 * RECENT_PAGE), 10);
     }
 
     #[test]
@@ -632,6 +647,16 @@ mod tests {
             json(&delete(&p)),
             serde_json::json!({"type":"delete","project":"p1"})
         );
+        assert_eq!(
+            json(&save_workers(
+                "p1",
+                ProjectWorkers {
+                    max_per_parent: Some(2),
+                    ..Default::default()
+                }
+            )),
+            serde_json::json!({"type":"update","project":"p1","workers":{"max_per_parent":2}})
+        );
         // Every request parses as the host reads it.
         for edit in [create_from_folder(Path::new("/x")), set_repository("p", "")] {
             let back: ProjectEdit = serde_json::from_value(json(&edit)).unwrap();
@@ -646,7 +671,9 @@ mod tests {
             project: Some("p1".into()),
             projects: vec![project("p1", &["/a"])],
         };
-        assert!(matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1"));
+        assert!(
+            matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1")
+        );
         assert_eq!(reply("e2", saved), None);
         let refused = Server::Error {
             id: Some("e1".into()),
@@ -699,7 +726,11 @@ mod tests {
             .insert("future".into(), serde_json::json!({"kept": true}));
         let mut draft = RulesDraft::from_workers(Some(&base));
         assert_eq!(draft.max_per_parent, "3");
-        assert_eq!(draft.yolo_grant, Some(false), "explicit false is not 'not set'");
+        assert_eq!(
+            draft.yolo_grant,
+            Some(false),
+            "explicit false is not 'not set'"
+        );
         assert_eq!(draft.approvals, None);
         // Untouched, the rules save back unchanged.
         assert_eq!(draft.build(Some(&base)).unwrap(), base);

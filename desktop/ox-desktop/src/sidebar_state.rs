@@ -594,7 +594,12 @@ impl SidebarState {
 
     /// Move a defined project up (`-1`) or down (`1`) among the groups as rendered, given as
     /// `(id, folders)`. Pinned projects stay above the rest whatever the order says.
-    pub fn step_defined_order(&mut self, ordered: &[(String, Vec<PathBuf>)], target: &str, delta: i32) {
+    pub fn step_defined_order(
+        &mut self,
+        ordered: &[(String, Vec<PathBuf>)],
+        target: &str,
+        delta: i32,
+    ) {
         let Some(pos) = ordered.iter().position(|(id, _)| id == target) else {
             return;
         };
@@ -747,7 +752,11 @@ mod tests {
         assert!(state.is_project_collapsed(&ox));
         assert!(state.is_project_starred(&ox));
         // Renaming the project or changing its folders keeps the settings: the key is the id.
-        assert!(!state.defined_project("p1", &[PathBuf::from("/elsewhere")]).collapsed);
+        assert!(
+            !state
+                .defined_project("p1", &[PathBuf::from("/elsewhere")])
+                .collapsed
+        );
         // The file keeps both maps.
         let json = serde_json::to_string(&state).unwrap();
         let back: SidebarState = serde_json::from_str(&json).unwrap();

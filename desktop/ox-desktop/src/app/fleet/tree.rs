@@ -1,5 +1,6 @@
 //! Navigation rows that surround the current host's native thread list.
 use super::{Destination, Inventory};
+use crate::defined::Group;
 use crate::{
     app::Workspace,
     appearance::{Palette, Step},
@@ -10,13 +11,13 @@ use gpui::{prelude::FluentBuilder, *};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Default)]
 pub(crate) struct Expansion {
     hosts: HashMap<EntityId, bool>,
-    projects: HashMap<(EntityId, PathBuf), bool>,
+    projects: HashMap<(EntityId, Group), bool>,
 }
 impl Expansion {
     pub(super) fn retain(&mut self, live: &HashSet<EntityId>) {
@@ -31,7 +32,7 @@ impl Expansion {
 #[derive(Clone)]
 enum Action {
     Host(bool),
-    Project(PathBuf, bool),
+    Project(Group, bool),
     Session(Destination),
     Message,
 }
@@ -217,9 +218,30 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
     let inv = entry.read(cx);
     let id = inv.link.remote().map(|h| h.id.clone());
     let reg = entry.entity_id();
-    let mut projects = BTreeMap::<PathBuf, Vec<_>>::new();
+    let mut projects = BTreeMap::<Group, Vec<_>>::new();
     let mut registered = HashMap::new();
-    if let Some(dir) = &inv.directory {
+    let defined = inv.defined.as_ref();
+    if let Some(defined) = defined {
+        // A host that defines projects lists them, not every folder it has seen.
+        let shown_natively = |project: &ox_desk_core::host_protocol::Project| {
+            native
+                && current.is_some_and(|c| {
+                    std::iter::once(c.project)
+                        .chain(c.native_projects.iter().copied())
+                        .any(|path| {
+                            ox_desk_core::projects::owner(&defined.projects, path)
+                                .is_some_and(|o| o.id == project.id)
+                        })
+                })
+        };
+        for project in &defined.projects {
+            if !shown_natively(project) {
+                projects
+                    .entry(Group::Project(project.id.clone()))
+                    .or_default();
+            }
+        }
+    } else if let Some(dir) = &inv.directory {
         for checkout in &dir.checkouts {
             if native
                 && current.is_some_and(|c| {
@@ -230,7 +252,9 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                 continue;
             }
             registered.insert(&checkout.path, checkout.repository.as_deref());
-            projects.entry(checkout.path.clone()).or_default();
+            projects
+                .entry(Group::Folder(checkout.path.clone()))
+                .or_default();
         }
     }
     let sessions = if native {
@@ -243,7 +267,8 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             .map(|(scope, _)| &scope.project)
             .chain(inv.saved.keys().map(|scope| &scope.project))
             .collect();
-        projects.retain(|path, _| !occupied.contains(path));
+        projects
+            .retain(|group, _| !matches!(group, Group::Folder(path) if occupied.contains(path)));
         Vec::new()
     } else {
         inv.rows(false)
@@ -271,12 +296,10 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             scope: Some(scope.clone()),
             thread: Some(thread),
         };
-        projects.entry(scope.project).or_default().push((
-            std::cmp::Reverse(updated),
-            title,
-            route,
-            target,
-        ));
+        projects
+            .entry(crate::defined::group(defined, &scope.project))
+            .or_default()
+            .push((std::cmp::Reverse(updated), title, route, target));
     }
     let query = filter.trim().to_lowercase();
     let message = if projects.is_empty() && !native {
@@ -290,32 +313,59 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
     } else {
         None
     };
+    let label = |group: &Group| match group {
+        Group::Folder(path) => project_name(path),
+        Group::Project(id) => defined
+            .and_then(|d| d.find(id))
+            .map_or_else(|| id.clone(), |p| p.name.clone()),
+        Group::Recent => crate::defined::UNASSIGNED.to_owned(),
+    };
     let mut names = HashMap::new();
-    for path in projects.keys() {
-        *names.entry(project_name(path)).or_insert(0usize) += 1;
+    for group in projects.keys() {
+        *names.entry(label(group)).or_insert(0usize) += 1;
     }
     let single = projects.len() == 1;
-    for (path, mut sessions) in projects {
-        let name = project_name(&path);
-        let display = path.display().to_string();
-        let project_matches = query.is_empty() || display.to_lowercase().contains(&query);
+    for (group, mut sessions) in projects {
+        let name = label(&group);
+        let project = match &group {
+            Group::Project(id) => defined.and_then(|d| d.find(id)),
+            _ => None,
+        };
+        let display = match (&group, project) {
+            (Group::Folder(path), _) => path.display().to_string(),
+            (_, Some(project)) => crate::defined::folders_label(project),
+            _ => name.clone(),
+        };
+        let searched = format!("{name} {display}").to_lowercase();
+        let project_matches = query.is_empty() || searched.contains(&query);
         sessions.retain(|(_, title, route, _)| {
             project_matches || format!("{title} {route}").to_lowercase().contains(&query)
         });
         if !project_matches && sessions.is_empty() {
             continue;
         }
+        if group == Group::Recent && sessions.is_empty() {
+            continue;
+        }
+        let current_group =
+            current.is_some_and(|c| crate::defined::group(defined, c.project) == group);
         let open = expansion
             .projects
-            .get(&(reg, path.clone()))
+            .get(&(reg, group.clone()))
             .copied()
-            .unwrap_or_else(|| {
-                single || !query.is_empty() || current.is_some_and(|c| c.project == path)
-            });
-        let shared = registered
-            .get(&path)
-            .copied()
-            .flatten()
+            .unwrap_or(single || !query.is_empty() || current_group);
+        let (start_path, repository) = match (&group, project) {
+            (Group::Folder(path), _) => (
+                registered.get(path).map(|_| path.clone()),
+                registered.get(path).copied().flatten(),
+            ),
+            (_, Some(project)) => (
+                project.folders.first().cloned(),
+                project.repository_id.as_deref(),
+            ),
+            _ => (None, None),
+        };
+        let shared = repository
             .and_then(|repo| repositories.get(repo))
             .filter(|hosts| hosts.len() > 1);
         let title = shared.map_or_else(
@@ -331,30 +381,27 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                 )
             },
         );
-        let new_project = registered
-            .get(&path)
-            .filter(|_| inv.online)
-            .and_then(|repo| {
-                let last = current
-                    .and_then(|c| (c.project == path).then(|| c.route.clone()))
-                    .or_else(|| remembered.and_then(|h| h.project_route(&path)))
-                    .or_else(|| inv.recent.saved_route(&path));
-                let route = crate::app::projects::available_route(
-                    &inv.directory.as_ref()?.routes,
-                    None,
-                    last.as_ref(),
-                )?;
-                Some(crate::app::projects::TreeStart {
-                    checkout: crate::workspace_state::Checkout {
-                        host: id.clone(),
-                        path: path.clone(),
-                    },
-                    registration: reg,
-                    host_name: inv.display_name().into(),
-                    repository: repo.map(str::to_owned),
-                    route,
-                })
-            });
+        let new_project = start_path.filter(|_| inv.online).and_then(|path| {
+            let last = current
+                .and_then(|c| (c.project == path).then(|| c.route.clone()))
+                .or_else(|| remembered.and_then(|h| h.project_route(&path)))
+                .or_else(|| inv.recent.saved_route(&path));
+            let route = crate::app::projects::available_route(
+                &inv.directory.as_ref()?.routes,
+                None,
+                last.as_ref(),
+            )?;
+            Some(crate::app::projects::TreeStart {
+                checkout: crate::workspace_state::Checkout {
+                    host: id.clone(),
+                    path,
+                },
+                registration: reg,
+                host_name: inv.display_name().into(),
+                repository: repository.map(str::to_owned),
+                route,
+            })
+        });
         output.push(TreeRow {
             host: id.clone(),
             registration: reg,
@@ -373,7 +420,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                 )
             },
             tooltip: display,
-            action: Action::Project(path, open),
+            action: Action::Project(group, open),
             status: None,
             policy: None,
             muted: !inv.online,
@@ -447,7 +494,11 @@ impl TreeRow {
         let reg = self.registration;
         match &self.action {
             Action::Host(_) => format!("tree-host-{reg:?}"),
-            Action::Project(path, _) => format!("tree-project-{reg:?}-{}", path.display()),
+            Action::Project(Group::Folder(path), _) => {
+                format!("tree-project-{reg:?}-{}", path.display())
+            }
+            Action::Project(Group::Project(id), _) => format!("tree-defined-{reg:?}-{id}"),
+            Action::Project(Group::Recent, _) => format!("tree-recent-{reg:?}"),
             Action::Session(t) => format!("tree-thread-{reg:?}-{:?}-{:?}", t.scope, t.thread),
             Action::Message => format!("tree-empty-{reg:?}"),
         }
@@ -558,8 +609,8 @@ impl TreeRow {
                                 entry.update(cx, |inv, cx| inv.load_saved(cx));
                             }
                         }
-                        Action::Project(path, open) => {
-                            s.tree.projects.insert((reg, path.clone()), !*open);
+                        Action::Project(group, open) => {
+                            s.tree.projects.insert((reg, group.clone()), !*open);
                         }
                         Action::Session(target) => {
                             s.open_destination(target, w, cx);

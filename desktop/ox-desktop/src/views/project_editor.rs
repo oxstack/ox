@@ -117,16 +117,31 @@ impl Editor {
             crate::kit::field(text, hint, false, w, cx)
         };
         let fields = Fields {
-            default: field(&form.placement_default, "Not set · a host or label:NAME", w, cx),
+            default: field(
+                &form.placement_default,
+                "Not set · a host or label:NAME",
+                w,
+                cx,
+            ),
             os: field(&form.placement_os, "Not set · linux or macos", w, cx),
-            named: field(&form.placement_named, "Not set · gpu=studio, big=label:big", w, cx),
+            named: field(
+                &form.placement_named,
+                "Not set · gpu=studio, big=label:big",
+                w,
+                cx,
+            ),
             days: field(&form.result_max_age_days, "Not set", w, cx),
             minutes: field(&form.default_max_minutes, "Not set", w, cx),
             per_parent: field(&form.max_per_parent, "Not set", w, cx),
         };
         Self {
             title,
-            name: field(project.as_ref().map_or("", |p| p.name.as_str()), "Name", w, cx),
+            name: field(
+                project.as_ref().map_or("", |p| p.name.as_str()),
+                "Name",
+                w,
+                cx,
+            ),
             repository: field(
                 project
                     .as_ref()
@@ -292,7 +307,11 @@ impl Editor {
             line = line.child(button(
                 p,
                 (id, i),
-                if chosen { format!("✓ {label}") } else { label },
+                if chosen {
+                    format!("✓ {label}")
+                } else {
+                    label
+                },
                 false,
                 !self.busy,
                 cx.listener(move |s, _, _, cx| {

@@ -11,6 +11,20 @@ impl Host {
         ox_desk_core::projects::owner(&defined.projects, folder)
     }
 
+    /// Let this host's workbenches read the project rules the sidebar knows.
+    pub(super) fn publish_defined(&self, cx: &mut App) {
+        let host = self.link.remote().map(|h| h.id.clone());
+        let known = &mut cx.default_global::<crate::defined::Known>().0;
+        match &self.discovery.defined {
+            Some(defined) => {
+                known.insert(host, defined.clone());
+            }
+            None => {
+                known.remove(&host);
+            }
+        }
+    }
+
     /// Take the projects the host reported after an edit made anywhere in this window.
     pub(crate) fn take_defined(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
         self.discovery.defined_request = self.discovery.defined_request.wrapping_add(1);
@@ -18,6 +32,7 @@ impl Host {
             && defined.projects != projects
         {
             defined.projects = projects;
+            self.publish_defined(cx);
             self.discovery.revision += 1;
             self.fleet_tree.revision = u64::MAX;
             cx.notify();
@@ -73,6 +88,56 @@ impl Host {
             }
         })
         .detach();
+    }
+
+    /// Start a thread outside every project: the host makes a folder for it, and it opens
+    /// as any chosen folder does, on the route in use.
+    pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        let route = self.panes[self.active].read(cx).route.clone();
+        let task = cx.background_spawn(async move { link.new_scratch() });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| match result {
+                Ok(path) => {
+                    s.close_drawer(w, cx);
+                    s.new_project_draft(path, route, w, cx);
+                }
+                Err(e) => {
+                    s.message = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// New thread and New project under New session, on a host that defines projects.
+    pub(super) fn defined_actions(
+        &self,
+        p: Palette,
+        gutter: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let defined = self.discovery.defined.as_ref()?;
+        let mut line = row().gap(px(SPACE_XS)).pt(px(SPACE_XS)).px(gutter);
+        if defined.scratch {
+            line = line.child(crate::kit::toolbar_button(
+                p,
+                "new-thread",
+                "New thread",
+                true,
+                cx.listener(|s, _, w, cx| s.new_thread(w, cx)),
+            ));
+        }
+        line = line.child(crate::kit::toolbar_button(
+            p,
+            "new-defined-project",
+            "New project",
+            true,
+            cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
+        ));
+        Some(line.into_any_element())
     }
 
     /// Defined project groups as rendered, for Move up and Move down.
@@ -152,24 +217,30 @@ impl Host {
                 let host = host.clone();
                 let folder = folder.clone();
                 let id = id.clone();
-                sub = sub.item(crate::kit::menu_item(name.clone()).on_click(move |_, _, cx| {
-                    let _ = host.update(cx, |s, cx| {
-                        let edit = s
-                            .discovery
-                            .defined
-                            .as_ref()
-                            .and_then(|d| d.find(&id))
-                            .map(|p| crate::defined::add_folders(p, std::slice::from_ref(&folder)));
-                        match edit {
-                            Some(Ok(edit)) => s.edit_defined(edit, cx),
-                            Some(Err(error)) => {
-                                s.message = Some(error);
-                                cx.notify();
-                            }
-                            None => (),
-                        }
-                    });
-                }));
+                sub = sub.item(
+                    crate::kit::menu_item(name.clone()).on_click(move |_, _, cx| {
+                        let _ =
+                            host.update(cx, |s, cx| {
+                                let edit =
+                                    s.discovery.defined.as_ref().and_then(|d| d.find(&id)).map(
+                                        |p| {
+                                            crate::defined::add_folders(
+                                                p,
+                                                std::slice::from_ref(&folder),
+                                            )
+                                        },
+                                    );
+                                match edit {
+                                    Some(Ok(edit)) => s.edit_defined(edit, cx),
+                                    Some(Err(error)) => {
+                                        s.message = Some(error);
+                                        cx.notify();
+                                    }
+                                    None => (),
+                                }
+                            });
+                    }),
+                );
             }
             sub
         })

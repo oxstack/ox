@@ -560,7 +560,10 @@ impl HostLink {
     /// The host's defined projects now, or None when it does not define projects.
     pub(crate) fn defined_projects(&self) -> io::Result<Option<crate::defined::Defined>> {
         let (mut input, mut stream, caps, _) = self.handshake()?;
-        if !caps.iter().any(|c| c == ox_desk_core::host_protocol::PROJECTS) {
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECTS)
+        {
             return Ok(None);
         }
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -581,6 +584,9 @@ impl HostLink {
                         projects,
                         worker_rules: caps.iter().any(|c| c == crate::defined::WORKER_RULES),
                         routes,
+                        scratch: caps
+                            .iter()
+                            .any(|c| c == ox_desk_core::host_protocol::SCRATCH),
                     }));
                 }
                 Server::Error { message, .. } => return Err(io::Error::other(message)),
@@ -595,7 +601,10 @@ impl HostLink {
         edit: ox_desk_core::host_protocol::ProjectEdit,
     ) -> io::Result<Vec<ox_desk_core::host_protocol::Project>> {
         let (mut input, mut stream, caps, _) = self.handshake()?;
-        if !caps.iter().any(|c| c == ox_desk_core::host_protocol::PROJECTS) {
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECTS)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Update this host to define projects.",
@@ -612,6 +621,30 @@ impl HostLink {
         )?;
         loop {
             if let Some(reply) = edit_reply(&id, read_frame(&mut input)?) {
+                return reply;
+            }
+        }
+    }
+    /// Ask the host for a new folder of its own for a thread outside every project.
+    pub(crate) fn new_scratch(&self) -> io::Result<PathBuf> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::SCRATCH)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update this host to start a thread without a project.",
+            ));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let id = format!(
+            "scratch-{:016x}",
+            getrandom::u64().map_err(io::Error::other)?
+        );
+        write_frame(&mut stream, &Client::NewScratch { id: id.clone() })?;
+        loop {
+            if let Some(reply) = scratch_reply(&id, read_frame(&mut input)?) {
                 return reply;
             }
         }
@@ -652,6 +685,18 @@ impl HostLink {
                 _ => (),
             }
         }
+    }
+}
+/// The answer to the scratch request `id`, or None for any other frame.
+fn scratch_reply(id: &str, frame: Server) -> Option<io::Result<PathBuf>> {
+    match frame {
+        Server::Scratch { id: reply, path } if reply == id => Some(Ok(path)),
+        Server::Error {
+            id: Some(reply),
+            message,
+        } if reply == id => Some(Err(io::Error::other(message))),
+        Server::Error { id: None, message } => Some(Err(io::Error::other(message))),
+        _ => None,
     }
 }
 /// The answer to the project edit `id`, or None for any other frame.
@@ -806,8 +851,10 @@ mod process_monitor_tests {
     #[test]
     fn a_project_edit_takes_its_own_answer_and_surfaces_the_hosts_sentence() {
         let frame = |json: serde_json::Value| serde_json::from_value::<Server>(json).unwrap();
-        let ours = frame(serde_json::json!({"type":"projects","id":"e1","project":"p1",
-            "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}));
+        let ours = frame(
+            serde_json::json!({"type":"projects","id":"e1","project":"p1",
+            "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}),
+        );
         assert_eq!(edit_reply("e1", ours).unwrap().unwrap()[0].id, "p1");
         let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
         assert!(edit_reply("e1", other).is_none());
@@ -820,6 +867,22 @@ mod process_monitor_tests {
         let elsewhere = frame(serde_json::json!({"type":"error","id":"x","message":"no"}));
         assert!(edit_reply("e1", elsewhere).is_none());
         assert!(edit_reply("e1", frame(serde_json::json!({"type":"ack","id":"e1"}))).is_none());
+        let made =
+            frame(serde_json::json!({"type":"scratch","id":"s1","path":"/home/me/.ox/scratch/1"}));
+        assert_eq!(
+            scratch_reply("s1", made).unwrap().unwrap(),
+            PathBuf::from("/home/me/.ox/scratch/1")
+        );
+        let refused = frame(serde_json::json!({"type":"error","id":"s1","message":"Disk full."}));
+        assert_eq!(
+            scratch_reply("s1", refused)
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
+            "Disk full."
+        );
+        let other = frame(serde_json::json!({"type":"scratch","id":"s2","path":"/x"}));
+        assert!(scratch_reply("s1", other).is_none());
     }
 
     #[test]

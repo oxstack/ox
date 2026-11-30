@@ -124,9 +124,7 @@ impl Governing {
     /// Replaces the results destination and age the files chose, per key.
     pub fn results(&self, file: (&'static str, u32)) -> (&'static str, u32) {
         (
-            self.workers
-                .results
-                .map_or(file.0, ProjectResults::name),
+            self.workers.results.map_or(file.0, ProjectResults::name),
             self.workers.result_max_age_days.unwrap_or(file.1),
         )
     }
@@ -136,7 +134,8 @@ impl Governing {
         let mut out = json!({"project": self.name, "project_id": self.id});
         if let Some(r) = &w.default_route {
             out["default_route"] = json!(r);
-            out["default_route_note"] = "Advice: use this route unless the task calls for another. Not enforced.".into();
+            out["default_route_note"] =
+                "Advice: use this route unless the task calls for another. Not enforced.".into();
         }
         if let Some(m) = w.default_max_minutes {
             out["default_max_minutes"] = m.into();
@@ -219,9 +218,7 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
         }
         "result_max_age_days" => workers.result_max_age_days = Some(number("a number of days")?),
         "default_route" => workers.default_route = Some(rules::parse_route(value)?),
-        "default_max_minutes" => {
-            workers.default_max_minutes = Some(number("a number of minutes")?)
-        }
+        "default_max_minutes" => workers.default_max_minutes = Some(number("a number of minutes")?),
         "allowed_routes" => {
             workers.allowed_routes = Some(
                 value
@@ -244,12 +241,7 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
                     .map_err(|e| e.to_string())?,
             )
         }
-        "yolo_grant" => {
-            workers.yolo_grant = Some(match enumerated("true,false")?.as_str() {
-                "true" => true,
-                _ => false,
-            })
-        }
+        "yolo_grant" => workers.yolo_grant = Some(enumerated("true,false")? == "true"),
         _ => match key.strip_prefix("placement.") {
             Some(name) => {
                 placement(workers)
@@ -338,7 +330,10 @@ pub(crate) fn show(workers: Option<&ProjectWorkers>) -> String {
     if let Some(r) = &w.allowed_routes {
         line(
             "allowed_routes",
-            r.iter().map(rules::route_text).collect::<Vec<_>>().join(","),
+            r.iter()
+                .map(rules::route_text)
+                .collect::<Vec<_>>()
+                .join(","),
         );
     }
     if let Some(l) = w.max_permission {
@@ -364,4 +359,71 @@ pub(crate) fn show(workers: Option<&ProjectWorkers>) -> String {
         line(&format!("{k} (from a newer OX)"), v.to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker_placement::{RESULT_DEFAULTS, result_settings};
+
+    fn rules(workers: Value) -> Governing {
+        Governing {
+            id: "p1".into(),
+            name: "OX".into(),
+            workers: serde_json::from_value(workers).unwrap(),
+        }
+    }
+
+    #[test]
+    fn results_layer_project_over_repository_over_global() {
+        let doc = |text: &str| toml_edit::Document::parse(text.to_owned()).unwrap();
+        let global = doc("[workers]\nresults = 'ref'\nresult_max_age_days = 9\n");
+        let repo = doc("[workers]\nresults = 'tailnet'\n");
+        let files = |repo: Option<&toml_edit::Document<String>>| {
+            let defaults = result_settings(global.get("workers"), RESULT_DEFAULTS).unwrap();
+            result_settings(repo.and_then(|d| d.get("workers")), defaults).unwrap()
+        };
+        assert_eq!(files(None), ("ref", 9));
+        assert_eq!(files(Some(&repo)), ("tailnet", 9));
+        assert_eq!(rules(json!({})).results(files(Some(&repo))), ("tailnet", 9));
+        assert_eq!(
+            rules(json!({"results": "branch"})).results(files(Some(&repo))),
+            ("branch", 9)
+        );
+        assert_eq!(
+            rules(json!({"result_max_age_days": 2})).results(files(None)),
+            ("ref", 2)
+        );
+    }
+
+    #[test]
+    fn the_report_names_the_project_and_its_advice() {
+        let r = rules(
+            json!({"default_route": {"runtime": "codex", "billing": "subscription"}, "max_permission": "read"}),
+        );
+        let report = r.report();
+        assert_eq!(report["project"], "OX");
+        assert_eq!(report["default_route"]["runtime"], "codex");
+        assert!(
+            report["default_route_note"]
+                .as_str()
+                .unwrap()
+                .contains("Not enforced")
+        );
+        assert_eq!(report["max_permission"], "read");
+        assert!(
+            r.check_route(&Route::CODEX_SUBSCRIPTION).is_ok(),
+            "no route limit"
+        );
+        assert!(
+            r.check_permission(ModeRequest::Level(Level::Write))
+                .unwrap_err()
+                .contains("ox host project workers OX unset max_permission")
+        );
+        assert_eq!(
+            r.check_permission(ModeRequest::Inherit),
+            Ok(Some(Level::Read))
+        );
+        assert_eq!(shell_word("My app"), "'My app'");
+    }
 }

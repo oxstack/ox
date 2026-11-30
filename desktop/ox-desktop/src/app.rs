@@ -519,6 +519,11 @@ impl Render for Workspace {
                                 for host in s.inventory.values() {
                                     host.update(cx, |h, cx| h.load_saved(cx));
                                 }
+                            } else if s.page.is_some() {
+                                // The phone or another window may have changed them.
+                                for host in s.inventory.values() {
+                                    host.update(cx, |h, cx| h.refresh_defined(cx));
+                                }
                             }
                             s.settings = None;
                             cx.notify();

@@ -485,6 +485,9 @@ impl ProjectResults {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+// One edit is built per user action, so the unboxed worker rules cost nothing, and
+// clients construct `Update { workers: Some(rules) }` directly.
+#[allow(clippy::large_enum_variant)]
 pub enum ProjectEdit {
     /// Without a repository the host reads the first folder's `origin` remote.
     Create {
@@ -918,6 +921,38 @@ mod project_discovery_tests {
     }
 
     #[test]
+    fn project_worker_rules_default_to_nothing_and_keep_unknown_fields() {
+        let none: ProjectWorkers = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(none, ProjectWorkers::default());
+        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({}));
+        let project: Project =
+            serde_json::from_value(serde_json::json!({"id":"p","name":"OX","folders":["/w"]}))
+                .unwrap();
+        assert_eq!(
+            (project.workers, project.yolo_grant_folders.len()),
+            (None, 0)
+        );
+        let full = serde_json::json!({
+            "placement": {"default": "big", "os": "linux", "named": {"gpu": "label:gpu"}},
+            "results": "tailnet",
+            "result_max_age_days": 3,
+            "default_route": {"runtime": "codex", "billing": "subscription"},
+            "default_max_minutes": 60,
+            "allowed_routes": [{"runtime": "claude", "billing": {"api": "sonnet"}}],
+            "max_permission": "classifier",
+            "max_per_parent": 2,
+            "approvals": "operator",
+            "yolo_grant": false,
+            "from_a_newer_ox": {"x": [1]}
+        });
+        let parsed: ProjectWorkers = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(parsed.extra.len(), 1);
+        assert_eq!(parsed.max_permission, Some(crate::modes::Level::Classifier));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), full);
+        assert!(crate::projects::validate_workers(&parsed).is_ok());
+    }
+
+    #[test]
     fn project_edits_have_a_stable_wire_format() {
         let cases = [
             serde_json::json!({"type":"edit_project","id":"e1","edit":{"type":"create","name":"OX","folders":["/w/ox"]}}),
@@ -964,7 +999,8 @@ mod project_discovery_tests {
         let client: Client = serde_json::from_value(scratch.clone()).unwrap();
         assert!(client.supported_by(MIN_VERSION));
         assert_eq!(serde_json::to_value(&client).unwrap(), scratch);
-        let made = serde_json::json!({"type":"scratch","id":"s1","path":"/d/scratch/2026-11-30-0a1b2c3d"});
+        let made =
+            serde_json::json!({"type":"scratch","id":"s1","path":"/d/scratch/2026-11-30-0a1b2c3d"});
         let parsed: Server = serde_json::from_value(made.clone()).unwrap();
         assert!(matches!(&parsed, Server::Scratch { id, .. } if id == "s1"));
         assert_eq!(serde_json::to_value(parsed).unwrap(), made);

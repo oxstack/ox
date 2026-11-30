@@ -6,15 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Where scratch folders are made: `OX_SCRATCH_DIR` when it is an absolute path, else
-/// `$XDG_DATA_HOME/ox/scratch`, else `~/Library/Application Support/ox/scratch` on macOS
-/// (where the host keeps its state) and `~/.local/share/ox/scratch` elsewhere.
-pub(crate) fn root(env: impl Fn(&str) -> Option<OsString>, macos: bool) -> io::Result<PathBuf> {
-    let absolute = |name: &str| {
-        env(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
+/// Where scratch folders are made: `OX_SCRATCH_DIR` when it is set (it must be an
+/// absolute path), else `~/ox-threads`.
+pub(crate) fn root(env: impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
     if let Some(dir) = env("OX_SCRATCH_DIR").filter(|v| !v.is_empty()) {
         let dir = PathBuf::from(dir);
         return if dir.is_absolute() {
@@ -26,22 +20,17 @@ pub(crate) fn root(env: impl Fn(&str) -> Option<OsString>, macos: bool) -> io::R
             )))
         };
     }
-    if let Some(data) = absolute("XDG_DATA_HOME") {
-        return Ok(data.join("ox/scratch"));
-    }
-    let home = absolute("HOME")
-        .ok_or_else(|| io::Error::other("Set HOME to an absolute directory to make scratch folders."))?;
-    Ok(home
-        .join(if macos {
-            "Library/Application Support"
-        } else {
-            ".local/share"
+    env("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join("ox-threads"))
+        .ok_or_else(|| {
+            io::Error::other("Set HOME to an absolute directory to make scratch folders.")
         })
-        .join("ox/scratch"))
 }
 
 pub(crate) fn root_from_env() -> io::Result<PathBuf> {
-    root(|n| std::env::var_os(n), cfg!(target_os = "macos"))
+    root(|n| std::env::var_os(n))
 }
 
 /// Makes `<root>/<YYYY-MM-DD>-<8 hex>`, creating the root if needed, and returns its
@@ -98,26 +87,24 @@ mod tests {
     }
 
     #[test]
-    fn the_root_follows_the_override_then_xdg_then_home() {
-        let r = |pairs: &[(&str, &str)], mac| root(env(pairs), mac);
+    fn the_root_is_the_override_else_ox_threads_in_home() {
+        let r = |pairs: &[(&str, &str)]| root(env(pairs));
         assert_eq!(
-            r(&[("OX_SCRATCH_DIR", "/s"), ("XDG_DATA_HOME", "/x"), ("HOME", "/h")], false).unwrap(),
+            r(&[("OX_SCRATCH_DIR", "/s"), ("HOME", "/h")]).unwrap(),
             Path::new("/s")
         );
-        assert!(r(&[("OX_SCRATCH_DIR", "rel")], false).is_err());
+        assert!(r(&[("OX_SCRATCH_DIR", "rel"), ("HOME", "/h")]).is_err());
         assert_eq!(
-            r(&[("XDG_DATA_HOME", "/x"), ("HOME", "/h")], true).unwrap(),
-            Path::new("/x/ox/scratch")
+            r(&[
+                ("OX_SCRATCH_DIR", ""),
+                ("XDG_DATA_HOME", "/x"),
+                ("HOME", "/h")
+            ])
+            .unwrap(),
+            Path::new("/h/ox-threads")
         );
-        assert_eq!(
-            r(&[("XDG_DATA_HOME", "rel"), ("HOME", "/h")], false).unwrap(),
-            Path::new("/h/.local/share/ox/scratch")
-        );
-        assert_eq!(
-            r(&[("HOME", "/h")], true).unwrap(),
-            Path::new("/h/Library/Application Support/ox/scratch")
-        );
-        assert!(r(&[], false).is_err());
+        assert!(r(&[("HOME", "rel")]).is_err());
+        assert!(r(&[]).is_err());
     }
 
     #[test]
@@ -144,7 +131,10 @@ mod tests {
         let file = tmp.path().join("file");
         fs::write(&file, b"").unwrap();
         let message = create(&file.join("scratch"), "2026-11-30").unwrap_err();
-        assert!(message.starts_with("OX could not make a scratch folder in "), "{message}");
+        assert!(
+            message.starts_with("OX could not make a scratch folder in "),
+            "{message}"
+        );
         assert!(message.ends_with("Set OX_SCRATCH_DIR to a folder you can write to."));
     }
 

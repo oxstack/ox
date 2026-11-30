@@ -228,14 +228,20 @@ mod tests {
         .unwrap();
         // The overlay's default wins; the file's os and named rules still apply.
         let r = rule_with(&repo, None, Some(&o)).unwrap();
-        assert_eq!((r.host.as_deref(), r.os.as_deref()), (Some("big"), Some("linux")));
+        assert_eq!(
+            (r.host.as_deref(), r.os.as_deref()),
+            (Some("big"), Some("linux"))
+        );
         let r = rule_with(&repo, Some("heavy"), Some(&o)).unwrap();
         assert_eq!(r.host.as_deref(), Some("label:heavy"));
         let r = rule_with(&repo, Some("gpu"), Some(&o)).unwrap();
         assert_eq!(r.host.as_deref(), Some("label:gpu"));
         // An overlay with only os keeps the file's default host.
         let r = rule_with(&repo, None, Some(&overlay(None, Some("macos"), &[]))).unwrap();
-        assert_eq!((r.host.as_deref(), r.os.as_deref()), (Some("file"), Some("macos")));
+        assert_eq!(
+            (r.host.as_deref(), r.os.as_deref()),
+            (Some("file"), Some("macos"))
+        );
         // An empty overlay is the same as none.
         let r = rule_with(&repo, None, Some(&Overlay::default())).unwrap();
         let plain = rule(&repo, None).unwrap();

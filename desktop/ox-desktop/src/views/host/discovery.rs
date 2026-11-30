@@ -569,6 +569,7 @@ impl Host {
                             }
                         }
                         if changed {
+                            s.publish_defined(cx);
                             s.discovery.revision += 1;
                             if window.is_visible() {
                                 cx.notify();
@@ -1409,10 +1410,7 @@ impl Host {
                             let project = defined.and_then(|d| d.find(id)).expect("kept above");
                             crate::defined::Rank {
                                 pinned_at: project.pinned_at,
-                                order: self
-                                    .sidebar
-                                    .defined_project(id, &project.folders)
-                                    .order,
+                                order: self.sidebar.defined_project(id, &project.folders).order,
                                 active: active_group == Group::Project(id.clone()),
                                 newest: list.iter().map(|r| r.1).max().unwrap_or(0),
                                 name: &project.name,
@@ -1522,7 +1520,13 @@ impl Host {
                     push_group(&mut catalog, &mut ordinal, &mut children, group, list);
                 }
                 if let Some(list) = recent {
-                    push_group(&mut catalog, &mut ordinal, &mut children, Group::Recent, list);
+                    push_group(
+                        &mut catalog,
+                        &mut ordinal,
+                        &mut children,
+                        Group::Recent,
+                        list,
+                    );
                 }
             }
         }

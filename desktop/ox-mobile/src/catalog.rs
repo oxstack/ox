@@ -11,8 +11,9 @@ use crate::{
     remote::{self, CatalogEvent},
 };
 use gpui::{
-    AppContext, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder, px, rgb,
+    AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -316,7 +317,7 @@ impl Catalog {
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
         if token == self.token && matches!(self.state, State::Loading | State::Ready) {
             let _ = self.watch.take();
-            self.state = State::Disconnected("The host stopped sending live sessions.".into());
+            self.state = State::Disconnected("The host stopped sending active sessions.".into());
         }
         cx.notify();
     }
@@ -368,8 +369,11 @@ impl Catalog {
             let statuses = self.scope_statuses();
             let mut strip = div().flex().flex_wrap().gap_2();
             for (index, project) in pinned.into_iter().enumerate() {
-                let status =
-                    crate::defined_projects::status(projects, &project.id, statuses.iter().copied());
+                let status = crate::defined_projects::status(
+                    projects,
+                    &project.id,
+                    statuses.iter().copied(),
+                );
                 let id = project.id.clone();
                 strip = strip.child(
                     arcade::card(palette)

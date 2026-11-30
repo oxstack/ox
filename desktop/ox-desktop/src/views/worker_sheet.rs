@@ -57,6 +57,8 @@ pub(super) struct WorkerDraft {
     pub mode: WorkerMode,
     pub task: Entity<TextareaState>,
     hosts: hosts::Picker,
+    /// The project's guardrails, shown and not applied: they limit agents, not this sheet.
+    rules_note: Option<String>,
 }
 
 pub(super) enum Launch {
@@ -286,7 +288,13 @@ impl Workbench {
         if kind == LaunchKind::Worker && !route.runtime.supports_workers() {
             return;
         }
-        let choice = Choice::new(owner, &route);
+        let host = self.link.remote().map(|h| h.id.clone());
+        let rules = crate::defined::rules_for(cx, &host, &self.project);
+        let rules_note = rules.and_then(|(w, _)| crate::defined::guardrail_note(w));
+        let choice = match kind {
+            LaunchKind::Worker => Choice::new(owner, &crate::defined::sheet_route(&route, rules)),
+            LaunchKind::Handoff => Choice::new(owner, &route),
+        };
         let launch = match kind {
             LaunchKind::Worker => {
                 let task = cx.new(|cx| {
@@ -301,6 +309,7 @@ impl Workbench {
                     choice,
                     mode: WorkerMode::Session,
                     task,
+                    rules_note,
                 }))
             }
             LaunchKind::Handoff => {
@@ -708,6 +717,9 @@ impl Workbench {
                     .child(self.runtime_row(p, &choice, cx))
                     .child(self.mode_row(p, draft, cx))
                     .child(self.model_row(p, &choice, cx));
+                if let Some(note) = &draft.rules_note {
+                    body = body.child(small(p, note.clone()));
+                }
             }
             Launch::Handoff(draft) => {
                 // The request is the one field every handoff needs, so it leads.

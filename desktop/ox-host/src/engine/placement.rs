@@ -85,8 +85,7 @@ impl Engine {
             if start.checkout.is_some() {
                 start.checkout = Some(project.clone());
             }
-            let (selector, prefer_parent) =
-                place(&parent_project, &mut start, rules.as_ref())?;
+            let (selector, prefer_parent) = place(&parent_project, &mut start, rules.as_ref())?;
             let level = level.unwrap_or(crate::workers::TERMINAL_CEILING);
             let level = max.map_or(level, |m| level.min(m));
             if external

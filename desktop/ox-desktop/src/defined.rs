@@ -23,11 +23,82 @@ pub(crate) struct Defined {
     pub worker_rules: bool,
     /// The routes the host offers, for the worker rules' route choices.
     pub routes: Vec<ox_desk_core::store::Route>,
+    /// The host starts threads in a new folder of their own (`host_protocol::SCRATCH`).
+    pub scratch: bool,
 }
 impl Defined {
     pub(crate) fn find(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
+}
+
+/// What each open host window last learned about its defined projects, by host id (None
+/// for this computer), so a workbench can read its project's worker rules.
+#[derive(Default)]
+pub(crate) struct Known(pub std::collections::HashMap<Option<String>, Defined>);
+impl gpui::Global for Known {}
+
+/// The worker rules of the project that owns `folder`, and the routes its host offers.
+pub(crate) fn rules_for<'a>(
+    cx: &'a gpui::App,
+    host: &Option<String>,
+    folder: &Path,
+) -> Option<(
+    &'a ox_desk_core::host_protocol::ProjectWorkers,
+    &'a [ox_desk_core::store::Route],
+)> {
+    let defined = cx.try_global::<Known>()?.0.get(host)?;
+    let project = owner(&defined.projects, folder)?;
+    Some((project.workers.as_ref()?, &defined.routes))
+}
+
+/// The route a worker sheet starts on: the project's default route when its host offers
+/// it and it can run workers, else the session's own route.
+pub(crate) fn sheet_route(
+    session: &ox_desk_core::store::Route,
+    rules: Option<(
+        &ox_desk_core::host_protocol::ProjectWorkers,
+        &[ox_desk_core::store::Route],
+    )>,
+) -> ox_desk_core::store::Route {
+    rules
+        .and_then(|(w, offered)| w.default_route.as_ref().filter(|r| offered.contains(r)))
+        .filter(|r| r.runtime.supports_workers())
+        .cloned()
+        .unwrap_or_else(|| session.clone())
+}
+
+/// The project's guardrails, said as a note. They limit what an agent starts; a worker a
+/// person starts from the sheet is not limited, so the sheet only shows them.
+pub(crate) fn guardrail_note(
+    workers: &ox_desk_core::host_protocol::ProjectWorkers,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(routes) = &workers.allowed_routes {
+        parts.push(format!(
+            "agents may start workers only on {}",
+            routes
+                .iter()
+                .map(|r| r.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(level) = workers.max_permission {
+        parts.push(format!(
+            "agent workers run at most in {} mode",
+            level.name()
+        ));
+    }
+    if let Some(n) = workers.max_per_parent {
+        parts.push(format!("{n} running at once per session"));
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "Project rules: {}. A worker you start here is not limited by them.",
+            parts.join("; ")
+        )
+    })
 }
 
 /// The sidebar group a session belongs to.
@@ -164,41 +235,6 @@ pub(crate) fn from_folder(folder: &Path) -> ProjectEdit {
     }
 }
 
-fn update(project: &Project) -> ProjectEdit {
-    ProjectEdit::Update {
-        project: project.id.clone(),
-        name: None,
-        repository: None,
-        folders: None,
-        workers: None,
-    }
-}
-
-pub(crate) fn rename(project: &Project, name: &str) -> Result<ProjectEdit, String> {
-    let name = ox_desk_core::projects::name(name)?;
-    let ProjectEdit::Update { project, .. } = update(project) else {
-        unreachable!()
-    };
-    Ok(ProjectEdit::Update {
-        project,
-        name: Some(name),
-        repository: None,
-        folders: None,
-        workers: None,
-    })
-}
-
-/// Blank clears the repository.
-pub(crate) fn set_repository(project: &Project, text: &str) -> ProjectEdit {
-    ProjectEdit::Update {
-        project: project.id.clone(),
-        name: None,
-        repository: Some(repository(text)),
-        folders: None,
-        workers: None,
-    }
-}
-
 fn with_folders(project: &Project, folders: Vec<PathBuf>) -> ProjectEdit {
     ProjectEdit::Update {
         project: project.id.clone(),
@@ -220,21 +256,6 @@ pub(crate) fn add_folders(project: &Project, added: &[PathBuf]) -> Result<Projec
     Ok(with_folders(project, folders))
 }
 
-pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
-    let folders: Vec<_> = project
-        .folders
-        .iter()
-        .filter(|f| *f != folder)
-        .cloned()
-        .collect();
-    if folders.is_empty() {
-        return Err(
-            "A project keeps at least one folder. Delete the project to remove it.".into(),
-        );
-    }
-    Ok(with_folders(project, folders))
-}
-
 /// One update carrying what the editor changed, or None when nothing did.
 pub(crate) fn changes(
     project: &Project,
@@ -246,9 +267,7 @@ pub(crate) fn changes(
     let name = ox_desk_core::projects::name(name)?;
     let folders = ox_desk_core::projects::dedup_folders(folders);
     if folders.is_empty() {
-        return Err(
-            "A project keeps at least one folder. Delete the project to remove it.".into(),
-        );
+        return Err("A project keeps at least one folder. Delete the project to remove it.".into());
     }
     let repository = repository(repository_text);
     let stored = project.workers.clone().unwrap_or_default();
@@ -340,7 +359,10 @@ mod tests {
             Group::Folder("/w/ox/src".into())
         );
         // A host that defines no project yet puts everything in Recent.
-        assert_eq!(group(Some(&defined(vec![])), Path::new("/w/ox")), Group::Recent);
+        assert_eq!(
+            group(Some(&defined(vec![])), Path::new("/w/ox")),
+            Group::Recent
+        );
     }
 
     #[test]
@@ -406,6 +428,34 @@ mod tests {
     }
 
     #[test]
+    fn the_sheet_starts_on_the_projects_default_route_when_the_host_offers_it() {
+        use ox_desk_core::{host_protocol::ProjectWorkers, runtime::Runtime, store::Route};
+        let session = Runtime::Claude.route(None);
+        let rules = ProjectWorkers {
+            default_route: Some(Route::CODEX_SUBSCRIPTION),
+            max_per_parent: Some(2),
+            ..Default::default()
+        };
+        let offered = [Route::CODEX_SUBSCRIPTION, session.clone()];
+        assert_eq!(
+            sheet_route(&session, Some((&rules, &offered))),
+            Route::CODEX_SUBSCRIPTION
+        );
+        assert_eq!(
+            sheet_route(&session, Some((&rules, &offered[1..]))),
+            session
+        );
+        assert_eq!(sheet_route(&session, None), session);
+        assert_eq!(
+            guardrail_note(&rules).as_deref(),
+            Some(
+                "Project rules: 2 running at once per session. A worker you start here is not limited by them."
+            )
+        );
+        assert_eq!(guardrail_note(&ProjectWorkers::default()), None);
+    }
+
+    #[test]
     fn edits_carry_only_what_changed() {
         let mut ox = fixture("p1", &["/w/ox", "/w/ox-docs"]);
         ox.repository = Some("github.com/o/ox".into());
@@ -441,29 +491,39 @@ mod tests {
             .unwrap()["edit"]
                 .clone()
         };
+        let edit = |name, repo, folders: &[&str]| {
+            changes(
+                &ox,
+                name,
+                repo,
+                folders.iter().map(PathBuf::from).collect(),
+                None,
+            )
+            .unwrap()
+            .map(frame)
+        };
+        let both = ["/w/ox", "/w/ox-docs"];
         assert_eq!(
-            frame(rename(&ox, "OX 2").unwrap()),
-            serde_json::json!({"type":"update","project":"p1","name":"OX 2"})
+            edit("OX 2", "github.com/o/ox", &both),
+            Some(serde_json::json!({"type":"update","project":"p1","name":"OX 2"}))
         );
         assert_eq!(
-            frame(set_repository(&ox, "  ")),
-            serde_json::json!({"type":"update","project":"p1","repository":null})
+            edit("p1", "  ", &both),
+            Some(serde_json::json!({"type":"update","project":"p1","repository":null}))
         );
         assert_eq!(
-            frame(set_repository(&ox, "o/other")),
-            serde_json::json!({"type":"update","project":"p1","repository":"o/other"})
+            edit("p1", "o/other", &both),
+            Some(serde_json::json!({"type":"update","project":"p1","repository":"o/other"}))
+        );
+        assert_eq!(
+            edit("p1", "github.com/o/ox", &["/w/ox-docs"]),
+            Some(serde_json::json!({"type":"update","project":"p1","folders":["/w/ox-docs"]}))
         );
         assert_eq!(
             frame(add_folders(&ox, &["/w/ox".into(), "/w/tools".into()]).unwrap()),
             serde_json::json!({"type":"update","project":"p1","folders":["/w/ox","/w/ox-docs","/w/tools"]})
         );
         assert!(add_folders(&ox, &["/w/ox".into()]).is_err());
-        assert_eq!(
-            frame(remove_folder(&ox, Path::new("/w/ox")).unwrap()),
-            serde_json::json!({"type":"update","project":"p1","folders":["/w/ox-docs"]})
-        );
-        let single = fixture("p2", &["/w/one"]);
-        assert!(remove_folder(&single, Path::new("/w/one")).is_err());
         assert_eq!(
             frame(pin(&ox, true)),
             serde_json::json!({"type":"pin","project":"p1","pinned":true})
@@ -474,11 +534,21 @@ mod tests {
         );
         // Blank space around the repository and empty rules equal to none change nothing.
         assert_eq!(
-            changes(&ox, " p1", " github.com/o/ox ", ox.folders.clone(), Some(Default::default())),
+            changes(
+                &ox,
+                " p1",
+                " github.com/o/ox ",
+                ox.folders.clone(),
+                Some(Default::default())
+            ),
             Ok(None)
         );
         assert_eq!(
-            frame(changes(&ox, "OX", "", vec!["/w/ox".into()], None).unwrap().unwrap()),
+            frame(
+                changes(&ox, "OX", "", vec!["/w/ox".into()], None)
+                    .unwrap()
+                    .unwrap()
+            ),
             serde_json::json!({"type":"update","project":"p1","name":"OX","repository":null,"folders":["/w/ox"]})
         );
         assert!(changes(&ox, "OX", "", vec![], None).is_err());

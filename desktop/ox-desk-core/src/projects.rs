@@ -177,8 +177,7 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
     if let Some(routes) = &workers.allowed_routes {
         if routes.is_empty() {
             return Err(
-                "Allow at least one route, or remove the route limit to allow every route."
-                    .into(),
+                "Allow at least one route, or remove the route limit to allow every route.".into(),
             );
         }
         for route in routes {
@@ -339,6 +338,29 @@ mod tests {
         let mut blank = project("a", &["/x"]);
         blank.name = "  ".into();
         assert_eq!(validate(&[blank]), Err("Give the project a name.".into()));
+    }
+
+    #[test]
+    fn routes_read_as_typed_and_print_back() {
+        for text in ["codex", "claude", "codex:gpt-5", "claude:sonnet"] {
+            assert_eq!(route_text(&parse_route(text).unwrap()), text);
+        }
+        assert!(parse_route("antigravity").is_err());
+        assert!(parse_route("codex:").is_err());
+        let mut w = ProjectWorkers {
+            allowed_routes: Some(vec![crate::runtime::Runtime::Antigravity.route(None)]),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_workers(&w),
+            Err("Antigravity does not run OX workers.".into())
+        );
+        w.allowed_routes = None;
+        w.placement = Some(crate::host_protocol::ProjectPlacement {
+            named: [("default".to_string(), "x".to_string())].into(),
+            ..Default::default()
+        });
+        assert!(validate_workers(&w).is_err());
     }
 
     #[test]

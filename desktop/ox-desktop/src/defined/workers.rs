@@ -9,7 +9,7 @@ use ox_desk_core::{
 use std::collections::BTreeMap;
 
 /// The YOLO grant's warning, worded as the YOLO section of `docs/configuration.md`.
-pub(crate) const YOLO_WARNING: &str = "Only turn this on for a project whose agents you would let run without permission prompts. Their YOLO workers and handoffs then start without asking, and the session ledger records the project grant as what allowed them.";
+pub(crate) const YOLO_WARNING: &str = "Only set it for projects whose agents you would let run without permission prompts. Their YOLO workers and handoffs then start without asking, and the session ledger records the project grant as what allowed them.";
 
 /// Text fields are kept as typed until saving; a blank one is "not set".
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -78,11 +78,13 @@ impl Form {
     /// and keeps every field this form does not know.
     pub(crate) fn workers(&self, base: Option<&ProjectWorkers>) -> Result<ProjectWorkers, String> {
         let mut named = BTreeMap::new();
-        for pair in self.placement_named.split(',').filter(|p| !p.trim().is_empty()) {
+        for pair in self
+            .placement_named
+            .split(',')
+            .filter(|p| !p.trim().is_empty())
+        {
             let Some((name, host)) = pair.split_once('=') else {
-                return Err(
-                    "Write each placement rule as name=host, separated by commas.".into(),
-                );
+                return Err("Write each placement rule as name=host, separated by commas.".into());
             };
             named.insert(name.trim().to_owned(), host.trim().to_owned());
         }
@@ -103,10 +105,7 @@ impl Form {
             results: self.results,
             result_max_age_days: parse_number("Keep results for", &self.result_max_age_days)?,
             default_route: self.default_route.clone(),
-            default_max_minutes: parse_number(
-                "The default time limit",
-                &self.default_max_minutes,
-            )?,
+            default_max_minutes: parse_number("The default time limit", &self.default_max_minutes)?,
             allowed_routes: self.allowed_routes.clone(),
             max_permission: self.max_permission,
             max_per_parent: parse_number("Workers per session", &self.max_per_parent)?,
@@ -192,7 +191,11 @@ mod tests {
             max_per_parent: "0".into(),
             ..Form::default()
         };
-        assert!(form.workers(None).unwrap_err().contains("at least one worker"));
+        assert!(
+            form.workers(None)
+                .unwrap_err()
+                .contains("at least one worker")
+        );
         let form = Form {
             placement_named: "gpu".into(),
             ..Form::default()

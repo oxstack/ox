@@ -1754,6 +1754,10 @@ impl Mobile {
             self.catalog.clear_pending();
         }
         self.projects_ui.navigate(screen);
+        if screen == Screen::Projects {
+            // A scratch folder whose route was never chosen opens like any folder.
+            self.start_thread_in = None;
+        }
         // Keep the host-wide catalog watch running across the top-level tabs so
         // the bottom LIVE badge reflects pending approvals from every project.
         let top_level_tab = matches!(
@@ -1869,6 +1873,13 @@ impl Mobile {
         }
         self.error = None;
         self.notice = None;
+        // A tap or move can adopt a host whose project list was not read yet.
+        if screen == Screen::Projects
+            && self.directory.support.projects
+            && self.directory.defined.is_none()
+        {
+            self.refresh_projects(window, cx);
+        }
         #[cfg(target_os = "android")]
         self.sync_native_pairing_entry();
         if returning_to_conversation || returning_from_linked_workers || returning_from_find {
@@ -2757,6 +2768,7 @@ impl Mobile {
                     // "New thread" made this folder for one new conversation.
                     app.creating = true;
                     app.navigate(Screen::Conversation, window, cx);
+                    app.refresh_conversation(window, cx);
                 } else if !reconnecting && !from_tap {
                     app.creating = false;
                     app.navigate(Screen::Sessions, window, cx);
@@ -4940,10 +4952,9 @@ impl Mobile {
             Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
             Screen::Folders => Some(self.folders_back()),
             Screen::Project | Screen::NewProject | Screen::AddToProject => Some(Screen::Projects),
-            Screen::Routes
-            | Screen::Catalog
-            | Screen::Sessions
-            | Screen::Settings => Some(Screen::Projects),
+            Screen::Routes | Screen::Catalog | Screen::Sessions | Screen::Settings => {
+                Some(Screen::Projects)
+            }
             Screen::Conversation => Some(Screen::Sessions),
             Screen::Terminal => Some(self.host_terminal_back),
             Screen::AdvancedConfiguration => self
@@ -5616,7 +5627,7 @@ impl Mobile {
                         button(
                             ("host", index),
                             if open {
-                                "Open projects"
+                                "Open Home"
                             } else {
                                 "Switch to this host"
                             },

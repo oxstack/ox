@@ -809,13 +809,14 @@ impl Link {
                         .map(|resources| resources.running_workers),
                 );
                 let host_id = host.as_ref().and_then(|host| host.id.clone());
+                let support = defined_projects::support(&capabilities);
                 Ok(Self {
                     socket,
                     input,
                     caps: capabilities,
                     version,
                     directory: Directory {
-                        support: defined_projects::support(&capabilities),
+                        support,
                         projects,
                         routes,
                         host_name: host.and_then(|host| host.name),

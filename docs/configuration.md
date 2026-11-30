@@ -797,7 +797,8 @@ ambiguous and changes who pays, it asks one short billing question first.
 `start_ox_worker` returns a job ID. Ask for status or the result with
 `ox_worker_status`, or ask to stop it with `cancel_ox_worker`. Jobs run between
 tool calls. Workers have no time or count limit by default; set `OX_WORKER_MAX_MINUTES` or
-`OX_WORKER_MAX_PER_PARENT` (positive; unset or 0 means no limit) to add one. Without a running OX session host
+`OX_WORKER_MAX_PER_PARENT` (positive; unset or 0 means no limit) to add one, or a project's
+worker rules (see [Set worker rules for a project](#set-worker-rules-for-a-project)). Without a running OX session host
 they stop when the parent ox launch exits. When the session host is running
 (OX Desktop or `ox host install`), it owns the worker as an ordinary session:
 the worker keeps running after you close the terminal, its approvals reach
@@ -937,6 +938,86 @@ result_max_age_days = 30
 Branch and ref publication include the tracked snapshot you launched from, including local commits and uncommitted tracked edits. Stage or commit a new file in the worker to publish it. Other new, non-ignored files and transferred private inputs come back in an isolated checkout on the parent host. A refused push, a conflicting ref, or an unverified LFS or submodule dependency returns the result over the paired link. The job status gives the reason.
 
 When the parent reconnects, its job status shows the local result ref, commit, diff stat and private checkout path. Inspect the ref with `git show refs/ox/jobs/<job>/result`, then merge or cherry-pick when ready. OX retires its origin ref after a merge into the original source branch, archival of the worker on the target, or the configured age. A ref someone has moved remains theirs. Failed, interrupted and cancelled jobs return partial work privately. The published ref records the original job. If you continue its session on the target, those later edits stay in its checkout.
+
+### Set worker rules for a project
+
+A project defined on the session host (`ox host project create`, or the
+projects list in OX Desktop and on a paired phone) can carry worker rules.
+They apply to the OX workers started from any session whose working directory
+is in one of the project's folders, subdirectories and every Git repository
+inside included. The parent session's folder decides, not the worker's
+checkout. The host reads the rules at each launch, so an edit applies to the
+next worker.
+
+```sh
+ox host project workers OX                        # show the rules
+ox host project workers OX set placement.default label:big
+ox host project workers OX set allowed_routes codex,claude:sonnet
+ox host project workers OX unset allowed_routes
+ox host project workers OX --json
+```
+
+| Key | Value | Effect |
+| --- | --- | --- |
+| `placement.default`, `placement.os`, `placement.NAME` | host name, stable ID or `label:...`; OS | Same as `[workers.placement]`, key by key. |
+| `results` | `branch`, `ref` or `tailnet` | Where a remote worker's result is kept. |
+| `result_max_age_days` | 1 or more | When OX retires a result ref. |
+| `default_route` | `codex`, `claude`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
+| `default_max_minutes` | 1 to 10080 | Time limit for a worker whose request sets none, remote workers included. |
+| `approvals` | `parent` or `operator` | Who answers worker approvals and questions. Replaces the **Settings** choice for this project. |
+| `allowed_routes` | comma-separated routes | Guardrail: the only routes an agent may start workers on. |
+| `max_permission` | `read`, `write`, `classifier` or `yolo` | Guardrail: the highest mode an agent's worker gets. A worker that inherits is lowered to it; a request above it is refused. |
+| `max_per_parent` | 1 or more | Guardrail: workers one session may run at once. Replaces `OX_WORKER_MAX_PER_PARENT`. |
+| `yolo_grant` | `true` or `false` | Grants YOLO to workers and handoffs of every session in the project. |
+
+A missing key changes nothing. For each setting, a value in the worker
+request wins, then the project rule, then the repository's `codeox.toml`, then
+`$CODEX_HOME/codeox.toml` or the environment variable, then the default.
+Naming a host in the request bypasses every placement rule.
+
+The guardrails bind workers an agent starts: a hosted session, a terminal
+`ox` launch, or `ox codex`/`ox claude` through the session host. A worker you
+start yourself from OX Desktop or a phone is not limited by them. An agent
+sees only the allowed routes in `list_ox_hosts`, together with the project's
+rules under `project_rules`. A refusal names the project, the setting and the
+command that changes it. With `max_permission = "write"`, a worker of a YOLO
+session starts in write mode, without a YOLO request.
+
+`yolo_grant = true` is wider than `yolo_grant_projects`: it covers every
+folder of the project and all their subdirectories, not one exact directory.
+Only set it for projects whose agents you would let run without permission
+prompts. Their YOLO workers and handoffs then start without asking, and the
+session ledger records the project grant as what allowed them. `false`, or no
+value, leaves `yolo_grant_projects` to decide; it never removes a grant from
+that list. The projects list reports which `yolo_grant_projects` entries lie
+inside each project as `yolo_grant_folders`. A repository's own `codeox.toml`
+cannot grant YOLO; only the host's projects file and your `$CODEX_HOME`
+settings can. The host's mode policy (**Always YOLO** or **Ask every time**)
+still decides first, and linked and terminal launches still cannot start YOLO
+workers.
+
+If the projects file cannot be read, the host refuses worker launches with
+the reason rather than start them without the rules you set. Fix or move the
+file.
+
+Project rules govern OX workers only. The built-in subagents of Codex and
+Claude Code are shown, not configured. A standalone `ox` launch with no
+session host running does not read host projects, so their rules do not
+apply; it uses `codeox.toml` and the environment as before. With the session
+host running, the `ox` helper still checks an API model alias or a
+`subscription_model` on its own host when neither the request nor
+`codeox.toml` names a remote host, before the session host applies a project
+placement rule. If that model exists only on the remote host, name the host in
+the request or repeat the placement in `codeox.toml`.
+
+### Start a thread without a project
+
+**New thread** on OX Desktop or a paired phone asks the host for a new empty
+folder and opens a session there. The folder is
+`~/ox-threads/<YYYY-MM-DD>-<8 hex digits>`. Set `OX_SCRATCH_DIR` to an absolute
+path in the host's environment to use another parent folder. The folder is
+listed as an unassigned folder; add it to a project to keep it with one. OX
+never deletes these folders.
 
 ### Continue a session in another runtime, route or model
 

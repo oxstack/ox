@@ -1073,6 +1073,214 @@ mod tests {
         assert!(run(&["bogus"]).is_err());
     }
 
+    #[test]
+    fn worker_rules_are_checked_set_and_kept_from_the_cli() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let run = |args: &[&str]| {
+            cli(
+                &state,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        run(&["create", "OX", ox.to_str().unwrap()]).unwrap();
+        run(&["workers", "OX"]).unwrap();
+        for (key, value) in [
+            ("placement.default", "label:big"),
+            ("placement.os", "linux"),
+            ("placement.heavy", "build"),
+            ("results", "ref"),
+            ("result_max_age_days", "7"),
+            ("default_route", "claude"),
+            ("default_max_minutes", "90"),
+            ("allowed_routes", "codex,claude:fixture"),
+            ("max_permission", "write"),
+            ("max_per_parent", "3"),
+            ("approvals", "operator"),
+            ("yolo_grant", "true"),
+        ] {
+            run(&["workers", "OX", "set", key, value]).unwrap();
+        }
+        let w = read(&state).unwrap()[0].workers.clone().unwrap();
+        assert_eq!(
+            serde_json::to_value(&w).unwrap(),
+            json!({
+                "placement": {"default": "label:big", "os": "linux", "named": {"heavy": "build"}},
+                "results": "ref",
+                "result_max_age_days": 7,
+                "default_route": {"runtime": "claude", "billing": "subscription"},
+                "default_max_minutes": 90,
+                "allowed_routes": [
+                    {"runtime": "codex", "billing": "subscription"},
+                    {"runtime": "claude", "billing": {"api": "fixture"}}
+                ],
+                "max_permission": "write",
+                "max_per_parent": 3,
+                "approvals": "operator",
+                "yolo_grant": true
+            })
+        );
+        assert_eq!(
+            crate::project_workers::show(Some(&w)),
+            "placement.default = label:big\nplacement.os = linux\nplacement.heavy = build\nresults = ref\nresult_max_age_days = 7\ndefault_route = claude\ndefault_max_minutes = 90\nallowed_routes = codex,claude:fixture\nmax_permission = write\nmax_per_parent = 3\napprovals = operator\nyolo_grant = true\n"
+        );
+        let fail = |args: &[&str]| run(args).unwrap_err().to_string();
+        assert_eq!(
+            fail(&["workers", "OX", "set", "default_max_minutes", "0"]),
+            "The default worker time limit must be between 1 and 10080 minutes."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "default_max_minutes", "10081"]),
+            "The default worker time limit must be between 1 and 10080 minutes."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "max_per_parent", "0"]),
+            "Allow at least one worker per session, or remove the limit to allow any number."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "result_max_age_days", "0"]),
+            "Keep results for at least one day."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "allowed_routes", ","]),
+            "Allow at least one route, or remove the route limit to allow every route."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "placement.default", " "]),
+            "The placement default needs a host name or selector of 1 to 128 characters."
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "placement.os", &"x".repeat(129)]),
+            "The placement os needs a host name or selector of 1 to 128 characters."
+        );
+        assert!(
+            fail(&["workers", "OX", "set", "default_route", "opencode"])
+                .contains("not a worker route")
+        );
+        assert_eq!(
+            fail(&["workers", "OX", "set", "max_permission", "root"]),
+            "max_permission must be one of read, write, classifier, yolo."
+        );
+        assert!(
+            fail(&["workers", "OX", "set", "bogus", "1"])
+                .starts_with("bogus is not a worker setting.")
+        );
+        assert_eq!(
+            read(&state).unwrap()[0].workers.as_ref(),
+            Some(&w),
+            "a refused setting changes nothing"
+        );
+        // The edit path itself refuses what a client could send.
+        let mut bad = w.clone();
+        bad.placement
+            .as_mut()
+            .unwrap()
+            .named
+            .insert("os".into(), "x".into());
+        let id = read(&state).unwrap()[0].id.clone();
+        assert_eq!(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        workers: Some(bad),
+                        ..Change::default()
+                    }
+                )
+            )
+            .unwrap_err()
+            .to_string(),
+            "os is not a placement rule name. Set it as the placement os instead."
+        );
+        let mut bad = w.clone();
+        bad.allowed_routes = Some(vec![]);
+        assert!(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        workers: Some(bad),
+                        ..Change::default()
+                    }
+                )
+            )
+            .is_err()
+        );
+
+        for key in [
+            "placement.heavy",
+            "placement.default",
+            "placement.os",
+            "results",
+            "result_max_age_days",
+            "default_route",
+            "default_max_minutes",
+            "allowed_routes",
+            "max_permission",
+            "max_per_parent",
+            "approvals",
+            "yolo_grant",
+        ] {
+            run(&["workers", "OX", "unset", key]).unwrap();
+        }
+        assert_eq!(
+            read(&state).unwrap()[0].workers,
+            None,
+            "no rules is stored as none"
+        );
+        assert!(
+            !raw(&state)["projects"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("workers")
+        );
+        assert!(run(&["workers", "OX", "frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn typed_worker_rules_keep_fields_a_newer_ox_wrote() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!({"version": 2, "projects": [{
+                "id": "p1", "name": "OX", "folders": [ox],
+                "workers": {"max_per_parent": 2, "future": {"x": 1}},
+                "yolo_grant_folders": ["/not/stored"]
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = read(&state).unwrap().remove(0);
+        assert!(p.yolo_grant_folders.is_empty(), "reported, never read back");
+        cli(
+            &state,
+            &["workers", "OX", "set", "approvals", "parent"].map(String::from),
+        )
+        .unwrap();
+        let saved = raw(&state);
+        assert_eq!(
+            saved["projects"][0]["workers"],
+            json!({"max_per_parent": 2, "approvals": "parent", "future": {"x": 1}})
+        );
+        assert!(saved["projects"][0].get("yolo_grant_folders").is_none());
+    }
+
+    #[test]
+    fn yolo_grant_folders_are_the_listed_entries_inside_a_project() {
+        let (_root, root) = dir();
+        let ox = mkdir(&root, "ox");
+        let sub = mkdir(&root, "ox/sub");
+        let other = mkdir(&root, "other");
+        let mut projects = vec![rules::find(&[legacy(ox.clone())], "ox").unwrap().clone()];
+        annotate_with(&[sub.clone(), other, ox.clone()], &mut projects);
+        assert_eq!(projects[0].yolo_grant_folders, [sub, ox]);
+    }
+
     fn config(root: &Path) -> crate::runtime::RuntimeConfig {
         crate::runtime::RuntimeConfig {
             ox: "/usr/bin/false".into(),

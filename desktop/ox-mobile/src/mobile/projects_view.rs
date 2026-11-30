@@ -1,0 +1,1663 @@
+//! Home and the project screens for a host that stores defined projects.
+//!
+//! The host owns every definition. These screens list what the host last
+//! reported, send one `ProjectEdit` at a time over the paired link, and show
+//! the host's answer: the saved projects, or its sentence when it refuses.
+use super::{Mobile, Screen, SessionOpen, button, keyboard, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    catalog,
+    defined_projects::{self as defined, Recent, RulesDraft},
+    keyboard_on_tap, remote,
+};
+use gpui::{
+    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder, px, rgb,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+};
+use ox_desk_core::{
+    desktop_behavior::WorkerApprovals,
+    host_protocol::{Project, ProjectEdit, ProjectResults, Scope, SessionView},
+    modes::Level,
+    projects,
+    runtime::Route,
+};
+use std::{io, path::PathBuf};
+
+/// One text field and the subscription that shows the phone keyboard for it.
+struct Field {
+    input: Entity<InputState>,
+    _keyboard: Subscription,
+}
+
+impl Field {
+    fn new(placeholder: &str, value: &str, window: &mut Window, cx: &mut Context<Mobile>) -> Self {
+        let (placeholder, value) = (placeholder.to_owned(), value.to_owned());
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        let keyboard = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
+            keyboard(event);
+            cx.notify();
+        });
+        Self {
+            input,
+            _keyboard: keyboard,
+        }
+    }
+
+    fn text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    fn set(&self, text: String, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    fn view(&self, cx: &App) -> impl IntoElement + use<> {
+        keyboard_on_tap(
+            Input::new(&self.input),
+            self.input.read(cx).focus_handle(cx),
+        )
+    }
+}
+
+/// The open project's name and repository fields.
+struct DetailForm {
+    project: String,
+    name: Field,
+    repository: Field,
+}
+
+/// The open project's worker rules. Choices live in `draft`; text fields are
+/// read into it when the rules are saved.
+struct RulesForm {
+    project: String,
+    draft: RulesDraft,
+    placement_default: Field,
+    placement_os: Field,
+    result_days: Field,
+    max_minutes: Field,
+    max_per_parent: Field,
+    named: Vec<(Field, Field)>,
+}
+
+struct NewForm {
+    name: Field,
+    repository: Field,
+    folders: Vec<PathBuf>,
+}
+
+/// What the folder browser adds its folder to.
+#[derive(Clone, PartialEq, Eq)]
+enum Pick {
+    NewProject,
+    Project(String),
+}
+
+#[derive(Default)]
+enum History {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// Where the phone goes once the host has saved an edit.
+enum After {
+    /// Stay, with the open project's forms showing what the host saved.
+    Stay,
+    /// Back to Home with a short notice.
+    Home(String),
+    /// Open the project the host created.
+    Created,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectsUi {
+    open: Option<String>,
+    detail: Option<DetailForm>,
+    rules: Option<RulesForm>,
+    new_form: Option<NewForm>,
+    pick: Option<Pick>,
+    /// The folder "Add folder to project…" adds.
+    joining: Option<PathBuf>,
+    history: Vec<(Scope, SessionView)>,
+    history_state: History,
+    history_task: Option<Task<()>>,
+    history_epoch: u64,
+    /// Recent unassigned threads shown, beyond the first page.
+    shown: usize,
+}
+
+impl ProjectsUi {
+    pub(super) fn reset(&mut self) {
+        let epoch = self.history_epoch.wrapping_add(1);
+        *self = Self::default();
+        self.history_epoch = epoch;
+    }
+
+    /// The folder browser keeps its purpose only while the person stays in
+    /// the flow that opened it.
+    pub(super) fn navigate(&mut self, screen: Screen) {
+        if !matches!(
+            screen,
+            Screen::Folders | Screen::NewProject | Screen::Project
+        ) {
+            self.pick = None;
+        }
+    }
+}
+
+fn chip(id: (&'static str, usize), label: impl Into<gpui::SharedString>, on: bool) -> Button {
+    button(id, label).selected(on).toggled(on)
+}
+
+fn level_label(level: Level) -> &'static str {
+    match level {
+        Level::Read => "Read",
+        Level::Write => "Write",
+        Level::Classifier => "Classifier",
+        Level::Yolo => "YOLO",
+    }
+}
+
+fn results_label(results: ProjectResults) -> &'static str {
+    match results {
+        ProjectResults::Branch => "Branch",
+        ProjectResults::Ref => "Ref",
+        ProjectResults::Tailnet => "Tailnet",
+    }
+}
+
+fn label(text: &'static str, palette: Palette) -> gpui::Div {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+        .child(text)
+}
+
+fn note(text: impl Into<gpui::SharedString>, palette: Palette) -> gpui::Div {
+    div()
+        .text_sm()
+        .text_color(rgb(palette.muted))
+        .child(text.into())
+}
+
+fn row() -> gpui::Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+
+impl Mobile {
+    fn defined(&self) -> &[Project] {
+        self.directory.defined.as_deref().unwrap_or_default()
+    }
+
+    fn find_project(&self, id: &str) -> Option<&Project> {
+        self.defined().iter().find(|p| p.id == id)
+    }
+
+    /// The defined project whose folder holds `path`, if the host stores projects.
+    pub(super) fn defined_owner(&self, path: &std::path::Path) -> Option<&Project> {
+        projects::owner(self.defined(), path)
+    }
+
+    /// The host's projects were read again: refresh the recent threads too.
+    pub(super) fn projects_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.directory.support.projects {
+            self.load_history(window, cx);
+        }
+    }
+
+    /// Read the host's session history across every folder, for the recent
+    /// threads that belong to no project.
+    fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let ui = &mut self.projects_ui;
+        ui.history_epoch = ui.history_epoch.wrapping_add(1);
+        let epoch = ui.history_epoch;
+        ui.history_state = History::Loading;
+        let task = cx.background_spawn(async move { remote::session_history(client) });
+        ui.history_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.projects_ui.history_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        app.projects_ui.history = rows;
+                        app.projects_ui.history_state = History::Ready;
+                    }
+                    Err(error) => {
+                        app.projects_ui.history_state = History::Failed(error.to_string())
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Recent threads outside every project: live ones and the host's history.
+    fn recent_unassigned(&self) -> Vec<Recent> {
+        let history = self.projects_ui.history.iter().map(|(scope, row)| Recent {
+            scope: scope.clone(),
+            id: row.id.clone(),
+            title: if row.title.is_empty() {
+                row.id.clone()
+            } else {
+                row.title.clone()
+            },
+            updated_at: row.updated_at,
+            status: defined::session_status(&row.status, false),
+            live: false,
+        });
+        defined::recent_unassigned(
+            self.defined(),
+            self.catalog.recent().into_iter().chain(history),
+        )
+    }
+
+    /// Open a project: its one folder's routes, or its folder list.
+    pub(crate) fn open_defined_project(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folders) = self.find_project(&id).map(|p| p.folders.clone()) else {
+            return;
+        };
+        self.interrupt_tap();
+        if let [folder] = folders.as_slice() {
+            self.project = Some(folder.clone());
+            self.navigate(Screen::Routes, window, cx);
+        } else {
+            self.open_project_screen(id, window, cx);
+        }
+    }
+
+    pub(super) fn open_project_screen(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.find_project(&id).cloned() else {
+            return;
+        };
+        self.init_project_forms(&project, window, cx);
+        self.projects_ui.open = Some(id);
+        self.navigate(Screen::Project, window, cx);
+    }
+
+    fn init_project_forms(
+        &mut self,
+        project: &Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = DetailForm {
+            project: project.id.clone(),
+            name: Field::new("Project name", &project.name, window, cx),
+            repository: Field::new(
+                "owner/repo or repository URL",
+                project.repository.as_deref().unwrap_or_default(),
+                window,
+                cx,
+            ),
+        };
+        let draft = RulesDraft::from_workers(project.workers.as_ref());
+        let named = draft
+            .named
+            .iter()
+            .map(|(name, host)| {
+                (
+                    Field::new("Rule name", name, window, cx),
+                    Field::new("Host or label:NAME", host, window, cx),
+                )
+            })
+            .collect();
+        let rules = RulesForm {
+            project: project.id.clone(),
+            placement_default: Field::new(
+                "Not set · host name or label:NAME",
+                &draft.placement_default,
+                window,
+                cx,
+            ),
+            placement_os: Field::new("Not set · linux or macos", &draft.placement_os, window, cx),
+            result_days: Field::new("Not set · days", &draft.result_max_age_days, window, cx),
+            max_minutes: Field::new(
+                "Not set · 1 to 10080",
+                &draft.default_max_minutes,
+                window,
+                cx,
+            ),
+            max_per_parent: Field::new("Off · workers at once", &draft.max_per_parent, window, cx),
+            named,
+            draft,
+        };
+        self.projects_ui.detail = Some(detail);
+        self.projects_ui.rules = Some(rules);
+    }
+
+    fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects_ui.new_form.is_none() {
+            self.projects_ui.new_form = Some(NewForm {
+                name: Field::new("Project name", "", window, cx),
+                repository: Field::new("Optional · owner/repo or URL", "", window, cx),
+                folders: Vec::new(),
+            });
+        }
+        self.navigate(Screen::NewProject, window, cx);
+    }
+
+    /// Where Back leaves the folder browser.
+    pub(super) fn folders_back(&self) -> Screen {
+        match self.projects_ui.pick {
+            Some(Pick::NewProject) => Screen::NewProject,
+            Some(Pick::Project(_)) => Screen::Project,
+            None if self.directory.support.projects => Screen::NewProject,
+            None => Screen::Projects,
+        }
+    }
+
+    fn pick_folder(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        self.projects_ui.pick = Some(pick);
+        self.open_browse(window, cx);
+    }
+
+    /// Send one edit. Its reply replaces the phone's copy of the host's projects.
+    fn send_edit(
+        &mut self,
+        edit: Result<ProjectEdit, String>,
+        after: After,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edit = match edit {
+            Ok(edit) => edit,
+            Err(message) => return self.failure(io::Error::other(message), cx),
+        };
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let task = cx.background_spawn(async move { remote::edit_project(client, edit) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(defined::Reply::Saved { project, projects }) => {
+                        app.directory.defined = Some(projects);
+                        app.edit_saved(project, after, window, cx);
+                    }
+                    Ok(defined::Reply::Refused(message)) => {
+                        app.failure(io::Error::other(message), cx)
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn edit_saved(
+        &mut self,
+        changed: Option<String>,
+        after: After,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match after {
+            After::Stay => {
+                let open = self
+                    .projects_ui
+                    .open
+                    .clone()
+                    .and_then(|id| self.find_project(&id).cloned());
+                match open {
+                    Some(project) if self.screen == Screen::Project => {
+                        self.init_project_forms(&project, window, cx)
+                    }
+                    Some(_) => {}
+                    None => self.navigate(Screen::Projects, window, cx),
+                }
+            }
+            After::Home(notice) => {
+                self.navigate(Screen::Projects, window, cx);
+                self.notice = Some(notice);
+            }
+            After::Created => {
+                self.projects_ui.new_form = None;
+                match changed {
+                    Some(id) => self.open_project_screen(id, window, cx),
+                    None => self.navigate(Screen::Projects, window, cx),
+                }
+            }
+        }
+    }
+
+    /// Open a recent thread the way the Activity tab opens a row: subscribe to
+    /// its folder and route, then select the thread.
+    fn open_recent(&mut self, recent: Recent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        if recent.live && !self.catalog.row_exists(&recent.scope, &recent.id) {
+            return self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+        }
+        self.catalog.begin_open(
+            recent.scope.clone(),
+            recent.id,
+            self.origin.clone(),
+            true,
+            recent.live,
+        );
+        if let Some(opened) = self.catalog.pending().cloned() {
+            self.interrupt_tap();
+            self.connect(recent.scope, SessionOpen::Catalog(opened), window, cx);
+        }
+    }
+
+    /// The route "New thread" starts on: the last one this phone used, else the
+    /// newest live session's, while the host still offers it.
+    fn new_thread_route(&self) -> Option<Route> {
+        let newest = || {
+            self.catalog
+                .recent()
+                .into_iter()
+                .max_by_key(|row| row.updated_at)
+                .map(|row| row.scope.route)
+        };
+        self.last_route
+            .clone()
+            .or_else(newest)
+            .filter(|route| self.directory.routes.contains(route) || route.is_api())
+    }
+
+    /// Ask the host for a fresh scratch folder and open a new conversation in it.
+    /// Without a remembered route the Routes screen asks once.
+    fn start_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        self.interrupt_tap();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let task = cx.background_spawn(async move { remote::new_scratch(client) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if app.screen != Screen::Projects
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(path) => {
+                        app.start_thread_in = Some(path.clone());
+                        match app.new_thread_route() {
+                            Some(route) => app.connect_scope(
+                                Scope {
+                                    project: path,
+                                    route,
+                                },
+                                window,
+                                cx,
+                            ),
+                            None => {
+                                app.project = Some(path);
+                                app.navigate(Screen::Routes, window, cx);
+                            }
+                        }
+                    }
+                    Err(error) => app.failure(error, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The Folders screen's actions for the folder it shows.
+    pub(super) fn folder_actions(&self, here: PathBuf, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let busy = self.busy;
+        match self.projects_ui.pick.clone() {
+            Some(Pick::NewProject) => row().child(
+                arcade::primary_keycap(button("add-picked-folder", "Add this folder"), palette)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.add_new_project_folder(here.clone(), window, cx);
+                    })),
+            ),
+            Some(Pick::Project(id)) => {
+                let name = self
+                    .find_project(&id)
+                    .map_or_else(String::new, |p| p.name.clone());
+                row().child(
+                    arcade::primary_keycap(
+                        button("add-picked-folder", format!("Add this folder to {name}")),
+                        palette,
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        let edit = app
+                            .find_project(&id)
+                            .ok_or_else(|| "That project is no longer on the host.".to_owned())
+                            .and_then(|p| defined::add_folder(p, &here));
+                        app.send_edit(edit, After::Stay, window, cx);
+                        if app.screen == Screen::Folders {
+                            let id = id.clone();
+                            app.open_project_screen(id, window, cx);
+                        }
+                    })),
+                )
+            }
+            None => {
+                let open = here.clone();
+                row()
+                    .child(
+                        arcade::primary_keycap(
+                            button("choose-folder", "Choose this folder"),
+                            palette,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.project = Some(open.clone());
+                                app.navigate(Screen::Routes, window, cx);
+                            },
+                        )),
+                    )
+                    .when(self.directory.support.projects, |row| {
+                        row.child(
+                            button("folder-make-project", "Make project here")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.send_edit(
+                                        Ok(defined::create_from_folder(&here)),
+                                        After::Created,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+            }
+        }
+    }
+
+    fn add_new_project_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.projects_ui.new_form.as_mut() else {
+            return;
+        };
+        if !form.folders.contains(&folder) {
+            form.folders.push(folder.clone());
+        }
+        if form.name.text(cx).trim().is_empty() {
+            form.name.set(projects::folder_name(&folder), window, cx);
+        }
+        self.navigate(Screen::NewProject, window, cx);
+    }
+
+    fn host_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(self.origin.as_str())
+            .to_owned();
+        arcade::card(palette)
+            .p(px(10.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy {
+                            Tone::Warning
+                        } else {
+                            Tone::Success
+                        },
+                        if self.busy { "SYNCING" } else { "HOST" },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(host_label),
+                    ),
+            )
+            .child(
+                row()
+                    .child(
+                        button("paired-hosts", "Hosts")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+                    )
+                    .child(
+                        button(
+                            "refresh-projects",
+                            if self.busy { "Loading…" } else { "Refresh" },
+                        )
+                        .disabled(self.busy)
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.refresh_projects(window, cx)),
+                        ),
+                    ),
+            )
+    }
+
+    fn project_card(
+        &self,
+        id: (&'static str, usize),
+        project: &Project,
+        statuses: &[(&std::path::Path, catalog::ProjectStatus)],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let status = defined::status(self.defined(), &project.id, statuses.iter().copied());
+        let open = project.id.clone();
+        arcade::card(palette)
+            .id(id)
+            .min_h(px(58.))
+            .py(px(10.))
+            .px(px(12.))
+            .gap(px(4.))
+            .border_color(rgb(catalog::status_border(palette, status)))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_defined_project(open.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(project.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(catalog::status_badge(status), |row, (tone, text)| {
+                                row.child(arcade::status_pill(palette, tone, text, cx))
+                            })
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(defined::subtitle(project)),
+            )
+    }
+
+    /// Home on a host that stores projects.
+    pub(super) fn home_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let busy = self.busy;
+        let support = self.directory.support;
+        let start = row()
+            .when(support.scratch, |row| {
+                row.child(
+                    arcade::primary_keycap(button("new-thread", "New thread"), palette)
+                        .flex_1()
+                        .disabled(busy)
+                        .accessibility_label("Start a new thread outside any project")
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.start_new_thread(window, cx)),
+                        ),
+                )
+            })
+            .child(
+                arcade::primary_keycap(button("new-project", "New project"), palette)
+                    .flex_1()
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_new_project(window, cx))),
+            );
+        let mut view = scroll("projects").child(self.host_bar(cx)).child(start);
+        let Some(projects) = self.directory.defined.as_deref() else {
+            return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
+        };
+        let statuses = self.catalog.scope_statuses();
+        let sections = defined::sections(projects);
+        if projects.is_empty() {
+            view = view.child(
+                arcade::card(palette)
+                    .items_center()
+                    .py(px(18.))
+                    .child(arcade::ox(palette, 0, 2.))
+                    .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
+                    .child(note(
+                        "A project names your work on this host: one or more folders, an optional GitHub repository and rules for its workers. Tap New project above to make one.",
+                        palette,
+                    )),
+            );
+        }
+        if !sections.pinned.is_empty() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("PINNED · {}", sections.pinned.len()),
+                cx,
+            ));
+            for (index, project) in sections.pinned.iter().enumerate() {
+                view = view.child(self.project_card(("pinned-row", index), project, &statuses, cx));
+            }
+        }
+        if !sections.others.is_empty() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("PROJECTS · {}", sections.others.len()),
+                cx,
+            ));
+            for (index, project) in sections.others.iter().enumerate() {
+                view =
+                    view.child(self.project_card(("project-row", index), project, &statuses, cx));
+            }
+        }
+        view.child(self.recent_section(cx))
+    }
+
+    fn recent_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let rows = self.recent_unassigned();
+        let section = div().flex().flex_col().flex_shrink_0().gap_2();
+        let state = &self.projects_ui.history_state;
+        if rows.is_empty() {
+            return match state {
+                History::Loading => section.child(note("Loading recent threads…", palette)),
+                History::Failed(message) => section.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "RECENT",
+                    format!("Recent threads did not load. {message}"),
+                    cx,
+                )),
+                History::Idle | History::Ready => section,
+            };
+        }
+        let total = rows.len();
+        let shown = defined::recent_shown(total, self.projects_ui.shown);
+        let pending = self.catalog.pending().is_some();
+        let has_projects = !self.defined().is_empty();
+        let mut section = section.child(arcade::section_rule(palette, "RECENT · UNASSIGNED", cx));
+        for (index, recent) in rows.into_iter().take(shown).enumerate() {
+            let folder = recent.scope.project.clone();
+            let join = folder.clone();
+            let kind = arcade::cartridge_for_route(&recent.scope.route);
+            let title = recent.title.clone();
+            let opened = recent.clone();
+            section = section.child(
+                arcade::card(palette)
+                    .gap(px(6.))
+                    .border_color(rgb(catalog::status_border(palette, recent.status)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, kind, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
+                                    .child(defined::compact_path(&folder)),
+                            )
+                            .when_some(
+                                catalog::status_badge(recent.status),
+                                |row, (tone, text)| {
+                                    row.child(arcade::status_pill(palette, tone, text, cx))
+                                },
+                            ),
+                    )
+                    .child(
+                        button(("recent-open", index), title)
+                            .disabled(self.busy || pending)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_recent(opened.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                button(
+                                    ("recent-make-project", index),
+                                    "Make project from this folder",
+                                )
+                                .disabled(self.busy)
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        let name = projects::folder_name(&folder);
+                                        app.send_edit(
+                                            Ok(defined::create_from_folder(&folder)),
+                                            After::Home(format!("Made project {name}.")),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .when(has_projects, |row| {
+                                row.child(
+                                    button(("recent-join", index), "Add folder to project…")
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.projects_ui.joining = Some(join.clone());
+                                            app.navigate(Screen::AddToProject, window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+        }
+        if total > shown {
+            section = section.child(
+                button("recent-more", format!("Show more · {}", total - shown)).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.projects_ui.shown = shown + defined::RECENT_PAGE;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        section
+    }
+
+    pub(super) fn new_project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("new-project");
+        let Some(form) = self.projects_ui.new_form.as_ref() else {
+            return view;
+        };
+        let busy = self.busy;
+        view.child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "NEW PROJECT", cx))
+                .child(note(
+                    "Name the work, add the folders on this host it covers, and optionally its GitHub repository. Without one, the host reads the first folder's origin.",
+                    palette,
+                ))
+                .child(label("Name", palette))
+                .child(form.name.view(cx))
+                .child(label("GitHub repository", palette))
+                .child(form.repository.view(cx)),
+        )
+        .child(arcade::section_rule(
+            palette,
+            format!("FOLDERS · {}", form.folders.len()),
+            cx,
+        ))
+        .when(form.folders.is_empty(), |view| {
+            view.child(note("Add at least one folder from this host.", palette))
+        })
+        .children(form.folders.iter().enumerate().map(|(index, folder)| {
+            let remove = folder.clone();
+            arcade::card(palette)
+                .child(
+                    arcade::mono_well(palette, cx)
+                        .child(div().text_xs().child(folder.display().to_string())),
+                )
+                .child(
+                    row().child(
+                        button(("new-project-remove", index), "Remove")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(form) = app.projects_ui.new_form.as_mut() {
+                                    form.folders.retain(|f| f != &remove);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+        }))
+        .child(
+            row().child(
+                button("new-project-add-folder", "Add folder")
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.pick_folder(Pick::NewProject, window, cx)
+                    })),
+            ),
+        )
+        .child(
+            arcade::primary_keycap(button("create-project", "Create project"), palette)
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    let edit = app.projects_ui.new_form.as_ref().map_or_else(
+                        || Err("Open New project again.".to_owned()),
+                        |form| {
+                            defined::create(
+                                &form.name.text(cx),
+                                &form.repository.text(cx),
+                                form.folders.clone(),
+                            )
+                        },
+                    );
+                    app.send_edit(edit, After::Created, window, cx);
+                })),
+        )
+        .child(arcade::section_rule(palette, "OPEN A FOLDER ONCE", cx))
+        .child(
+            arcade::card(palette)
+                .child(note(
+                    "Browse this host's folders and start a session in one without making a project.",
+                    palette,
+                ))
+                .child(
+                    row().child(
+                        button("browse-folders", "Browse")
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.projects_ui.pick = None;
+                                app.open_browse(window, cx);
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    pub(super) fn add_to_project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("add-to-project");
+        let Some(folder) = self.projects_ui.joining.clone() else {
+            return view;
+        };
+        let sections = defined::sections(self.defined());
+        let busy = self.busy;
+        view.child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "FOLDER", cx))
+                .child(
+                    arcade::mono_well(palette, cx)
+                        .child(div().text_xs().child(folder.display().to_string())),
+                )
+                .child(note(
+                    "Its sessions, past and future, then belong to the project you choose.",
+                    palette,
+                )),
+        )
+        .child(arcade::section_rule(palette, "CHOOSE A PROJECT", cx))
+        .children(
+            sections
+                .pinned
+                .into_iter()
+                .chain(sections.others)
+                .enumerate()
+                .map(|(index, project)| {
+                    let id = project.id.clone();
+                    let folder = folder.clone();
+                    button(("join-project", index), project.name.clone())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let Some(project) = app.find_project(&id).cloned() else {
+                                return;
+                            };
+                            app.send_edit(
+                                defined::add_folder(&project, &folder),
+                                After::Home(format!("Added the folder to {}.", project.name)),
+                                window,
+                                cx,
+                            );
+                        }))
+                }),
+        )
+    }
+
+    pub(super) fn project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let view = scroll("project");
+        let Some(project) = self
+            .projects_ui
+            .open
+            .as_deref()
+            .and_then(|id| self.find_project(id))
+        else {
+            return view.child(
+                arcade::card(palette)
+                    .child(note("This project is no longer on the host.", palette)),
+            );
+        };
+        let busy = self.busy;
+        let pinned = project.pinned_at.is_some();
+        let several = project.folders.len() > 1;
+        let pin_id = project.id.clone();
+        let add_id = project.id.clone();
+        let header = arcade::card(palette)
+            .child(
+                row()
+                    .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+                    .when(pinned, |row| {
+                        row.child(arcade::status_pill(palette, Tone::Accent, "PINNED", cx))
+                    }),
+            )
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(project.name.clone()),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(defined::subtitle(project)),
+            )
+            .child(
+                row().child(
+                    button("project-pin", if pinned { "Unpin" } else { "Pin to top" })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let Some(project) = app.find_project(&pin_id).cloned() else {
+                                return;
+                            };
+                            app.send_edit(
+                                Ok(defined::pin(&project, !pinned)),
+                                After::Stay,
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+            );
+        let folders = project.folders.iter().enumerate().map(|(index, folder)| {
+            let open = folder.clone();
+            let remove = folder.clone();
+            let id = project.id.clone();
+            arcade::card(palette)
+                .child(
+                    button(("project-folder", index), projects::folder_name(folder))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.interrupt_tap();
+                            app.project = Some(open.clone());
+                            app.navigate(Screen::Routes, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .truncate()
+                        .text_color(rgb(palette.muted))
+                        .child(folder.display().to_string()),
+                )
+                .when(several, |card| {
+                    card.child(
+                        row().child(
+                            button(("project-folder-remove", index), "Remove from project")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    let edit = app
+                                        .find_project(&id)
+                                        .ok_or_else(|| {
+                                            "That project is no longer on the host.".to_owned()
+                                        })
+                                        .and_then(|p| defined::remove_folder(p, &remove));
+                                    app.send_edit(edit, After::Stay, window, cx);
+                                })),
+                        ),
+                    )
+                })
+        });
+        let mut view = view
+            .child(header)
+            .child(arcade::section_rule(
+                palette,
+                format!("FOLDERS · {}", project.folders.len()),
+                cx,
+            ))
+            .children(folders)
+            .child(
+                row().child(
+                    button("project-add-folder", "Add folder")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.pick_folder(Pick::Project(add_id.clone()), window, cx);
+                        })),
+                ),
+            );
+        if let Some(detail) = self
+            .projects_ui
+            .detail
+            .as_ref()
+            .filter(|form| form.project == project.id)
+        {
+            view = view.child(self.detail_section(project, detail, cx));
+        }
+        if self.directory.support.worker_rules
+            && let Some(rules) = self
+                .projects_ui
+                .rules
+                .as_ref()
+                .filter(|form| form.project == project.id)
+        {
+            view = view.child(self.rules_section(project, rules, cx));
+        }
+        let delete_id = project.id.clone();
+        let name = project.name.clone();
+        view.child(arcade::section_rule(palette, "DELETE", cx)).child(
+            arcade::card(palette)
+                .child(note(
+                    "Deleting removes only this project's definition. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list.",
+                    palette,
+                ))
+                .child(
+                    row().child(
+                        button("project-delete", "Delete project")
+                            .danger()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let Some(project) = app.find_project(&delete_id).cloned() else {
+                                    return;
+                                };
+                                app.send_edit(
+                                    Ok(defined::delete(&project)),
+                                    After::Home(format!("Deleted the project {name}.")),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    fn detail_section(
+        &self,
+        project: &Project,
+        detail: &DetailForm,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let busy = self.busy;
+        let (rename_id, repo_id) = (project.id.clone(), project.id.clone());
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .child(arcade::section_rule(palette, "DETAILS", cx))
+            .child(
+                arcade::card(palette)
+                    .child(label("Name", palette))
+                    .child(detail.name.view(cx))
+                    .child(
+                        row().child(
+                            button("project-rename", "Save name")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    let name = app
+                                        .projects_ui
+                                        .detail
+                                        .as_ref()
+                                        .map(|form| form.name.text(cx))
+                                        .unwrap_or_default();
+                                    app.send_edit(
+                                        defined::rename(&rename_id, &name),
+                                        After::Stay,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    )
+                    .child(label("GitHub repository", palette))
+                    .child(detail.repository.view(cx))
+                    .child(note(
+                        match &project.repository {
+                            Some(saved) => format!("Saved as {saved}. Leave it blank to clear it."),
+                            None => "Not set. Enter owner/repo or a repository URL.".to_owned(),
+                        },
+                        palette,
+                    ))
+                    .child(
+                        row().child(
+                            button("project-repository", "Save repository")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    let text = app
+                                        .projects_ui
+                                        .detail
+                                        .as_ref()
+                                        .map(|form| form.repository.text(cx))
+                                        .unwrap_or_default();
+                                    app.send_edit(
+                                        Ok(defined::set_repository(&repo_id, &text)),
+                                        After::Stay,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    ),
+            )
+    }
+
+    /// Edit one choice of the open rules form.
+    fn rules_choice(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut RulesDraft)) {
+        if let Some(rules) = self.projects_ui.rules.as_mut() {
+            change(&mut rules.draft);
+        }
+        cx.notify();
+    }
+
+    fn rules_section(
+        &self,
+        project: &Project,
+        rules: &RulesForm,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let busy = self.busy;
+        let draft = &rules.draft;
+        // The host's worker routes, plus any saved route it no longer offers.
+        let mut routes = defined::worker_routes(&self.directory.routes);
+        for saved in draft
+            .default_route
+            .iter()
+            .chain(draft.allowed_routes.iter().flatten())
+        {
+            if !routes.contains(saved) {
+                routes.push(saved.clone());
+            }
+        }
+
+        let mut results = row().child(
+            chip(("rules-results", 0), "Not set", draft.results.is_none())
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, _, cx| app.rules_choice(cx, |d| d.results = None))),
+        );
+        for (index, value) in [
+            ProjectResults::Branch,
+            ProjectResults::Ref,
+            ProjectResults::Tailnet,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            results = results.child(
+                chip(
+                    ("rules-results", index + 1),
+                    results_label(value),
+                    draft.results == Some(value),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.rules_choice(cx, |d| d.results = Some(value))
+                })),
+            );
+        }
+
+        let mut default_route = row().child(
+            chip(("rules-route", 0), "Not set", draft.default_route.is_none())
+                .disabled(busy)
+                .on_click(
+                    cx.listener(|app, _, _, cx| app.rules_choice(cx, |d| d.default_route = None)),
+                ),
+        );
+        for (index, route) in routes.iter().enumerate() {
+            let value = route.clone();
+            default_route = default_route.child(
+                chip(
+                    ("rules-route", index + 1),
+                    route.label(),
+                    draft.default_route.as_ref() == Some(route),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let value = value.clone();
+                    app.rules_choice(cx, |d| d.default_route = Some(value))
+                })),
+            );
+        }
+
+        let limited = draft.allowed_routes.is_some();
+        let mut allowed = row()
+            .child(
+                chip(("rules-allowed", 0), "Off", !limited)
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.rules_choice(cx, |d| d.allowed_routes = None)
+                    })),
+            )
+            .child(
+                chip(("rules-allowed", 1), "Only these routes", limited)
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.rules_choice(cx, |d| {
+                            d.allowed_routes.get_or_insert_with(Vec::new);
+                        })
+                    })),
+            );
+        let mut allowed_routes = row();
+        if let Some(chosen) = &draft.allowed_routes {
+            for (index, route) in routes.iter().enumerate() {
+                let on = chosen.contains(route);
+                let value = route.clone();
+                allowed_routes = allowed_routes.child(
+                    chip(("rules-allowed-route", index), route.label(), on)
+                        .disabled(busy)
+                        .accessibility_label(format!(
+                            "{} {}",
+                            if on { "Disallow" } else { "Allow" },
+                            route.label()
+                        ))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let value = value.clone();
+                            app.rules_choice(cx, |d| {
+                                let list = d.allowed_routes.get_or_insert_with(Vec::new);
+                                if let Some(at) = list.iter().position(|r| r == &value) {
+                                    list.remove(at);
+                                } else {
+                                    list.push(value);
+                                }
+                            })
+                        })),
+                );
+            }
+        }
+        allowed = allowed.when(routes.is_empty() && limited, |row| {
+            row.child(note("The host offers no worker routes.", palette))
+        });
+
+        let mut permission = row().child(
+            chip(
+                ("rules-permission", 0),
+                "Off",
+                draft.max_permission.is_none(),
+            )
+            .disabled(busy)
+            .on_click(
+                cx.listener(|app, _, _, cx| app.rules_choice(cx, |d| d.max_permission = None)),
+            ),
+        );
+        for (index, level) in Level::ALL.into_iter().enumerate() {
+            permission = permission.child(
+                chip(
+                    ("rules-permission", index + 1),
+                    level_label(level),
+                    draft.max_permission == Some(level),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.rules_choice(cx, |d| d.max_permission = Some(level))
+                })),
+            );
+        }
+
+        let mut approvals = row().child(
+            chip(("rules-approvals", 0), "Not set", draft.approvals.is_none())
+                .disabled(busy)
+                .on_click(
+                    cx.listener(|app, _, _, cx| app.rules_choice(cx, |d| d.approvals = None)),
+                ),
+        );
+        for (index, (value, text)) in [
+            (WorkerApprovals::Parent, "Parent agent"),
+            (WorkerApprovals::Operator, "A person"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            approvals = approvals.child(
+                chip(
+                    ("rules-approvals", index + 1),
+                    text,
+                    draft.approvals == Some(value),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.rules_choice(cx, |d| d.approvals = Some(value))
+                })),
+            );
+        }
+
+        let mut yolo = row();
+        for (index, (value, text)) in [(None, "Not set"), (Some(true), "On"), (Some(false), "Off")]
+            .into_iter()
+            .enumerate()
+        {
+            yolo = yolo.child(
+                chip(("rules-yolo", index), text, draft.yolo_grant == value)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.rules_choice(cx, |d| d.yolo_grant = value)
+                    })),
+            );
+        }
+
+        let named = rules.named.iter().enumerate().map(|(index, (name, host))| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(name.view(cx))
+                .child(host.view(cx))
+                .child(
+                    row().child(
+                        button(("rules-named-remove", index), "Remove rule")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(rules) = app.projects_ui.rules.as_mut()
+                                    && index < rules.named.len()
+                                {
+                                    rules.named.remove(index);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+        });
+        let save_id = project.id.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .child(arcade::section_rule(palette, "WORKER RULES", cx))
+            .child(
+                arcade::card(palette)
+                    .child(note(
+                        "For the OX workers this project's sessions start. Not set keeps what the host does without project rules.",
+                        palette,
+                    ))
+                    .child(label("Placement: default host", palette))
+                    .child(rules.placement_default.view(cx))
+                    .child(label("Placement: operating system", palette))
+                    .child(rules.placement_os.view(cx))
+                    .child(label("Named placement rules", palette))
+                    .children(named)
+                    .child(
+                        row().child(
+                            button("rules-named-add", "Add rule")
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    let pair = (
+                                        Field::new("Rule name", "", window, cx),
+                                        Field::new("Host or label:NAME", "", window, cx),
+                                    );
+                                    if let Some(rules) = app.projects_ui.rules.as_mut() {
+                                        rules.named.push(pair);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(label("Where results are kept", palette))
+                    .child(results)
+                    .child(label("Days to keep results", palette))
+                    .child(rules.result_days.view(cx))
+                    .child(label("Default route (advice for the agent)", palette))
+                    .child(default_route)
+                    .child(label("Default time limit in minutes", palette))
+                    .child(rules.max_minutes.view(cx)),
+            )
+            .child(arcade::section_rule(palette, "GUARDRAILS", cx))
+            .child(
+                arcade::card(palette)
+                    .child(note(
+                        "All off by default. They limit the workers an agent starts; a worker you start yourself is not limited.",
+                        palette,
+                    ))
+                    .child(label("Allowed routes", palette))
+                    .child(allowed)
+                    .child(allowed_routes)
+                    .child(label("Most permissive mode", palette))
+                    .child(permission)
+                    .child(label("Workers per session at once", palette))
+                    .child(rules.max_per_parent.view(cx))
+                    .child(label("Who answers worker approvals", palette))
+                    .child(approvals),
+            )
+            .child(arcade::section_rule(palette, "YOLO GRANT", cx))
+            .child(
+                arcade::card(palette)
+                    .child(note(
+                        "On grants YOLO to the workers and handoffs of every session in this project's folders and all their subdirectories.",
+                        palette,
+                    ))
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "YOLO",
+                        "Only turn this on for a project whose agents you would let run without permission prompts. Their YOLO workers and handoffs then start without asking, and the session ledger records the project grant as what allowed them.",
+                        cx,
+                    ))
+                    .child(yolo)
+                    .when(!project.yolo_grant_folders.is_empty(), |card| {
+                        card.child(label("Also granted by codeox.toml", palette)).child(
+                            arcade::mono_well(palette, cx).children(
+                                project
+                                    .yolo_grant_folders
+                                    .iter()
+                                    .map(|f| div().text_xs().child(f.display().to_string())),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                row().child(
+                    button("rules-save", "Save worker rules")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let edit = app.read_rules(&save_id, cx);
+                            app.send_edit(edit, After::Stay, window, cx);
+                        })),
+                ),
+            )
+    }
+
+    /// The complete rules the form describes, from the project as the host last
+    /// reported it, so every field the form does not show is sent back unchanged.
+    fn read_rules(&self, id: &str, cx: &App) -> Result<ProjectEdit, String> {
+        let project = self
+            .find_project(id)
+            .ok_or_else(|| "That project is no longer on the host.".to_owned())?;
+        let rules = self
+            .projects_ui
+            .rules
+            .as_ref()
+            .filter(|rules| rules.project == id)
+            .ok_or_else(|| "Open the project again.".to_owned())?;
+        let mut draft = rules.draft.clone();
+        draft.placement_default = rules.placement_default.text(cx);
+        draft.placement_os = rules.placement_os.text(cx);
+        draft.result_max_age_days = rules.result_days.text(cx);
+        draft.default_max_minutes = rules.max_minutes.text(cx);
+        draft.max_per_parent = rules.max_per_parent.text(cx);
+        draft.named = rules
+            .named
+            .iter()
+            .map(|(name, host)| (name.text(cx), host.text(cx)))
+            .collect();
+        let workers = draft.build(project.workers.as_ref())?;
+        Ok(defined::save_workers(id, workers))
+    }
+}

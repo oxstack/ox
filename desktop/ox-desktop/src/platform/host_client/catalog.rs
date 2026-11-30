@@ -108,9 +108,12 @@ impl HostLink {
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::PROJECTS);
                     let worker_rules = caps.iter().any(|c| c == crate::defined::WORKER_RULES);
+                    let scratch = caps
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::SCRATCH);
                     // The sidebar asks for the defined projects even without resources.
-                    let has_projects = caps.iter().any(|c| c == "project_directory")
-                        && (resources || defines);
+                    let has_projects =
+                        caps.iter().any(|c| c == "project_directory") && (resources || defines);
                     let request_projects = |stream: &mut UnixStream| {
                         write_frame(
                             stream,
@@ -174,6 +177,7 @@ impl HostLink {
                                         projects,
                                         worker_rules,
                                         routes,
+                                        scratch,
                                     })))?;
                                 }
                                 if resources {
