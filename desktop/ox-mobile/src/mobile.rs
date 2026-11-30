@@ -90,6 +90,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 
 mod linked_worker;
 mod memory_view;
+mod projects_view;
 mod worker_launch;
 
 use memory_view::ProjectMemoryState;
@@ -104,6 +105,11 @@ enum Screen {
     TextSize,
     EnterKey,
     Projects,
+    /// One defined project: its folders, details and worker rules.
+    Project,
+    NewProject,
+    /// Choose the project a recent thread's folder joins.
+    AddToProject,
     Hosts,
     Folders,
     Routes,
@@ -421,6 +427,13 @@ pub(crate) struct Mobile {
     pub(crate) running: running::Running,
     project_memory: ProjectMemoryState,
     pub(crate) directory: Directory,
+    /// Defined projects: the open project, its forms and Home's recent threads.
+    projects_ui: projects_view::ProjectsUi,
+    /// The route of the last session this phone opened, which "New thread" uses.
+    last_route: Option<Route>,
+    /// A scratch folder "New thread" made: once its subscription opens, the
+    /// phone goes straight to a new conversation instead of the session list.
+    start_thread_in: Option<PathBuf>,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     /// The exact conversation the Usage screen was opened for. The screen
@@ -830,11 +843,10 @@ impl Mobile {
             updates: updates::Updates::default(),
             running: running::Running::default(),
             project_memory: ProjectMemoryState::default(),
-            directory: Directory {
-                projects: vec![],
-                routes: vec![],
-                host_name: None,
-            },
+            directory: Directory::default(),
+            projects_ui: projects_view::ProjectsUi::default(),
+            last_route: None,
+            start_thread_in: None,
             folders: None,
             details,
             usage_open: None,
@@ -1729,13 +1741,19 @@ impl Mobile {
             self.find_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if self.screen == Screen::Catalog && screen != Screen::Catalog {
-            if self.catalog.pending().is_some() {
-                self.request = None;
-                self.busy = false;
-                self.catalog.clear_pending();
+        let opening_from = self.catalog.pending().map(|pending| {
+            if pending.from_home {
+                Screen::Projects
+            } else {
+                Screen::Catalog
             }
+        });
+        if opening_from == Some(self.screen) && screen != self.screen {
+            self.request = None;
+            self.busy = false;
+            self.catalog.clear_pending();
         }
+        self.projects_ui.navigate(screen);
         // Keep the host-wide catalog watch running across the top-level tabs so
         // the bottom LIVE badge reflects pending approvals from every project.
         let top_level_tab = matches!(
@@ -2164,11 +2182,10 @@ impl Mobile {
         self.project = None;
         self.folders = None;
         self.browsing_unavailable = false;
-        self.directory = Directory {
-            projects: vec![],
-            routes: vec![],
-            host_name: None,
-        };
+        self.directory = Directory::default();
+        self.projects_ui.reset();
+        self.last_route = None;
+        self.start_thread_in = None;
         self.list.reset(0);
         self.list_owner = None;
         self.list_len = 0;
@@ -2287,7 +2304,10 @@ impl Mobile {
             let _ = this.update_in(cx, |app, _window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(directory) => app.directory = directory,
+                    Ok(directory) => {
+                        app.directory = directory;
+                        app.projects_loaded(_window, cx);
+                    }
                     Err(error) => app.failure(error, cx),
                 }
                 #[cfg(any(
@@ -2468,7 +2488,12 @@ impl Mobile {
                 )))]
                 let from_tap = false;
                 if let Some(opened) = opened
-                    && (app.screen != Screen::Catalog
+                    && (app.screen
+                        != if opened.from_home {
+                            Screen::Projects
+                        } else {
+                            Screen::Catalog
+                        }
                         || opened.origin != app.origin
                         || app.catalog.pending() != Some(opened))
                 {
@@ -2708,6 +2733,8 @@ impl Mobile {
                 app.events = None;
                 app.image_picker.invalidate();
                 app.session = Some(session);
+                app.last_route = Some(resolved.route.clone());
+                let start_thread = app.start_thread_in.take() == Some(resolved.project.clone());
                 app.scope = Some(resolved);
                 if draft_changed {
                     app.schedule_draft_save(window, cx);
@@ -2725,6 +2752,10 @@ impl Mobile {
                     app.creating = false;
                 } else if worker.is_some() {
                     app.creating = false;
+                    app.navigate(Screen::Conversation, window, cx);
+                } else if start_thread && !from_tap {
+                    // "New thread" made this folder for one new conversation.
+                    app.creating = true;
                     app.navigate(Screen::Conversation, window, cx);
                 } else if !reconnecting && !from_tap {
                     app.creating = false;
@@ -2902,7 +2933,7 @@ impl Mobile {
             return;
         }
         self.catalog
-            .begin_open(scope.clone(), id, self.origin.clone());
+            .begin_open(scope.clone(), id, self.origin.clone(), false, true);
         if let Some(opened) = self.catalog.pending().cloned() {
             self.interrupt_tap();
             self.connect(scope, SessionOpen::Catalog(opened), window, cx);
@@ -2915,7 +2946,12 @@ impl Mobile {
         let Some(pending) = self.catalog.pending().cloned() else {
             return;
         };
-        if self.screen != Screen::Catalog || self.scope.as_ref() != Some(&pending.scope) {
+        let from = if pending.from_home {
+            Screen::Projects
+        } else {
+            Screen::Catalog
+        };
+        if self.screen != from || self.scope.as_ref() != Some(&pending.scope) {
             return;
         }
         let Some(store) = self.store() else {
@@ -2927,18 +2963,28 @@ impl Mobile {
             Connection::SignInRequired => Err(SIGN_IN_TO_RUNTIME),
             Connection::Closed(_) => Err(retry),
             Connection::Ready => {
-                // Both subscriptions must still describe the same live thread.
-                let exists = store
+                let listed = store
                     .threads()
                     .iter()
-                    .any(|thread| thread.id == pending.thread)
-                    && self.catalog.row_exists(&pending.scope, &pending.thread);
-                exists.then_some(()).ok_or(retry)
+                    .any(|thread| thread.id == pending.thread);
+                if pending.live {
+                    // Both subscriptions must still describe the same live thread.
+                    (listed && self.catalog.row_exists(&pending.scope, &pending.thread))
+                        .then_some(())
+                        .ok_or(retry)
+                } else if listed {
+                    Ok(())
+                } else {
+                    Err("")
+                }
             }
         };
         self.catalog.clear_pending();
         match opened {
             Ok(()) => self.open_thread(pending.thread, window, cx),
+            // A history thread the folder's first page does not list: show that
+            // folder's sessions, as opening the folder would.
+            Err("") => self.navigate(Screen::Sessions, window, cx),
             Err(message) => self.failure(io::Error::other(message), cx),
         }
     }
@@ -4344,17 +4390,20 @@ impl Render for Mobile {
             Screen::Appearance => ("Appearance", Some(self.appearance_back)),
             Screen::TextSize => ("Text size", Some(self.text_size_back)),
             Screen::EnterKey => ("Hardware Enter key", Some(self.enter_key_back)),
-            Screen::Projects => ("Projects", None),
+            Screen::Projects => ("Home", None),
+            Screen::Project => ("Project", Some(Screen::Projects)),
+            Screen::NewProject => ("New project", Some(Screen::Projects)),
+            Screen::AddToProject => ("Add to project", Some(Screen::Projects)),
             // Without an open host the list came from removing one, so there
             // is no project screen to go back to; every row still opens.
             Screen::Hosts => (
                 "Paired hosts",
                 self.client.is_some().then_some(Screen::Projects),
             ),
-            Screen::Folders => ("Choose a folder", Some(Screen::Projects)),
+            Screen::Folders => ("Choose a folder", Some(self.folders_back())),
             Screen::Routes => ("Choose a route", Some(Screen::Projects)),
             Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
-            Screen::Catalog => ("Live sessions", Some(Screen::Projects)),
+            Screen::Catalog => ("Activity", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
@@ -4488,12 +4537,18 @@ impl Render for Mobile {
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
-            Screen::Projects => self.projects_screen(cx).into_any_element(),
+            Screen::Projects => self.projects_screen(cx),
+            Screen::Project => self.project_screen(cx).into_any_element(),
+            Screen::NewProject => self.new_project_screen(cx).into_any_element(),
+            Screen::AddToProject => self.add_to_project_screen(cx).into_any_element(),
             Screen::Hosts => self.hosts_screen(cx).into_any_element(),
             Screen::Folders => self.folders_screen(cx).into_any_element(),
             Screen::Routes => self.routes_screen(cx).into_any_element(),
             Screen::ProjectMemory => self.project_memory_screen(cx).into_any_element(),
-            Screen::Catalog => self.catalog.screen(cx).into_any_element(),
+            Screen::Catalog => self
+                .catalog
+                .screen(self.directory.defined.as_deref(), cx)
+                .into_any_element(),
             Screen::Sessions => self.sessions_screen(cx).into_any_element(),
             Screen::Conversation => self.conversation(window, cx).into_any_element(),
             Screen::TurnReview => self.turn_review_screen(cx).into_any_element(),
@@ -4772,7 +4827,7 @@ impl Mobile {
                 .child(
                     tab(
                         "tab-projects",
-                        "PROJECTS",
+                        "HOME",
                         self.screen == Screen::Projects || gallery_projects,
                         None,
                     )
@@ -4790,7 +4845,7 @@ impl Mobile {
                 .child(
                     tab(
                         "tab-live",
-                        "LIVE",
+                        "ACTIVITY",
                         self.screen == Screen::Catalog,
                         Some(approvals),
                     )
@@ -4883,8 +4938,9 @@ impl Mobile {
             Screen::EnterKey => Some(self.enter_key_back),
             Screen::Projects => None,
             Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
-            Screen::Folders
-            | Screen::Routes
+            Screen::Folders => Some(self.folders_back()),
+            Screen::Project | Screen::NewProject | Screen::AddToProject => Some(Screen::Projects),
+            Screen::Routes
             | Screen::Catalog
             | Screen::Sessions
             | Screen::Settings => Some(Screen::Projects),
@@ -5115,7 +5171,15 @@ impl Mobile {
         form
     }
 
-    fn projects_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn projects_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.directory.support.projects {
+            return self.home_screen(cx).into_any_element();
+        }
+        self.folder_list_screen(cx).into_any_element()
+    }
+
+    /// Home on a host that does not store projects: every folder it knows.
+    fn folder_list_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         let project_count = self.directory.projects.len();
         let projects_heading = if project_count == 0 {
@@ -5606,18 +5670,10 @@ impl Mobile {
                     })),
             )
         })
-        .child(
-            button("choose-folder", "Choose this folder")
-                .primary()
-                .disabled(self.busy)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.project = Some(here.clone());
-                    app.navigate(Screen::Routes, window, cx);
-                })),
-        )
+        .child(self.folder_actions(here, cx))
         .when(self.busy, |view| view.child("Loading folders…"))
         .when(!self.busy && folders.folders.is_empty(), |view| {
-            view.child("This folder has no subfolders. Choose this folder to open a project here.")
+            view.child("This folder has no subfolders.")
         })
         .children(folders.folders.iter().enumerate().map(|(index, name)| {
             let path = folders.path.join(name);
@@ -5649,6 +5705,9 @@ impl Mobile {
                     .unwrap_or(project.as_os_str())
                     .to_string_lossy()
                     .into_owned();
+                let defined = self.defined_owner(project);
+                let name = defined.map_or(name, |p| p.name.clone());
+                let settings = defined.map(|p| p.id.clone());
                 view.child(
                     arcade::card(palette)
                         .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
@@ -5658,6 +5717,15 @@ impl Mobile {
                                 .truncate()
                                 .child(name),
                         )
+                        .when_some(settings, |card, id| {
+                            card.child(
+                                button("project-settings", "Project settings")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.open_project_screen(id.clone(), window, cx);
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())
@@ -8539,18 +8607,7 @@ impl Mobile {
 }
 
 fn compact_project_path(path: &std::path::Path) -> String {
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
-            _ => None,
-        })
-        .collect();
-    match parts.len() {
-        0 => path.display().to_string(),
-        1..=2 => parts.join("/"),
-        len => format!("…/{}/{}", parts[len - 2], parts[len - 1]),
-    }
+    crate::defined_projects::compact_path(path)
 }
 
 fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {

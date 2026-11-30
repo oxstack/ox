@@ -128,6 +128,8 @@ pub(super) struct Discovery {
     pub defined: Option<crate::defined::Defined>,
     /// Bumped by every listing and edit, so a slower answer cannot replace a newer one.
     pub defined_request: u64,
+    /// When the window last asked the host for its defined projects on activation.
+    pub defined_refreshed: Option<std::time::Instant>,
 }
 
 /// What a parent session has under it, counted over all descendants.
@@ -587,6 +589,7 @@ impl Host {
             return;
         }
         self.discovery.pending = 1;
+        self.refresh_defined(cx);
         let link = self.link.clone();
         let task = cx.background_spawn(async move { link.discover() });
         cx.spawn(async move |this, cx| {

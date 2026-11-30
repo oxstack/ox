@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod workers;
 pub(crate) use ox_desk_core::host_protocol::PROJECT_WORKER_RULES as WORKER_RULES;
 
 /// The sidebar title of the group that holds sessions outside every defined project.
@@ -20,6 +21,8 @@ pub(crate) struct Defined {
     pub projects: Vec<Project>,
     /// The host advertises `WORKER_RULES`.
     pub worker_rules: bool,
+    /// The routes the host offers, for the worker rules' route choices.
+    pub routes: Vec<ox_desk_core::store::Route>,
 }
 impl Defined {
     pub(crate) fn find(&self, id: &str) -> Option<&Project> {
@@ -232,6 +235,42 @@ pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectE
     Ok(with_folders(project, folders))
 }
 
+/// One update carrying what the editor changed, or None when nothing did.
+pub(crate) fn changes(
+    project: &Project,
+    name: &str,
+    repository_text: &str,
+    folders: Vec<PathBuf>,
+    workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
+) -> Result<Option<ProjectEdit>, String> {
+    let name = ox_desk_core::projects::name(name)?;
+    let folders = ox_desk_core::projects::dedup_folders(folders);
+    if folders.is_empty() {
+        return Err(
+            "A project keeps at least one folder. Delete the project to remove it.".into(),
+        );
+    }
+    let repository = repository(repository_text);
+    let stored = project.workers.clone().unwrap_or_default();
+    let edit = ProjectEdit::Update {
+        project: project.id.clone(),
+        name: (name != project.name).then_some(name),
+        repository: (repository != project.repository).then_some(repository),
+        folders: (folders != project.folders).then_some(folders),
+        workers: workers.filter(|w| *w != stored),
+    };
+    Ok(match &edit {
+        ProjectEdit::Update {
+            name: None,
+            repository: None,
+            folders: None,
+            workers: None,
+            ..
+        } => None,
+        _ => Some(edit),
+    })
+}
+
 pub(crate) fn pin(project: &Project, pinned: bool) -> ProjectEdit {
     ProjectEdit::Pin {
         project: project.id.clone(),
@@ -276,7 +315,7 @@ mod tests {
     fn defined(projects: Vec<Project>) -> Defined {
         Defined {
             projects,
-            worker_rules: false,
+            ..Default::default()
         }
     }
 
@@ -429,6 +468,20 @@ mod tests {
             frame(pin(&ox, true)),
             serde_json::json!({"type":"pin","project":"p1","pinned":true})
         );
+        assert_eq!(
+            changes(&ox, "p1", "github.com/o/ox", ox.folders.clone(), None),
+            Ok(None)
+        );
+        // Blank space around the repository and empty rules equal to none change nothing.
+        assert_eq!(
+            changes(&ox, " p1", " github.com/o/ox ", ox.folders.clone(), Some(Default::default())),
+            Ok(None)
+        );
+        assert_eq!(
+            frame(changes(&ox, "OX", "", vec!["/w/ox".into()], None).unwrap().unwrap()),
+            serde_json::json!({"type":"update","project":"p1","name":"OX","repository":null,"folders":["/w/ox"]})
+        );
+        assert!(changes(&ox, "OX", "", vec![], None).is_err());
         assert_eq!(
             frame(delete(&ox)),
             serde_json::json!({"type":"delete","project":"p1"})

@@ -7,7 +7,7 @@
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
-        PROJECT_WORKER_RULES, PROJECTS, Project, ProjectEdit, ProjectPlacement, ProjectResults,
+        PROJECT_WORKER_RULES, PROJECTS, Project, SCRATCH, ProjectEdit, ProjectPlacement, ProjectResults,
         ProjectWorkers, Scope, Server,
     },
     modes::Level,
@@ -18,12 +18,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
-
-/// Hosts that create a fresh scratch folder for a new thread that belongs to no
-/// project. Proposed host frame: `{"type":"new_scratch","id":ID}` answered by
-/// `{"type":"scratch","id":ID,"path":PATH}` or an error with that id. Until a
-/// host advertises it, the phone offers no "New thread" action.
-pub(crate) const SCRATCH: &str = "scratch_threads";
 
 /// How many unassigned recent sessions the Projects screen shows before "Show more".
 pub(crate) const RECENT_PAGE: usize = 8;
@@ -55,6 +49,18 @@ impl Status {
     }
 }
 
+/// The state of one session: the host's signed row status and whether the host
+/// lists it as waiting for an approval, read as the live catalog reads them.
+pub(crate) fn session_status(status: &str, waiting: bool) -> Status {
+    if waiting {
+        Status::NeedsApproval
+    } else if crate::catalog_rows::Filter::Running.keeps(status, false) {
+        Status::Live
+    } else {
+        Status::Idle
+    }
+}
+
 /// What the paired host offers for defined projects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Support {
@@ -64,6 +70,7 @@ pub(crate) struct Support {
     /// The host applies `ProjectWorkers`, so the worker rules editor is shown.
     pub worker_rules: bool,
     /// The host makes scratch folders for project-less threads (`SCRATCH`).
+    /// Without it the phone offers no "New thread" action.
     pub scratch: bool,
 }
 
@@ -549,6 +556,9 @@ mod tests {
         let more = [at("/w/ox/src", Status::NeedsApproval), at("/w/ox-web", Status::Live)];
         assert_eq!(status(&projects, "ox", more), Status::NeedsApproval);
         assert_eq!(status(&projects, "ox", []), Status::Idle);
+        assert_eq!(session_status("running", true), Status::NeedsApproval);
+        assert_eq!(session_status("running", false), Status::Live);
+        assert_eq!(session_status("idle", false), Status::Idle);
         assert_eq!(owner_name(&projects, Path::new("/w/ox/docs")), Some("docs"));
         assert_eq!(owner_name(&projects, Path::new("/w/oxide")), None);
     }

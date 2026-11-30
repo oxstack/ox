@@ -184,6 +184,12 @@ pub enum Client {
         id: String,
         edit: ProjectEdit,
     },
+    /// Make a new empty folder for a session that belongs to no project. Send only to a
+    /// host that lists `SCRATCH`. Answered by `Server::Scratch` or
+    /// `Server::Error { id: Some(id) }`. The client then opens the folder like any other.
+    NewScratch {
+        id: String,
+    },
     /// The parent-agent tools of such a gateway.
     WorkerCall {
         id: String,
@@ -343,6 +349,9 @@ pub struct ProjectDirectory {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
 }
+
+/// Hosts that accept `Client::NewScratch`.
+pub const SCRATCH: &str = "scratch_threads";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
@@ -606,6 +615,12 @@ pub enum Server {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
         projects: Vec<Project>,
+    },
+    /// A new empty scratch folder on the host, listed as an unassigned checkout from now
+    /// on. Answers `Client::NewScratch`.
+    Scratch {
+        id: String,
+        path: PathBuf,
     },
     Error {
         id: Option<String>,
@@ -945,6 +960,14 @@ mod project_discovery_tests {
             matches!(&parsed, Server::Projects { project: Some(p), projects, .. } if p == "p1" && projects.len() == 1)
         );
         assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+        let scratch = serde_json::json!({"type":"new_scratch","id":"s1"});
+        let client: Client = serde_json::from_value(scratch.clone()).unwrap();
+        assert!(client.supported_by(MIN_VERSION));
+        assert_eq!(serde_json::to_value(&client).unwrap(), scratch);
+        let made = serde_json::json!({"type":"scratch","id":"s1","path":"/d/scratch/2026-11-30-0a1b2c3d"});
+        let parsed: Server = serde_json::from_value(made.clone()).unwrap();
+        assert!(matches!(&parsed, Server::Scratch { id, .. } if id == "s1"));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), made);
         let deleted = serde_json::json!({"type":"projects","id":"e7","projects":[]});
         let parsed: Server = serde_json::from_value(deleted.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), deleted);

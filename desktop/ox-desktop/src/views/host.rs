@@ -2,6 +2,7 @@
 //! server requests and connection for the lifetime of the window.
 use crate::appearance::{AccentColor, Step};
 use crate::sidebar_state::{GroupingMode, SidebarState, ThreadMetaKey};
+mod defined;
 mod discovery;
 use discovery::{Discovery, Location, Scope};
 pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
@@ -288,9 +289,17 @@ impl Host {
             }
         })
         .detach();
-        cx.observe_window_activation(window, |_, w, cx| {
+        cx.observe_window_activation(window, |s, w, cx| {
             if w.is_window_active() {
                 crate::sky::wake(cx);
+                // Another client may have changed the defined projects meanwhile.
+                if s.discovery
+                    .defined_refreshed
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30))
+                {
+                    s.discovery.defined_refreshed = Some(Instant::now());
+                    s.refresh_defined(cx);
+                }
             }
             cx.notify();
         })
@@ -2318,7 +2327,13 @@ impl Host {
                 } else if target_section.is_some() {
                     !pinned && section == target_section
                 } else {
-                    !pinned && section.is_none() && project == target.project
+                    !pinned
+                        && section.is_none()
+                        && crate::defined::group(self.discovery.defined.as_ref(), project)
+                            == crate::defined::group(
+                                self.discovery.defined.as_ref(),
+                                &target.project,
+                            )
                 };
                 if same_group && !group.contains(&key) {
                     group.push(key);
@@ -3058,6 +3073,171 @@ impl Host {
                     ));
                     continue;
                 }
+                CatalogEntry::Defined {
+                    id,
+                    name,
+                    folders,
+                    pinned,
+                    color,
+                    count,
+                    folded,
+                    running,
+                    waiting,
+                } => {
+                    let host = cx.weak_entity();
+                    let (menu_id, menu_folders) = (id.clone(), folders.clone());
+                    let (proj_pinned, proj_color) = (*pinned, *color);
+                    let active_folder = (folders.iter())
+                        .any(|f| ox_desk_core::projects::contains(f, &active_project))
+                        .then(|| active_project.clone());
+                    let menu: crate::kit::RowMenuBuilder =
+                        std::rc::Rc::new(move |mut menu, window, cx| {
+                            let new_in = active_folder
+                                .clone()
+                                .unwrap_or_else(|| menu_folders[0].clone());
+                            let h = host.clone();
+                            menu = menu.item(crate::kit::menu_item("New session in project").on_click(
+                                move |_, window, cx| {
+                                    let _ = h.update(cx, |s, cx| {
+                                        let route = s.recent.route(&new_in);
+                                        s.request_project_draft(new_in.clone(), route, window, cx);
+                                    });
+                                },
+                            ));
+                            let (h, pid) = (host.clone(), menu_id.clone());
+                            menu = menu.item(
+                                crate::kit::menu_item(if proj_pinned {
+                                    "Unpin project"
+                                } else {
+                                    "Pin project"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = h.update(cx, |s, cx| {
+                                        let edit = s
+                                            .discovery
+                                            .defined
+                                            .as_ref()
+                                            .and_then(|d| d.find(&pid))
+                                            .map(|p| crate::defined::pin(p, !proj_pinned));
+                                        if let Some(edit) = edit {
+                                            s.edit_defined(edit, cx);
+                                        }
+                                    });
+                                }),
+                            );
+                            let (h, pid) = (host.clone(), menu_id.clone());
+                            menu = menu.item(crate::kit::menu_item("Edit project…").on_click(
+                                move |_, _, cx| {
+                                    let _ = h.update(cx, |s, cx| {
+                                        let project = s
+                                            .discovery
+                                            .defined
+                                            .as_ref()
+                                            .and_then(|d| d.find(&pid))
+                                            .cloned();
+                                        if project.is_some() {
+                                            s.open_project_editor(project, Vec::new(), cx);
+                                        }
+                                    });
+                                },
+                            ));
+                            let (h, pid, pf) = (host.clone(), menu_id.clone(), menu_folders.clone());
+                            menu = menu.submenu("Project colour", window, cx, move |mut sub, _, _| {
+                                for choice in AccentColor::ALL
+                                    .into_iter()
+                                    .map(Some)
+                                    .chain(std::iter::once(None))
+                                {
+                                    let (h, pid, pf) = (h.clone(), pid.clone(), pf.clone());
+                                    if choice.is_none() {
+                                        sub = sub.separator();
+                                    }
+                                    sub = sub.item(
+                                        crate::kit::menu_item(choice.map_or("No colour", |c| c.label()))
+                                            .checked(proj_color == choice)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = h.update(cx, |s, cx| {
+                                                    s.sidebar.set_defined_color(&pid, &pf, choice);
+                                                    s.save_sidebar(cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                sub
+                            });
+                            menu = menu.separator();
+                            for (label, delta) in [("Move project up", -1), ("Move project down", 1)] {
+                                let (h, pid) = (host.clone(), menu_id.clone());
+                                menu = menu.item(crate::kit::menu_item(label).on_click(
+                                    move |_, _, cx| {
+                                        let _ = h.update(cx, |s, cx| {
+                                            let ordered = s.ordered_defined();
+                                            s.sidebar.step_defined_order(&ordered, &pid, delta);
+                                            s.save_sidebar(cx);
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        });
+                    let (toggle_id, toggle_folders) = (id.clone(), folders.clone());
+                    rows.push(Self::render_section_header(
+                        p,
+                        width,
+                        SharedString::from(format!("project-defined-{id}")),
+                        SharedString::from(name.clone()),
+                        *count,
+                        *folded,
+                        *running,
+                        *waiting,
+                        *color,
+                        *pinned,
+                        Some(menu),
+                        cx.listener(move |s, _, _, cx| {
+                            s.sidebar
+                                .toggle_defined_collapsed(&toggle_id, &toggle_folders);
+                            s.save_sidebar(cx);
+                        }),
+                    ));
+                    continue;
+                }
+                CatalogEntry::Unassigned {
+                    count,
+                    folded,
+                    running,
+                    waiting,
+                } => {
+                    let host = cx.weak_entity();
+                    let menu: crate::kit::RowMenuBuilder =
+                        std::rc::Rc::new(move |menu, _, _| {
+                            let h = host.clone();
+                            menu.item(crate::kit::menu_item("New project…").on_click(
+                                move |_, _, cx| {
+                                    let _ = h.update(cx, |s, cx| {
+                                        s.open_project_editor(None, Vec::new(), cx)
+                                    });
+                                },
+                            ))
+                        });
+                    rows.push(Self::render_section_header(
+                        p,
+                        width,
+                        "section-unassigned".into(),
+                        crate::defined::UNASSIGNED.into(),
+                        *count,
+                        *folded,
+                        *running,
+                        *waiting,
+                        None,
+                        false,
+                        Some(menu),
+                        cx.listener(|s, _, _, cx| {
+                            s.sidebar.recent_collapsed = !s.sidebar.recent_collapsed;
+                            s.save_sidebar(cx);
+                        }),
+                    ));
+                    continue;
+                }
                 CatalogEntry::Day { day, count, folded } => {
                     let day_val = *day;
                     let title = day_label(day_val, now.date_naive());
@@ -3187,7 +3367,27 @@ impl Host {
             let meta = self.sidebar.thread(&meta_key);
             let pinned = meta.and_then(|m| m.pinned_at).is_some();
             let thread_color = meta.and_then(|m| m.color);
-            let effective_accent = self.sidebar.effective_color(&meta_key);
+            let owner = self
+                .defined_owner(&project)
+                .map(|p| (p.id.clone(), p.folders.clone()));
+            let effective_accent = self.sidebar.effective_color_in(
+                &meta_key,
+                owner.as_ref().map(|(id, f)| (id.as_str(), f.as_slice())),
+            );
+            // A session outside every defined project sits in one flat group: its row names
+            // the folder it ran in, and its menu can make that folder a project.
+            let unassigned = (owner.is_none() && depth == 0)
+                .then_some(self.discovery.defined.as_ref())
+                .flatten()
+                .map(|d| {
+                    let mut projects: Vec<_> = d
+                        .projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect();
+                    projects.sort_by_key(|(_, name)| name.to_lowercase());
+                    (project.clone(), projects)
+                });
             let thread_section = meta.and_then(|m| m.section.clone());
             let custom_title = meta.and_then(|m| m.custom_title.clone());
             let has_custom_title = custom_title.is_some();
@@ -3229,7 +3429,8 @@ impl Host {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let show_project_tag = pinned || thread_section.is_some() || !folders;
+            let show_project_tag =
+                pinned || thread_section.is_some() || !folders || unassigned.is_some();
             let model = crate::kit::ListRow {
                 cartridge,
                 title: display_title,
@@ -3345,7 +3546,7 @@ impl Host {
             let row_for_menu = row.clone();
             let menu_builder: crate::kit::RowMenuBuilder =
                 std::rc::Rc::new(move |menu, window, cx| {
-                    Self::build_thread_row_menu(
+                    let menu = Self::build_thread_row_menu(
                         menu,
                         host.clone(),
                         meta_key.clone(),
@@ -3361,7 +3562,18 @@ impl Host {
                         has_custom_title,
                         window,
                         cx,
-                    )
+                    );
+                    match &unassigned {
+                        Some((folder, projects)) => Self::unassigned_menu(
+                            menu,
+                            host.clone(),
+                            folder.clone(),
+                            projects.clone(),
+                            window,
+                            cx,
+                        ),
+                        None => menu,
+                    }
                 });
             rows.push(
                 gpui::div()
@@ -3442,6 +3654,7 @@ impl Host {
                     .iter()
                     .filter_map(|entry| match entry {
                         CatalogEntry::Project { project, .. } => Some(project.as_path()),
+                        CatalogEntry::Defined { .. } | CatalogEntry::Unassigned { .. } => None,
                         _ => self.located_entry(entry, cx).map(|(_, project, _)| project),
                     })
                     .collect();

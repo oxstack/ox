@@ -312,10 +312,13 @@ impl Engine {
     ) -> JobResult {
         start.validate()?;
         let (project, parent, source, external) = self.worker_source(&caller)?;
+        let rules = self.launch_rules(&caller, &project)?;
+        let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
+        let source = source.map(|s| max.map_or(s, |m| s.min(m)));
         let resolved =
             crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
         let parent_ref = crate::workers::parent_ref(&caller, parent.clone());
-        self.check_worker_cap(&parent_ref)?;
+        self.check_worker_cap(&parent_ref, rules.as_ref())?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.take().as_deref(),
@@ -330,6 +333,7 @@ impl Engine {
                 format!("Worker host {selector:?} is no longer paired. See list_ox_hosts.")
             })?;
         let level = source.unwrap_or(crate::workers::TERMINAL_CEILING);
+        let level = max.map_or(level, |m| level.min(m));
         if external && start.mode_request() == ModeRequest::Inherit {
             start.permission = Some(ModeRequest::Level(resolved.level));
         }
@@ -378,6 +382,10 @@ impl Engine {
         let doc = document(&project)?;
         let (dest, max_age_days) =
             result_settings(doc.as_ref().and_then(|d| d.get("workers")), defaults)?;
+        let (dest, max_age_days) = match &rules {
+            Some(rules) => rules.results((dest, max_age_days)),
+            None => (dest, max_age_days),
+        };
         let destination = serde_json::from_value(json!(dest)).map_err(|e| e.to_string())?;
         Pending {
             policy: Some(ox_host_web::worker_result::Policy {

@@ -19,7 +19,7 @@ use gpui_component::{
     input::{Input, InputState},
 };
 use ox_desk_core::{
-    host_protocol::{Scope, SessionView},
+    host_protocol::{Project, Scope, SessionView},
     live_catalog::LiveCatalogEvent,
 };
 use ox_host_web::client::PairedClient;
@@ -28,22 +28,21 @@ use std::{
     io,
 };
 
+pub(crate) use crate::defined_projects::Status as ProjectStatus;
+
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectStatus {
-    NeedsApproval,
-    Live,
-    Idle,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingOpen {
     pub(crate) scope: Scope,
     pub(crate) thread: String,
     pub(crate) origin: String,
     pub(crate) token: u64,
+    /// Opened from Home's recent unassigned threads rather than this screen.
+    pub(crate) from_home: bool,
+    /// The live list had the row when it was opened, so it must still have it.
+    pub(crate) live: bool,
 }
 
 pub(crate) struct Catalog {
@@ -98,12 +97,21 @@ impl Catalog {
         self.pending.as_ref()
     }
 
-    pub(crate) fn begin_open(&mut self, scope: Scope, thread: String, origin: String) {
+    pub(crate) fn begin_open(
+        &mut self,
+        scope: Scope,
+        thread: String,
+        origin: String,
+        from_home: bool,
+        live: bool,
+    ) {
         self.pending = Some(PendingOpen {
             scope,
             thread,
             origin,
             token: self.token,
+            from_home,
+            live,
         });
     }
 
@@ -135,26 +143,58 @@ impl Catalog {
 
     /// Live status summary for a project directory across all its routes.
     pub(crate) fn project_status(&self, project: &std::path::Path) -> ProjectStatus {
-        let mut live = false;
+        self.scope_statuses()
+            .into_iter()
+            .filter(|(folder, _)| *folder == project)
+            .fold(ProjectStatus::Idle, |worst, (_, status)| worst.max(status))
+    }
+
+    /// The live status of every scope the catalog lists, for a defined project
+    /// to aggregate over the folders it owns.
+    pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
+        let mut out = Vec::new();
         for (scope, ids) in &self.waiting {
-            if scope.project == project && ids.iter().any(|id| !self.archived_id(scope, id)) {
-                return ProjectStatus::NeedsApproval;
+            if ids.iter().any(|id| !self.archived_id(scope, id)) {
+                out.push((scope.project.as_path(), ProjectStatus::NeedsApproval));
             }
         }
         for (scope, sessions) in &self.sessions {
-            if scope.project == project
-                && sessions.iter().any(|(id, row)| {
-                    !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
-                })
-            {
-                live = true;
+            if sessions.iter().any(|(id, row)| {
+                !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
+            }) {
+                out.push((scope.project.as_path(), ProjectStatus::Live));
             }
         }
-        if live {
-            ProjectStatus::Live
-        } else {
-            ProjectStatus::Idle
+        out
+    }
+
+    /// Every non-archived live session, for Home's recent unassigned threads.
+    pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
+        let mut out = Vec::new();
+        for (scope, sessions) in &self.sessions {
+            for (id, row) in sessions {
+                if self.archived_id(scope, id) {
+                    continue;
+                }
+                let waiting = self
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|waiting| waiting.contains(id));
+                out.push(crate::defined_projects::Recent {
+                    scope: scope.clone(),
+                    id: id.clone(),
+                    title: if row.title.is_empty() {
+                        id.clone()
+                    } else {
+                        row.title.clone()
+                    },
+                    updated_at: row.updated_at,
+                    status: crate::defined_projects::session_status(&row.status, waiting),
+                    live: true,
+                });
+            }
         }
+        out
     }
 
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
@@ -312,9 +352,57 @@ impl Catalog {
         }
     }
 
-    pub(crate) fn screen(&self, cx: &mut Context<Mobile>) -> impl IntoElement {
+    /// The Activity tab. `projects` are the host's defined projects, when it
+    /// stores them: pinned ones lead the screen, and a session in a project's
+    /// folder is labelled with the project's name.
+    pub(crate) fn screen(
+        &self,
+        projects: Option<&[Project]>,
+        cx: &mut Context<Mobile>,
+    ) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let mut view = scroll("live-sessions").child(keyboard_on_tap(
+        let projects = projects.unwrap_or_default();
+        let pinned = crate::defined_projects::sections(projects).pinned;
+        let mut view = scroll("live-sessions");
+        if !pinned.is_empty() {
+            let statuses = self.scope_statuses();
+            let mut strip = div().flex().flex_wrap().gap_2();
+            for (index, project) in pinned.into_iter().enumerate() {
+                let status =
+                    crate::defined_projects::status(projects, &project.id, statuses.iter().copied());
+                let id = project.id.clone();
+                strip = strip.child(
+                    arcade::card(palette)
+                        .id(("pinned-project", index))
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .min_w(px(120.))
+                        .flex_1()
+                        .py(px(8.))
+                        .px(px(12.))
+                        .gap(px(4.))
+                        .border_color(rgb(status_border(palette, status)))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_defined_project(id.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(project.name.clone()),
+                        )
+                        .when_some(status_badge(status), |card, (tone, text)| {
+                            card.child(arcade::status_pill(palette, tone, text, cx))
+                        }),
+                );
+            }
+            view = view
+                .child(arcade::section_rule(palette, "PINNED", cx))
+                .child(strip);
+        }
+        view = view.child(keyboard_on_tap(
             Input::new(&self.search),
             self.search.read(cx).focus_handle(cx),
         ));
@@ -326,7 +414,7 @@ impl Catalog {
                             div()
                                 .text_sm()
                                 .text_color(rgb(palette.muted))
-                                .child("Loading live sessions…"),
+                                .child("Loading active sessions…"),
                         ),
                     )
                     .into_any_element();
@@ -336,7 +424,7 @@ impl Catalog {
                     palette,
                     Tone::Warning,
                     "HOST UPDATE",
-                    "Update OX on the host to list sessions across projects.",
+                    "Update OX on the host to list active sessions across projects.",
                     cx,
                 ));
             }
@@ -345,12 +433,12 @@ impl Catalog {
                     palette,
                     Tone::Error,
                     "DISCONNECTED",
-                    format!("Live sessions are not updating. {message}"),
+                    format!("Active sessions are not updating. {message}"),
                     cx,
                 ));
             }
             State::Ready => {
-                let rows = self.rows(cx);
+                let rows = self.rows(projects, cx);
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
                 if self.has_sessions() {
@@ -369,7 +457,7 @@ impl Catalog {
                 } else {
                     view = view.child(arcade::section_rule(
                         palette,
-                        format!("LIVE SESSIONS · {}", rows.len()),
+                        format!("ACTIVE SESSIONS · {}", rows.len()),
                         cx,
                     ));
                     view = view.children(rows.into_iter().enumerate().map(|(index, row)| {
@@ -496,7 +584,7 @@ impl Catalog {
         column().child(filters).child(sorts)
     }
 
-    fn rows(&self, cx: &mut Context<Mobile>) -> Vec<Row> {
+    fn rows(&self, projects: &[Project], cx: &mut Context<Mobile>) -> Vec<Row> {
         let needle = self.search.read(cx).value().trim().to_lowercase();
         let mut rows = Vec::new();
         for (scope, sessions) in &self.sessions {
@@ -516,10 +604,15 @@ impl Catalog {
                 {
                     continue;
                 }
-                let project = scope
-                    .project
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
+                // A defined project's name says more than its folder's.
+                let project = crate::defined_projects::owner_name(projects, &scope.project)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        scope
+                            .project
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
                     .unwrap_or(project_path);
                 let waiting = self
                     .waiting
@@ -542,5 +635,23 @@ impl Catalog {
         rows.retain(|row| self.filter.keeps(&row.status, row.waiting));
         catalog_rows::order(&mut rows, self.sort);
         rows
+    }
+}
+
+/// The border a project card or row takes for its live state.
+pub(crate) fn status_border(palette: Palette, status: ProjectStatus) -> u32 {
+    match status {
+        ProjectStatus::NeedsApproval => palette.warning,
+        ProjectStatus::Live => palette.success,
+        ProjectStatus::Idle => palette.line,
+    }
+}
+
+/// The pill a project card or row shows for its live state, if any.
+pub(crate) fn status_badge(status: ProjectStatus) -> Option<(Tone, &'static str)> {
+    match status {
+        ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
+        ProjectStatus::Live => Some((Tone::Success, "LIVE")),
+        ProjectStatus::Idle => None,
     }
 }

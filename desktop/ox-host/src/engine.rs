@@ -376,6 +376,8 @@ pub(crate) struct Engine {
     yolo_projects: Vec<PathBuf>,
     /// Projects whose YOLO default was already announced since the host started.
     yolo_announced: HashSet<PathBuf>,
+    /// Scratch folders this host run made, listed until a session there lists them.
+    scratch: std::collections::BTreeSet<PathBuf>,
     /// Launch cautions by job number, recorded on the worker when it is stamped.
     launch_warnings: HashMap<u64, String>,
     project_queries: Vec<(u64, String)>,
@@ -480,6 +482,7 @@ impl Engine {
             notice_history: HashMap::new(),
             yolo_projects: Vec::new(),
             yolo_announced: HashSet::new(),
+            scratch: Default::default(),
             launch_warnings: HashMap::new(),
             project_queries: Vec::new(),
             discovered: Default::default(),
@@ -880,6 +883,8 @@ impl Engine {
                     "live_catalog",
                     "project_directory",
                     wire::PROJECTS,
+                    wire::PROJECT_WORKER_RULES,
+                    wire::SCRATCH,
                     "host_status",
                     "host_mode_policy",
                     "end",
@@ -1412,18 +1417,43 @@ impl Engine {
                 });
                 Ok(())
             }
+            Client::NewScratch { id: key } => {
+                if key.is_empty() || key.len() > 256 {
+                    return Err(io::Error::other("Invalid scratch request ID"));
+                }
+                let frame = match crate::scratch::root_from_env()
+                    .map_err(|e| e.to_string())
+                    .and_then(|root| crate::scratch::create(&root, &crate::scratch::today()))
+                {
+                    Ok(path) => {
+                        // Listed as an unassigned checkout from now on; once a session opens
+                        // there its scope keeps it listed.
+                        self.scratch.insert(path.clone());
+                        Server::Scratch { id: key, path }
+                    }
+                    Err(message) => Server::Error {
+                        id: Some(key),
+                        message,
+                    },
+                };
+                self.reply(id, frame)
+            }
             Client::EditProject { id: key, edit } => {
                 // Saving can wait on the file lock and reading a remote spawns git,
                 // so neither runs on the engine thread.
                 let state_dir = self.state_dir.clone();
+                let config = self.config.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
                     let frame = match crate::projects::edit(&state_dir, edit) {
-                        Ok((project, projects)) => Server::Projects {
-                            id: key,
-                            project,
-                            projects,
-                        },
+                        Ok((project, mut projects)) => {
+                            crate::projects::annotate(&config, &mut projects);
+                            Server::Projects {
+                                id: key,
+                                project,
+                                projects,
+                            }
+                        }
                         Err(e) => Server::Error {
                             id: Some(key),
                             message: e.to_string(),
@@ -2744,6 +2774,7 @@ impl Engine {
             .keys()
             .chain(self.cold.keys())
             .map(|s| s.project.clone())
+            .chain(self.scratch.iter().cloned())
             .collect()
     }
     fn host_info(&mut self) -> wire::HostInfo {
@@ -2933,18 +2964,48 @@ impl Engine {
         );
         self.process(&turn.scope, vec![], false)
     }
+    /// The worker rules of the project that owns the parent's working directory. A linked
+    /// launch was checked against them on its parent's host.
+    pub(super) fn launch_rules(
+        &self,
+        caller: &Caller,
+        parent_project: &Path,
+    ) -> Result<Option<crate::project_workers::Governing>, String> {
+        if matches!(caller, Caller::Linked { .. }) {
+            return Ok(None);
+        }
+        crate::project_workers::governing(&self.state_dir, parent_project)
+    }
+    /// Applies the project's guardrails to a launch an agent requested: refuses a route
+    /// it does not allow or a mode above its `max_permission`, and returns that maximum.
+    /// A start the operator makes from a client is theirs to decide and passes unchanged.
+    pub(super) fn guard_launch(
+        caller: &Caller,
+        rules: Option<&crate::project_workers::Governing>,
+        start: &WorkerStart,
+    ) -> Result<Option<Level>, String> {
+        let Some(rules) = rules.filter(|_| !matches!(caller, Caller::Operator { .. })) else {
+            return Ok(None);
+        };
+        rules.check_route(&start.route())?;
+        rules.check_permission(start.mode_request())
+    }
     fn accept_launch(&mut self, caller: &Caller, start: WorkerStart) -> Result<Accepted, String> {
         start.validate()?;
         let (project, parent, source, external) = self.worker_source(caller)?;
+        let rules = self.launch_rules(caller, &project)?;
+        let max = Self::guard_launch(caller, rules.as_ref(), &start)?;
+        let source = source.map(|s| max.map_or(s, |m| s.min(m)));
         let resolved =
             crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
         let policy = HostPolicy::read(&self.state_dir)
             .map_err(|e| format!("Could not read the host mode policy: {e}"))?;
         let ceiling = source.unwrap_or(crate::workers::TERMINAL_CEILING);
+        let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
         let requested = resolved.level;
         let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
         let this_parent = crate::workers::parent_ref(caller, parent.clone());
-        self.check_worker_cap(&this_parent)?;
+        self.check_worker_cap(&this_parent, rules.as_ref())?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.as_deref(),
@@ -3105,13 +3166,28 @@ impl Engine {
             self.workers.get(scope, session).map(|e| &e.origin),
         )
     }
+    /// Who answers this worker's requests: the `approvals` rule of the project that owns
+    /// its parent's working directory, else the Desktop preference.
+    fn worker_approvals(&self, origin: &Origin) -> ox_desk_core::desktop_behavior::WorkerApprovals {
+        origin
+            .parent
+            .scope
+            .as_ref()
+            .and_then(|s| {
+                crate::project_workers::governing(&self.state_dir, &s.project)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|g| g.approvals())
+            .unwrap_or_else(worker_approvals)
+    }
     /// The open requests of one worker session, as its parent agent sees them.
     pub(super) fn worker_requests(&self, scope: &Scope, id: &str, origin: &Origin) -> Vec<Value> {
         let Some(live) = self.running.get(scope) else {
             return vec![];
         };
         let level = self.parent_level(origin);
-        let setting = worker_approvals();
+        let setting = self.worker_approvals(origin);
         worker_asks(&live.store, id)
             .map(|ask| {
                 crate::workers::request_view(
@@ -3375,7 +3451,7 @@ impl Engine {
             .map(|e| e.origin.clone())
             .ok_or("Unknown worker job for this parent session.")?;
         let level = self.parent_level(&origin);
-        let setting = worker_approvals();
+        let setting = self.worker_approvals(&origin);
         let live = self
             .running
             .get_mut(scope)
@@ -9873,6 +9949,318 @@ mod tests {
             engine.running.insert(worker.clone(), sent);
             assert!(engine.abort_launch(41).unwrap().is_none());
             assert!(engine.running[&worker].launching.is_some());
+        }
+
+        /// Defines project OX over `folders` with these worker rules, in the engine's state.
+        fn project_rules(state: &Path, folders: &[&Path], workers: Value) {
+            let folders: Vec<_> = folders.iter().map(|f| f.canonicalize().unwrap()).collect();
+            std::fs::write(
+                state.join("projects.json"),
+                serde_json::to_vec(&json!({"version": 2, "projects": [
+                    {"id": "p1", "name": "OX", "folders": folders, "workers": workers}
+                ]}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        fn rules_for(state: &Path, cwd: &Path) -> Option<crate::project_workers::Governing> {
+            crate::project_workers::governing(state, &cwd.canonicalize().unwrap()).unwrap()
+        }
+        fn operator(scope: &Scope) -> Caller {
+            Caller::Operator {
+                scope: scope.clone(),
+                parent: "a".into(),
+                device: "client-1".into(),
+            }
+        }
+
+        #[test]
+        fn project_placement_overlays_codeox_toml_for_every_git_root_and_a_host_bypasses_it() {
+            let root = tempfile::tempdir().unwrap();
+            let state = root.path().join("state");
+            let project = root.path().join("ox");
+            let (a, b) = (project.join("app"), project.join("site"));
+            for repo in [&a, &b] {
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+            }
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(
+                a.join("codeox.toml"),
+                "[workers.placement]\ndefault='file'\nheavy='label:heavy'\nos='linux'",
+            )
+            .unwrap();
+            let place = |cwd: &Path, rules: Option<&crate::project_workers::Governing>, s: &mut WorkerStart| {
+                placement::place(&cwd.canonicalize().unwrap(), s, rules).unwrap()
+            };
+            // Without project rules nothing changes: the file decides.
+            assert_eq!(rules_for(&state, &a).map(|r| r.id), None);
+            let mut s = start(false);
+            assert_eq!(place(&a, None, &mut s), ("file".into(), false));
+            assert_eq!(s.needs.unwrap().os.as_deref(), Some("linux"));
+
+            project_rules(
+                &state,
+                &[&project],
+                json!({"placement": {"default": "big", "named": {"gpu": "label:gpu"}}}),
+            );
+            for repo in [&a, &b] {
+                let rules = rules_for(&state, repo).expect("both git roots share the project");
+                let mut s = start(false);
+                assert_eq!(place(repo, Some(&rules), &mut s).0, "big", "{repo:?}");
+                let mut s = WorkerStart {
+                    placement: Some("gpu".into()),
+                    ..start(false)
+                };
+                assert_eq!(place(repo, Some(&rules), &mut s).0, "label:gpu");
+                assert_eq!(s.placement, None);
+                // An explicit host bypasses every placement rule.
+                let mut s = WorkerStart {
+                    host: Some("studio".into()),
+                    ..start(false)
+                };
+                assert_eq!(place(repo, Some(&rules), &mut s), ("studio".into(), false));
+                assert!(s.needs.is_none());
+            }
+            // The file's own keys still apply where the project sets none.
+            let rules = rules_for(&state, &a).unwrap();
+            let mut s = start(false);
+            place(&a, Some(&rules), &mut s);
+            assert_eq!(s.needs.unwrap().os.as_deref(), Some("linux"));
+            let mut s = WorkerStart {
+                placement: Some("heavy".into()),
+                ..start(false)
+            };
+            assert_eq!(place(&a, Some(&rules), &mut s).0, "label:heavy");
+            let mut s = WorkerStart {
+                placement: Some("heavy".into()),
+                ..start(false)
+            };
+            assert!(placement::place(&b.canonicalize().unwrap(), &mut s, Some(&rules)).is_err());
+            // A session outside the project has no rules.
+            assert!(rules_for(&state, root.path()).is_none());
+        }
+
+        #[test]
+        fn a_project_default_time_limit_applies_only_when_the_request_sets_none() {
+            let root = tempfile::tempdir().unwrap();
+            project_rules(root.path(), &[root.path()], json!({"default_max_minutes": 90}));
+            let rules = rules_for(root.path(), root.path()).unwrap();
+            assert_eq!(rules.max_minutes(None), Some(90));
+            assert_eq!(rules.max_minutes(Some(5)), Some(5));
+            project_rules(root.path(), &[root.path()], json!({}));
+            let rules = rules_for(root.path(), root.path()).unwrap();
+            assert_eq!(rules.max_minutes(None), None, "no rule leaves the env to decide");
+        }
+
+        #[test]
+        fn allowed_routes_bind_agents_and_never_a_start_by_the_operator() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, claude) = routes(root.path());
+            for scope in [&worker, &claude] {
+                engine
+                    .running
+                    .insert(scope.clone(), live(scope, vec![], &[], vec![]).0);
+            }
+            with_parent(&mut engine, &parent, "workspace");
+            project_rules(
+                root.path(),
+                &[root.path()],
+                json!({"allowed_routes": [Runtime::Claude.route(Some("fixture".into()))]}),
+            );
+            let err = engine
+                .accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex))
+                .err()
+                .unwrap();
+            for part in ["Project OX", "claude:fixture", "codex:fixture", "allowed_routes", "ox host project workers OX unset allowed_routes"] {
+                assert!(err.contains(part), "{err}");
+            }
+            let external = Caller::External(ExternalCaller {
+                project: parent.project.clone(),
+                runtime: Runtime::Claude,
+                session: Some("s1".into()),
+                launch: "l1".into(),
+            });
+            assert!(engine.accept_launch(&external, start(false)).is_err());
+            // The forwarding path checks the same rule before it saves anything.
+            assert!(
+                engine
+                    .forward_launch(thread(&parent, "a"), inherit(Runtime::Codex), "remote")
+                    .unwrap_err()
+                    .contains("allowed_routes")
+            );
+            launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Claude)));
+            launched(engine.accept_launch(&operator(&parent), inherit(Runtime::Codex)));
+
+            // The agent's host list shows only the allowed routes; the rules travel with it.
+            let mut list = json!({"hosts": [
+                {"routes": [Runtime::Codex.route(Some("fixture".into())), Runtime::Claude.route(Some("fixture".into()))]},
+                {"status": "unavailable"}
+            ]});
+            engine.agent_view(&parent.project, &mut list);
+            assert_eq!(list["hosts"][0]["routes"], json!([Runtime::Claude.route(Some("fixture".into()))]));
+            assert_eq!(list["hosts"][1], json!({"status": "unavailable"}));
+            let report = rules_for(root.path(), root.path()).unwrap().report();
+            assert_eq!(report["project"], "OX");
+            assert_eq!(report["allowed_routes"][0]["runtime"], "claude");
+        }
+
+        #[test]
+        fn max_permission_lowers_an_inherited_mode_and_refuses_a_request_above_it() {
+            use ox_desk_core::modes::{Level, ModeRequest};
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            with_parent(&mut engine, &parent, "yolo");
+            project_rules(root.path(), &[root.path()], json!({"max_permission": "write"}));
+            // A YOLO parent's inheriting worker gets write, and no YOLO request is raised.
+            let o = launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
+            assert_eq!(o.started, Some(Access::Workspace));
+            assert!(o.yolo.is_none());
+            assert_eq!(o.ceiling, Ceiling::Write);
+            let err = engine
+                .accept_launch(&thread(&parent, "a"), explicit_yolo(Runtime::Codex))
+                .err()
+                .unwrap();
+            assert!(err.contains("Project OX") && err.contains("max_permission"), "{err}");
+            let mut read = inherit(Runtime::Codex);
+            read.permission = Some(ModeRequest::Level(Level::Read));
+            let o = launched(engine.accept_launch(&thread(&parent, "a"), read));
+            assert_eq!(o.started, Some(Access::ReadOnly));
+            // A terminal launch asking for write under a read maximum is refused.
+            project_rules(root.path(), &[root.path()], json!({"max_permission": "read"}));
+            let external = Caller::External(ExternalCaller {
+                project: parent.project.clone(),
+                runtime: Runtime::Claude,
+                session: Some("s1".into()),
+                launch: "l1".into(),
+            });
+            assert!(engine.accept_launch(&external, start(true)).unwrap_err().contains("max_permission"));
+            // The operator's confirmed YOLO start is theirs to make.
+            let mut confirmed = inherit(Runtime::Codex);
+            confirmed.yolo_confirmed = true;
+            let o = launched(engine.accept_launch(&operator(&parent), confirmed));
+            assert!(matches!(o.yolo, Some(YoloAllowance::Operator { .. })));
+        }
+
+        #[test]
+        fn a_project_cap_replaces_the_env_cap() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            engine.running.insert(
+                worker.clone(),
+                live(&worker, vec![view(&worker, "w1", "running", "read_only")], &["w1"], vec![]).0,
+            );
+            let parent_ref = workers_parent(&parent, "a");
+            let mut o = origin(parent_ref.clone(), Ceiling::Write);
+            o.job_id = 100;
+            engine.workers.stamp(&worker, "w1", o);
+            project_rules(root.path(), &[root.path()], json!({"max_per_parent": 1}));
+            let rules = rules_for(root.path(), root.path());
+            let err = engine.check_worker_cap(&parent_ref, rules.as_ref()).unwrap_err();
+            assert!(err.contains("max_per_parent of project OX"), "{err}");
+            assert!(err.contains("ox host project workers OX unset max_per_parent"), "{err}");
+            assert!(engine.accept_launch(&thread(&parent, "a"), start(false)).is_err());
+            project_rules(root.path(), &[root.path()], json!({"max_per_parent": 2}));
+            let rules = rules_for(root.path(), root.path());
+            assert!(engine.check_worker_cap(&parent_ref, rules.as_ref()).is_ok());
+        }
+
+        #[test]
+        fn the_project_decides_who_answers_its_workers() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, _) = scopes(root.path());
+            let o = origin(workers_parent(&parent, "a"), Ceiling::Write);
+            assert_eq!(engine.worker_approvals(&o), worker_approvals());
+            use ox_desk_core::desktop_behavior::WorkerApprovals;
+            for (rule, expect) in [
+                ("operator", WorkerApprovals::Operator),
+                ("parent", WorkerApprovals::Parent),
+            ] {
+                project_rules(root.path(), &[root.path()], json!({"approvals": rule}));
+                assert_eq!(engine.worker_approvals(&o), expect);
+            }
+        }
+
+        #[test]
+        fn a_project_yolo_grant_covers_every_folder_and_only_projects_json_grants_it() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            let sub = root.path().join("crates/core");
+            std::fs::create_dir_all(&sub).unwrap();
+            let nested = Scope {
+                project: sub.canonicalize().unwrap(),
+                ..parent.clone()
+            };
+            with_parent(&mut engine, &parent, "yolo");
+            with_parent(&mut engine, &nested, "yolo");
+            // The repository cannot grant itself YOLO.
+            std::fs::write(
+                root.path().join("codeox.toml"),
+                format!("[workers]\nyolo_grant = true\nyolo_grant_projects = [{:?}]\n", parent.project),
+            )
+            .unwrap();
+            project_rules(root.path(), &[root.path()], json!({"yolo_grant": false}));
+            assert!(engine.yolo_grant(&parent, "a").is_none());
+            assert!(engine.yolo_grant(&nested, "a").is_none());
+            project_rules(root.path(), &[root.path()], json!({"yolo_grant": true}));
+            for scope in [&parent, &nested] {
+                assert!(matches!(
+                    engine.yolo_grant(scope, "a"),
+                    Some(YoloAllowance::Grant { session: None, .. })
+                ));
+                let notice = engine.running[scope].store.notice().unwrap().to_owned();
+                assert!(notice.contains("project OX by its worker rules"), "{notice}");
+            }
+            // An agent's explicit YOLO worker then starts without asking.
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            let o = launched(engine.accept_launch(&thread(&parent, "a"), explicit_yolo(Runtime::Codex)));
+            assert!(matches!(o.yolo, Some(YoloAllowance::Grant { .. })));
+            // Terminal callers are still refused.
+            let external = Caller::External(ExternalCaller {
+                project: parent.project.clone(),
+                runtime: Runtime::Claude,
+                session: Some("s1".into()),
+                launch: "l1".into(),
+            });
+            assert!(engine.accept_launch(&external, explicit_yolo(Runtime::Codex)).is_err());
+            // False never removes a grant from yolo_grant_projects.
+            project_rules(root.path(), &[root.path()], json!({"yolo_grant": false}));
+            engine.yolo_projects = vec![parent.project.clone()];
+            assert!(engine.yolo_grant(&parent, "a").is_some());
+            assert!(engine.yolo_grant(&nested, "a").is_none(), "that list is exact folders");
+        }
+
+        #[test]
+        fn an_unreadable_projects_file_refuses_a_launch_instead_of_dropping_its_rules() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker, _) = routes(root.path());
+            engine
+                .running
+                .insert(worker.clone(), live(&worker, vec![], &[], vec![]).0);
+            with_parent(&mut engine, &parent, "workspace");
+            std::fs::write(root.path().join("projects.json"), b"{").unwrap();
+            let err = engine
+                .accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex))
+                .err()
+                .unwrap();
+            assert!(err.starts_with("OX cannot read "), "{err}");
         }
     }
 

@@ -123,6 +123,25 @@ impl Workspace {
             crate::workspace_state::remember_checkout(repo, loc);
         }
     }
+    /// A host answered an edit of its defined projects: show the result everywhere.
+    pub(crate) fn defined_changed(
+        &mut self,
+        host: &Option<String>,
+        projects: Vec<ox_desk_core::host_protocol::Project>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.inventory.get(host) {
+            entry.update(cx, |inv, cx| inv.set_defined(projects.clone(), cx));
+        }
+        let view = match host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        if let Some(view) = view {
+            view.update(cx, |h, cx| h.take_defined(projects, cx));
+        }
+        cx.notify();
+    }
     pub(crate) fn host_name(&self, id: &Option<String>, cx: &App) -> String {
         let entry = self.inventory[id].read(cx);
         let name = entry.display_name();

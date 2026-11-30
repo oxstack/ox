@@ -78,6 +78,8 @@ pub fn result_settings(
 }
 /// Placement keys that replace the same keys of `[workers.placement]`, such as a
 /// project's rules on the session host. Each one present wins over the file.
+// The session host builds one from a host project; the standalone gateway has none.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
     pub default: Option<String>,
@@ -85,6 +87,8 @@ pub struct Overlay {
     pub named: std::collections::BTreeMap<String, String>,
 }
 
+// The gateway's lookup. The session host always passes its project's overlay.
+#[allow(dead_code)]
 pub fn rule(project: &Path, name: Option<&str>) -> Result<Rule, String> {
     rule_with(project, name, None)
 }

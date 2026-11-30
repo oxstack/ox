@@ -139,7 +139,37 @@ pub(crate) fn read(dir: &Path) -> io::Result<Vec<Project>> {
         .projects
         .into_iter()
         .map(|s| s.project)
+        .map(|mut p| {
+            p.yolo_grant_folders.clear();
+            p
+        })
         .collect())
+}
+
+/// Fills each project's `yolo_grant_folders`: the host's `yolo_grant_projects` entries
+/// inside its folders.
+pub(crate) fn annotate(config: &crate::runtime::RuntimeConfig, projects: &mut [Project]) {
+    let granted = config
+        .prepare()
+        .map(|p| p.yolo_grant_projects)
+        .unwrap_or_default();
+    annotate_with(&granted, projects);
+}
+
+fn annotate_with(granted: &[PathBuf], projects: &mut [Project]) {
+    for p in projects {
+        p.yolo_grant_folders = granted
+            .iter()
+            .filter(|g| {
+                let canonical = g.canonicalize().ok();
+                [Some(g.as_path()), canonical.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|g| rules::owner(std::slice::from_ref(p), g).is_some())
+            })
+            .cloned()
+            .collect();
+    }
 }
 
 /// Applies an edit and saves it. Returns the project created or changed and every project.
@@ -150,6 +180,9 @@ pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>,
         .map_or(0, |d| d.as_millis() as u64);
     try_update_preference_at(&path, OnDisk::empty, |disk: OnDisk| {
         let mut current = disk.into_current();
+        for stored in &mut current.projects {
+            stored.project.yolo_grant_folders.clear();
+        }
         let changed = apply(&mut current.projects, edit, now, || {
             uuid::Uuid::new_v4().simple().to_string()
         })
@@ -268,7 +301,9 @@ fn apply(
                 }
             }
             if let Some(workers) = workers {
-                p.workers = Some(workers);
+                rules::validate_workers(&workers)?;
+                // An empty set of rules is the same as none, and is stored as none.
+                p.workers = (workers != Default::default()).then_some(workers);
             }
             Some(project)
         }
@@ -341,6 +376,8 @@ pub(crate) fn listing(
         Err(e) => (Vec::new(), vec![e.to_string()]),
     };
     let mut directory = build(config, &projects, scopes, None);
+    let mut projects = projects;
+    annotate(config, &mut projects);
     directory.projects = projects;
     (directory, errors)
 }
@@ -413,6 +450,18 @@ const USAGE: &str = "Usage: ox host project [list [--json]]
   set-repo PROJECT REPO|--clear     REPO is owner/repo (GitHub) or a Git URL
   pin PROJECT | unpin PROJECT
   delete PROJECT                    forget the project; files and sessions stay
+  workers PROJECT [show|--json]     show the project's worker rules
+  workers PROJECT set KEY VALUE     set one worker rule
+  workers PROJECT unset KEY         remove one; unset placement removes every
+                                    placement rule
+Worker rule keys: placement.default HOST, placement.os OS, placement.NAME HOST,
+results branch|ref|tailnet, result_max_age_days DAYS, default_route ROUTE,
+default_max_minutes 1-10080, and the guardrails, which bind workers an agent
+starts and never a worker you start from OX: allowed_routes ROUTE[,ROUTE...],
+max_permission read|write|classifier|yolo, max_per_parent N, plus
+approvals parent|operator and yolo_grant true|false. ROUTE is codex, claude,
+codex:ALIAS or claude:ALIAS. yolo_grant true runs the workers and handoffs of
+every session in the project's folders without permission prompts.
 PROJECT is a project's id or its name. Without --repo, create reads the first
 folder's origin remote. A session belongs to the project whose folder contains
 its working directory most closely.";
@@ -537,6 +586,40 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
         ["delete", project] => Some(ProjectEdit::Delete {
             project: find(project)?.id,
         }),
+        ["workers", project, rest @ ..] => {
+            let p = find(project)?;
+            let mut workers = p.workers.clone().unwrap_or_default();
+            match rest {
+                [] | ["show"] => {
+                    print!("{}", crate::project_workers::show(p.workers.as_ref()));
+                    return Ok(());
+                }
+                ["--json"] | ["show", "--json"] => {
+                    println!("{}", serde_json::to_string_pretty(&workers)?);
+                    return Ok(());
+                }
+                ["set", key, value] => crate::project_workers::set(&mut workers, key, value),
+                ["unset", key] => crate::project_workers::unset(&mut workers, key),
+                _ => return Err(io::Error::other(USAGE)),
+            }
+            .map_err(io::Error::other)?;
+            let (_, projects) = self::edit(
+                dir,
+                update(
+                    p.id.clone(),
+                    Change {
+                        workers: Some(workers),
+                        ..Change::default()
+                    },
+                ),
+            )?;
+            let saved = projects.iter().find(|q| q.id == p.id);
+            print!(
+                "{}",
+                crate::project_workers::show(saved.and_then(|q| q.workers.as_ref()))
+            );
+            return Ok(());
+        }
         _ => return Err(io::Error::other(USAGE)),
     };
     let projects = match edit {

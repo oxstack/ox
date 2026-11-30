@@ -21,6 +21,7 @@ mod receipts;
 mod replay;
 mod resources;
 mod runtime;
+mod scratch;
 mod transport;
 mod updates;
 mod worker_notices;

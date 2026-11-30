@@ -1,0 +1,611 @@
+//! A window that defines a new project on a host or edits one: its name, repository,
+//! folders, pin and worker rules. Every change is one request the host answers with all
+//! of its projects; a refusal shows the host's sentence here.
+use crate::{
+    appearance::Palette,
+    defined::workers::{Form, YOLO_WARNING, worker_routes},
+    kit::{button, col, danger_button, input, row, small},
+    platform::HostLink,
+};
+use gpui::{prelude::*, *};
+use gpui_component::{Root, input::InputState};
+use ox_desk_core::{
+    desktop_behavior::WorkerApprovals,
+    host_protocol::{Project, ProjectEdit, ProjectResults},
+    modes::Level,
+    store::Route,
+};
+use std::{path::PathBuf, rc::Rc};
+
+/// The host the project lives on.
+pub(crate) struct Target {
+    pub link: HostLink,
+    pub host_name: String,
+    /// The routes the host offers.
+    pub routes: Vec<Route>,
+    /// The host takes worker rules (`PROJECT_WORKER_RULES`).
+    pub worker_rules: bool,
+    /// Every project the host defines, to name a folder's current owner.
+    pub others: Vec<Project>,
+}
+pub(crate) enum Mode {
+    New(Vec<PathBuf>),
+    Edit(Box<Project>),
+}
+type Saved = Rc<dyn Fn(Vec<Project>, &mut App)>;
+
+pub(crate) fn open(
+    target: Target,
+    mode: Mode,
+    saved: impl Fn(Vec<Project>, &mut App) + 'static,
+    cx: &mut App,
+) -> Result<(), String> {
+    let title = match &mode {
+        Mode::New(_) => format!("New project on {}", target.host_name),
+        Mode::Edit(p) => format!("{} on {}", p.name, target.host_name),
+    };
+    let bounds = Bounds::centered(None, size(px(560.), px(640.)), cx);
+    let saved: Saved = Rc::new(saved);
+    cx.open_window(
+        crate::chrome::window_options(
+            title.clone(),
+            bounds,
+            Some(size(px(360.), px(360.))),
+            Some("dev.ox.desktop"),
+        ),
+        move |w, cx| {
+            crate::appearance::observe_window(w);
+            crate::chrome::observe_window(w);
+            let view = cx.new(|cx| Editor::new(title, target, mode, saved, w, cx));
+            cx.new(|cx| Root::new(view, w, cx))
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+struct Fields {
+    default: Entity<InputState>,
+    os: Entity<InputState>,
+    named: Entity<InputState>,
+    days: Entity<InputState>,
+    minutes: Entity<InputState>,
+    per_parent: Entity<InputState>,
+}
+
+struct Editor {
+    title: String,
+    target: Target,
+    project: Option<Project>,
+    name: Entity<InputState>,
+    repository: Entity<InputState>,
+    folders: Vec<PathBuf>,
+    form: Form,
+    fields: Fields,
+    busy: bool,
+    error: Option<String>,
+    saved: Saved,
+}
+
+fn level_label(level: Level) -> &'static str {
+    match level {
+        Level::Read => "Read only",
+        Level::Write => "Workspace",
+        Level::Classifier => "Auto-review",
+        Level::Yolo => "YOLO",
+    }
+}
+
+impl Editor {
+    fn new(
+        title: String,
+        target: Target,
+        mode: Mode,
+        saved: Saved,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (project, folders) = match mode {
+            Mode::New(folders) => (None, folders),
+            Mode::Edit(p) => {
+                let folders = p.folders.clone();
+                (Some(*p), folders)
+            }
+        };
+        let form = Form::new(project.as_ref().and_then(|p| p.workers.as_ref()));
+        let field = |text: &str, hint: &str, w: &mut Window, cx: &mut Context<Self>| {
+            crate::kit::field(text, hint, false, w, cx)
+        };
+        let fields = Fields {
+            default: field(&form.placement_default, "Not set · a host or label:NAME", w, cx),
+            os: field(&form.placement_os, "Not set · linux or macos", w, cx),
+            named: field(&form.placement_named, "Not set · gpu=studio, big=label:big", w, cx),
+            days: field(&form.result_max_age_days, "Not set", w, cx),
+            minutes: field(&form.default_max_minutes, "Not set", w, cx),
+            per_parent: field(&form.max_per_parent, "Not set", w, cx),
+        };
+        Self {
+            title,
+            name: field(project.as_ref().map_or("", |p| p.name.as_str()), "Name", w, cx),
+            repository: field(
+                project
+                    .as_ref()
+                    .and_then(|p| p.repository.as_deref())
+                    .unwrap_or(""),
+                "owner/repo or a Git URL (optional)",
+                w,
+                cx,
+            ),
+            target,
+            project,
+            folders,
+            form,
+            fields,
+            busy: false,
+            error: None,
+            saved,
+        }
+    }
+
+    /// The rules as the fields hold them now.
+    fn read_form(&self, cx: &App) -> Form {
+        let value = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        Form {
+            placement_default: value(&self.fields.default),
+            placement_os: value(&self.fields.os),
+            placement_named: value(&self.fields.named),
+            result_max_age_days: value(&self.fields.days),
+            default_max_minutes: value(&self.fields.minutes),
+            max_per_parent: value(&self.fields.per_parent),
+            ..self.form.clone()
+        }
+    }
+
+    fn send(&mut self, edit: ProjectEdit, close: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let link = self.target.link.clone();
+        let task = cx.background_spawn(async move { link.edit_project(edit) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.busy = false;
+                match result {
+                    Ok(projects) => {
+                        if let Some(p) = &mut s.project
+                            && let Some(now) = projects.iter().find(|n| n.id == p.id)
+                        {
+                            *p = now.clone();
+                        }
+                        s.target.others = projects.clone();
+                        (s.saved)(projects, cx);
+                        if close {
+                            w.remove_window();
+                            return;
+                        }
+                    }
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().to_string();
+        let repository = self.repository.read(cx).value().to_string();
+        let edit = match &self.project {
+            None => crate::defined::create(&name, &repository, self.folders.clone()),
+            Some(project) => {
+                let workers = if self.target.worker_rules {
+                    match self.read_form(cx).workers(project.workers.as_ref()) {
+                        Ok(w) => Some(w),
+                        Err(e) => {
+                            self.error = Some(e);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                match crate::defined::changes(
+                    project,
+                    &name,
+                    &repository,
+                    self.folders.clone(),
+                    workers,
+                ) {
+                    Ok(Some(edit)) => Ok(edit),
+                    Ok(None) => {
+                        w.remove_window();
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match edit {
+            Ok(edit) => self.send(edit, true, w, cx),
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_folders(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        if let Some(host) = self.target.link.remote().cloned() {
+            let handle = w.window_handle();
+            self.error = super::remote_project::open(
+                host,
+                None,
+                move |path, _, cx| {
+                    let _ = handle.update(cx, |_, _, cx| {
+                        this.update(cx, |s, cx| s.take_folders(vec![path], cx))
+                    });
+                },
+                cx,
+            )
+            .err();
+            cx.notify();
+            return;
+        }
+        let choice = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = choice.await {
+                let _ = this.update(cx, |s, cx| s.take_folders(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn take_folders(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.folders.extend(paths);
+        self.folders = ox_desk_core::projects::dedup_folders(std::mem::take(&mut self.folders));
+        cx.notify();
+    }
+
+    fn choices<T: Clone + PartialEq + 'static>(
+        &self,
+        p: Palette,
+        id: &'static str,
+        current: Option<T>,
+        options: Vec<(Option<T>, String)>,
+        set: fn(&mut Form, Option<T>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut line = row().flex_wrap().gap_1();
+        for (i, (value, label)) in options.into_iter().enumerate() {
+            let chosen = value == current;
+            line = line.child(button(
+                p,
+                (id, i),
+                if chosen { format!("✓ {label}") } else { label },
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    set(&mut s.form, value.clone());
+                    cx.notify();
+                }),
+            ));
+        }
+        line
+    }
+
+    fn worker_rules(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let routes = worker_routes(&self.target.routes);
+        let route_options = || {
+            std::iter::once((None, "Not set".to_owned()))
+                .chain(routes.iter().map(|r| (Some(r.clone()), r.label())))
+                .collect::<Vec<_>>()
+        };
+        let labelled = |label: &'static str, body: AnyElement| {
+            col().gap_1().child(small(p, label)).child(body)
+        };
+        let mut section = col()
+            .gap_2()
+            .child(div().pt_2().child("Worker rules"))
+            .child(small(
+                p,
+                "Blank or Not set keeps the host's own setting for this project.",
+            ))
+            .child(labelled("Placement · default host", input(&self.fields.default).into_any_element()))
+            .child(labelled("Placement · operating system", input(&self.fields.os).into_any_element()))
+            .child(labelled("Placement · named rules", input(&self.fields.named).into_any_element()))
+            .child(labelled(
+                "Results kept on",
+                self.choices(
+                    p,
+                    "results",
+                    self.form.results,
+                    vec![
+                        (None, "Not set".into()),
+                        (Some(ProjectResults::Branch), "A branch".into()),
+                        (Some(ProjectResults::Ref), "A ref".into()),
+                        (Some(ProjectResults::Tailnet), "The tailnet".into()),
+                    ],
+                    |f, v| f.results = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(labelled("Keep results for (days)", input(&self.fields.days).into_any_element()))
+            .child(labelled(
+                "Default route (advice for the agent)",
+                self.choices(
+                    p,
+                    "default-route",
+                    self.form.default_route.clone(),
+                    route_options(),
+                    |f, v| f.default_route = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(labelled(
+                "Default time limit (minutes, 1 to 10080)",
+                input(&self.fields.minutes).into_any_element(),
+            ))
+            .child(div().pt_2().child("Guardrails"))
+            .child(small(
+                p,
+                "All off unless set. They limit what an agent may start; a worker you start yourself is not limited.",
+            ));
+        let limited = self.form.allowed_routes.clone();
+        let mut allowed = row().flex_wrap().gap_1().child(button(
+            p,
+            "limit-routes",
+            if limited.is_some() {
+                "✓ Limit routes"
+            } else {
+                "Limit routes"
+            },
+            false,
+            !self.busy,
+            cx.listener(move |s, _, _, cx| {
+                let offered = worker_routes(&s.target.routes);
+                let on = s.form.allowed_routes.is_none();
+                s.form.limit_routes(on, &offered);
+                cx.notify();
+            }),
+        ));
+        if let Some(chosen) = &limited {
+            for (i, route) in routes.iter().enumerate() {
+                let on = chosen.contains(route);
+                let r = route.clone();
+                allowed = allowed.child(button(
+                    p,
+                    ("allowed-route", i),
+                    if on {
+                        format!("✓ {}", route.label())
+                    } else {
+                        route.label()
+                    },
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.form.toggle_allowed(&r);
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        section = section
+            .child(labelled("Allowed routes", allowed.into_any_element()))
+            .child(labelled(
+                "Most permissive mode for agent workers",
+                self.choices(
+                    p,
+                    "max-permission",
+                    self.form.max_permission,
+                    std::iter::once((None, "Not set".to_owned()))
+                        .chain(Level::ALL.map(|l| (Some(l), level_label(l).to_owned())))
+                        .collect(),
+                    |f, v| f.max_permission = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(labelled(
+                "Workers running at once per session",
+                input(&self.fields.per_parent).into_any_element(),
+            ))
+            .child(labelled(
+                "Who answers worker approvals",
+                self.choices(
+                    p,
+                    "approvals",
+                    self.form.approvals,
+                    vec![
+                        (None, "Not set".into()),
+                        (Some(WorkerApprovals::Parent), "The parent agent".into()),
+                        (Some(WorkerApprovals::Operator), "A person".into()),
+                    ],
+                    |f, v| f.approvals = v,
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(labelled(
+                "YOLO for workers and handoffs in every folder and subdirectory of this project",
+                col()
+                    .gap_1()
+                    .child(self.choices(
+                        p,
+                        "yolo-grant",
+                        self.form.yolo_grant,
+                        vec![
+                            (None, "Not set".into()),
+                            (Some(true), "Granted".into()),
+                            (Some(false), "Not granted".into()),
+                        ],
+                        |f, v| f.yolo_grant = v,
+                        cx,
+                    ))
+                    .child(small(p, YOLO_WARNING))
+                    .into_any_element(),
+            ));
+        if let Some(project) = &self.project
+            && !project.yolo_grant_folders.is_empty()
+        {
+            section = section.child(small(
+                p,
+                format!(
+                    "Also granted by codeox.toml: {}",
+                    project
+                        .yolo_grant_folders
+                        .iter()
+                        .map(|f| f.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        section
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
+        let mut panel = col()
+            .id("project-editor")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_2()
+            .child(small(p, format!("On {}", self.target.host_name)))
+            .child(input(&self.name))
+            .child(input(&self.repository));
+        if let Some(project) = &self.project
+            && let Some(repo) = &project.repository
+        {
+            panel = panel.child(small(p, format!("Repository · {repo}")));
+        }
+        panel = panel.child(div().pt_2().child("Folders"));
+        if self.folders.is_empty() {
+            panel = panel.child(small(p, "Add the folders this project covers."));
+        }
+        let sole = self.folders.len() == 1;
+        for (i, folder) in self.folders.iter().enumerate() {
+            let owner = ox_desk_core::projects::owner(&self.target.others, folder)
+                .filter(|o| self.project.as_ref().is_none_or(|p| p.id != o.id))
+                .map(|o| format!(" · now in {}", o.name))
+                .unwrap_or_default();
+            let path = folder.clone();
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{}{owner}", folder.display())),
+                    )
+                    .child(button(
+                        p,
+                        ("remove-folder", i),
+                        "Remove",
+                        false,
+                        !self.busy && !sole,
+                        cx.listener(move |s, _, _, cx| {
+                            s.folders.retain(|f| *f != path);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        panel = panel.child(button(
+            p,
+            "add-folder",
+            "Add folder…",
+            false,
+            !self.busy,
+            cx.listener(|s, _, w, cx| s.add_folders(w, cx)),
+        ));
+        if self.project.is_some() && self.target.worker_rules {
+            panel = panel.child(self.worker_rules(p, cx));
+        }
+        if let Some(error) = &self.error {
+            panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
+        }
+        let mut actions = row().flex_wrap().gap_2().pt_2().child(button(
+            p,
+            "save-project",
+            if self.project.is_some() {
+                "Save"
+            } else {
+                "Create project"
+            },
+            true,
+            !self.busy,
+            cx.listener(|s, _, w, cx| s.save(w, cx)),
+        ));
+        if let Some(project) = &self.project {
+            let pinned = project.pinned_at.is_some();
+            let pin = crate::defined::pin(project, !pinned);
+            let delete = crate::defined::delete(project);
+            actions = actions
+                .child(button(
+                    p,
+                    "pin-project",
+                    if pinned { "Unpin" } else { "Pin" },
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, w, cx| s.send(pin.clone(), false, w, cx)),
+                ))
+                .child(danger_button(
+                    p,
+                    "delete-project",
+                    "Delete project",
+                    !self.busy,
+                    cx.listener(move |s, _, w, cx| s.send(delete.clone(), true, w, cx)),
+                ));
+        }
+        actions = actions.child(button(
+            p,
+            "cancel-project-edit",
+            "Cancel",
+            false,
+            true,
+            cx.listener(|_, _, w, _| w.remove_window()),
+        ));
+        panel = panel.child(actions);
+        if self.project.is_some() {
+            panel = panel.child(small(
+                p,
+                "Deleting removes only the project's definition. Its sessions and files stay.",
+            ));
+        }
+        if self.busy {
+            panel = panel.child(small(p, "Saving…"));
+        }
+        col()
+            .size_full()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .child(crate::chrome::secondary_titlebar(
+                p,
+                "project-editor-titlebar",
+                self.title.clone(),
+                None,
+                w,
+                cx,
+            ))
+            .child(panel)
+    }
+}

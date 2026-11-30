@@ -13,6 +13,42 @@ pub(super) enum HostQuery {
     },
 }
 
+/// Where a launch goes: its explicit host, else the placement rule of the parent's
+/// project (host rules over `codeox.toml`, key by key). Returns the host selector and
+/// whether the parent host is preferred among equals, and moves a rule's `os` into the
+/// request's needs.
+pub(super) fn place(
+    parent_project: &Path,
+    start: &mut WorkerStart,
+    rules: Option<&crate::project_workers::Governing>,
+) -> Result<(String, bool), String> {
+    let mut selector = start.host.take();
+    let mut prefer_parent = false;
+    if selector.is_none() && start.needs.is_none() {
+        let overlay = rules.and_then(|r| r.overlay());
+        let rule = crate::worker_placement::rule_with(
+            parent_project,
+            start.placement.as_deref(),
+            overlay.as_ref(),
+        )?;
+        selector = rule.host;
+        if let Some(os) = rule.os {
+            prefer_parent = selector.is_none();
+            start.needs.get_or_insert_with(Default::default).os = Some(os);
+        }
+    }
+    start.placement = None;
+    let selector = selector.unwrap_or_else(|| {
+        if start.needs.is_some() {
+            "auto"
+        } else {
+            "parent"
+        }
+        .into()
+    });
+    Ok((selector, prefer_parent))
+}
+
 impl Engine {
     /// Check policy, then hand the launch to the worker's own runtime. Nothing
     /// starts unless every check passes. The reply waits for the native session,
@@ -33,6 +69,14 @@ impl Engine {
             if let Caller::Hosted { hint, .. } = &mut caller {
                 *hint = parent;
             }
+            // The project that owns the parent's working directory, never the worker's
+            // checkout, decides the rules.
+            let rules = self.launch_rules(&caller, &parent_project)?;
+            let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
+            let level = level.map(|l| max.map_or(l, |m| l.min(m)));
+            if let Some(rules) = &rules {
+                start.max_minutes = rules.max_minutes(start.max_minutes);
+            }
             let project = ox_desk_core::worker_checkout::resolve(
                 &parent_project,
                 start.checkout.as_deref(),
@@ -41,27 +85,10 @@ impl Engine {
             if start.checkout.is_some() {
                 start.checkout = Some(project.clone());
             }
-            let mut selector = start.host.take();
-            let mut prefer_parent = false;
-            if selector.is_none() && start.needs.is_none() {
-                let rule =
-                    crate::worker_placement::rule(&parent_project, start.placement.as_deref())?;
-                selector = rule.host;
-                if let Some(os) = rule.os {
-                    prefer_parent = selector.is_none();
-                    start.needs.get_or_insert_with(Default::default).os = Some(os);
-                }
-            }
-            start.placement = None;
-            let selector = selector.unwrap_or_else(|| {
-                if start.needs.is_some() {
-                    "auto"
-                } else {
-                    "parent"
-                }
-                .into()
-            });
+            let (selector, prefer_parent) =
+                place(&parent_project, &mut start, rules.as_ref())?;
             let level = level.unwrap_or(crate::workers::TERMINAL_CEILING);
+            let level = max.map_or(level, |m| level.min(m));
             if external
                 && start.mode_request() == ox_desk_core::modes::ModeRequest::Inherit
                 && (selector != "parent" || start.needs.is_some())
@@ -123,6 +150,15 @@ impl Engine {
         };
         self.query_hosts(project, HostQuery::List(reply))
     }
+    /// What an agent sees of the inventory: only the routes its project allows it to use.
+    pub(super) fn agent_view(&self, project: &Path, list: &mut Value) {
+        let rules = crate::project_workers::governing(&self.state_dir, project);
+        if let Ok(Some(rules)) = rules
+            && let Some(allowed) = &rules.workers.allowed_routes
+        {
+            crate::project_workers::filter_routes(list, allowed);
+        }
+    }
     pub(super) fn query_hosts(&mut self, project: PathBuf, query: HostQuery) -> io::Result<()> {
         if let Some(waiting) = self.host_queries.get_mut(&project) {
             waiting.push(query);
@@ -132,6 +168,7 @@ impl Engine {
         let host = self.host_info();
         let config = self.config.clone();
         let registry = self.state_dir.join("worker-links.json");
+        let state_dir = self.state_dir.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let runtimes = config.installed_runtimes();
@@ -154,12 +191,23 @@ impl Engine {
                 local,
             )
             .map(|mut list| {
-                match crate::worker_placement::rule(&project, None) {
+                let rules = crate::project_workers::governing(&state_dir, &project);
+                let overlay = match &rules {
+                    Ok(rules) => rules.as_ref().and_then(|r| r.overlay()),
+                    Err(e) => {
+                        list["project_rules_error"] = e.clone().into();
+                        None
+                    }
+                };
+                match crate::worker_placement::rule_with(&project, None, overlay.as_ref()) {
                     Ok(rule) if rule.host.is_some() || rule.os.is_some() => {
                         list["project_placement"] = json!({"host":rule.host,"os":rule.os});
                     }
                     Err(e) => list["placement_error"] = e.into(),
                     _ => (),
+                }
+                if let Ok(Some(rules)) = &rules {
+                    list["project_rules"] = rules.report();
                 }
                 list
             })
@@ -175,7 +223,13 @@ impl Engine {
     ) -> io::Result<()> {
         for query in self.host_queries.remove(&project).unwrap_or_default() {
             match query {
-                HostQuery::List(reply) => self.answer(reply, result.clone())?,
+                HostQuery::List(reply) => {
+                    let mut result = result.clone();
+                    if let Ok(list) = &mut result {
+                        self.agent_view(&project, list);
+                    }
+                    self.answer(reply, result)?
+                }
                 HostQuery::Place {
                     caller,
                     mut start,

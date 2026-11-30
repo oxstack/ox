@@ -166,12 +166,14 @@ impl HostLink {
                             {
                                 pending_projects = false;
                                 if defines {
+                                    let (projects, routes) = directory
+                                        .as_ref()
+                                        .map(|d| (d.projects.clone(), d.routes.clone()))
+                                        .unwrap_or_default();
                                     emit(CatalogEvent::Defined(Some(crate::defined::Defined {
-                                        projects: directory
-                                            .as_ref()
-                                            .map(|d| d.projects.clone())
-                                            .unwrap_or_default(),
+                                        projects,
                                         worker_rules,
+                                        routes,
                                     })))?;
                                 }
                                 if resources {

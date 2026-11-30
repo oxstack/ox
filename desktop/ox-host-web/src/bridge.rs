@@ -307,6 +307,15 @@ impl Access {
             }
             // A read-only listing of the host's live processes, answered by `Server::Processes`.
             Client::ListProcesses { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
+            // A paired phone or desktop is the same user as the host's own desktop, so it
+            // manages project definitions, worker rules included, and asks for scratch
+            // folders exactly as that desktop does. The host validates every edit and
+            // answers this connection only.
+            Client::EditProject { id, .. } | Client::NewScratch { id }
+                if self.ready && id.len() <= 96 && !id.is_empty() =>
+            {
+                true
+            }
             Client::Subscribe {
                 scope, terminal, ..
             } if self.ready && !terminal => {
@@ -548,6 +557,74 @@ mod tests {
                 terminal: true
             }
         ));
+    }
+
+    #[test]
+    fn a_paired_device_edits_projects_and_asks_for_scratch_folders_after_the_hello() {
+        use ox_desk_core::host_protocol::{ProjectEdit, ProjectWorkers};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let app = App {
+            jobs: None,
+            moves: None,
+            state: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::state::State::load(dir.path()).unwrap(),
+            )),
+            host: Default::default(),
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            inventory: Default::default(),
+            discovered: Default::default(),
+            push_relay: None,
+        };
+        let hello = serde_json::to_vec(&Server::Hello {
+            version: VERSION,
+            projects: vec![],
+            routes: vec![],
+            capabilities: vec![],
+            host: None,
+        })
+        .unwrap();
+        let edit = |id: &str| Client::EditProject {
+            id: id.into(),
+            edit: ProjectEdit::Update {
+                project: "p1".into(),
+                name: None,
+                repository: Some(None),
+                folders: Some(vec!["/w/ox".into()]),
+                workers: Some(ProjectWorkers {
+                    yolo_grant: Some(true),
+                    ..Default::default()
+                }),
+            },
+        };
+        let scratch = |id: &str| Client::NewScratch { id: id.into() };
+        for class in [
+            crate::admin::DeviceClass::Phone,
+            crate::admin::DeviceClass::Desktop,
+        ] {
+            let mut a = Access {
+                class,
+                ..Access::default()
+            };
+            assert!(!a.permit(&app, &edit("e1")), "refused before the hello");
+            assert!(!a.permit(&app, &scratch("s1")));
+            assert!(a.permit(&app, &Client::Hello { version: VERSION }));
+            a.host(&app, &hello).unwrap();
+            // Every edit, worker rules included, goes to the host, which validates it.
+            assert!(a.permit(&app, &edit("e1")));
+            assert!(a.permit(&app, &scratch("s1")));
+            assert!(!a.permit(&app, &edit("")), "an empty id cannot be answered");
+            assert!(!a.permit(&app, &edit(&"x".repeat(97))));
+            assert!(!a.permit(&app, &scratch("")));
+            assert!(
+                a.invalid(&app, &edit("")).is_none(),
+                "a malformed request closes the socket like other protocol violations"
+            );
+        }
     }
 
     #[test]

@@ -574,9 +574,13 @@ impl HostLink {
         loop {
             match read_frame(&mut input)? {
                 Server::DiscoveredEnd { id, directory, .. } if id == "defined" => {
+                    let (projects, routes) = directory
+                        .map(|d| (d.projects, d.routes))
+                        .unwrap_or_default();
                     return Ok(Some(crate::defined::Defined {
-                        projects: directory.map(|d| d.projects).unwrap_or_default(),
+                        projects,
                         worker_rules: caps.iter().any(|c| c == crate::defined::WORKER_RULES),
+                        routes,
                     }));
                 }
                 Server::Error { message, .. } => return Err(io::Error::other(message)),

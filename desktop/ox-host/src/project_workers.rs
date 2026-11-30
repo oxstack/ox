@@ -111,6 +111,10 @@ impl Governing {
             )
         })
     }
+    /// A request's own limit wins; without one the project's default applies.
+    pub fn max_minutes(&self, requested: Option<u32>) -> Option<u32> {
+        requested.or(self.workers.default_max_minutes)
+    }
     pub fn approvals(&self) -> Option<WorkerApprovals> {
         self.workers.approvals
     }
