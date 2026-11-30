@@ -32,6 +32,10 @@ pub(crate) struct Defined {
     /// The projects file's revision this listing or reply reflects; sent back with each
     /// edit so the host refuses one made against an older state. Older hosts send none.
     pub revision: Option<u64>,
+    /// The host stores a default route for new threads (`host_protocol::NEW_THREAD_ROUTE`).
+    pub thread_default: bool,
+    /// That default, which may name a route `routes` no longer offers.
+    pub new_thread_route: Option<ox_desk_core::store::Route>,
 }
 
 /// The host's answer to a project edit.
@@ -41,6 +45,60 @@ pub(crate) struct Edited {
     /// What a repair kept and dropped.
     pub notes: Vec<String>,
     pub revision: Option<u64>,
+    /// The default route for new threads after the edit.
+    pub new_thread_route: Option<ox_desk_core::store::Route>,
+}
+
+/// Where a new thread starts, or why the person has to choose.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ThreadRoute {
+    Start(ox_desk_core::store::Route),
+    /// No usable route: ask. `unavailable` is a default the host no longer offers.
+    Ask {
+        unavailable: Option<ox_desk_core::store::Route>,
+    },
+}
+
+/// The route a one-click New thread starts on: the host's default when it offers it, then
+/// the route in use, then the last one used. A default the host no longer offers is shown
+/// as unavailable and the person chooses. Without a list of offered routes (an older
+/// host) the route in use is taken as before.
+pub(crate) fn thread_route(
+    default: Option<&ox_desk_core::store::Route>,
+    offered: &[ox_desk_core::store::Route],
+    in_use: Option<&ox_desk_core::store::Route>,
+    last: Option<&ox_desk_core::store::Route>,
+) -> ThreadRoute {
+    let usable = |r: &&ox_desk_core::store::Route| offered.is_empty() || offered.contains(r);
+    if let Some(default) = default {
+        return match Some(default).filter(usable) {
+            Some(route) => ThreadRoute::Start(route.clone()),
+            None => ThreadRoute::Ask {
+                unavailable: Some(default.clone()),
+            },
+        };
+    }
+    in_use
+        .filter(usable)
+        .or(last.filter(usable))
+        .map_or(ThreadRoute::Ask { unavailable: None }, |r| {
+            ThreadRoute::Start(r.clone())
+        })
+}
+
+/// Set the default route for new threads, or clear it.
+pub(crate) fn set_thread_route(route: Option<ox_desk_core::store::Route>) -> ProjectEdit {
+    ProjectEdit::NewThreadRoute { route }
+}
+
+/// The routes to offer for a new thread, each with whether it is the default.
+pub(crate) fn thread_routes(defined: &Defined) -> Vec<(ox_desk_core::store::Route, bool)> {
+    defined
+        .routes
+        .iter()
+        .filter(|r| ox_desk_core::projects::validate_thread_route(r).is_ok())
+        .map(|r| (r.clone(), defined.new_thread_route.as_ref() == Some(r)))
+        .collect()
 }
 
 /// Send several edits to one host one after another, each made against the revision the
@@ -154,12 +212,17 @@ impl Defined {
     /// Take the projects an edit returned, unless a newer listing is already held.
     pub(crate) fn take(&mut self, edited: &Edited) -> bool {
         if !current(self.revision, edited.revision)
-            || (self.projects == edited.projects && self.revision >= edited.revision)
+            || (self.projects == edited.projects
+                && self.revision >= edited.revision
+                && (!self.thread_default || self.new_thread_route == edited.new_thread_route))
         {
             return false;
         }
         self.projects.clone_from(&edited.projects);
         self.revision = self.revision.max(edited.revision);
+        if self.thread_default {
+            self.new_thread_route.clone_from(&edited.new_thread_route);
+        }
         true
     }
 }
@@ -186,6 +249,10 @@ impl Defined {
             error: directory.projects_error,
             repair: has(ox_desk_core::host_protocol::PROJECTS_REPAIR),
             revision: directory.projects_revision,
+            thread_default: has(ox_desk_core::host_protocol::NEW_THREAD_ROUTE),
+            new_thread_route: directory
+                .new_thread_route
+                .filter(|_| has(ox_desk_core::host_protocol::NEW_THREAD_ROUTE)),
         }
     }
 }
@@ -841,6 +908,7 @@ mod tests {
             projects: vec![],
             notes: vec![],
             revision: Some(5),
+            ..Default::default()
         };
         assert!(!defined.take(&old));
         assert_eq!(defined.projects.len(), 1);
@@ -897,6 +965,7 @@ mod tests {
             projects: vec![fixture("p1", &["/w/ox", "/w/tools"])],
             notes: vec![],
             revision: Some(5),
+            ..Default::default()
         });
         assert_eq!(session.revision, Some(5));
         assert_eq!(session.project.unwrap().folders.len(), 2);
@@ -980,6 +1049,83 @@ mod tests {
         assert_eq!((folders, name), (Some(f(&["/A", "/D"])), None));
         // Removing every folder the host still has is refused before anything is sent.
         assert!(changes(&opened, &current, "OX", "", f(&["/B"]), None).is_err());
+    }
+
+    #[test]
+    fn a_new_thread_starts_on_the_default_then_the_route_in_use_then_the_last() {
+        use ox_desk_core::{runtime::Runtime, store::Route};
+        let codex = Route::CODEX_SUBSCRIPTION;
+        let claude = Runtime::Claude.route(None);
+        let api = Route::codex_api("fixture/demo".into());
+        let offered = [codex.clone(), claude.clone()];
+        let start = |r: &Route| ThreadRoute::Start(r.clone());
+        assert_eq!(
+            thread_route(Some(&claude), &offered, Some(&codex), None),
+            start(&claude)
+        );
+        assert_eq!(
+            thread_route(None, &offered, Some(&codex), None),
+            start(&codex)
+        );
+        assert_eq!(
+            thread_route(None, &offered, Some(&api), Some(&claude)),
+            start(&claude)
+        );
+        assert_eq!(
+            thread_route(None, &offered, Some(&api), None),
+            ThreadRoute::Ask { unavailable: None }
+        );
+        // A default the host no longer offers is named and the person chooses, even when
+        // the route in use would work: starting elsewhere silently would hide it.
+        assert_eq!(
+            thread_route(Some(&api), &offered, Some(&codex), None),
+            ThreadRoute::Ask {
+                unavailable: Some(api.clone())
+            }
+        );
+        // An older host lists no routes: the route in use, as before.
+        assert_eq!(thread_route(None, &[], Some(&api), None), start(&api));
+    }
+
+    #[test]
+    fn the_default_route_is_an_edit_and_is_read_from_listings_and_replies() {
+        use ox_desk_core::{runtime::Runtime, store::Route};
+        let claude = Runtime::Claude.route(None);
+        let frame = |edit| {
+            serde_json::to_value(ox_desk_core::host_protocol::Client::EditProject {
+                id: "n".into(),
+                edit,
+                revision: Some(4),
+            })
+            .unwrap()
+        };
+        let set = frame(set_thread_route(Some(claude.clone())));
+        assert_eq!(set["edit"]["type"], "new_thread_route");
+        assert_eq!(set["edit"]["route"]["runtime"], "claude");
+        assert_eq!(set["revision"], 4);
+        assert!(frame(set_thread_route(None))["edit"]["route"].is_null());
+        let directory: ox_desk_core::host_protocol::ProjectDirectory =
+            serde_json::from_value(serde_json::json!({
+                "checkouts": [], "routes": [{"runtime":"codex","billing":"subscription"}],
+                "projects_revision": 4,
+                "new_thread_route": {"runtime":"claude","billing":"subscription"}
+            }))
+            .unwrap();
+        let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let mut held = Defined::listed(Some(directory.clone()), &caps(&["new_thread_route"]));
+        assert!(held.thread_default);
+        assert_eq!(held.new_thread_route, Some(claude.clone()));
+        // The default is unavailable here: Claude is not among the offered routes.
+        assert_eq!(thread_routes(&held), [(Route::CODEX_SUBSCRIPTION, false)]);
+        // A reply carries the value after the edit, cleared here.
+        assert!(held.take(&Edited {
+            revision: Some(5),
+            ..Default::default()
+        }));
+        assert_eq!(held.new_thread_route, None);
+        // Without the capability the setting is hidden and no default is read.
+        let old = Defined::listed(Some(directory), &caps(&[]));
+        assert!(!old.thread_default && old.new_thread_route.is_none());
     }
 
     #[test]

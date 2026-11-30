@@ -56,6 +56,10 @@ void ox_mobile_composer_selection(uint64_t epoch, uint64_t revision,
 void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action,
                               const uint8_t *text, size_t text_len);
 
+// Hide the native composer's keyboard, keeping its draft. Rust calls it when a
+// pan scrolls the GPUI content, as a scroll view with on-drag dismissal would.
+void ox_ios_composer_end_editing(void);
+
 // The phone's light or dark appearance changed while OX Mobile is on screen.
 // Rust re-reads it on its own turn, and only acts on the System choice.
 void ox_mobile_appearance_changed(void);

@@ -491,6 +491,9 @@ pub(crate) struct Mobile {
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     qr_scanning: bool,
     _qr_events: Task<()>,
+    /// The screen itself takes focus when a tap lands outside every field, which
+    /// blurs the field and so hides the keyboard. See `crate::keyboard_dismiss`.
+    root_focus: gpui::FocusHandle,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
     /// resizes for the keyboard. See `crate::android_ime`.
@@ -908,6 +911,7 @@ impl Mobile {
             preview: None,
             qr_scanning: false,
             _qr_events: qr_events,
+            root_focus: cx.focus_handle(),
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
@@ -4360,6 +4364,20 @@ fn platform_is_dark() -> bool {
     ios_appearance::system_is_dark()
 }
 
+/// The native composer's keyboard, put away by a pan over GPUI content.
+#[cfg(target_os = "ios")]
+mod ios_keyboard {
+    unsafe extern "C" {
+        fn ox_ios_composer_end_editing();
+    }
+
+    pub(super) fn end_editing() {
+        // UIKit ends editing on its own next turn; a composer that is not
+        // editing ignores it.
+        unsafe { ox_ios_composer_end_editing() }
+    }
+}
+
 /// The UIKit surfaces behind the GPUI view: the window's interface style and
 /// the native composer's keyboard. Both use system colours, so they need the
 /// same choice the GPUI theme uses to stay legible.
@@ -4819,8 +4837,14 @@ impl Render for Mobile {
                             .child(scene.label()),
                     )
             });
-        let bottom_bar = self.bottom_nav_bar(palette, insets, cx);
-        let body_bottom = if bottom_bar.is_some() {
+        // While the keyboard is up its Done bar takes the bottom edge, and the
+        // tab bar waits under the keyboard as a UIKit tab bar does.
+        let done_bar = self.keyboard_done_bar(window, padding, insets.bottom, cx);
+        let bottom_bar = done_bar
+            .is_none()
+            .then(|| self.bottom_nav_bar(palette, insets, cx))
+            .flatten();
+        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
             padding
         } else {
             insets.bottom + padding
@@ -4832,6 +4856,9 @@ impl Render for Mobile {
             .min_h_0()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
+            // A tap that no field or button claims focuses the screen itself.
+            .track_focus(&self.root_focus)
+            .child(self.keyboard_drag_dismissal())
             .child(header_bar)
             .when_some(activity_strip, |root, strip| root.child(strip))
             .child(
@@ -4878,10 +4905,98 @@ impl Render for Mobile {
                     .child(body),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
+            .when_some(done_bar, |root, bar| root.child(bar))
     }
 }
 
 impl Mobile {
+    /// A text field other than the screen itself holds focus.
+    fn field_focused(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_some_and(|focused| focused != self.root_focus)
+    }
+
+    /// Put the keyboard away and keep what was typed: blur the GPUI field, and
+    /// on iOS end editing in the native composer.
+    fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
+        window.blur(cx);
+        #[cfg(target_os = "ios")]
+        ios_keyboard::end_editing();
+    }
+
+    /// Listens to every scroll before the scrolled element does, so a finger
+    /// pan anywhere hides the keyboard even when a nested list consumes it.
+    fn keyboard_drag_dismissal(&self) -> impl IntoElement {
+        let terminal = self.screen == Screen::Terminal;
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(16.)).y;
+                    if crate::keyboard_dismiss::scroll_dismisses(
+                        event.source == gpui::ScrollSource::Touch,
+                        matches!(
+                            event.touch_phase,
+                            gpui::TouchPhase::Started | gpui::TouchPhase::Moved
+                        ),
+                        f32::from(delta),
+                        terminal,
+                    ) {
+                        Self::dismiss_keyboard(window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// A Done bar directly above the keyboard while a GPUI field holds it. The
+    /// iOS message composer is native and has its own.
+    fn keyboard_done_bar(
+        &self,
+        window: &Window,
+        padding: gpui::Pixels,
+        bottom: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        #[cfg(target_os = "android")]
+        let visible = self.keyboard_px > 0;
+        #[cfg(target_os = "ios")]
+        let visible = gpui_mobile::keyboard_height() > 0.0;
+        if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .px(padding)
+                .pt(px(4.))
+                .pb(bottom + px(4.))
+                .bg(rgb(palette.nav))
+                .border_t_1()
+                .border_color(rgb(palette.line))
+                .child(
+                    button("keyboard-done", "Done")
+                        .accessibility_label("Hide keyboard")
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            Self::dismiss_keyboard(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     fn settings_test_button(button: Button, cx: &Context<Self>) -> impl IntoElement {
         use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase};

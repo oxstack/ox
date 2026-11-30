@@ -602,6 +602,7 @@ impl HostLink {
                     projects: reply.projects,
                     notes: reply.notes,
                     revision: reply.revision,
+                    new_thread_route: reply.new_thread_route,
                 })
             }
             _ => self.edit_project_frame(edit, revision),
@@ -734,11 +735,13 @@ fn edit_reply(id: &str, frame: Server) -> Option<io::Result<crate::defined::Edit
             projects,
             notes,
             revision,
+            new_thread_route,
             ..
         } if reply == id => Some(Ok(crate::defined::Edited {
             projects,
             notes,
             revision,
+            new_thread_route,
         })),
         Server::Error {
             id: Some(reply),
@@ -904,6 +907,17 @@ mod process_monitor_tests {
         assert_eq!(
             edit_reply("e3", counted).unwrap().unwrap().revision,
             Some(9)
+        );
+        let defaulted = frame(
+            serde_json::json!({"type":"projects","id":"e4","projects":[],
+            "revision":10,"new_thread_route":{"runtime":"codex","billing":"subscription"}}),
+        );
+        assert_eq!(
+            edit_reply("e4", defaulted)
+                .unwrap()
+                .unwrap()
+                .new_thread_route,
+            Some(ox_desk_core::store::Route::CODEX_SUBSCRIPTION)
         );
         let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
         assert!(edit_reply("e1", other).is_none());

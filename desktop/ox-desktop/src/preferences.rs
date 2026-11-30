@@ -7,6 +7,7 @@ mod forms;
 mod hosts;
 mod key_field;
 mod memory;
+mod new_threads;
 pub(crate) use hosts::{HostDirectory, Hosts};
 mod remote;
 mod sessions;
@@ -39,6 +40,7 @@ enum Page {
     Legacy,
     Sessions,
     Memory,
+    NewThreads,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -94,6 +96,7 @@ pub struct Preferences {
     conflict: Option<(Page, String)>,
     credential_provider: Option<String>,
     tested_provider: Option<(String, Option<String>)>,
+    new_threads: new_threads::NewThreads,
 }
 
 impl Preferences {
@@ -144,8 +147,10 @@ impl Preferences {
             conflict: None,
             credential_provider: None,
             tested_provider: None,
+            new_threads: Default::default(),
         };
         ui.reload(window, cx);
+        ui.load_new_threads(cx);
         ui
     }
     pub fn providers(
@@ -471,6 +476,7 @@ impl Preferences {
             | Page::Notifications
             | Page::Advanced
             | Page::Sessions
+            | Page::NewThreads
             | Page::Memory => {
                 return String::new();
             }
@@ -1412,6 +1418,7 @@ impl Preferences {
             (Page::Behavior, "Appearance & input"),
             (Page::Notifications, "Notifications"),
             (Page::Sessions, "Sessions"),
+            (Page::NewThreads, "New threads"),
             (Page::Legacy, "Legacy Codex provider"),
             (Page::Advanced, "Advanced configuration"),
             (Page::Memory, "Memory"),
@@ -1425,6 +1432,9 @@ impl Preferences {
                 continue;
             }
             if page == Page::Legacy && self.legacy.is_none() {
+                continue;
+            }
+            if page == Page::NewThreads && !self.has_new_threads() {
                 continue;
             }
             tabs = tabs.child(crate::kit::button(
@@ -1471,6 +1481,7 @@ impl Preferences {
                 Page::Behavior => self.behavior_page(p, cx),
                 Page::Notifications => self.notification_page(p, cx),
                 Page::Sessions => self.sessions_page(p, cx),
+                Page::NewThreads => self.new_threads_page(p, cx),
                 Page::Memory => div().children(self.memory.clone()),
                 Page::Providers => self.providers_view(p, cx),
                 Page::Credentials => self.credentials_view(p, cx),
