@@ -1,7 +1,7 @@
 use crate::{
     admin::DeviceClass,
     bridge,
-    push_relay::{self, EventRef, Notification, QueueStatus},
+    push_relay::{self, EventRef, Notification, QueueStatus, session_alert},
     server::App,
     state::now,
 };
@@ -477,6 +477,8 @@ async fn deliveries(
 struct NativeAsk {
     scope: Scope,
     reference: String,
+    /// Only finished, failed and goal alerts open a session without an ask.
+    session: Option<String>,
     /// What happened. A phone is sent it only if its preferences allow it.
     event: Event,
     /// A finished session that also reached its goal. A phone that asked for
@@ -727,6 +729,25 @@ async fn native_notifications<F>(
             else {
                 continue;
             };
+            // Record the exact recipient before queueing: a fast tap can reach
+            // the host before the relay returns.
+            if let Some(thread) = &ask.session
+                && let Some(reference) = session_alert::reference_suffix(&ask.reference)
+            {
+                service.session_alerts.lock().unwrap().remember(
+                    target.device,
+                    reference.to_owned(),
+                    session_alert::Sent {
+                        target: session_alert::Target {
+                            scope: ask.scope.clone(),
+                            thread: thread.clone(),
+                        },
+                        installation: target.installation_id,
+                        expires_at,
+                    },
+                    epoch_ms(),
+                );
+            }
             // Only a stateless worker is sent the route; a relay with a
             // credential already holds it and the client leaves it out.
             let notification = notification.with_route(
@@ -887,16 +908,52 @@ fn phone_access(bytes: &[u8]) -> io::Result<bridge::Access> {
 }
 
 async fn native_scope_reachable(app: App, scope: Scope) -> bool {
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
+    check_native_scope(&app, &scope).await.unwrap_or(false)
+}
+
+async fn check_native_scope(app: &App, scope: &Scope) -> io::Result<bool> {
+    tokio::time::timeout(Duration::from_secs(2), async {
         let host = bridge::connect(&app.host).await?;
         let (reader, mut writer) = host.into_split();
         let mut reader = BufReader::new(reader);
         bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
         let hello = bridge::line(&mut reader, &mut Vec::new()).await?;
-        Ok::<_, io::Error>(phone_access(&hello)?.reachable(&app, &scope))
+        Ok(phone_access(&hello)?.reachable(app, scope))
     })
-    .await;
-    matches!(result, Ok(Ok(true)))
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Host scope check timed out"))?
+}
+
+pub(crate) async fn lookup_session_alert(
+    app: &App,
+    device: &str,
+    reference: &str,
+) -> io::Result<Option<session_alert::Target>> {
+    let Some(service) = &app.push_relay else {
+        return Ok(None);
+    };
+    let Some(scope) = service
+        .session_alerts
+        .lock()
+        .unwrap()
+        .get(device, reference, epoch_ms())
+        .map(|sent| sent.target.scope.clone())
+    else {
+        return Ok(None);
+    };
+    if !check_native_scope(app, &scope).await? {
+        return Ok(None);
+    }
+    let Some(delivery) = service.current_delivery(device).await else {
+        return Ok(None);
+    };
+    Ok(service
+        .session_alerts
+        .lock()
+        .unwrap()
+        .get(device, reference, epoch_ms())
+        .filter(|sent| sent.installation == *delivery.installation_id())
+        .map(|sent| sent.target.clone()))
 }
 
 enum Notices {
@@ -1022,6 +1079,7 @@ where
                 Some(NativeAsk {
                     scope: scope.clone(),
                     reference: ask.reference.clone()?,
+                    session: None,
                     event: Event::Session(ask.kind),
                     goal: false,
                     done: Some(ask.done.clone()),
@@ -1033,8 +1091,7 @@ where
     };
     let mut native: Vec<NativeAsk> = native;
     if reachable_scope {
-        // A finished or failed session. Its reference only tells two alerts
-        // apart: nothing is looked up by it.
+        // A finished or failed session can be opened by its own opaque reference.
         for change in &changes {
             let (Some(thread), Some(kind)) = (&change.thread, change.event) else {
                 continue;
@@ -1044,9 +1101,13 @@ where
             {
                 continue;
             }
+            let Some(reference) = session_alert::new_reference() else {
+                continue;
+            };
             native.push(NativeAsk {
                 scope: scope.clone(),
-                reference: session_event_ref(thread, &c),
+                reference,
+                session: Some(thread.clone()),
                 event: Event::Session(kind),
                 goal: change.goal_reached && kind == NotificationKind::Finished,
                 done: None,
@@ -1112,17 +1173,6 @@ where
         });
     }
     Ok((Notices::Delta(c, payloads), native))
-}
-
-/// An opaque reference for a session event: a digest of the thread and the
-/// feed position that reported it.
-fn session_event_ref(thread: &str, cursor: &Cursor) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    context.update(b"ox.push_session_event.v1\0");
-    context.update(thread.as_bytes());
-    context.update(b"\0");
-    context.update(format!("{}:{}", cursor.epoch, cursor.seq).as_bytes());
-    B64.encode(context.finish())
 }
 
 // Push never materializes transcript bodies or tool output from a global subscription.

@@ -1041,3 +1041,5 @@ pub(crate) mod enrollment;
 pub(crate) mod host_config;
 #[cfg(feature = "server")]
 pub(crate) mod service;
+#[cfg(feature = "server")]
+pub(crate) mod session_alert;

@@ -507,6 +507,7 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference.clone(),
+        session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
         done: Some(done),
@@ -610,6 +611,7 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
         done: Some(done),
@@ -651,6 +653,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
         done: Some(done),
@@ -676,6 +679,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
         done: Some(done),
@@ -735,6 +739,7 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
         done: Some(done),
@@ -820,7 +825,8 @@ fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
         assert!(event.done.is_none());
         assert!(event.live());
         assert!(EventRef::new(&event.reference).is_ok());
-        // The reference is a digest, never the thread or the title.
+        // The reference is random, never the thread or the title.
+        assert!(session_alert::reference_suffix(&event.reference).is_some());
         assert!(!event.reference.contains("Fix"));
     }
     // The same thread at another feed position is another event.
@@ -830,6 +836,96 @@ fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
     let (_, native) =
         notices_native(&frame(4, "finished", false), None, &mut asks, |_| false).unwrap();
     assert!(native.is_empty());
+}
+
+#[tokio::test]
+async fn a_sent_session_alert_resolves_for_its_recipient_on_the_exact_live_route() {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    let other = paired_phone(&mut state, "Other phone");
+    enroll_active(dir.path(), &phone, "routing-token-phone");
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service.clone());
+    let listener = tokio::net::UnixListener::bind(&*app.host).unwrap();
+    let scope = fixture_scope();
+    let reply_scope = scope.clone();
+    let host = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let hello = bridge::line(&mut reader, &mut Vec::new()).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Client>(&hello).unwrap(),
+            Client::Hello { .. }
+        ));
+        bridge::write(
+            &mut writer,
+            &Server::Hello {
+                version: VERSION,
+                capabilities: vec![],
+                projects: vec![reply_scope.project],
+                routes: vec![reply_scope.route],
+                host: None,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let reference = session_alert::new_reference().unwrap();
+    let suffix = session_alert::reference_suffix(&reference)
+        .unwrap()
+        .to_owned();
+    let queue = Arc::new(Queue::stateless());
+    queue.on_call({
+        let service = service.clone();
+        let phone = phone.clone();
+        let suffix = suffix.clone();
+        move |_| {
+            assert!(
+                service
+                    .session_alerts
+                    .lock()
+                    .unwrap()
+                    .get(&phone, &suffix, epoch_ms())
+                    .is_some(),
+                "an alert can be tapped before the relay responds"
+            );
+        }
+    });
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(NativeAsk {
+        scope: scope.clone(),
+        reference,
+        session: Some("thread-with-exact-route".into()),
+        event: Event::Session(NotificationKind::Finished),
+        goal: false,
+        done: None,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    native_notifications(app.clone(), service, queue.clone(), rx, |_, _| {
+        std::future::ready(true)
+    })
+    .await;
+    assert_eq!(queue.calls().len(), 1);
+    assert!(
+        lookup_session_alert(&app, &other, &suffix)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let target = lookup_session_alert(&app, &phone, &suffix)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.scope, scope);
+    assert_eq!(target.thread, "thread-with-exact-route");
+    host.await.unwrap();
 }
 
 async fn kinds_sent(
@@ -880,6 +976,7 @@ async fn kinds_sent(
         tx.send(NativeAsk {
             scope: fixture_scope(),
             reference: format!("session-event-reference-{index}"),
+            session: None,
             event,
             goal,
             done,

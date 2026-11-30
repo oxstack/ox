@@ -53,6 +53,10 @@ enum DeviceAction {
     LookupApproval {
         reference: String,
     },
+    /// Read-only address for a session alert sent to the paired phone.
+    LookupSessionAlert {
+        reference: String,
+    },
     EditWorkerLink {
         id: String,
         before: crate::admin::WorkerGrant,
@@ -320,7 +324,8 @@ pub(super) async fn settings(
                     state.deny_pending(id);
                     Some(json!({"status":"denied"}))
                 }
-                DeviceAction::LookupApproval { reference } => {
+                DeviceAction::LookupApproval { reference }
+                | DeviceAction::LookupSessionAlert { reference } => {
                     if state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
                         return Err(DENY);
                     }
@@ -403,6 +408,25 @@ pub(super) async fn settings(
             Err(_) => json!({"error": super::approval_lookup::OFFLINE}),
         };
         if !app.state.lock().unwrap().alive(&id) {
+            return Err(DENY);
+        }
+        return Ok(Json(data));
+    }
+    if let Some(DeviceAction::LookupSessionAlert { reference }) = &device_action {
+        let _slot = HELPERS
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let data = match crate::push::lookup_session_alert(&app, &id, reference).await {
+            Ok(Some(target)) => json!({
+                "status": "available",
+                "scope": target.scope,
+                "thread": target.thread,
+            }),
+            Ok(None) => json!({"status": "unavailable"}),
+            Err(_) => json!({"error": super::approval_lookup::OFFLINE}),
+        };
+        let state = app.state.lock().unwrap();
+        if !state.alive(&id) || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone) {
             return Err(DENY);
         }
         return Ok(Json(data));
@@ -1099,6 +1123,68 @@ mod lookup_tests {
         let message = reply["error"].as_str().unwrap();
         assert_eq!(message, super::super::approval_lookup::OFFLINE);
         assert!(!message.contains(&reference));
+    }
+
+    #[tokio::test]
+    async fn session_alert_lookup_requires_a_phone_signature_for_the_exact_reference() {
+        use crate::admin::DeviceClass;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let (phone, phone_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &phone_key,
+            "Phone",
+            DeviceClass::Phone,
+        );
+        let (desktop, desktop_cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &desktop_key,
+            "Desktop",
+            DeviceClass::Desktop,
+        );
+        let request = json!({"action":"lookup_session_alert","reference":reference()}).to_string();
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, &request)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        let altered = json!({"action":"lookup_session_alert","reference":"invalid"}).to_string();
+        let mut tampered = signed(&app, &phone, &phone_key, &request);
+        tampered.request = altered.clone().into();
+        assert_eq!(
+            call(app.clone(), &phone_cookie, tampered)
+                .await
+                .unwrap_err(),
+            DENY
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, &altered)
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, &request)
+            )
+            .await
+            .unwrap()
+            .0,
+            json!({"status": "unavailable"})
+        );
     }
 
     /// A host that answers the lookup handshake, then waits so the test can
