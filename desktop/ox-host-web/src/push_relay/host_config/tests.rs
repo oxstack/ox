@@ -131,9 +131,10 @@ fn malformed_configuration_is_redacted() {
 }
 
 #[test]
-fn the_shape_is_exactly_two_string_fields() {
+fn the_shape_is_an_origin_and_an_optional_credential() {
     for content in [
-        r#"{"origin":"https://relay.example"}"#,
+        r#"{"origin":"https://relay.example","credential":null,"extra":1}"#,
+        r#"{"origin":"https://relay.example","credential":5}"#,
         r#"{"credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
         r#"{"origin":5,"credential":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
         r#"["https://relay.example","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]"#,
@@ -143,4 +144,15 @@ fn the_shape_is_exactly_two_string_fields() {
         let (dir, _) = file_with(content, 0o600);
         assert_eq!(load(dir.path()).unwrap_err(), LoadError::Shape);
     }
+}
+
+#[test]
+fn a_file_with_only_an_origin_names_a_stateless_worker() {
+    let (dir, _) = file_with(r#"{"origin":"https://push.example"}"#, 0o600);
+    let config = load(dir.path()).unwrap().unwrap();
+    let client = crate::push_relay::Client::new(config).unwrap();
+    assert!(client.is_stateless());
+
+    let (dir, _) = file_with(r#"{"origin":"http://push.example"}"#, 0o600);
+    assert_eq!(load(dir.path()).unwrap_err(), LoadError::Origin);
 }
