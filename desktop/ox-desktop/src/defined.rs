@@ -1,0 +1,437 @@
+//! Projects a host defines (`ox_desk_core::projects`), as the desktop groups, orders and
+//! edits them. Hosts without `host_protocol::PROJECTS` keep the per-folder behaviour.
+use ox_desk_core::{
+    host_protocol::{Project, ProjectEdit},
+    projects::{folder_name, owner},
+};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+};
+
+pub(crate) use ox_desk_core::host_protocol::PROJECT_WORKER_RULES as WORKER_RULES;
+
+/// The sidebar title of the group that holds sessions outside every defined project.
+pub(crate) const UNASSIGNED: &str = "Recent · no project";
+
+/// What a host that advertises `PROJECTS` reported. Hosts without it report nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Defined {
+    pub projects: Vec<Project>,
+    /// The host advertises `WORKER_RULES`.
+    pub worker_rules: bool,
+}
+impl Defined {
+    pub(crate) fn find(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+}
+
+/// The sidebar group a session belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Group {
+    /// A host without defined projects: one group per working folder, as before.
+    Folder(PathBuf),
+    /// A defined project, by its id on the host.
+    Project(String),
+    /// Outside every defined project.
+    Recent,
+}
+
+pub(crate) fn group(defined: Option<&Defined>, cwd: &Path) -> Group {
+    match defined {
+        None => Group::Folder(cwd.to_path_buf()),
+        Some(d) => owner(&d.projects, cwd).map_or(Group::Recent, |p| Group::Project(p.id.clone())),
+    }
+}
+
+/// What orders defined project groups in the sidebar.
+pub(crate) struct Rank<'a> {
+    pub pinned_at: Option<u64>,
+    /// The local order the user set with Move up and Move down.
+    pub order: Option<i64>,
+    pub active: bool,
+    pub newest: i64,
+    pub name: &'a str,
+}
+
+/// Pinned first, then the local order, then the most recently pinned, the active project,
+/// the most recent session and the name: the same rules folder headers follow with stars.
+pub(crate) fn compare(a: &Rank, b: &Rank) -> Ordering {
+    b.pinned_at
+        .is_some()
+        .cmp(&a.pinned_at.is_some())
+        .then_with(|| {
+            a.order
+                .unwrap_or(i64::MAX)
+                .cmp(&b.order.unwrap_or(i64::MAX))
+        })
+        .then_with(|| b.pinned_at.cmp(&a.pinned_at))
+        .then_with(|| b.active.cmp(&a.active))
+        .then_with(|| b.newest.cmp(&a.newest))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+/// A Projects page row: projects with the same repository on any host are one row,
+/// any other project is its own row on its host.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum RowKey<H> {
+    Repository(String),
+    Host(H, String),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row<H> {
+    pub key: RowKey<H>,
+    /// Each host's project, in host order.
+    pub members: Vec<(H, Project)>,
+}
+impl<H> Row<H> {
+    pub(crate) fn name(&self) -> &str {
+        &self.members[0].1.name
+    }
+    pub(crate) fn pinned_at(&self) -> Option<u64> {
+        self.members.iter().filter_map(|(_, p)| p.pinned_at).max()
+    }
+    pub(crate) fn repository(&self) -> Option<&str> {
+        self.members
+            .iter()
+            .find_map(|(_, p)| p.repository.as_deref())
+    }
+}
+
+pub(crate) fn rows<H: Clone + Ord>(hosts: Vec<(H, Vec<Project>)>) -> Vec<Row<H>> {
+    let mut rows: Vec<Row<H>> = Vec::new();
+    for (host, projects) in hosts {
+        for project in projects {
+            let key = project.repository_id.clone().map_or_else(
+                || RowKey::Host(host.clone(), project.id.clone()),
+                RowKey::Repository,
+            );
+            match rows.iter_mut().find(|r| r.key == key) {
+                Some(row) => row.members.push((host.clone(), project)),
+                None => rows.push(Row {
+                    key,
+                    members: vec![(host.clone(), project)],
+                }),
+            }
+        }
+    }
+    for row in &mut rows {
+        row.members.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    rows.sort_by(|a, b| {
+        b.pinned_at()
+            .is_some()
+            .cmp(&a.pinned_at().is_some())
+            .then_with(|| b.pinned_at().cmp(&a.pinned_at()))
+            .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    rows
+}
+
+/// The repository as typed: `owner/repo` or a Git URL. Blank means none.
+pub(crate) fn repository(text: &str) -> Option<String> {
+    Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+pub(crate) fn create(
+    name: &str,
+    repository_text: &str,
+    folders: Vec<PathBuf>,
+) -> Result<ProjectEdit, String> {
+    let name = ox_desk_core::projects::name(name)?;
+    let folders = ox_desk_core::projects::dedup_folders(folders);
+    if folders.is_empty() {
+        return Err("Add at least one folder.".into());
+    }
+    Ok(ProjectEdit::Create {
+        name,
+        repository: repository(repository_text),
+        folders,
+    })
+}
+
+/// A project made from the folder a session ran in, named after the folder.
+pub(crate) fn from_folder(folder: &Path) -> ProjectEdit {
+    ProjectEdit::Create {
+        name: folder_name(folder),
+        repository: None,
+        folders: vec![folder.to_path_buf()],
+    }
+}
+
+fn update(project: &Project) -> ProjectEdit {
+    ProjectEdit::Update {
+        project: project.id.clone(),
+        name: None,
+        repository: None,
+        folders: None,
+        workers: None,
+    }
+}
+
+pub(crate) fn rename(project: &Project, name: &str) -> Result<ProjectEdit, String> {
+    let name = ox_desk_core::projects::name(name)?;
+    let ProjectEdit::Update { project, .. } = update(project) else {
+        unreachable!()
+    };
+    Ok(ProjectEdit::Update {
+        project,
+        name: Some(name),
+        repository: None,
+        folders: None,
+        workers: None,
+    })
+}
+
+/// Blank clears the repository.
+pub(crate) fn set_repository(project: &Project, text: &str) -> ProjectEdit {
+    ProjectEdit::Update {
+        project: project.id.clone(),
+        name: None,
+        repository: Some(repository(text)),
+        folders: None,
+        workers: None,
+    }
+}
+
+fn with_folders(project: &Project, folders: Vec<PathBuf>) -> ProjectEdit {
+    ProjectEdit::Update {
+        project: project.id.clone(),
+        name: None,
+        repository: None,
+        folders: Some(folders),
+        workers: None,
+    }
+}
+
+pub(crate) fn add_folders(project: &Project, added: &[PathBuf]) -> Result<ProjectEdit, String> {
+    let mut folders = project.folders.clone();
+    let before = folders.len();
+    folders.extend(added.iter().cloned());
+    let folders = ox_desk_core::projects::dedup_folders(folders);
+    if folders.len() == before {
+        return Err(format!("{} already has that folder.", project.name));
+    }
+    Ok(with_folders(project, folders))
+}
+
+pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
+    let folders: Vec<_> = project
+        .folders
+        .iter()
+        .filter(|f| *f != folder)
+        .cloned()
+        .collect();
+    if folders.is_empty() {
+        return Err(
+            "A project keeps at least one folder. Delete the project to remove it.".into(),
+        );
+    }
+    Ok(with_folders(project, folders))
+}
+
+pub(crate) fn pin(project: &Project, pinned: bool) -> ProjectEdit {
+    ProjectEdit::Pin {
+        project: project.id.clone(),
+        pinned,
+    }
+}
+
+pub(crate) fn delete(project: &Project) -> ProjectEdit {
+    ProjectEdit::Delete {
+        project: project.id.clone(),
+    }
+}
+
+/// How the folders of a project read in one line, with the host when there are several.
+pub(crate) fn folders_label(project: &Project) -> String {
+    project
+        .folders
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(id: &str, folders: &[&str]) -> Project {
+    Project {
+        id: id.into(),
+        name: id.into(),
+        repository: None,
+        repository_id: None,
+        folders: folders.iter().map(PathBuf::from).collect(),
+        pinned_at: None,
+        workers: None,
+        yolo_grant_folders: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defined(projects: Vec<Project>) -> Defined {
+        Defined {
+            projects,
+            worker_rules: false,
+        }
+    }
+
+    #[test]
+    fn a_project_with_several_folders_is_one_group_and_the_rest_is_recent() {
+        let d = defined(vec![
+            fixture("ox", &["/w/ox", "/w/ox-docs"]),
+            fixture("notes", &["/w/notes"]),
+        ]);
+        let g = |cwd: &str| group(Some(&d), Path::new(cwd));
+        assert_eq!(g("/w/ox"), Group::Project("ox".into()));
+        assert_eq!(g("/w/ox/src"), Group::Project("ox".into()));
+        assert_eq!(g("/w/ox-docs/x"), Group::Project("ox".into()));
+        // A sibling that only shares a string prefix is not inside the folder.
+        assert_eq!(g("/w/ox-background"), Group::Recent);
+        assert_eq!(g("/w/notesy"), Group::Recent);
+        assert_eq!(g("/home/me"), Group::Recent);
+        assert_eq!(g("/home/me/.claude/codex-bridge"), Group::Recent);
+        // A host without defined projects keeps one group per folder.
+        assert_eq!(
+            group(None, Path::new("/w/ox/src")),
+            Group::Folder("/w/ox/src".into())
+        );
+        // A host that defines no project yet puts everything in Recent.
+        assert_eq!(group(Some(&defined(vec![])), Path::new("/w/ox")), Group::Recent);
+    }
+
+    #[test]
+    fn pinned_projects_lead_then_order_then_activity() {
+        let rank = |name, pinned_at, order, active, newest| Rank {
+            pinned_at,
+            order,
+            active,
+            newest,
+            name,
+        };
+        let mut list = [
+            rank("old pin", Some(1), None, false, 0),
+            rank("busy", None, None, false, 90),
+            rank("active", None, None, true, 1),
+            rank("new pin", Some(5), None, false, 0),
+            rank("moved", None, Some(10), false, 0),
+            rank("Alpha", None, None, false, 90),
+        ];
+        list.sort_by(compare);
+        let names: Vec<_> = list.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            ["new pin", "old pin", "moved", "active", "Alpha", "busy"]
+        );
+    }
+
+    #[test]
+    fn rows_merge_across_hosts_by_repository_and_order_pinned_first() {
+        let mut ox_laptop = fixture("a1", &["/w/ox"]);
+        ox_laptop.name = "OX".into();
+        ox_laptop.repository_id = Some("repo-ox".into());
+        let mut ox_studio = fixture("b7", &["/src/ox", "/src/ox-docs"]);
+        ox_studio.name = "ox (studio)".into();
+        ox_studio.repository_id = Some("repo-ox".into());
+        ox_studio.pinned_at = Some(20);
+        let mut notes_laptop = fixture("a2", &["/w/notes"]);
+        notes_laptop.name = "notes".into();
+        let mut notes_studio = fixture("b8", &["/src/notes"]);
+        notes_studio.name = "Notes".into();
+        let mut zed = fixture("b9", &["/src/zed"]);
+        zed.name = "zed".into();
+        zed.pinned_at = Some(10);
+        let rows = rows(vec![
+            (Some("studio"), vec![ox_studio, notes_studio, zed]),
+            (None, vec![ox_laptop, notes_laptop]),
+        ]);
+        let keys: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
+        assert_eq!(
+            keys,
+            [
+                RowKey::Repository("repo-ox".into()),
+                RowKey::Host(Some("studio"), "b9".into()),
+                RowKey::Host(None, "a2".into()),
+                RowKey::Host(Some("studio"), "b8".into()),
+            ]
+        );
+        // The merged row lists both hosts, the local one first, and its latest pin.
+        assert_eq!(rows[0].members.len(), 2);
+        assert_eq!(rows[0].members[0].0, None);
+        assert_eq!(rows[0].name(), "OX");
+        assert_eq!(rows[0].pinned_at(), Some(20));
+    }
+
+    #[test]
+    fn edits_carry_only_what_changed() {
+        let mut ox = fixture("p1", &["/w/ox", "/w/ox-docs"]);
+        ox.repository = Some("github.com/o/ox".into());
+        assert_eq!(
+            create(" OX ", " o/ox ", vec!["/w/ox".into(), "/w/ox".into()]),
+            Ok(ProjectEdit::Create {
+                name: "OX".into(),
+                repository: Some("o/ox".into()),
+                folders: vec!["/w/ox".into()],
+            })
+        );
+        assert_eq!(
+            create("OX", "", vec![]),
+            Err("Add at least one folder.".into())
+        );
+        assert_eq!(
+            create(" ", "", vec!["/w".into()]),
+            Err("Give the project a name.".into())
+        );
+        assert_eq!(
+            from_folder(Path::new("/w/scratch-1/")),
+            ProjectEdit::Create {
+                name: "scratch-1".into(),
+                repository: None,
+                folders: vec!["/w/scratch-1/".into()],
+            }
+        );
+        let frame = |edit| {
+            serde_json::to_value(ox_desk_core::host_protocol::Client::EditProject {
+                id: "e".into(),
+                edit,
+            })
+            .unwrap()["edit"]
+                .clone()
+        };
+        assert_eq!(
+            frame(rename(&ox, "OX 2").unwrap()),
+            serde_json::json!({"type":"update","project":"p1","name":"OX 2"})
+        );
+        assert_eq!(
+            frame(set_repository(&ox, "  ")),
+            serde_json::json!({"type":"update","project":"p1","repository":null})
+        );
+        assert_eq!(
+            frame(set_repository(&ox, "o/other")),
+            serde_json::json!({"type":"update","project":"p1","repository":"o/other"})
+        );
+        assert_eq!(
+            frame(add_folders(&ox, &["/w/ox".into(), "/w/tools".into()]).unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/w/ox","/w/ox-docs","/w/tools"]})
+        );
+        assert!(add_folders(&ox, &["/w/ox".into()]).is_err());
+        assert_eq!(
+            frame(remove_folder(&ox, Path::new("/w/ox")).unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/w/ox-docs"]})
+        );
+        let single = fixture("p2", &["/w/one"]);
+        assert!(remove_folder(&single, Path::new("/w/one")).is_err());
+        assert_eq!(
+            frame(pin(&ox, true)),
+            serde_json::json!({"type":"pin","project":"p1","pinned":true})
+        );
+        assert_eq!(
+            frame(delete(&ox)),
+            serde_json::json!({"type":"delete","project":"p1"})
+        );
+    }
+}

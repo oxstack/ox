@@ -557,6 +557,61 @@ impl HostLink {
             )),
         }
     }
+    /// The host's defined projects now, or None when it does not define projects.
+    pub(crate) fn defined_projects(&self) -> io::Result<Option<crate::defined::Defined>> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps.iter().any(|c| c == ox_desk_core::host_protocol::PROJECTS) {
+            return Ok(None);
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        write_frame(
+            &mut stream,
+            &Client::Discover {
+                id: "defined".into(),
+                projects: Some(ox_desk_core::host_protocol::ProjectQuery::List),
+            },
+        )?;
+        loop {
+            match read_frame(&mut input)? {
+                Server::DiscoveredEnd { id, directory, .. } if id == "defined" => {
+                    return Ok(Some(crate::defined::Defined {
+                        projects: directory.map(|d| d.projects).unwrap_or_default(),
+                        worker_rules: caps.iter().any(|c| c == crate::defined::WORKER_RULES),
+                    }));
+                }
+                Server::Error { message, .. } => return Err(io::Error::other(message)),
+                _ => (),
+            }
+        }
+    }
+    /// Change the host's defined projects. Returns every project after the edit; a refusal
+    /// is the host's sentence for the user.
+    pub(crate) fn edit_project(
+        &self,
+        edit: ox_desk_core::host_protocol::ProjectEdit,
+    ) -> io::Result<Vec<ox_desk_core::host_protocol::Project>> {
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps.iter().any(|c| c == ox_desk_core::host_protocol::PROJECTS) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update this host to define projects.",
+            ));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let id = format!("edit-{:016x}", getrandom::u64().map_err(io::Error::other)?);
+        write_frame(
+            &mut stream,
+            &Client::EditProject {
+                id: id.clone(),
+                edit,
+            },
+        )?;
+        loop {
+            if let Some(reply) = edit_reply(&id, read_frame(&mut input)?) {
+                return reply;
+            }
+        }
+    }
     pub(crate) fn discover(&self) -> io::Result<CatalogResult> {
         self.discover_rows(false)
     }
@@ -593,6 +648,25 @@ impl HostLink {
                 _ => (),
             }
         }
+    }
+}
+/// The answer to the project edit `id`, or None for any other frame.
+fn edit_reply(
+    id: &str,
+    frame: Server,
+) -> Option<io::Result<Vec<ox_desk_core::host_protocol::Project>>> {
+    match frame {
+        Server::Projects {
+            id: reply,
+            projects,
+            ..
+        } if reply == id => Some(Ok(projects)),
+        Server::Error {
+            id: Some(reply),
+            message,
+        } if reply == id => Some(Err(io::Error::other(message))),
+        Server::Error { id: None, message } => Some(Err(io::Error::other(message))),
+        _ => None,
     }
 }
 /// A sidebar reuses its process-list connection. Each new protocol handshake reads
@@ -724,6 +798,25 @@ pub(crate) use session_moves::{MoveDestination, MovePhase, MoveStatus};
 mod process_monitor_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_project_edit_takes_its_own_answer_and_surfaces_the_hosts_sentence() {
+        let frame = |json: serde_json::Value| serde_json::from_value::<Server>(json).unwrap();
+        let ours = frame(serde_json::json!({"type":"projects","id":"e1","project":"p1",
+            "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}));
+        assert_eq!(edit_reply("e1", ours).unwrap().unwrap()[0].id, "p1");
+        let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
+        assert!(edit_reply("e1", other).is_none());
+        let refused = frame(serde_json::json!({"type":"error","id":"e1",
+            "message":"/w/ox already belongs to OX. A folder can be in one project only."}));
+        assert_eq!(
+            edit_reply("e1", refused).unwrap().unwrap_err().to_string(),
+            "/w/ox already belongs to OX. A folder can be in one project only."
+        );
+        let elsewhere = frame(serde_json::json!({"type":"error","id":"x","message":"no"}));
+        assert!(edit_reply("e1", elsewhere).is_none());
+        assert!(edit_reply("e1", frame(serde_json::json!({"type":"ack","id":"e1"}))).is_none());
+    }
 
     #[test]
     fn the_desktop_declares_itself_only_to_a_host_that_negotiates_it() {

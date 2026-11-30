@@ -192,6 +192,11 @@ pub struct SidebarState {
     pub pinned_collapsed: bool,
     pub sections: Vec<UserSection>,
     pub projects: BTreeMap<PathBuf, ProjectFolderMeta>,
+    /// Projects the host defines, by their id on that host. Pinning them lives on the host,
+    /// so `starred_at` is never set here. `projects` is kept for hosts without them.
+    pub defined: BTreeMap<String, ProjectFolderMeta>,
+    /// The sidebar group of sessions outside every defined project is folded.
+    pub recent_collapsed: bool,
     pub threads: BTreeMap<String, ThreadMeta>,
 }
 
@@ -203,6 +208,8 @@ impl Default for SidebarState {
             pinned_collapsed: false,
             sections: Vec::new(),
             projects: BTreeMap::new(),
+            defined: BTreeMap::new(),
+            recent_collapsed: false,
             threads: BTreeMap::new(),
         }
     }
@@ -552,6 +559,79 @@ impl SidebarState {
         }
     }
 
+    /// A defined project's settings. Until it has its own, it shows the colour, fold and
+    /// order its first folder had as a folder header, so defining a project keeps its look.
+    /// The folder's star is not carried: the host's pin replaces it.
+    pub fn defined_project(&self, id: &str, folders: &[PathBuf]) -> ProjectFolderMeta {
+        self.defined.get(id).cloned().unwrap_or_else(|| {
+            folders
+                .iter()
+                .find_map(|f| self.projects.get(f))
+                .map(|m| ProjectFolderMeta {
+                    starred_at: None,
+                    ..m.clone()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn defined_mut(&mut self, id: &str, folders: &[PathBuf]) -> &mut ProjectFolderMeta {
+        if !self.defined.contains_key(id) {
+            let seed = self.defined_project(id, folders);
+            self.defined.insert(id.to_owned(), seed);
+        }
+        self.defined.get_mut(id).expect("inserted")
+    }
+
+    pub fn toggle_defined_collapsed(&mut self, id: &str, folders: &[PathBuf]) {
+        let entry = self.defined_mut(id, folders);
+        entry.collapsed = !entry.collapsed;
+    }
+
+    pub fn set_defined_color(&mut self, id: &str, folders: &[PathBuf], color: Option<AccentColor>) {
+        self.defined_mut(id, folders).color = color;
+    }
+
+    /// Move a defined project up (`-1`) or down (`1`) among the groups as rendered, given as
+    /// `(id, folders)`. Pinned projects stay above the rest whatever the order says.
+    pub fn step_defined_order(&mut self, ordered: &[(String, Vec<PathBuf>)], target: &str, delta: i32) {
+        let Some(pos) = ordered.iter().position(|(id, _)| id == target) else {
+            return;
+        };
+        let next = (pos as i32 + delta).clamp(0, ordered.len() as i32 - 1) as usize;
+        if pos == next {
+            return;
+        }
+        let mut ordered = ordered.to_vec();
+        ordered.swap(pos, next);
+        for (idx, (id, folders)) in ordered.iter().enumerate() {
+            self.defined_mut(id, folders).order = Some((idx as i64 + 1) * 10);
+        }
+    }
+
+    /// Effective accent colour of a thread in a defined project: its own colour, then its
+    /// user section's, then the project's.
+    pub fn effective_color_in(
+        &self,
+        key: &ThreadMetaKey,
+        project: Option<(&str, &[PathBuf])>,
+    ) -> Option<AccentColor> {
+        let Some((id, folders)) = project else {
+            return self.effective_color(key);
+        };
+        let meta = self.thread(key);
+        if let Some(color) = meta.and_then(|m| m.color) {
+            return Some(color);
+        }
+        if let Some(section_id) = meta.and_then(|m| m.section.as_deref())
+            && let Some(section) = self.sections.iter().find(|s| s.id == section_id)
+            && section.color.is_some()
+        {
+            return section.color;
+        }
+        self.defined_project(id, folders).color
+    }
+
     /// Move a thread up (`-1`) or down (`1`) within its current section or `Pinned` group.
     pub fn step_thread_order(
         &mut self,
@@ -643,6 +723,58 @@ mod tests {
         assert_eq!(state.effective_unread_override(&key, 1005), None);
         state.set_unread_override(&key, None);
         assert!(state.thread(&key).is_none());
+    }
+
+    #[test]
+    fn defined_projects_keep_settings_by_id_and_start_from_their_folder() {
+        let mut state = SidebarState::default();
+        let ox = PathBuf::from("/work/ox");
+        state.toggle_project_star(&ox, 100);
+        state.set_project_color(&ox, Some(AccentColor::ALL[1]));
+        state.toggle_project_collapsed(&ox);
+        let folders = vec![PathBuf::from("/work/ox-docs"), ox.clone()];
+        // Before the project has settings of its own, its folder's look carries over,
+        // without the star: the host's pin replaces it.
+        let carried = state.defined_project("p1", &folders);
+        assert_eq!(carried.color, Some(AccentColor::ALL[1]));
+        assert!(carried.collapsed);
+        assert_eq!(carried.starred_at, None);
+        // The first change stores the project's settings under its id, and leaves the
+        // folder's entry as it was for a host without defined projects.
+        state.toggle_defined_collapsed("p1", &folders);
+        assert!(!state.defined["p1"].collapsed);
+        assert_eq!(state.defined["p1"].color, Some(AccentColor::ALL[1]));
+        assert!(state.is_project_collapsed(&ox));
+        assert!(state.is_project_starred(&ox));
+        // Renaming the project or changing its folders keeps the settings: the key is the id.
+        assert!(!state.defined_project("p1", &[PathBuf::from("/elsewhere")]).collapsed);
+        // The file keeps both maps.
+        let json = serde_json::to_string(&state).unwrap();
+        let back: SidebarState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
+        // A file written before defined projects existed still reads.
+        let old: SidebarState =
+            serde_json::from_str(r#"{"version":1,"projects":{"/work/ox":{"collapsed":true}}}"#)
+                .unwrap();
+        assert!(old.defined.is_empty() && old.is_project_collapsed(&ox));
+    }
+
+    #[test]
+    fn defined_project_order_steps_by_id() {
+        let mut state = SidebarState::default();
+        let list = vec![
+            ("a".to_owned(), vec![PathBuf::from("/a")]),
+            ("b".to_owned(), vec![PathBuf::from("/b")]),
+        ];
+        state.step_defined_order(&list, "b", -1);
+        assert!(state.defined["b"].order < state.defined["a"].order);
+        let key = ThreadMetaKey::new("/b/x", Runtime::Codex, "t");
+        state.set_defined_color("b", &list[1].1, Some(AccentColor::ALL[2]));
+        assert_eq!(
+            state.effective_color_in(&key, Some(("b", &list[1].1))),
+            Some(AccentColor::ALL[2])
+        );
+        assert_eq!(state.effective_color_in(&key, None), None);
     }
 
     #[test]

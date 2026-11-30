@@ -1,0 +1,735 @@
+//! The phone's view of the projects defined on its paired host.
+//!
+//! The host owns every definition: this module only orders them, works out which
+//! project a session belongs to (`ox_desk_core::projects::owner`), and builds the
+//! `ProjectEdit` requests the phone sends. Nothing here is drawn, so all of it is
+//! tested on the build machine.
+use ox_desk_core::{
+    desktop_behavior::WorkerApprovals,
+    host_protocol::{
+        PROJECT_WORKER_RULES, PROJECTS, Project, ProjectEdit, ProjectPlacement, ProjectResults,
+        ProjectWorkers, Scope, Server,
+    },
+    modes::Level,
+    projects,
+    runtime::{Route, Runtime},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+};
+
+/// How many unassigned recent sessions the Projects screen shows before "Show more".
+pub(crate) const RECENT_PAGE: usize = 8;
+
+/// The live state of a project, or of one folder, across all its sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    NeedsApproval,
+    Live,
+    Idle,
+}
+
+impl Status {
+    fn rank(self) -> u8 {
+        match self {
+            Self::NeedsApproval => 2,
+            Self::Live => 1,
+            Self::Idle => 0,
+        }
+    }
+
+    /// The more urgent of two states: an approval outranks a running turn.
+    pub(crate) fn max(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// What the paired host offers for defined projects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Support {
+    /// The host stores projects and accepts `EditProject`. Without it the phone
+    /// lists folders exactly as it did before projects existed.
+    pub projects: bool,
+    /// The host applies `ProjectWorkers`, so the worker rules editor is shown.
+    pub worker_rules: bool,
+}
+
+pub(crate) fn support(capabilities: &[String]) -> Support {
+    let has = |name: &str| capabilities.iter().any(|cap| cap == name);
+    Support {
+        projects: has(PROJECTS),
+        worker_rules: has(PROJECTS) && has(PROJECT_WORKER_RULES),
+    }
+}
+
+/// The Projects screen's two lists.
+pub(crate) struct Sections<'a> {
+    /// Most recently pinned first.
+    pub pinned: Vec<&'a Project>,
+    /// By name, ignoring case.
+    pub others: Vec<&'a Project>,
+}
+
+fn by_name(a: &Project, b: &Project) -> std::cmp::Ordering {
+    a.name
+        .to_lowercase()
+        .cmp(&b.name.to_lowercase())
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+pub(crate) fn sections(projects: &[Project]) -> Sections<'_> {
+    let (mut pinned, mut others): (Vec<_>, Vec<_>) =
+        projects.iter().partition(|p| p.pinned_at.is_some());
+    pinned.sort_by(|a, b| b.pinned_at.cmp(&a.pinned_at).then_with(|| by_name(a, b)));
+    others.sort_by(|a, b| by_name(a, b));
+    Sections { pinned, others }
+}
+
+/// A path shortened to its last two components, for a quiet subtitle.
+pub(crate) fn compact_path(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    match parts.len() {
+        0 => path.display().to_string(),
+        1..=2 => parts.join("/"),
+        len => format!("…/{}/{}", parts[len - 2], parts[len - 1]),
+    }
+}
+
+/// The repository when one is set, else the first folder, and how many folders
+/// the project has when it has more than one.
+pub(crate) fn subtitle(project: &Project) -> String {
+    let base = project
+        .repository
+        .clone()
+        .filter(|r| !r.trim().is_empty())
+        .or_else(|| project.folders.first().map(|f| compact_path(f)))
+        .unwrap_or_default();
+    match project.folders.len() {
+        0 | 1 => base,
+        n => format!("{base} · {n} folders"),
+    }
+}
+
+/// The state of `project`: the most urgent state of every scope whose folder it
+/// owns. A scope in a nested project's folder counts for that project only.
+pub(crate) fn status<'a>(
+    projects: &[Project],
+    project: &str,
+    scopes: impl IntoIterator<Item = (&'a Path, Status)>,
+) -> Status {
+    scopes
+        .into_iter()
+        .filter(|(folder, _)| projects::owner(projects, folder).is_some_and(|p| p.id == project))
+        .fold(Status::Idle, |worst, (_, status)| worst.max(status))
+}
+
+/// The name of the project a session in `cwd` belongs to.
+pub(crate) fn owner_name<'a>(projects: &'a [Project], cwd: &Path) -> Option<&'a str> {
+    projects::owner(projects, cwd).map(|p| p.name.as_str())
+}
+
+/// One recent session, from the live catalog or the host's session history.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Recent {
+    pub scope: Scope,
+    pub id: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub status: Status,
+    /// The live catalog lists it, so it opens without a history lookup.
+    pub live: bool,
+}
+
+/// Sessions outside every project, newest first. A session both the live catalog
+/// and the history list is kept once, with the live row's facts.
+pub(crate) fn recent_unassigned(
+    projects: &[Project],
+    rows: impl IntoIterator<Item = Recent>,
+) -> Vec<Recent> {
+    let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
+    for row in rows {
+        if projects::owner(projects, &row.scope.project).is_some() {
+            continue;
+        }
+        let key = (row.scope.clone(), row.id.clone());
+        match kept.get(&key) {
+            Some(old) if old.live && !row.live => {}
+            Some(old) if old.live == row.live && old.updated_at >= row.updated_at => {}
+            _ => {
+                kept.insert(key, row);
+            }
+        }
+    }
+    let mut rows: Vec<_> = kept.into_values().collect();
+    rows.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+fn update(project: &str) -> ProjectEdit {
+    ProjectEdit::Update {
+        project: project.to_owned(),
+        name: None,
+        repository: None,
+        folders: None,
+        workers: None,
+    }
+}
+
+fn repository(text: &str) -> Option<String> {
+    Some(text.trim().to_owned()).filter(|r| !r.is_empty())
+}
+
+/// A new project. The host reads the first folder's `origin` when no repository
+/// is given, and normalises one that is.
+pub(crate) fn create(
+    name: &str,
+    repository_text: &str,
+    folders: Vec<PathBuf>,
+) -> Result<ProjectEdit, String> {
+    let name = projects::name(name)?;
+    let folders = projects::dedup_folders(folders);
+    if folders.is_empty() {
+        return Err("Add a folder on this host to the project.".into());
+    }
+    Ok(ProjectEdit::Create {
+        name,
+        repository: repository(repository_text),
+        folders,
+    })
+}
+
+/// A project made from one folder, named after it.
+pub(crate) fn create_from_folder(folder: &Path) -> ProjectEdit {
+    ProjectEdit::Create {
+        name: projects::folder_name(folder),
+        repository: None,
+        folders: vec![folder.to_path_buf()],
+    }
+}
+
+pub(crate) fn rename(project: &str, name: &str) -> Result<ProjectEdit, String> {
+    let mut edit = update(project);
+    if let ProjectEdit::Update { name: n, .. } = &mut edit {
+        *n = Some(projects::name(name)?);
+    }
+    Ok(edit)
+}
+
+/// Sets the repository, or clears it when `text` is blank.
+pub(crate) fn set_repository(project: &str, text: &str) -> ProjectEdit {
+    let mut edit = update(project);
+    if let ProjectEdit::Update { repository: r, .. } = &mut edit {
+        *r = Some(repository(text));
+    }
+    edit
+}
+
+fn with_folders(project: &str, folders: Vec<PathBuf>) -> ProjectEdit {
+    let mut edit = update(project);
+    if let ProjectEdit::Update { folders: f, .. } = &mut edit {
+        *f = Some(folders);
+    }
+    edit
+}
+
+pub(crate) fn add_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
+    if project.folders.iter().any(|f| f == folder) {
+        return Err(format!("{} is already in {}.", folder.display(), project.name));
+    }
+    let mut folders = project.folders.clone();
+    folders.push(folder.to_path_buf());
+    Ok(with_folders(&project.id, folders))
+}
+
+pub(crate) fn remove_folder(project: &Project, folder: &Path) -> Result<ProjectEdit, String> {
+    let folders: Vec<_> = project
+        .folders
+        .iter()
+        .filter(|f| f.as_path() != folder)
+        .cloned()
+        .collect();
+    if folders.len() == project.folders.len() {
+        return Err(format!("{} is not in {}.", folder.display(), project.name));
+    }
+    if folders.is_empty() {
+        return Err(
+            "A project needs at least one folder. Add another first, or delete the project.".into(),
+        );
+    }
+    Ok(with_folders(&project.id, folders))
+}
+
+pub(crate) fn pin(project: &Project, pinned: bool) -> ProjectEdit {
+    ProjectEdit::Pin {
+        project: project.id.clone(),
+        pinned,
+    }
+}
+
+pub(crate) fn delete(project: &Project) -> ProjectEdit {
+    ProjectEdit::Delete {
+        project: project.id.clone(),
+    }
+}
+
+pub(crate) fn save_workers(project: &str, workers: ProjectWorkers) -> ProjectEdit {
+    let mut edit = update(project);
+    if let ProjectEdit::Update { workers: w, .. } = &mut edit {
+        *w = Some(workers);
+    }
+    edit
+}
+
+/// The host's answer to one `EditProject`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Reply {
+    /// Every project after the edit, and the one created or changed.
+    Saved {
+        project: Option<String>,
+        projects: Vec<Project>,
+    },
+    /// The host's sentence, shown as it is.
+    Refused(String),
+}
+
+/// Reads a host frame as the answer to request `id`. Other frames are ignored.
+pub(crate) fn reply(id: &str, frame: Server) -> Option<Reply> {
+    match frame {
+        Server::Projects {
+            id: got,
+            project,
+            projects,
+        } if got == id => Some(Reply::Saved { project, projects }),
+        Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+            Some(Reply::Refused(message))
+        }
+        _ => None,
+    }
+}
+
+/// The routes a worker can run on, from the host's advertised routes. Workers run
+/// Codex or Claude Code only.
+pub(crate) fn worker_routes(routes: &[Route]) -> Vec<Route> {
+    let mut out: Vec<Route> = Vec::new();
+    for route in routes {
+        if matches!(route.runtime, Runtime::Codex | Runtime::Claude) && !out.contains(route) {
+            out.push(route.clone());
+        }
+    }
+    out
+}
+
+/// The worker rules form. Text fields hold what was typed; an empty field is "not
+/// set". Choice fields use `None` for "not set", which is distinct from any value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RulesDraft {
+    pub placement_default: String,
+    pub placement_os: String,
+    /// Named placement rules as (name, selector), in the order shown.
+    pub named: Vec<(String, String)>,
+    pub results: Option<ProjectResults>,
+    pub result_max_age_days: String,
+    pub default_route: Option<Route>,
+    pub default_max_minutes: String,
+    pub allowed_routes: Option<Vec<Route>>,
+    pub max_permission: Option<Level>,
+    pub max_per_parent: String,
+    pub approvals: Option<WorkerApprovals>,
+    pub yolo_grant: Option<bool>,
+}
+
+fn number(value: Option<u32>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn parse_number(text: &str, what: &str) -> Result<Option<u32>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("{what} must be a whole number, or empty for not set."))
+}
+
+impl RulesDraft {
+    pub(crate) fn from_workers(workers: Option<&ProjectWorkers>) -> Self {
+        let Some(w) = workers else {
+            return Self::default();
+        };
+        let placement = w.placement.clone().unwrap_or_default();
+        Self {
+            placement_default: placement.default.unwrap_or_default(),
+            placement_os: placement.os.unwrap_or_default(),
+            named: placement.named.into_iter().collect(),
+            results: w.results,
+            result_max_age_days: number(w.result_max_age_days),
+            default_route: w.default_route.clone(),
+            default_max_minutes: number(w.default_max_minutes),
+            allowed_routes: w.allowed_routes.clone(),
+            max_permission: w.max_permission,
+            max_per_parent: number(w.max_per_parent),
+            approvals: w.approvals,
+            yolo_grant: w.yolo_grant,
+        }
+    }
+
+    /// The complete rules to save. The host replaces the whole object, so this
+    /// starts from `base` and keeps every field the form does not show, including
+    /// fields a newer host or client wrote.
+    pub(crate) fn build(&self, base: Option<&ProjectWorkers>) -> Result<ProjectWorkers, String> {
+        let mut workers = base.cloned().unwrap_or_default();
+        let mut named = BTreeMap::new();
+        for (name, selector) in &self.named {
+            let (name, selector) = (name.trim(), selector.trim());
+            if name.is_empty() && selector.is_empty() {
+                continue;
+            }
+            if name.is_empty() || selector.is_empty() {
+                return Err("A placement rule needs both a name and a host selector.".into());
+            }
+            if named
+                .insert(name.to_owned(), selector.to_owned())
+                .is_some()
+            {
+                return Err(format!("There are two placement rules called {name}."));
+            }
+        }
+        let default = repository(&self.placement_default);
+        let os = repository(&self.placement_os);
+        workers.placement = (default.is_some() || os.is_some() || !named.is_empty())
+            .then_some(ProjectPlacement { default, os, named });
+        workers.results = self.results;
+        workers.result_max_age_days =
+            parse_number(&self.result_max_age_days, "Days to keep results")?;
+        workers.default_route = self.default_route.clone();
+        workers.default_max_minutes =
+            parse_number(&self.default_max_minutes, "The default time limit")?;
+        if self.allowed_routes.as_ref().is_some_and(Vec::is_empty) {
+            return Err("Choose at least one allowed route, or turn that guardrail off.".into());
+        }
+        workers.allowed_routes = self.allowed_routes.clone();
+        workers.max_permission = self.max_permission;
+        workers.max_per_parent = parse_number(&self.max_per_parent, "Workers per session")?;
+        workers.approvals = self.approvals;
+        workers.yolo_grant = self.yolo_grant;
+        projects::validate_workers(&workers)?;
+        Ok(workers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::host_protocol::SessionView;
+
+    fn project(id: &str, folders: &[&str]) -> Project {
+        Project {
+            id: id.into(),
+            name: id.into(),
+            repository: None,
+            repository_id: None,
+            folders: folders.iter().map(PathBuf::from).collect(),
+            pinned_at: None,
+            workers: None,
+            yolo_grant_folders: Vec::new(),
+        }
+    }
+
+    fn scope(project: &str) -> Scope {
+        Scope {
+            project: project.into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        }
+    }
+
+    fn recent(project: &str, id: &str, at: i64, live: bool) -> Recent {
+        Recent {
+            scope: scope(project),
+            id: id.into(),
+            title: id.into(),
+            updated_at: at,
+            status: Status::Idle,
+            live,
+        }
+    }
+
+    #[test]
+    fn capability_falls_back_to_folders() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(support(&caps(&[])), Support::default());
+        assert_eq!(
+            support(&caps(&["project_directory", PROJECTS])),
+            Support {
+                projects: true,
+                worker_rules: false
+            }
+        );
+        assert_eq!(
+            support(&caps(&[PROJECTS, PROJECT_WORKER_RULES])),
+            Support {
+                projects: true,
+                worker_rules: true
+            }
+        );
+        // Worker rules belong to defined projects; one without the other is not offered.
+        assert!(!support(&caps(&[PROJECT_WORKER_RULES])).worker_rules);
+    }
+
+    #[test]
+    fn pinned_come_first_newest_pin_first_and_the_rest_by_name() {
+        let mut a = project("a", &["/a"]);
+        a.name = "zeta".into();
+        let mut b = project("b", &["/b"]);
+        b.name = "Alpha".into();
+        let mut c = project("c", &["/c"]);
+        c.name = "beta".into();
+        c.pinned_at = Some(10);
+        let mut d = project("d", &["/d"]);
+        d.pinned_at = Some(20);
+        let all = [a, b, c, d];
+        let s = sections(&all);
+        let ids = |v: &[&Project]| v.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&s.pinned), ["d", "c"]);
+        assert_eq!(ids(&s.others), ["b", "a"]);
+        assert!(sections(&[]).pinned.is_empty());
+    }
+
+    #[test]
+    fn subtitle_prefers_the_repository_and_counts_folders() {
+        let mut p = project("p", &["/home/me/src/ox"]);
+        assert_eq!(subtitle(&p), "…/src/ox");
+        p.folders.push("/srv/ox-docs".into());
+        assert_eq!(subtitle(&p), "…/src/ox · 2 folders");
+        p.repository = Some("github.com/oxstack/ox".into());
+        assert_eq!(subtitle(&p), "github.com/oxstack/ox · 2 folders");
+    }
+
+    #[test]
+    fn status_aggregates_every_folder_and_leaves_nested_projects_alone() {
+        let projects = [
+            project("ox", &["/w/ox", "/w/ox-web"]),
+            project("docs", &["/w/ox/docs"]),
+        ];
+        let at = |path: &'static str, s: Status| (Path::new(path), s);
+        let scopes = [
+            at("/w/ox-web", Status::Live),
+            at("/w/ox/docs/site", Status::NeedsApproval),
+            at("/elsewhere", Status::NeedsApproval),
+        ];
+        assert_eq!(status(&projects, "ox", scopes), Status::Live);
+        assert_eq!(status(&projects, "docs", scopes), Status::NeedsApproval);
+        let more = [at("/w/ox/src", Status::NeedsApproval), at("/w/ox-web", Status::Live)];
+        assert_eq!(status(&projects, "ox", more), Status::NeedsApproval);
+        assert_eq!(status(&projects, "ox", []), Status::Idle);
+        assert_eq!(owner_name(&projects, Path::new("/w/ox/docs")), Some("docs"));
+        assert_eq!(owner_name(&projects, Path::new("/w/oxide")), None);
+    }
+
+    #[test]
+    fn recent_lists_only_unassigned_sessions_once_newest_first() {
+        let projects = [project("ox", &["/w/ox"])];
+        let rows = vec![
+            recent("/w/ox/sub", "owned", 99, true),
+            recent("/tmp/a", "t1", 5, false),
+            recent("/tmp/b", "t2", 7, false),
+            recent("/tmp/a", "t1", 3, true),
+            recent("/home/me", "t3", 6, false),
+            recent("/home/me", "t3", 8, false),
+        ];
+        let out = recent_unassigned(&projects, rows);
+        let got: Vec<_> = out
+            .iter()
+            .map(|r| (r.id.as_str(), r.updated_at, r.live))
+            .collect();
+        // The live row wins over history; between two history rows the newer one.
+        assert_eq!(got, [("t3", 8, false), ("t2", 7, false), ("t1", 3, true)]);
+        assert!(recent_unassigned(&projects, [recent("/w/ox", "x", 1, false)]).is_empty());
+        let _ = SessionView {
+            id: String::new(),
+            title: String::new(),
+            parent: None,
+            status: String::new(),
+            updated_at: 0,
+            capabilities: vec![],
+            detail: serde_json::Value::Null,
+        };
+    }
+
+    #[test]
+    fn edit_requests_are_the_host_protocol_frames() {
+        let json = |e: &ProjectEdit| serde_json::to_value(e).unwrap();
+        assert_eq!(
+            json(&create_from_folder(Path::new("/home/me/src/ox"))),
+            serde_json::json!({"type":"create","name":"ox","folders":["/home/me/src/ox"]})
+        );
+        assert_eq!(
+            json(&create(" OX ", "  oxstack/ox ", vec!["/a".into(), "/a".into()]).unwrap()),
+            serde_json::json!({"type":"create","name":"OX","repository":"oxstack/ox","folders":["/a"]})
+        );
+        assert!(create("", "", vec!["/a".into()]).is_err());
+        assert!(create("x", "", vec![]).is_err());
+        assert_eq!(
+            json(&rename("p1", "New").unwrap()),
+            serde_json::json!({"type":"update","project":"p1","name":"New"})
+        );
+        assert!(rename("p1", " ").is_err());
+        // A blank repository is sent as null, which clears it; absent leaves it.
+        assert_eq!(
+            json(&set_repository("p1", "  ")),
+            serde_json::json!({"type":"update","project":"p1","repository":null})
+        );
+        assert_eq!(
+            json(&set_repository("p1", "https://github.com/o/r")),
+            serde_json::json!({"type":"update","project":"p1","repository":"https://github.com/o/r"})
+        );
+        let p = project("p1", &["/a"]);
+        assert_eq!(
+            json(&add_folder(&p, Path::new("/b")).unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/a","/b"]})
+        );
+        assert!(add_folder(&p, Path::new("/a")).is_err());
+        assert!(remove_folder(&p, Path::new("/a")).is_err(), "not the last");
+        let two = project("p1", &["/a", "/b"]);
+        assert_eq!(
+            json(&remove_folder(&two, Path::new("/a")).unwrap()),
+            serde_json::json!({"type":"update","project":"p1","folders":["/b"]})
+        );
+        assert!(remove_folder(&two, Path::new("/c")).is_err());
+        assert_eq!(
+            json(&pin(&p, true)),
+            serde_json::json!({"type":"pin","project":"p1","pinned":true})
+        );
+        assert_eq!(
+            json(&delete(&p)),
+            serde_json::json!({"type":"delete","project":"p1"})
+        );
+        // Every request parses as the host reads it.
+        for edit in [create_from_folder(Path::new("/x")), set_repository("p", "")] {
+            let back: ProjectEdit = serde_json::from_value(json(&edit)).unwrap();
+            assert_eq!(back, edit);
+        }
+    }
+
+    #[test]
+    fn replies_are_matched_to_their_request() {
+        let saved = Server::Projects {
+            id: "e1".into(),
+            project: Some("p1".into()),
+            projects: vec![project("p1", &["/a"])],
+        };
+        assert!(matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1"));
+        assert_eq!(reply("e2", saved), None);
+        let refused = Server::Error {
+            id: Some("e1".into()),
+            message: "/a already belongs to ox.".into(),
+        };
+        assert_eq!(
+            reply("e1", refused.clone()),
+            Some(Reply::Refused("/a already belongs to ox.".into()))
+        );
+        assert_eq!(reply("e2", refused), None);
+        assert!(matches!(
+            reply(
+                "e1",
+                Server::Error {
+                    id: None,
+                    message: "x".into()
+                }
+            ),
+            Some(Reply::Refused(_))
+        ));
+        assert_eq!(reply("e1", Server::IdleUpdate { ready: true }), None);
+    }
+
+    #[test]
+    fn worker_routes_are_codex_and_claude_routes_once() {
+        let routes = [
+            Route::CODEX_SUBSCRIPTION,
+            Route::CODEX_SUBSCRIPTION,
+            Runtime::Antigravity.route(None),
+            Runtime::Claude.route(Some("fast".into())),
+        ];
+        assert_eq!(
+            worker_routes(&routes),
+            [
+                Route::CODEX_SUBSCRIPTION,
+                Runtime::Claude.route(Some("fast".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_round_trip_keeps_unknown_fields_and_not_set_values() {
+        let mut base = ProjectWorkers {
+            results: Some(ProjectResults::Ref),
+            max_per_parent: Some(3),
+            yolo_grant: Some(false),
+            ..Default::default()
+        };
+        base.extra
+            .insert("future".into(), serde_json::json!({"kept": true}));
+        let mut draft = RulesDraft::from_workers(Some(&base));
+        assert_eq!(draft.max_per_parent, "3");
+        assert_eq!(draft.yolo_grant, Some(false), "explicit false is not 'not set'");
+        assert_eq!(draft.approvals, None);
+        // Untouched, the rules save back unchanged.
+        assert_eq!(draft.build(Some(&base)).unwrap(), base);
+        draft.max_per_parent = " ".into();
+        draft.approvals = Some(WorkerApprovals::Operator);
+        draft.placement_os = "linux".into();
+        draft.named = vec![("gpu".into(), "label:gpu".into()), (" ".into(), "".into())];
+        draft.allowed_routes = Some(vec![Route::CODEX_SUBSCRIPTION]);
+        draft.max_permission = Some(Level::Write);
+        let saved = draft.build(Some(&base)).unwrap();
+        assert_eq!(saved.max_per_parent, None);
+        assert_eq!(saved.approvals, Some(WorkerApprovals::Operator));
+        assert_eq!(saved.extra["future"], serde_json::json!({"kept": true}));
+        let placement = saved.placement.unwrap();
+        assert_eq!(placement.os.as_deref(), Some("linux"));
+        assert_eq!(placement.default, None);
+        assert_eq!(placement.named["gpu"], "label:gpu");
+        assert_eq!(RulesDraft::from_workers(None), RulesDraft::default());
+        assert_eq!(
+            RulesDraft::default().build(None).unwrap(),
+            ProjectWorkers::default()
+        );
+    }
+
+    #[test]
+    fn rules_refuse_what_the_host_would_refuse() {
+        let bad = |f: fn(&mut RulesDraft)| {
+            let mut d = RulesDraft::default();
+            f(&mut d);
+            d.build(None).unwrap_err()
+        };
+        assert!(bad(|d| d.max_per_parent = "two".into()).contains("whole number"));
+        assert!(bad(|d| d.default_max_minutes = "0".into()).contains("10080"));
+        assert!(bad(|d| d.default_max_minutes = "10081".into()).contains("10080"));
+        assert!(bad(|d| d.result_max_age_days = "0".into()).contains("one day"));
+        assert!(bad(|d| d.allowed_routes = Some(vec![])).contains("at least one"));
+        assert!(bad(|d| d.named = vec![("a".into(), "".into())]).contains("both"));
+        assert!(bad(|d| d.named = vec![("os".into(), "x".into())]).contains("not a placement"));
+        assert!(
+            bad(|d| d.named = vec![("a".into(), "x".into()), (" a".into(), "y".into())])
+                .contains("two placement rules")
+        );
+    }
+}

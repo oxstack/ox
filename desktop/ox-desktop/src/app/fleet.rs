@@ -46,6 +46,9 @@ pub(super) struct Inventory {
     pub(super) legacy_projects: bool,
     pub(super) recent: crate::workspace_state::LastWorkspace,
     pub(super) directory: Option<ox_desk_core::host_protocol::ProjectDirectory>,
+    /// The projects the host defines; None for a host without them.
+    pub(crate) defined: Option<crate::defined::Defined>,
+    defined_request: u64,
     projects: HashMap<Scope, Project>,
     saved: Library,
     previous: Vec<(Scope, Option<String>, String)>,
@@ -142,6 +145,11 @@ impl Inventory {
                 self.legacy_projects = dir.is_none();
                 self.directory = dir;
             }
+            CatalogEvent::Defined(defined) => {
+                // A reply to an edit or a refresh may be newer than this listing.
+                self.defined_request = self.defined_request.wrapping_add(1);
+                self.defined = defined;
+            }
             CatalogEvent::NoHostStatus => self.info = None,
             CatalogEvent::Host(h) => self.info = Some(h),
             CatalogEvent::Reset => {
@@ -171,6 +179,40 @@ impl Inventory {
             }
             CatalogEvent::Disconnected(_) => unreachable!(),
         }
+    }
+
+    /// Read the defined projects again, as other clients may have changed them.
+    pub(crate) fn refresh_defined(&mut self, cx: &mut Context<Self>) {
+        if !self.online || self.defined.is_none() {
+            return;
+        }
+        self.defined_request = self.defined_request.wrapping_add(1);
+        let request = self.defined_request;
+        let link = self.link.clone();
+        let task = cx.background_spawn(async move { link.defined_projects() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(defined) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    if s.defined_request == request {
+                        s.defined = defined;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    /// Take the projects a host returned after an edit.
+    pub(crate) fn set_defined(
+        &mut self,
+        projects: Vec<ox_desk_core::host_protocol::Project>,
+        cx: &mut Context<Self>,
+    ) {
+        self.defined_request = self.defined_request.wrapping_add(1);
+        if let Some(defined) = &mut self.defined {
+            defined.projects = projects;
+        }
+        cx.notify();
     }
 
     pub(super) fn load_saved(&mut self, cx: &mut Context<Self>) {

@@ -123,6 +123,11 @@ pub(super) struct Discovery {
     pub folded_days: HashSet<Option<chrono::NaiveDate>>,
     /// Each indexed child's parent, by project and thread id, from the last index.
     pub parents: HashMap<(PathBuf, String), (PathBuf, String)>,
+    /// The projects this host defines; None for a host without them, which keeps one
+    /// header per folder.
+    pub defined: Option<crate::defined::Defined>,
+    /// Bumped by every listing and edit, so a slower answer cannot replace a newer one.
+    pub defined_request: u64,
 }
 
 /// What a parent session has under it, counted over all descendants.
@@ -335,6 +340,14 @@ impl Discovery {
             })
         };
         match event {
+            CatalogEvent::Defined(defined) => {
+                self.defined_request = self.defined_request.wrapping_add(1);
+                if self.defined == defined {
+                    return false;
+                }
+                self.defined = defined;
+                true
+            }
             CatalogEvent::Projects(_)
             | CatalogEvent::NoHostStatus
             | CatalogEvent::Host(_)

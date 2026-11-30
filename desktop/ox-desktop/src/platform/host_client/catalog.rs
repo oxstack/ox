@@ -7,6 +7,8 @@ pub(crate) enum CatalogEvent {
     Notice(crate::app::notifications::Notice),
     Host(ox_desk_core::host_protocol::HostInfo),
     Projects(Option<ox_desk_core::host_protocol::ProjectDirectory>),
+    /// The host's defined projects, or None when it does not advertise `PROJECTS`.
+    Defined(Option<crate::defined::Defined>),
     Reset,
     Disconnected(io::ErrorKind),
     Waiting(Scope, HashSet<String>),
@@ -102,7 +104,13 @@ impl HostLink {
                     }
                     let stream = Arc::new(Mutex::new(stream));
                     let emit = |event| tx.send(event).map_err(io::Error::other);
-                    let has_projects = resources && caps.iter().any(|c| c == "project_directory");
+                    let defines = caps
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::PROJECTS);
+                    let worker_rules = caps.iter().any(|c| c == crate::defined::WORKER_RULES);
+                    // The sidebar asks for the defined projects even without resources.
+                    let has_projects = caps.iter().any(|c| c == "project_directory")
+                        && (resources || defines);
                     let request_projects = |stream: &mut UnixStream| {
                         write_frame(
                             stream,
@@ -121,6 +129,9 @@ impl HostLink {
                         request_projects(&mut stream.lock().unwrap())?;
                     } else if resources {
                         emit(CatalogEvent::Projects(None))?;
+                    }
+                    if !defines || !has_projects {
+                        emit(CatalogEvent::Defined(None))?;
                     }
                     loop {
                         match read_frame(&mut input)? {
@@ -154,7 +165,18 @@ impl HostLink {
                                 if pending_projects && id == "projects" =>
                             {
                                 pending_projects = false;
-                                emit(CatalogEvent::Projects(directory))?;
+                                if defines {
+                                    emit(CatalogEvent::Defined(Some(crate::defined::Defined {
+                                        projects: directory
+                                            .as_ref()
+                                            .map(|d| d.projects.clone())
+                                            .unwrap_or_default(),
+                                        worker_rules,
+                                    })))?;
+                                }
+                                if resources {
+                                    emit(CatalogEvent::Projects(directory))?;
+                                }
                             }
                             Server::Snapshot { scopes, .. } => {
                                 ox_desk_core::live_catalog::decode_snapshot(scopes, |event| {

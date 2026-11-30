@@ -27,6 +27,8 @@ mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod defined_projects;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
 #[cfg(target_os = "ios")]
 mod device_auth;

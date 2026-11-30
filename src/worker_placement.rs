@@ -76,19 +76,58 @@ pub fn result_settings(
         .unwrap_or(defaults.1);
     Ok((destination, days))
 }
+/// Placement keys that replace the same keys of `[workers.placement]`, such as a
+/// project's rules on the session host. Each one present wins over the file.
+#[derive(Clone, Debug, Default)]
+pub struct Overlay {
+    pub default: Option<String>,
+    pub os: Option<String>,
+    pub named: std::collections::BTreeMap<String, String>,
+}
+
 pub fn rule(project: &Path, name: Option<&str>) -> Result<Rule, String> {
-    let missing = || match name {
-        Some(name) if name != "default" => Err(format!(
+    rule_with(project, name, None)
+}
+
+/// The placement rule `name` (or the default) for `project`: each key from `overlay` when
+/// it has one, else from the nearest `codeox.toml`.
+pub fn rule_with(
+    project: &Path,
+    name: Option<&str>,
+    overlay: Option<&Overlay>,
+) -> Result<Rule, String> {
+    let named = name.filter(|n| *n != "default");
+    let from_overlay = overlay.and_then(|o| match named {
+        Some(n) => o.named.get(n).cloned(),
+        None => o.default.clone(),
+    });
+    let os_overlay = overlay.and_then(|o| o.os.clone());
+    let missing = || match named {
+        Some(name) => Err(format!(
             "No [workers.placement] rule named {name:?} in {}.",
             project.display()
         )),
-        _ => Ok(Rule::default()),
+        None => Ok(Rule::default()),
+    };
+    let overlaid = |rule: Rule| Rule {
+        host: from_overlay.clone().or(rule.host),
+        os: os_overlay.clone().or(rule.os),
+    };
+    if from_overlay.is_some() && os_overlay.is_some() {
+        return Ok(overlaid(Rule::default()));
+    }
+    let without_file = || {
+        if from_overlay.is_some() || named.is_none() {
+            Ok(overlaid(Rule::default()))
+        } else {
+            missing()
+        }
     };
     let Some(doc) = document(project)? else {
-        return missing();
+        return without_file();
     };
     let Some(rules) = doc.get("workers").and_then(|w| w.get("placement")) else {
-        return missing();
+        return without_file();
     };
     let rules = rules
         .as_table_like()
@@ -104,14 +143,18 @@ pub fn rule(project: &Path, name: Option<&str>) -> Result<Rule, String> {
             })
             .transpose()
     };
-    let host = setting(name.unwrap_or("default"))?;
-    if name.is_some_and(|n| n != "default") && host.is_none() {
+    let host = match &from_overlay {
+        Some(_) => None,
+        None => setting(name.unwrap_or("default"))?,
+    };
+    if named.is_some() && host.is_none() && from_overlay.is_none() {
         return missing();
     }
-    Ok(Rule {
-        host,
-        os: setting("os")?,
-    })
+    let os = match &os_overlay {
+        Some(_) => None,
+        None => setting("os")?,
+    };
+    Ok(overlaid(Rule { host, os }))
 }
 
 #[cfg(test)]
@@ -150,5 +193,48 @@ mod tests {
             rule(&sub, None).unwrap().host.as_deref(),
             Some("local-build")
         );
+    }
+
+    #[test]
+    fn an_overlay_replaces_each_key_it_sets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let overlay = |default: Option<&str>, os: Option<&str>, named: &[(&str, &str)]| Overlay {
+            default: default.map(str::to_owned),
+            os: os.map(str::to_owned),
+            named: named
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        // Without a file, the overlay alone decides.
+        let o = overlay(Some("big"), None, &[("gpu", "label:gpu")]);
+        let r = rule_with(&repo, None, Some(&o)).unwrap();
+        assert_eq!((r.host.as_deref(), r.os), (Some("big"), None));
+        let r = rule_with(&repo, Some("gpu"), Some(&o)).unwrap();
+        assert_eq!(r.host.as_deref(), Some("label:gpu"));
+        assert!(rule_with(&repo, Some("missing"), Some(&o)).is_err());
+        assert!(rule_with(&repo, None, None).unwrap().host.is_none());
+
+        std::fs::write(
+            repo.join("codeox.toml"),
+            "[workers.placement]\ndefault='file'\nheavy='label:heavy'\nos='linux'",
+        )
+        .unwrap();
+        // The overlay's default wins; the file's os and named rules still apply.
+        let r = rule_with(&repo, None, Some(&o)).unwrap();
+        assert_eq!((r.host.as_deref(), r.os.as_deref()), (Some("big"), Some("linux")));
+        let r = rule_with(&repo, Some("heavy"), Some(&o)).unwrap();
+        assert_eq!(r.host.as_deref(), Some("label:heavy"));
+        let r = rule_with(&repo, Some("gpu"), Some(&o)).unwrap();
+        assert_eq!(r.host.as_deref(), Some("label:gpu"));
+        // An overlay with only os keeps the file's default host.
+        let r = rule_with(&repo, None, Some(&overlay(None, Some("macos"), &[]))).unwrap();
+        assert_eq!((r.host.as_deref(), r.os.as_deref()), (Some("file"), Some("macos")));
+        // An empty overlay is the same as none.
+        let r = rule_with(&repo, None, Some(&Overlay::default())).unwrap();
+        let plain = rule(&repo, None).unwrap();
+        assert_eq!((r.host, r.os), (plain.host, plain.os));
     }
 }
