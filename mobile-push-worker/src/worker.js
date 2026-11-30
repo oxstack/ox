@@ -128,18 +128,31 @@ export function buildApnsPayload(eventRef, pairingHint) {
   };
 }
 
+/** Reads at most the limit: a body without a declared length is cut off there. */
 async function readBody(request) {
   const declared = Number(request.headers.get('content-length') ?? '0');
   if (!Number.isFinite(declared) || declared > MAX_BODY_BYTES) return undefined;
-  let bytes;
+  if (!request.body) return undefined;
+  const reader = request.body.getReader();
+  const bytes = new Uint8Array(MAX_BODY_BYTES);
+  let length = 0;
   try {
-    bytes = new Uint8Array(await request.arrayBuffer());
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (length + value.byteLength > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
   } catch {
     return undefined;
   }
-  if (bytes.byteLength === 0 || bytes.byteLength > MAX_BODY_BYTES) return undefined;
+  if (length === 0) return undefined;
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
   } catch {
     return undefined;
   }

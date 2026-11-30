@@ -220,3 +220,25 @@ test('the rate limit binding is applied per client address when present', async 
   assert.deepEqual(keys, ['203.0.113.7']);
   assert.equal(provider.calls.length, 0);
 });
+
+test('a body with no declared length is cut off at the limit', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      pulled += 1;
+      controller.enqueue(new Uint8Array(1024).fill(0x20));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const request = new Request('https://push.example/v2/push', { method: 'POST', body, duplex: 'half' });
+  assert.equal(request.headers.get('content-length'), null);
+  const provider = apns();
+  const result = await run(request, env(), provider);
+  assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } });
+  assert.ok(cancelled);
+  assert.ok(pulled <= 8, `read ${pulled} KiB of an endless body`);
+  assert.equal(provider.calls.length, 0);
+});
