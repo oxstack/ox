@@ -6,6 +6,19 @@ pub const BIN_DIR: &str = "OX Desktop.app/Contents/MacOS";
 #[cfg(not(target_os = "macos"))]
 pub const BIN_DIR: &str = "ox-desktop";
 
+/// The app that directly contains this executable, including renamed Finder copies.
+#[cfg(target_os = "macos")]
+pub fn containing_bundle<'a>(executable: &'a Path, name: &str) -> Option<&'a Path> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (executable.file_name()? == name
+        && macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then_some(bundle)
+}
+
 pub fn generation_dir(executable: &Path) -> Option<PathBuf> {
     let executable = executable.canonicalize().ok()?;
     let bin = executable.parent()?;

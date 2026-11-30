@@ -6,7 +6,7 @@ OX starts the official CLIs on a per-user host so you can close the window, foll
 
 ## Install and first run
 
-**macOS 11 or later.** Download the DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications. To update, quit OX Desktop and replace it with the app from a newer DMG.
+**macOS 11 or later.** Download the DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications. While it’s open, OX Desktop downloads signed updates and restarts when local agents are idle. If you installed from an older DMG, install the latest one once to enable automatic updates.
 
 **Linux (glibc 2.39 or later, x86-64 or ARM64) and macOS terminal installs.** Use the installer for CLI commands and background updates:
 
@@ -84,6 +84,8 @@ to use the same OX API providers from OpenCode's terminal interface. Run
 [CLI guide](docs/relay.md)
 
 ## Upgrade
+
+For a macOS DMG install, choose **Settings → Appearance & input → OX updates → Check manually** to turn off automatic updates. You can still use **Settings → Accounts → Check for updates**. [macOS update details](desktop/README.md#install-on-macos)
 
 Installer-managed copies of OX Desktop download and verify a complete release in the background. Choose **Restart to update** to switch the desktop, CLI, session host and bundled phone interface together, **Restart when idle** to switch automatically once all host-managed agents finish, or **Later** to defer the decision. You can bring the prompt back from **Settings → Accounts → Restart to update**.
 

@@ -323,6 +323,15 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         return desktop::select_installer_package(&executable);
     }
     let store = crate::managed_install::package_store(&executable);
+    #[cfg(target_os = "macos")]
+    if args.len() == 1 && args[0] == "--desktop-update-location" {
+        let dmg = store
+            .is_none()
+            .then(|| desktop::dmg::Installation::discover(&executable))
+            .flatten();
+        println!("{}", serde_json::to_string(&dmg)?);
+        return Ok(0);
+    }
     if let [command, rest @ ..] = args
         && matches!(
             command.to_str(),
@@ -335,6 +344,16 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
             )
         )
     {
+        #[cfg(target_os = "macos")]
+        if store.is_none()
+            && matches!(
+                command.to_str(),
+                Some("--stage-desktop" | "--apply-desktop" | "--try-apply-desktop")
+            )
+            && let Some(installation) = desktop::dmg::Installation::discover(&executable)
+        {
+            return installation.command(command, rest).await;
+        }
         let store = store
             .as_deref()
             .ok_or("This desktop installation is unmanaged. Run install.sh --desktop first.")?;

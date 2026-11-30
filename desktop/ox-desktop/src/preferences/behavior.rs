@@ -434,7 +434,7 @@ impl Preferences {
             .child(self.preference_choices(
                 "OX updates",
                 &[
-                    ("Download automatically", Behavior { background_updates: true, ..b }),
+                    (if crate::updates::finder_install(cx) { "Install when idle" } else { "Download automatically" }, Behavior { background_updates: true, ..b }),
                     ("Check manually", Behavior { background_updates: false, ..b }),
                 ], b, p, cx,
             ))

@@ -11,11 +11,23 @@ use super::*;
 pub(super) const REQUIREMENT: &str = "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"ZN9XKLHU6J\"";
 
 fn satisfies(code: &Path) -> bool {
+    satisfies_requirement(code, REQUIREMENT)
+}
+
+fn satisfies_requirement(code: &Path, requirement: &str) -> bool {
     std::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", "-R", REQUIREMENT])
+        .args(["--verify", "--strict", "-R", requirement])
         .arg(code)
         .output()
         .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn desktop_release(bundle: &Path) -> bool {
+    satisfies_requirement(
+        bundle,
+        &format!("{REQUIREMENT} and identifier \"dev.ox.desktop\""),
+    ) && running_release()
 }
 
 /// Whether the running executable is a signed release.

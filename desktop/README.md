@@ -2,7 +2,11 @@
 
 ## Install on macOS
 
-Download the signed DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications. To upgrade, quit OX Desktop and replace it with the app from a newer DMG.
+Download the signed DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications.
+
+While OX Desktop is open, it checks its release channel in the background, verifies each update, and restarts when local agents are idle. The app, session host, bundled phone interface, and CLI update together. The DMGs linked above follow the rolling dev release.
+
+Use **Settings → Appearance & input → OX updates → Check manually** to turn off automatic installation. To check on demand, go to **Settings → Accounts → Check for updates**. If macOS prevents OX from replacing the app in **Applications**, move it to the **Applications** folder in your home folder and open it there. If your copy predates automatic updates, replace it once with the app from the latest DMG.
 
 ## Install or update from the terminal
 
