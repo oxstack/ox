@@ -37,7 +37,10 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
-On iPhone, open **Host settings → Approval alerts** on a paired host.
+On iPhone, open **Host settings → Notifications** on a paired host. Until the
+phone has said yes or no for a pairing, the home screen offers to turn alerts
+on. The card also chooses which kinds arrive (approvals, questions, finished,
+goal reached, failed), and can turn the host's push service on when it is off.
 **Turn on** asks for iOS notification permission and enrolls with that host.
 The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**

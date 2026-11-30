@@ -5080,6 +5080,10 @@ impl Render for Mobile {
                             .child(scene.label()),
                     )
             });
+        #[cfg(target_os = "ios")]
+        let alert_offer = self.alert_offer(cx);
+        #[cfg(not(target_os = "ios"))]
+        let alert_offer: Option<AnyElement> = None;
         // While the keyboard is up its Done bar takes the bottom edge, and the
         // tab bar waits under the keyboard as a UIKit tab bar does.
         let done_bar = self.keyboard_done_bar(window, padding, insets.bottom, cx);
@@ -5145,6 +5149,7 @@ impl Render for Mobile {
                             cx,
                         ))
                     })
+                    .when_some(alert_offer, |root, offer| root.child(offer))
                     .child(body),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
