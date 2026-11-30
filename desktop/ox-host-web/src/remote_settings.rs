@@ -32,6 +32,9 @@ enum DeviceAction {
     HostProfile {
         edit: Option<crate::host_profile::Edit>,
     },
+    PushService {
+        edit: Option<crate::push_service::Edit>,
+    },
     PushPreferences {
         change: Option<crate::push::PreferenceEdit>,
     },
@@ -254,6 +257,15 @@ pub(super) async fn settings(
                         }
                     })?;
                     Some(json!({"policy": policy}))
+                }
+                DeviceAction::PushService { edit } => {
+                    Some(json!(state.push_service(edit.clone()).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }
+                    })?))
                 }
                 DeviceAction::HostProfile { edit } => {
                     Some(json!(state.host_profile(edit.clone()).map_err(|e| {

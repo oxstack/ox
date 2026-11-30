@@ -34,6 +34,9 @@ pub enum Request {
     HostProfile {
         edit: Option<crate::host_profile::Edit>,
     },
+    PushService {
+        edit: Option<crate::push_service::Edit>,
+    },
     Update {
         command: crate::host_updates::Command,
     },
@@ -190,6 +193,8 @@ pub struct PendingPair {
 pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::host_profile::HostProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_service: Option<crate::push_service::PushService>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::host_updates::Status>,
     pub enabled: bool,

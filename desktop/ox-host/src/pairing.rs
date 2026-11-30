@@ -439,6 +439,64 @@ pub fn session_moves(paths: &Paths, id: &str, enabled: bool) -> Result<(), Strin
     Ok(())
 }
 
+const PUSH_HELP: &str = "ox host push [on|off]
+ox host push service [default|ORIGIN]
+
+Show or change whether this host sends push alerts to paired phones that
+turned them on, and through which service. The built-in service is used
+unless another HTTPS origin is named.";
+
+pub fn push(paths: &Paths, args: &[String]) -> io::Result<()> {
+    use ox_host_web::push_service::{DEFAULT_ORIGIN, Edit};
+    if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
+        println!("{PUSH_HELP}");
+        return Ok(());
+    }
+    access::status(paths).map_err(io::Error::other)?;
+    let request = |edit| {
+        admin::request(&paths.state_dir, &Request::PushService { edit })?
+            .push_service
+            .ok_or_else(|| io::Error::other("Update the running OX host to change push alerts."))
+    };
+    let before = request(None)?;
+    let mut after = before.clone();
+    match args {
+        [] => (),
+        [state] if state == "on" => after.enabled = true,
+        [state] if state == "off" => after.enabled = false,
+        [service] if service == "service" => (),
+        [service, origin] if service == "service" => {
+            after.origin = if origin == "default" {
+                DEFAULT_ORIGIN.into()
+            } else {
+                origin.clone()
+            };
+        }
+        _ => return Err(io::Error::other(PUSH_HELP)),
+    }
+    let service = if after == before {
+        before
+    } else {
+        request(Some(Edit { before, after }))?
+    };
+    println!(
+        "Push alerts are {} for this host.",
+        if service.enabled { "on" } else { "off" }
+    );
+    println!(
+        "Service: {}{}",
+        service.origin,
+        if service.origin == DEFAULT_ORIGIN {
+            " (built in)"
+        } else if service.credential {
+            " (relay with a host credential)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
 pub fn profile(paths: &Paths, kind: &str, args: &[String]) -> io::Result<()> {
     use ox_host_web::host_profile::Edit;
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {

@@ -246,6 +246,7 @@ Checks and next steps
   ox host pair --window    Wait five minutes for any device on the tailnet to pair, with no code.
   ox host pending          List devices waiting to pair through a window; approve <id> or deny <id>.
   ox host name [NAME]     Show or change the name shown on paired devices.
+  ox host push [on|off]   Show or change push alerts to paired phones. Use service ORIGIN for another service.
   ox host policy          Show the host mode policy. Use set POLICY to change it.
   ox host project add DIR  Keep a checkout available on a headless host. Use list or remove DIR to manage it.
   ox host labels set big  Set placement labels used to identify this host.
