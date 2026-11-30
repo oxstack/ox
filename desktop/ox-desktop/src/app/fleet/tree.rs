@@ -498,8 +498,12 @@ impl TreeRow {
             Action::Project(Group::Folder(path), _) => {
                 format!("tree-project-{reg:?}-{}", path.display())
             }
-            Action::Project(Group::Project(id), _) => format!("tree-defined-{reg:?}-{id}"),
-            Action::Project(Group::Recent, _) => format!("tree-recent-{reg:?}"),
+            // Every project-level row keeps the `tree-project-` prefix the window tests and
+            // the keyboard cursor use; a folder path always starts with `/`.
+            Action::Project(Group::Project(id), _) => {
+                format!("tree-project-{reg:?}-defined:{id}")
+            }
+            Action::Project(Group::Recent, _) => format!("tree-project-{reg:?}-recent"),
             Action::Session(t) => format!("tree-thread-{reg:?}-{:?}-{:?}", t.scope, t.thread),
             Action::Message => format!("tree-empty-{reg:?}"),
         }
@@ -684,6 +688,42 @@ impl TreeRow {
             cx.stop_propagation();
         })
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn every_project_level_row_keeps_the_tree_project_prefix() {
+        let reg: EntityId = 7u64.into();
+        let row = |action| TreeRow {
+            host: None,
+            registration: reg,
+            title: String::new(),
+            detail: String::new(),
+            tooltip: String::new(),
+            action,
+            status: None,
+            policy: None,
+            muted: false,
+            enabled: true,
+            new_project: None,
+        };
+        let ids: Vec<_> = [
+            Group::Folder("/w/ox".into()),
+            Group::Project("p1".into()),
+            Group::Recent,
+        ]
+        .into_iter()
+        .map(|g| row(Action::Project(g, false)).id())
+        .collect();
+        assert!(
+            ids.iter().all(|id| id.starts_with("tree-project-")),
+            "{ids:?}"
+        );
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
     }
 }
 
