@@ -46,6 +46,17 @@ pub fn check() -> Result<Update, String> {
         .map_err(|_| "Could not read the update check from ox.".into())
 }
 
+#[derive(Clone, Deserialize)]
+pub struct FinderInstall {
+    pub bundle: std::path::PathBuf,
+    pub store: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+pub fn finder_install() -> Option<FinderInstall> {
+    serde_json::from_slice(&output(&["update", "--desktop-update-location"]).ok()?).ok()?
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Candidate {
     pub version: String,

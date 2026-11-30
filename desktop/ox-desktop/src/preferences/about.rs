@@ -30,7 +30,7 @@ impl About {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
-        if crate::updates::managed(cx) {
+        if crate::updates::supported(cx) {
             crate::updates::perform_action(cx);
             return;
         }
@@ -76,7 +76,7 @@ impl About {
             ),
             Err(e) => (format!("OX Desktop {VERSION} · {e}"), true),
         };
-        let (action, enabled) = if crate::updates::managed(cx) {
+        let (action, enabled) = if crate::updates::supported(cx) {
             crate::updates::action_label(cx)
         } else if self.checking {
             ("Checking…", false)
@@ -117,7 +117,7 @@ impl About {
                 ))
             })
             .children(
-                (if crate::updates::managed(cx) {
+                (if crate::updates::supported(cx) {
                     Some(crate::updates::about(cx))
                 } else {
                     self.notice.clone()

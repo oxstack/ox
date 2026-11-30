@@ -33,14 +33,20 @@ fn archive(target: &str) -> Result<&'static str, RelayError> {
 }
 
 fn pending(store: &Path) -> Option<Candidate> {
-    let (base, candidate): (PathBuf, Candidate) =
-        serde_json::from_reader(File::open(store.join("pending.json")).ok()?).ok()?;
     let current = store.join("current").canonicalize().ok()?;
+    let (base, candidate) = read_pending::<PathBuf>(store)?;
     if current != base && current != candidate.generation(store).ok()? {
         return None;
     }
+    Some(candidate)
+}
+
+fn read_pending<B: serde::de::DeserializeOwned>(store: &Path) -> Option<(B, Candidate)> {
+    let (base, candidate): (B, Candidate) =
+        serde_json::from_reader(File::open(store.join("pending.json")).ok()?).ok()?;
     let generation = candidate.generation(store).ok()?;
-    (fs::read_to_string(generation.join(".ready")).ok()? == candidate.version).then_some(candidate)
+    (fs::read_to_string(generation.join(".ready")).ok()? == candidate.version)
+        .then_some((base, candidate))
 }
 
 pub(super) fn pending_version(store: &Path) -> Option<String> {
@@ -80,13 +86,21 @@ fn active_caller(store: &Path) -> Result<bool, RelayError> {
 }
 
 fn host_restart(store: &Path, version: &str, stopped_host: Option<File>) -> Result<(), RelayError> {
+    restart_host_binary(&active_binary(store, "ox-host"), version, stopped_host)
+}
+
+fn restart_host_binary(
+    binary: &Path,
+    version: &str,
+    stopped_host: Option<File>,
+) -> Result<(), RelayError> {
     // The desktop passed the daemon's ownership lock on stdin. Release it
     // after switching, before marker recovery can start the newly selected host.
     if let Some(lock) = stopped_host {
         lock.unlock()?;
     }
 
-    let output = Process::new(active_binary(store, "ox-host"))
+    let output = Process::new(binary)
         .arg("restart-if-updated")
         .output().map_err(|e| format!("OX {version} is installed. Could not start the session host: {e}. Retry the restart."))?;
     if !output.status.success() {
@@ -211,6 +225,17 @@ async fn stage(
     update: &Update,
 ) -> Result<Candidate, RelayError> {
     let base = store.join("current").canonicalize()?;
+    stage_for_installation(store, &base, Some(&base), client, url, update).await
+}
+
+async fn stage_for_installation(
+    store: &Path,
+    base: &impl Serialize,
+    active_generation: Option<&Path>,
+    client: &Client,
+    url: &str,
+    update: &Update,
+) -> Result<Candidate, RelayError> {
     let candidate = Candidate {
         version: update.version.clone(),
         digest: hex::encode(update.sha256),
@@ -249,7 +274,7 @@ async fn stage(
         File::create(unpack.path().join(".in-use"))?;
         fs::write(unpack.path().join(".ready"), &update.version)?;
         if generation.exists() {
-            if generation == base {
+            if Some(generation.as_path()) == active_generation {
                 return Err("Cannot replace the running OX package. Rerun the installer.".into());
             }
             let lease = File::options()
@@ -270,10 +295,13 @@ async fn stage(
         return Err("Cached OX package has an unexpected version.".into());
     }
     let mut record = tempfile::NamedTempFile::new_in(store)?;
-    serde_json::to_writer(record.as_file_mut(), &(&base, &candidate))?;
+    serde_json::to_writer(record.as_file_mut(), &(base, &candidate))?;
     record.persist(store.join("pending.json"))?;
     Ok(candidate)
 }
+
+#[cfg(target_os = "macos")]
+pub(super) mod dmg;
 
 fn verify_package(root: &Path, version: &str) -> Result<(), RelayError> {
     #[cfg(target_os = "macos")]
@@ -459,6 +487,41 @@ async fn stage_for_caller(store: &Path, background: bool) -> Result<Option<Candi
     record_check(store, prepare(store, channel).await)
 }
 
+fn command_lock(
+    store: &Path,
+    background: bool,
+    opportunistic: bool,
+) -> Result<Option<File>, RelayError> {
+    if opportunistic {
+        let file = open_lock_file(store)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                println!("busy");
+                Ok(None)
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    } else {
+        store_lock(store, background).map(Some)
+    }
+}
+
+fn stopped_host_arg(
+    args: &[OsString],
+    opportunistic: bool,
+) -> Result<(&[OsString], Option<File>), RelayError> {
+    if opportunistic && args.last().is_some_and(|s| s == "--host-stopped") {
+        use std::os::fd::AsFd;
+        Ok((
+            &args[..args.len() - 1],
+            Some(File::from(std::io::stdin().as_fd().try_clone_to_owned()?)),
+        ))
+    } else {
+        Ok((args, None))
+    }
+}
+
 pub(super) async fn command(
     store: &Path,
     command: &std::ffi::OsStr,
@@ -466,29 +529,10 @@ pub(super) async fn command(
 ) -> Result<u8, RelayError> {
     let background = args.len() == 1 && args[0] == "--background";
     let opportunistic = command == "--try-apply-desktop" || command == "--try-select-host-update";
-    let _lock = if opportunistic {
-        let file = open_lock_file(store)?;
-        match file.try_lock() {
-            Ok(()) => file,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                println!("busy");
-                return Ok(0);
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-    } else {
-        store_lock(store, background)?
+    let Some(_lock) = command_lock(store, background, opportunistic)? else {
+        return Ok(0);
     };
-    let (args, stopped_host) =
-        if opportunistic && args.last().is_some_and(|s| s == "--host-stopped") {
-            use std::os::fd::AsFd;
-            (
-                &args[..args.len() - 1],
-                Some(File::from(std::io::stdin().as_fd().try_clone_to_owned()?)),
-            )
-        } else {
-            (args, None)
-        };
+    let (args, stopped_host) = stopped_host_arg(args, opportunistic)?;
     if background && !automatic_enabled() {
         println!("null");
         return Ok(0);
@@ -624,7 +668,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn archive_fixture(dir: &Path) -> Vec<u8> {
+    pub(super) fn archive_fixture(dir: &Path) -> Vec<u8> {
         let bin = dir.join(BIN_DIR);
         fs::create_dir_all(&bin).unwrap();
         fs::write(
