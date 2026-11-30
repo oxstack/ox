@@ -1,7 +1,9 @@
-//! Setup for approval alerts from the currently paired host.
+//! Setup for alerts from the currently paired host: the phone's opt-in, the
+//! kinds of alert it wants, and the offer shown until it has chosen.
 
-use super::{Mobile, button};
+use super::{Mobile, Screen, button};
 use crate::{
+    alert_settings::{self, Event, Preferences},
     arcade::{self, Palette, Tone},
     push::{
         self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent,
@@ -10,8 +12,8 @@ use crate::{
     },
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder, rgb,
+    AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
+    Window, div, prelude::FluentBuilder, rgb,
 };
 use gpui_component::Disableable as _;
 use std::time::Duration;
@@ -33,6 +35,13 @@ pub(super) struct Notifications {
     task: Option<Task<()>>,
     poll: Option<Task<()>>,
     checks_remaining: u8,
+    /// The host's record of which kinds this phone wants, once read.
+    preferences: Option<Preferences>,
+    /// One preferences request at a time: a second edit waits for the first
+    /// answer, which is what its control shows.
+    preferences_busy: bool,
+    preferences_task: Option<Task<()>>,
+    host_push_task: Option<Task<()>>,
 }
 
 impl Notifications {
@@ -71,7 +80,7 @@ impl Notifications {
             return "Checking approval alerts…";
         }
         match self.host {
-            Some(HostStatus::NotConfigured) => "This host has not configured push alerts.",
+            Some(HostStatus::NotConfigured) => "Push alerts are off on this host.",
             Some(HostStatus::Enabled) if self.intent == Some(Intent::Off) => {
                 "Off on this phone. Check again to update the host."
             }
@@ -116,7 +125,7 @@ impl Mobile {
                 }
                 Some(HostStatus::Pending) => (Tone::Warning, "PENDING"),
                 Some(HostStatus::Enabled) => (Tone::Warning, "CHECK PHONE"),
-                Some(HostStatus::NotConfigured) => (Tone::Muted, "UNCONFIGURED"),
+                Some(HostStatus::NotConfigured) => (Tone::Muted, "HOST OFF"),
                 _ => (Tone::Muted, "OFF"),
             }
         };
@@ -139,14 +148,14 @@ impl Mobile {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(arcade::eyebrow(p, Tone::Accent, "APPROVAL ALERTS", cx))
+                    .child(arcade::eyebrow(p, Tone::Accent, "NOTIFICATIONS", cx))
                     .child(arcade::status_pill(p, pill_tone, pill_label, cx)),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(p.muted))
-                    .child("Get a notification when this host needs your approval."),
+                    .child("Get a notification when this host needs you or a session ends."),
             )
             .when(needs_banner, |card| {
                 card.child(arcade::banner(
@@ -194,6 +203,18 @@ impl Mobile {
                             )
                         },
                     )
+                    .when(
+                        alerts.host == Some(HostStatus::NotConfigured) && !alerts.busy,
+                        |row| {
+                            row.child(
+                                button("turn-on-host-push", "Turn on for this host").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.turn_on_host_push(window, cx)
+                                    }),
+                                ),
+                            )
+                        },
+                    )
                     .child(
                         button("check-approval-alert-status", "Check again")
                             .disabled(alerts.busy)
@@ -202,6 +223,168 @@ impl Mobile {
                             ),
                     ),
             )
+            .when_some(
+                alerts.preferences.filter(|_| alerts.can_disable()),
+                |card, preferences| {
+                    card.child(arcade::section_rule(p, "NOTIFY ME ABOUT", cx))
+                        .child(
+                            // Wraps at large text sizes; each control is a full
+                            // touch target and says what it is set to.
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(Event::ALL.map(|event| {
+                                    let next = !preferences.get(event);
+                                    button(event.control_id(), preferences.control_label(event))
+                                        .disabled(alerts.preferences_busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.alert_preferences(Some((event, next)), window, cx)
+                                        }))
+                                })),
+                        )
+                },
+            )
+    }
+
+    /// Offered on the home screen until this phone has said yes or no for
+    /// this pairing. Saying no is one tap and is not asked again.
+    pub(super) fn alert_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let alerts = &self.notifications;
+        if self.screen != Screen::Projects
+            || self.client.is_none()
+            || alerts.error.is_some()
+            || !alert_settings::offer_due(
+                alerts.host == Some(HostStatus::Disabled),
+                alerts.intent.is_some(),
+            )
+        {
+            return None;
+        }
+        let p = Palette::get(cx);
+        Some(
+            arcade::card(p)
+                .child(arcade::eyebrow(p, Tone::Accent, "NOTIFICATIONS", cx))
+                .child(div().text_sm().text_color(rgb(p.fg)).child(
+                    "Get a notification when a session needs your approval, asks a question or ends.",
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child("Choose which ones later in Host settings."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            // Home's primary actions are its two start buttons
+                            // (DESIGN.md), so this optional offer is secondary.
+                            button("offer-turn-on-alerts", "Turn on")
+                                .disabled(alerts.busy)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.set_alerts(Intent::On, window, cx)
+                                })),
+                        )
+                        .child(button("offer-decline-alerts", "Not now").on_click(
+                            cx.listener(|app, _, _, cx| app.decline_alerts(cx)),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Record a no without a host request: the phone was never enrolled.
+    fn decline_alerts(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        if Intent::Off.save(client).is_err() {
+            self.notifications.error =
+                Some("Could not save approval alert settings on this phone.");
+        } else {
+            self.notifications.intent = Some(Intent::Off);
+        }
+        cx.notify();
+    }
+
+    /// Read which kinds this phone gets, or change one.
+    fn alert_preferences(
+        &mut self,
+        change: Option<(Event, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.notifications.preferences_busy {
+            return;
+        }
+        self.notifications.preferences_busy = true;
+        let binding = client.local_pairing_id().to_owned();
+        let epoch = self.pairing_epoch;
+        let task = cx.background_spawn(async move { alert_settings::preferences(&client, change) });
+        self.notifications.preferences_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.notifications.preferences_busy = false;
+                match result {
+                    Ok(preferences) => app.notifications.preferences = Some(preferences),
+                    // A failed read leaves the kinds hidden; a failed change
+                    // leaves them as they were and says so.
+                    Err(_) if change.is_some() => {
+                        app.notifications.error =
+                            Some("Could not change this host's alert preferences.");
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Turn the host's push service on from the phone, then read its status.
+    fn turn_on_host_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let epoch = self.pairing_epoch;
+        self.notifications.error = None;
+        let task = cx.background_spawn(async move { alert_settings::turn_on_host_push(&client) });
+        self.notifications.host_push_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => app.check_alerts(window, cx),
+                    Err(_) => {
+                        app.notifications.error =
+                            Some("Could not turn push alerts on for this host.");
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub(super) fn bind_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,6 +476,10 @@ impl Mobile {
         self.notifications.error = None;
         self.refresh_alert_permission();
         self.enrollment(EnrollmentCommand::Status, window, cx);
+        // A read that failed while pairing is tried again with each check.
+        if self.notifications.preferences.is_none() {
+            self.alert_preferences(None, window, cx);
+        }
     }
 
     fn refresh_alert_permission(&mut self) {

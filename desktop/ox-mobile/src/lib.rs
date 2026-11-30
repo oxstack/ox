@@ -17,6 +17,9 @@ mod android_alerts;
 pub mod android_fcm;
 #[cfg(target_os = "android")]
 mod android_qr;
+// Its host requests are made from the iOS screen only.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod alert_settings;
 mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
