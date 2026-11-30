@@ -6,9 +6,7 @@ on:
       - 'mobile-push-worker/**'
       - '.github/workflows/mobile-push-worker.yml'
   push:
-    # The claude/ branch is here for the first deployment only. Remove it
-    # before this merges.
-    branches: [main, claude/eager-goldberg-hscctt]
+    branches: [main]
     paths:
       - 'mobile-push-worker/**'
       - '.github/workflows/mobile-push-worker.yml'
