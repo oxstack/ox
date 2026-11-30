@@ -17,6 +17,11 @@
 //! - Requests and responses are bounded, redirects are not followed and the
 //!   notification expiry is checked against the local clock before sending.
 //!
+//! A configuration without a credential names the stateless push worker
+//! (`mobile-push-worker/README.md`) instead. That worker keeps no
+//! registration, so registering and revoking are local and each alert carries
+//! the phone's routing token to `POST /v2/push`.
+//!
 //! This slice is only the wire client: app enrollment, the settings/config
 //! file and the approval host integration are separate.
 
@@ -51,13 +56,15 @@ const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 const REGISTRATIONS: &str = "/v1/registrations";
 const NOTIFICATIONS: &str = "/v1/notifications";
+const PUSH: &str = "/v2/push";
 
-/// Trusted host configuration: one canonical HTTPS origin and one bearer
-/// credential, both supplied explicitly by the caller.
+/// Trusted host configuration: one canonical HTTPS origin and, for a
+/// self-operated relay, one bearer credential, supplied explicitly by the
+/// caller. Without a credential the origin is a stateless push worker.
 #[derive(Clone)]
 pub struct Config {
     origin: String,
-    credential: Credential,
+    credential: Option<Credential>,
     max_notification_lifetime: Duration,
 }
 
@@ -68,7 +75,16 @@ impl Config {
     pub fn new(origin: &str, credential: &str) -> Result<Self, ConfigError> {
         Ok(Self {
             origin: canonical_origin(origin).ok_or(ConfigError::Origin)?,
-            credential: Credential::parse(credential).ok_or(ConfigError::Credential)?,
+            credential: Some(Credential::parse(credential).ok_or(ConfigError::Credential)?),
+            max_notification_lifetime: DEFAULT_MAX_NOTIFICATION_LIFETIME,
+        })
+    }
+
+    /// A stateless push worker at `origin`, which takes no host credential.
+    pub fn stateless(origin: &str) -> Result<Self, ConfigError> {
+        Ok(Self {
+            origin: canonical_origin(origin).ok_or(ConfigError::Origin)?,
+            credential: None,
             max_notification_lifetime: DEFAULT_MAX_NOTIFICATION_LIFETIME,
         })
     }
@@ -181,6 +197,11 @@ pub enum Error {
     /// The host enqueue window is full. `retry_after` is the relay's whole
     /// seconds when present and within the bound; this client does not retry.
     RateLimited { retry_after: Option<Duration> },
+    /// The push provider no longer knows the routing token. Only the
+    /// stateless worker reports this.
+    InvalidToken,
+    /// The stateless worker could not hand the alert to the push provider.
+    NotDelivered,
     /// Unexpected handler failure at the relay.
     Internal,
     /// The relay store failed or is closed.
@@ -213,6 +234,8 @@ impl fmt::Display for Error {
             Self::UnsupportedMediaType => "the approval relay rejected the content type",
             Self::ProviderUnavailable => "the approval relay does not support this push provider",
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
+            Self::InvalidToken => "the push provider no longer knows this phone",
+            Self::NotDelivered => "the approval relay could not deliver the alert",
             Self::Internal => "the approval relay failed the request",
             Self::StoreUnavailable => "the approval relay store is unavailable",
             Self::UnexpectedStatus(_) => "the approval relay returned an unexpected status",
@@ -363,6 +386,16 @@ pub struct Notification {
     event_ref: EventRef,
     expires_at: i64,
     registration_version: Option<u64>,
+    route: Option<Route>,
+}
+
+/// Where a stateless worker sends the alert. A relay with a credential holds
+/// this itself and never receives it with an alert.
+#[derive(Clone)]
+struct Route {
+    provider: Provider,
+    routing_token: RoutingToken,
+    pairing_hint: Option<String>,
 }
 
 impl Notification {
@@ -380,6 +413,7 @@ impl Notification {
                 event_ref,
                 expires_at,
                 registration_version: None,
+                route: None,
             })
             .ok_or(Invalid::ExpiresAt)
     }
@@ -393,6 +427,23 @@ impl Notification {
         }
         self.registration_version = Some(version);
         Ok(self)
+    }
+
+    /// Carry the phone's provider and routing token, and the optional pairing
+    /// hint, for a stateless worker. A relay with a credential is never sent
+    /// them.
+    pub fn with_route(
+        mut self,
+        provider: Provider,
+        routing_token: RoutingToken,
+        pairing_hint: Option<String>,
+    ) -> Self {
+        self.route = Some(Route {
+            provider,
+            routing_token,
+            pairing_hint,
+        });
+        self
     }
 
     /// The installation this alert is addressed to. It is the opaque relay
@@ -424,6 +475,7 @@ impl fmt::Debug for Notification {
             .field("event_ref", &self.event_ref)
             .field("expires_at", &self.expires_at)
             .field("registration_version", &self.registration_version)
+            .field("route", &self.route.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -450,7 +502,8 @@ pub enum QueueStatus {
 pub struct Client {
     origin: String,
     max_notification_lifetime: Duration,
-    authorization: HeaderValue,
+    /// `None` for a stateless worker.
+    authorization: Option<HeaderValue>,
     http: reqwest::Client,
 }
 
@@ -458,8 +511,14 @@ impl Client {
     /// Build the HTTPS transport. Redirects are never followed, the scheme is
     /// pinned to HTTPS and both connecting and the whole request are bounded.
     pub fn new(config: Config) -> std::io::Result<Self> {
-        let authorization = HeaderValue::from_str(&format!("Bearer {}", config.credential.0))
-            .map_err(|_| std::io::Error::other("approval relay credential"))?;
+        let authorization = config
+            .credential
+            .as_ref()
+            .map(|credential| {
+                HeaderValue::from_str(&format!("Bearer {}", credential.0))
+                    .map_err(|_| std::io::Error::other("approval relay credential"))
+            })
+            .transpose()?;
         let http = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -474,8 +533,14 @@ impl Client {
         Ok(Self::with_http(config, authorization, http))
     }
 
-    fn with_http(config: Config, mut authorization: HeaderValue, http: reqwest::Client) -> Self {
-        authorization.set_sensitive(true);
+    fn with_http(
+        config: Config,
+        mut authorization: Option<HeaderValue>,
+        http: reqwest::Client,
+    ) -> Self {
+        if let Some(authorization) = &mut authorization {
+            authorization.set_sensitive(true);
+        }
         Self {
             origin: config.origin,
             max_notification_lifetime: config.max_notification_lifetime,
@@ -487,8 +552,20 @@ impl Client {
     fn matches_config(&self, config: &Config) -> bool {
         self.origin == config.origin
             && self.max_notification_lifetime == config.max_notification_lifetime
-            && self.authorization.as_bytes().strip_prefix(b"Bearer ")
-                == Some(config.credential.0.as_bytes())
+            && match (&self.authorization, &config.credential) {
+                (Some(authorization), Some(credential)) => {
+                    authorization.as_bytes().strip_prefix(b"Bearer ")
+                        == Some(credential.0.as_bytes())
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Whether this client talks to a stateless worker: no credential, no
+    /// registration at the far end, and the routing token sent with each alert.
+    pub fn is_stateless(&self) -> bool {
+        self.authorization.is_none()
     }
 
     /// The furthest ahead a queued notification may expire. A caller that
@@ -517,6 +594,11 @@ impl Client {
         installation: &Installation,
         order: Option<MutationOrder>,
     ) -> Result<RegistrationStatus, Error> {
+        // A stateless worker keeps no registration: the host's own record is
+        // the whole enrollment.
+        if self.is_stateless() {
+            return Ok(RegistrationStatus::Registered);
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -571,6 +653,11 @@ impl Client {
         installation_id: &InstallationId,
         order: Option<MutationOrder>,
     ) -> Result<RevocationStatus, Error> {
+        // Nothing to revoke at a stateless worker: once the host drops the
+        // routing token, no alert can be addressed to the phone.
+        if self.is_stateless() {
+            return Ok(RevocationStatus::Revoked);
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -613,6 +700,9 @@ impl Client {
         if notification.expires_at.saturating_sub(now) > lifetime {
             return Err(Error::ExpiryTooFar);
         }
+        if self.is_stateless() {
+            return self.push(notification).await;
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -645,23 +735,72 @@ impl Client {
         }
     }
 
-    async fn exchange(
-        &self,
-        method: Method,
-        path: &str,
-        body: Vec<u8>,
-        expected: reqwest::StatusCode,
-        version: Option<u64>,
-    ) -> Result<Status, Error> {
+    /// `POST /v2/push` at a stateless worker. One answer per alert: the
+    /// worker has handed it to the push provider, or it has not.
+    async fn push(&self, notification: &Notification) -> Result<QueueStatus, Error> {
+        let Some(route) = &notification.route else {
+            return Err(Error::BadRequest);
+        };
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            provider: Provider,
+            routing_token: &'a str,
+            event_ref: &'a str,
+            expires_at: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pairing_hint: Option<&'a str>,
+        }
+        let body = serde_json::to_vec(&Body {
+            provider: route.provider,
+            routing_token: &route.routing_token.0,
+            event_ref: &notification.event_ref.0,
+            expires_at: notification.expires_at,
+            pairing_hint: route.pairing_hint.as_deref(),
+        })
+        .map_err(|_| Error::UnexpectedResponse)?;
+        let response = self.send(Method::POST, PUSH, body).await?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(retry_after);
+        if status != 200 {
+            return Err(match status {
+                400 => Error::BadRequest,
+                404 => Error::NotFound,
+                405 => Error::MethodNotAllowed,
+                410 => Error::InvalidToken,
+                413 => Error::PayloadTooLarge,
+                422 => Error::Expired,
+                429 => Error::RateLimited { retry_after },
+                502 | 503 => Error::NotDelivered,
+                code => Error::UnexpectedStatus(code),
+            });
+        }
+        #[derive(Deserialize)]
+        struct Delivered {
+            status: String,
+        }
+        let body = bounded_body(response).await?;
+        match serde_json::from_slice::<Delivered>(&body) {
+            Ok(reply) if reply.status == "delivered" => Ok(QueueStatus::Queued),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    async fn send(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response, Error> {
         if body.len() > MAX_REQUEST_BYTES {
             return Err(Error::RequestTooLarge);
         }
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, self.authorization.clone());
+        if let Some(authorization) = &self.authorization {
+            headers.insert(AUTHORIZATION, authorization.clone());
+        }
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let response = self
-            .http
+        self.http
             .request(method, format!("{}{}", self.origin, path))
             .headers(headers)
             .body(body)
@@ -673,7 +812,18 @@ impl Client {
                 } else {
                     Error::Transport
                 }
-            })?;
+            })
+    }
+
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        expected: reqwest::StatusCode,
+        version: Option<u64>,
+    ) -> Result<Status, Error> {
+        let response = self.send(method, path, body).await?;
         let status = response.status();
         let retry_after = response
             .headers()

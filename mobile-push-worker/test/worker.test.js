@@ -1,0 +1,278 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, verify } from 'node:crypto';
+import { test } from 'node:test';
+
+import {
+  NOTIFICATION_BODY,
+  NOTIFICATION_TITLE,
+  handle,
+  signProviderToken,
+} from '../src/worker.js';
+
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const KEY_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const NOW = 1_800_000_000_000;
+const TOKEN = 'ab'.repeat(32);
+const EVENT_REF = 'A'.repeat(43);
+const HINT = 'AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ';
+
+function fakeKv() {
+  const values = new Map();
+  return {
+    values,
+    async get(key, type) {
+      const value = values.get(key);
+      return value === undefined ? null : type === 'json' ? JSON.parse(value) : value;
+    },
+    async put(key, value) {
+      values.set(key, value);
+    },
+    async delete(key) {
+      values.delete(key);
+    },
+  };
+}
+
+// Each test gets its own key id, so the isolate's in-memory token of one test
+// is never the token of another.
+let nextKey = 0;
+function env(extra = {}) {
+  nextKey += 1;
+  return {
+    APNS_KEY_P8: KEY_PEM,
+    APNS_KEY_ID: `KEY${String(nextKey).padStart(7, '0')}`,
+    APNS_TEAM_ID: 'TEAM123456',
+    APNS_TOPIC: 'dev.ox.mobile',
+    TOKENS: fakeKv(),
+    ...extra,
+  };
+}
+
+function alert(extra = {}) {
+  return { provider: 'apns', routingToken: TOKEN, eventRef: EVENT_REF, expiresAt: NOW + 120_000, ...extra };
+}
+
+function post(body, path = '/v2/push') {
+  return new Request(`https://push.example${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+function apns(status = 200, body = '') {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(status === 200 ? null : body, { status });
+  };
+  return { calls, fetch };
+}
+
+async function run(request, environment, provider, now = NOW) {
+  const response = await handle(request, environment, { fetch: provider.fetch, now: () => now });
+  return { status: response.status, body: await response.json() };
+}
+
+test('a valid alert is signed and forwarded with the fixed copy', async () => {
+  const provider = apns();
+  const environment = env();
+  const result = await run(post(alert({ pairingHint: HINT })), environment, provider);
+  assert.deepEqual(result, { status: 200, body: { status: 'delivered' } });
+
+  assert.equal(provider.calls.length, 1);
+  const { url, init } = provider.calls[0];
+  assert.equal(url, `https://api.push.apple.com/3/device/${TOKEN}`);
+  assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'manual');
+  assert.equal(init.headers['apns-topic'], 'dev.ox.mobile');
+  assert.equal(init.headers['apns-push-type'], 'alert');
+  assert.equal(init.headers['apns-priority'], '10');
+  assert.equal(init.headers['apns-expiration'], String((NOW + 120_000) / 1000));
+  assert.equal(init.headers['apns-collapse-id'], EVENT_REF);
+  assert.deepEqual(JSON.parse(init.body), {
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    ox: { approval_ref: EVENT_REF, pairing_hint: HINT },
+  });
+
+  const [head, claims, signature] = init.headers.authorization.replace(/^bearer /, '').split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(head, 'base64url')), { alg: 'ES256', kid: environment.APNS_KEY_ID });
+  assert.deepEqual(JSON.parse(Buffer.from(claims, 'base64url')), { iss: 'TEAM123456', iat: NOW / 1000 });
+  assert.ok(
+    verify(
+      'sha256',
+      Buffer.from(`${head}.${claims}`),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      Buffer.from(signature, 'base64url'),
+    ),
+  );
+});
+
+test('the pairing hint is optional and a long reference sends no collapse id', async () => {
+  const provider = apns();
+  const longRef = 'B'.repeat(65);
+  await run(post(alert({ eventRef: longRef })), env(), provider);
+  const { init } = provider.calls[0];
+  assert.equal('apns-collapse-id' in init.headers, false);
+  assert.deepEqual(JSON.parse(init.body).ox, { approval_ref: longRef });
+});
+
+test('the provider token is reused from KV and re-signed after 45 minutes', async () => {
+  const provider = apns();
+  const environment = env();
+  const authorization = () => provider.calls.at(-1).init.headers.authorization;
+
+  await run(post(alert()), environment, provider);
+  const first = authorization();
+  assert.equal(environment.TOKENS.values.size, 1);
+
+  const later = NOW + 44 * 60_000;
+  await run(post(alert({ expiresAt: later + 60_000 })), environment, provider, later);
+  assert.equal(authorization(), first);
+
+  const stale = NOW + 46 * 60_000;
+  await run(post(alert({ expiresAt: stale + 60_000 })), environment, provider, stale);
+  assert.notEqual(authorization(), first);
+});
+
+test('a second isolate takes the token another one stored', async () => {
+  const stored = await signProviderToken(
+    { key: KEY_PEM, keyId: 'SHAREDKEY1', teamId: 'TEAM123456' },
+    NOW - 60_000,
+  );
+  const environment = env({ APNS_KEY_ID: 'SHAREDKEY1' });
+  await environment.TOKENS.put('apns-jwt:SHAREDKEY1', JSON.stringify({ token: stored, issuedAtMs: NOW - 60_000 }));
+  const provider = apns();
+  await run(post(alert()), environment, provider);
+  assert.equal(provider.calls[0].init.headers.authorization, `bearer ${stored}`);
+});
+
+test('provider answers map to fixed words', async () => {
+  const cases = [
+    [400, '{"reason":"BadDeviceToken"}', 410, { status: 'invalid_token', reason: 'BadDeviceToken' }],
+    [410, '{"reason":"Unregistered"}', 410, { status: 'invalid_token', reason: 'Unregistered' }],
+    [403, '{"reason":"InvalidProviderToken"}', 503, { status: 'provider_auth', reason: 'InvalidProviderToken' }],
+    [429, '{"reason":"TooManyRequests"}', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [500, 'oops', 503, { status: 'transient', reason: 'provider_unavailable' }],
+    [400, '{"reason":"a token or other provider text"}', 502, { status: 'provider_rejected', reason: 'bad_request' }],
+  ];
+  for (const [status, body, expected, json] of cases) {
+    const result = await run(post(alert()), env(), apns(status, body));
+    assert.deepEqual(result, { status: expected, body: json }, body);
+  }
+});
+
+test('an expired provider token is dropped so the next alert signs again', async () => {
+  const environment = env();
+  const result = await run(post(alert()), environment, apns(403, '{"reason":"ExpiredProviderToken"}'));
+  assert.equal(result.body.reason, 'ExpiredProviderToken');
+  assert.equal(environment.TOKENS.values.size, 0);
+});
+
+test('a network failure is transient', async () => {
+  const provider = { fetch: async () => { throw new TypeError('connection lost'); } };
+  const result = await run(post(alert()), env(), provider);
+  assert.deepEqual(result, { status: 503, body: { status: 'transient', reason: 'provider_unreachable' } });
+});
+
+test('malformed input never reaches the provider', async () => {
+  const bad = [
+    'not json',
+    '[]',
+    alert({ title: 'caller text' }),
+    alert({ provider: 'fcm' }),
+    alert({ routingToken: 'AB'.repeat(32) }),
+    alert({ routingToken: `${TOKEN}/../x` }),
+    alert({ eventRef: 'short' }),
+    alert({ expiresAt: '1' }),
+    alert({ expiresAt: NOW + 11 * 60_000 }),
+    alert({ pairingHint: 'x' }),
+    'x'.repeat(5000),
+  ];
+  for (const body of bad) {
+    const provider = apns();
+    const result = await run(post(body), env(), provider);
+    assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } }, JSON.stringify(body));
+    assert.equal(provider.calls.length, 0);
+  }
+});
+
+test('an expired alert, a wrong path or method and a missing key are refused', async () => {
+  const provider = apns();
+  assert.equal((await run(post(alert({ expiresAt: NOW })), env(), provider)).body.status, 'expired');
+  assert.equal((await run(post(alert(), '/v1/notifications'), env(), provider)).status, 404);
+  assert.equal((await run(new Request('https://push.example/v2/push'), env(), provider)).status, 405);
+  assert.deepEqual(await run(post(alert()), env({ APNS_KEY_P8: undefined }), provider), {
+    status: 503,
+    body: { status: 'not_configured' },
+  });
+  assert.equal(provider.calls.length, 0);
+});
+
+test('the rate limit binding is applied per client address when present', async () => {
+  const keys = [];
+  const RATE_LIMIT = { limit: async ({ key }) => (keys.push(key), { success: false }) };
+  const request = post(alert());
+  request.headers.set('cf-connecting-ip', '203.0.113.7');
+  const provider = apns();
+  const result = await run(request, env({ RATE_LIMIT }), provider);
+  assert.deepEqual(result, { status: 429, body: { status: 'rate_limited' } });
+  assert.deepEqual(keys, ['203.0.113.7']);
+  assert.equal(provider.calls.length, 0);
+});
+
+test('a body with no declared length is cut off at the limit', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      pulled += 1;
+      controller.enqueue(new Uint8Array(1024).fill(0x20));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const request = new Request('https://push.example/v2/push', { method: 'POST', body, duplex: 'half' });
+  assert.equal(request.headers.get('content-length'), null);
+  const provider = apns();
+  const result = await run(request, env(), provider);
+  assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } });
+  assert.ok(cancelled);
+  assert.ok(pulled <= 8, `read ${pulled} KiB of an endless body`);
+  assert.equal(provider.calls.length, 0);
+});
+
+test('requests that overlap on a cold start share one provider token', async () => {
+  const provider = apns();
+  const environment = env();
+  let writes = 0;
+  const put = environment.TOKENS.put.bind(environment.TOKENS);
+  environment.TOKENS.put = async (...args) => {
+    writes += 1;
+    return put(...args);
+  };
+  await Promise.all(Array.from({ length: 8 }, () => run(post(alert()), environment, provider)));
+  const tokens = new Set(provider.calls.map((call) => call.init.headers.authorization));
+  assert.equal(provider.calls.length, 8);
+  assert.equal(tokens.size, 1);
+  assert.equal(writes, 1);
+});
+
+test('an alert that expires while the provider token is fetched is not sent', async () => {
+  const provider = apns();
+  const environment = env();
+  let clock = NOW;
+  const get = environment.TOKENS.get.bind(environment.TOKENS);
+  environment.TOKENS.get = async (...args) => {
+    clock += 1000;
+    return get(...args);
+  };
+  const response = await handle(post(alert({ expiresAt: NOW + 500 })), environment, {
+    fetch: provider.fetch,
+    now: () => clock,
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { status: 'expired' });
+  assert.equal(provider.calls.length, 0);
+});

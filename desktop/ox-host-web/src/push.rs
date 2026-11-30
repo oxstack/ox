@@ -558,7 +558,10 @@ fn native_expiry(lifetime: Duration) -> Option<i64> {
 ///
 /// The enqueue body carries only the relay installation id, the opaque ask
 /// reference and a short expiry. Titles, prompts, paths, threads, bearer
-/// credentials and provider routing tokens never reach it. Each phone gets at
+/// credentials and provider routing tokens never reach it. A stateless worker
+/// has no registration to look the phone up in, so its body carries the
+/// provider, the routing token and the pairing hint in place of the
+/// installation id. Each phone gets at
 /// most one attempt per ask: the client does not retry, and a repeated
 /// `(installation, reference)` is a relay-side duplicate.
 async fn native_notifications<F>(
@@ -597,9 +600,10 @@ async fn native_notifications<F>(
             // Re-read the enrollment immediately before the send. A rotation
             // keeps the installation id but moves the durable generation, so
             // both have to match.
-            let Some((current, generation)) = service.current_delivery(&target.device).await else {
+            let Some(delivery) = service.current_delivery(&target.device).await else {
                 continue;
             };
+            let (current, generation) = (delivery.installation_id().clone(), delivery.generation());
             if current != target.installation_id || generation != target.generation {
                 continue;
             }
@@ -611,11 +615,19 @@ async fn native_notifications<F>(
             let Some(expires_at) = native_expiry(relay.lifetime()) else {
                 continue;
             };
+            let hint = current.routing_hint_v1();
             let Ok(notification) = Notification::new(current, event_ref.clone(), expires_at)
                 .and_then(|notification| notification.with_registration_version(generation))
             else {
                 continue;
             };
+            // Only a stateless worker is sent the route; a relay with a
+            // credential already holds it and the client leaves it out.
+            let notification = notification.with_route(
+                delivery.provider(),
+                delivery.routing_token().clone(),
+                Some(hint),
+            );
             let mut done = ask.done.clone();
             tokio::select! {biased;
                 _ = done.changed() => break,
