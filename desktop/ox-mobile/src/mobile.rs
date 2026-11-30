@@ -995,11 +995,6 @@ impl Mobile {
             Self::check_settings_tap(window, cx);
             return app;
         }
-        #[cfg(all(target_os = "ios", target_abi = "sim"))]
-        if std::env::args_os().any(|arg| arg == "--sessions-scroll-test") {
-            app.run_session_scroll_test(window, cx);
-            return app;
-        }
         #[cfg(target_os = "ios")]
         if let Some(config) = arcade::gallery::from_env() {
             app.appearance = if config.light {
@@ -1013,6 +1008,11 @@ impl Mobile {
             app.apply_appearance(cx);
             app.gallery_scene = Some(config.scene);
             app.screen = Screen::ArcadeGallery;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--sessions-scroll-test") {
+            app.run_session_scroll_test(window, cx);
             return app;
         }
         let task = cx.background_spawn(async { remote::cached_client() });

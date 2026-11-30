@@ -38,10 +38,9 @@ impl Mobile {
                 route: scope.route.clone(),
                 provider: String::new(),
             },
-            |action, _| {
-                assert!(matches!(action, Action::SelectThread(id) if id == THREAD));
-                Ok("fixture-selection".into())
-            },
+            // The composer may fire host requests when it appears. The
+            // fixture gives them a local receipt and has no network link.
+            |_, _| Ok("scroll-fixture-request".into()),
         );
         store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
             cursor: Cursor {
@@ -104,6 +103,7 @@ impl Mobile {
                     (1..SESSIONS / 4).contains(&count),
                     "initial layout built {count} rows"
                 );
+                eprintln!("Sessions initial layout built {count} rows");
                 view.upgrade()
                     .unwrap()
                     .read(cx)
@@ -125,6 +125,7 @@ impl Mobile {
                         furthest >= SESSIONS / 2,
                         "the middle of the list never rendered"
                     );
+                    eprintln!("Sessions midpoint layout built {count} rows");
                     view.upgrade().unwrap().update(cx, |app, cx| {
                         app.screen = Screen::Conversation;
                         app.refresh_conversation(window, cx);
