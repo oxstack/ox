@@ -6917,8 +6917,12 @@ impl Mobile {
                     }),
             );
         let tools_drawer = tools_open.then(|| {
+            // Keep space for the composer while a long tool list scrolls.
             arcade::card(palette)
-                .flex_shrink_0()
+                .id("conversation-tools-drawer")
+                .min_h_0()
+                .max_h(relative(0.25))
+                .overflow_y_scroll()
                 .border_color(rgb(palette.line_strong))
                 .child(arcade::section_rule(palette, "CONVERSATION TOOLS", cx))
                 .child(
