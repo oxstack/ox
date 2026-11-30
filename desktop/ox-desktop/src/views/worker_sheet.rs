@@ -289,7 +289,8 @@ impl Workbench {
             return;
         }
         let host = self.link.remote().map(|h| h.id.clone());
-        let rules = crate::defined::rules_for(cx, &host, &self.project);
+        let found = crate::defined::rules_for(cx, &host, &self.project);
+        let rules = found.as_ref().map(|(w, routes)| (w, *routes));
         let rules_note = rules.and_then(|(w, _)| crate::defined::guardrail_note(w));
         let choice = match kind {
             LaunchKind::Worker => Choice::new(owner, &crate::defined::sheet_route(&route, rules)),

@@ -220,7 +220,7 @@ pub(crate) fn rules_for<'a>(
     host: &Option<String>,
     folder: &Path,
 ) -> Option<(
-    &'a ox_desk_core::host_protocol::ProjectWorkers,
+    ox_desk_core::host_protocol::ProjectWorkers,
     &'a [ox_desk_core::store::Route],
 )> {
     let defined = cx.try_global::<Known>()?.0.get(host)?;

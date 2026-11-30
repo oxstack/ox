@@ -10554,6 +10554,7 @@ mod tests {
         };
         assert!(list(&ask).projects.is_empty());
 
+        assert_eq!(list(&ask).projects_revision, Some(0));
         let created = ask(Client::EditProject {
             id: "create".into(),
             edit: wire::ProjectEdit::Create {
@@ -10561,23 +10562,42 @@ mod tests {
                 repository: Some("oxstack/ox".into()),
                 folders: vec![ox.clone(), scratch.clone()],
             },
+            revision: Some(0),
         });
         let Server::Projects {
             id,
             project: Some(project),
             projects,
             notes,
+            revision,
         } = created
         else {
             panic!("{created:?}")
         };
         assert_eq!(id, "create");
         assert!(notes.is_empty(), "only a repair reports notes");
+        assert_eq!(revision, Some(1));
+        // An edit made against the old revision changes nothing.
+        let stale = ask(Client::EditProject {
+            id: "stale".into(),
+            edit: wire::ProjectEdit::Pin {
+                project: project.clone(),
+                pinned: true,
+            },
+            revision: Some(0),
+        });
+        assert!(
+            matches!(&stale, Server::Error { id: Some(id), message }
+                if id == "stale" && message == "Projects changed on the host. Refresh and try again."),
+            "{stale:?}"
+        );
         assert_eq!(projects[0].id, project);
         assert_eq!(projects[0].folders, [ox.clone(), scratch.clone()]);
 
         let directory = list(&ask);
         assert_eq!(directory.projects, projects);
+        assert_eq!(directory.projects_revision, Some(1));
+        assert!(directory.projects[0].pinned_at.is_none(), "the stale pin was not saved");
         assert_eq!(
             directory
                 .checkouts
@@ -10589,6 +10609,7 @@ mod tests {
         );
 
         let refused = ask(Client::EditProject {
+            revision: None,
             id: "again".into(),
             edit: wire::ProjectEdit::Create {
                 name: "Again".into(),
@@ -10603,6 +10624,7 @@ mod tests {
         );
 
         let deleted = ask(Client::EditProject {
+            revision: None,
             id: "delete".into(),
             edit: wire::ProjectEdit::Delete { project },
         });

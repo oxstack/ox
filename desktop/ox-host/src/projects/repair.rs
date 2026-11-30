@@ -382,6 +382,7 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projects::read;
     use serde_json::json;
 
     fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -410,7 +411,9 @@ mod tests {
         let (_t, dir) = tmp();
         fs::write(dir.join(FILE), b"{\"version\":2,\"projects\":[{").unwrap();
         assert!(read(&dir).is_err());
-        let (projects, notes) = repair(&dir).unwrap();
+        let Saved {
+            projects, notes, ..
+        } = repair(&dir).unwrap();
         assert!(projects.is_empty());
         let [backup] = backups(&dir).try_into().unwrap();
         assert_eq!(
@@ -430,7 +433,8 @@ mod tests {
         );
         assert_eq!(read(&dir).unwrap(), vec![]);
         // Repairing again is a no-op that keeps no second copy.
-        assert_eq!(repair(&dir).unwrap(), (vec![], vec![]));
+        let again = repair(&dir).unwrap();
+        assert_eq!((again.projects, again.notes), (vec![], vec![]));
         assert_eq!(backups(&dir).len(), 1);
         // The CLI runs the same repair.
         fs::write(dir.join(FILE), b"not json").unwrap();
@@ -449,7 +453,9 @@ mod tests {
         }]}))
         .unwrap();
         fs::write(dir.join(FILE), &original).unwrap();
-        let (projects, notes) = repair(&dir).unwrap();
+        let Saved {
+            projects, notes, ..
+        } = repair(&dir).unwrap();
         assert_eq!(fs::read(&backups(&dir)[0]).unwrap(), original);
         let p = &projects[0];
         assert_eq!((p.id.as_str(), p.name.as_str()), ("p1", "OX"));
@@ -484,7 +490,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let (projects, notes) = repair(&dir).unwrap();
+        let Saved {
+            projects, notes, ..
+        } = repair(&dir).unwrap();
         let names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["A", "C", "D"]);
         assert_eq!(projects[0].pinned_at, Some(5));
@@ -506,10 +514,13 @@ mod tests {
     #[test]
     fn a_readable_file_is_left_as_it_is() {
         let (_t, dir) = tmp();
-        assert_eq!(repair(&dir).unwrap(), (vec![], vec![]), "no file");
+        let none = repair(&dir).unwrap();
+        assert_eq!((none.projects, none.notes, none.revision), (vec![], vec![], 0), "no file");
         let text = br#"{"version":2,"projects":[{"id":"a","name":"A","folders":["/w/a"]}]}"#;
         fs::write(dir.join(FILE), text).unwrap();
-        let (projects, notes) = repair(&dir).unwrap();
+        let Saved {
+            projects, notes, ..
+        } = repair(&dir).unwrap();
         assert_eq!((projects.len(), notes.len()), (1, 0));
         assert_eq!(fs::read(dir.join(FILE)).unwrap(), text);
         assert!(backups(&dir).is_empty());
