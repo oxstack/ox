@@ -46,6 +46,7 @@ for runtime in reversed(runtimes):
 sys.exit("An iOS 27 runtime with a supported iPhone is required.")
 ')"
 read -r type runtime <<< "$config"
+printf 'iOS simulator device type: %s (%s)\n' "$type" "$runtime"
 device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
 "${simctl[@]}" boot "$device"
 "${simctl[@]}" bootstatus "$device" -b

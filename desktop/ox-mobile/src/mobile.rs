@@ -322,6 +322,8 @@ struct PreviewKey {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    settings_test: bool,
     /// This phone's choice, applied to the GPUI theme and the native surfaces.
     appearance: Appearance,
     appearance_back: Screen,
@@ -754,6 +756,8 @@ impl Mobile {
         };
         let mut app = Self {
             screen: Screen::Pair,
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            settings_test: false,
             appearance,
             appearance_back: Screen::Pair,
             text_size,
@@ -964,7 +968,7 @@ impl Mobile {
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         if std::env::args_os().any(|arg| arg == "--settings-test") {
             app.screen = Screen::Projects;
-            Self::check_settings_tap(window, cx);
+            app.settings_test = true;
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -4502,12 +4506,16 @@ impl Render for Mobile {
             })
             .children(inline_title)
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(cx.listener(
-                    |app, _, window, cx| {
+                let settings =
+                    button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
                         app.navigate(Screen::Settings, window, cx);
                         app.refresh_sign_in_status(window, cx);
-                    },
-                )))
+                    }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                if self.settings_test {
+                    return header.child(Self::settings_test_button(settings, cx));
+                }
+                header.child(settings)
             });
         let body: AnyElement = match self.screen {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
@@ -4709,37 +4717,53 @@ impl Render for Mobile {
 
 impl Mobile {
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    fn check_settings_tap(window: &Window, cx: &Context<Self>) {
-        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase, point};
+    fn settings_test_button(button: Button, cx: &Context<Self>) -> impl IntoElement {
+        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase};
 
         let view = cx.weak_entity();
-        // Frame callbacks run before layout. Wait until Projects has drawn so
-        // the tap hits the actual header button in GPUI's rendered frame.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| {
-                let position = point(window.viewport_size().width - px(32.), px(30.));
-                for phase in [TouchPhase::Started, TouchPhase::Ended] {
-                    window.dispatch_event(
-                        PlatformInput::Touch(TouchEvent {
-                            id: TouchId(1),
-                            position,
-                            phase,
-                            ..TouchEvent::default()
-                        }),
-                        cx,
-                    );
-                }
-                if view
-                    .upgrade()
-                    .is_some_and(|view| view.read(cx).screen == Screen::Settings)
+        // Use the hitbox from the frame that just laid out the button. The
+        // embedded window size and insets vary with the simulator model.
+        div()
+            .child(button)
+            .on_children_prepainted(move |children, window, _| {
+                let Some(bounds) = children.first().copied() else {
+                    return;
+                };
+                if !window.is_window_active()
+                    || bounds.size.width <= px(0.)
+                    || bounds.size.height <= px(0.)
                 {
-                    window.refresh();
-                    window.on_next_frame(|_, _| {
-                        eprintln!("OX Mobile Settings opened and drew after a tap");
-                    });
+                    return;
                 }
-            });
-        });
+                let position = bounds.center();
+                let view = view.clone();
+                window.on_next_frame(move |window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    if view.read(cx).screen != Screen::Projects {
+                        return;
+                    }
+                    eprintln!("OX Mobile Settings test tapped rendered button at {position:?}");
+                    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                        window.dispatch_event(
+                            PlatformInput::Touch(TouchEvent {
+                                id: TouchId(1),
+                                position,
+                                phase,
+                                ..TouchEvent::default()
+                            }),
+                            cx,
+                        );
+                    }
+                    if view.read(cx).screen == Screen::Settings {
+                        window.refresh();
+                        window.on_next_frame(|_, _| {
+                            eprintln!("OX Mobile Settings opened and drew after a tap");
+                        });
+                    }
+                });
+            })
     }
 
     /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.
