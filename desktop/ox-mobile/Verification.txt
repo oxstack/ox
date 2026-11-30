@@ -127,6 +127,13 @@ ZIP, bundle ID, executable permissions and arm64 Mach-O header. The stock
 tools/install-ipa.py opened the file and reached its AF_VSOCK socket call,
 which the host refused with EPERM. No upload or guest-side app launch ran.
 
+A follow-up on the same revision ran the locally built `qemu-system-aarch64`
+binary and confirmed that it supports the TCG accelerator. Opening an
+AF_VSOCK socket also succeeded on the follow-up host. The workspace had
+no vphone guest bundle, and non-interactive sudo reported that the Linux
+restore would require a password. The hosted iOS 27 Simulator verified
+app launch and Keychain access.
+
 On a host with a running vphone-linux guest using the default vsock CID:
 
   python3 tools/install-ipa.py /path/to/OXGPUIProbe-vphone.ipa \
