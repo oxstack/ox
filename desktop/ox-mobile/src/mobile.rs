@@ -645,11 +645,13 @@ impl Mobile {
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
                     let value = input.read(cx).value().to_string();
-                    if let Some(store) = this.store_mut() {
+                    if let Some(store) = this.store_mut()
+                        && store.draft(owner.as_deref()) != value
+                    {
                         store.edit(owner.as_deref(), value);
+                        this.schedule_draft_save(window, cx);
+                        cx.notify();
                     }
-                    this.schedule_draft_save(window, cx);
-                    cx.notify();
                 }
                 if matches!(
                     event,
@@ -659,11 +661,16 @@ impl Mobile {
                     }
                 ) && this.enter_key == EnterKey::Send
                     && this.screen == Screen::Conversation
+                    && !this
+                        .native_transcript_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.is_open())
                     && this.can_submit()
-                    && (!input.read(cx).value().trim().is_empty()
-                        || this
-                            .store()
-                            .is_some_and(|store| !store.draft_images(this.owner()).is_empty()))
+                    && native_transcript::has_draft_input(
+                        &input.read(cx).value(),
+                        this.store()
+                            .map_or(0, |store| store.draft_images(this.owner()).len()),
+                    )
                     && input.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     })
@@ -786,11 +793,15 @@ impl Mobile {
         };
         #[cfg(target_os = "android")]
         let native_transcript_events = {
-            let openings = native_transcript::openings();
+            let wake = native_transcript::events();
             cx.spawn_in(window, async move |this, cx| {
-                while let Ok(request) = openings.recv_async().await {
+                while wake.recv_async().await.is_ok() {
                     if this
-                        .update_in(cx, |app, _, _| app.open_native_transcript(request))
+                        .update_in(cx, |app, window, cx| {
+                            while let Some(event) = native_transcript::next_event() {
+                                app.native_transcript_event(event, window, cx);
+                            }
+                        })
                         .is_err()
                     {
                         break;
@@ -1217,35 +1228,149 @@ impl Mobile {
         {
             return;
         }
-        self.native_transcript_entry = binding.map(native_transcript::Entry::new);
-        native_transcript::set_entry(
-            self.native_transcript_entry
-                .as_ref()
-                .map_or(0, |entry| entry.ticket),
-        );
+        let next = binding.map(native_transcript::Entry::new);
+        self.clear_native_transcript_entry();
+        self.native_transcript_entry = next;
+        if let Some(entry) = &self.native_transcript_entry {
+            native_transcript::set_entry(entry.ticket);
+        }
     }
 
     #[cfg(target_os = "android")]
     fn clear_native_transcript_entry(&mut self) {
-        if self.native_transcript_entry.take().is_some() {
-            native_transcript::set_entry(0);
+        let Some(mut entry) = self.native_transcript_entry.take() else {
+            return;
+        };
+        let current = self.native_transcript_binding() == Some(entry.binding())
+            && self
+                .store()
+                .is_some_and(|store| !store.sending(self.owner()));
+        let last_edit = native_transcript::discard(&mut entry);
+        if current && let Some(text) = last_edit {
+            self.write_native_transcript_draft(text);
+            self.flush_drafts();
+        }
+        native_transcript::set_entry(0);
+    }
+
+    #[cfg(target_os = "android")]
+    fn publish_native_transcript(&mut self) {
+        let Some(entry) = self.native_transcript_entry.as_ref() else {
+            return;
+        };
+        if !entry.is_open() || self.native_transcript_binding() != Some(entry.binding()) {
+            return;
+        }
+        let owner = self.owner();
+        let Some(store) = self.store() else { return };
+        let view = native_transcript::Presentation {
+            draft: store.draft(owner).to_owned(),
+            notice: self
+                .error
+                .as_deref()
+                .or_else(|| store.notice())
+                .unwrap_or_default()
+                .to_owned(),
+            attachments: store
+                .draft_images(owner)
+                .len()
+                .try_into()
+                .unwrap_or(i32::MAX),
+            can_send: self.can_submit(),
+            waiting: store.sending(owner),
+            running: owner
+                .and_then(|thread| store.transcript(thread))
+                .is_some_and(|transcript| transcript.active_turn().is_some()),
+        };
+        if let Some(entry) = self.native_transcript_entry.as_mut() {
+            entry.present(view);
         }
     }
 
     #[cfg(target_os = "android")]
-    fn open_native_transcript(&self, request: native_transcript::OpenRequest) {
+    fn write_native_transcript_draft(&mut self, text: String) -> bool {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut()
+            && store.draft(owner.as_deref()) != text
+        {
+            store.edit(owner.as_deref(), text);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn native_transcript_event(
+        &mut self,
+        event: native_transcript::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use native_transcript::EventKind;
         let Some(entry) = self.native_transcript_entry.as_ref() else {
             return;
         };
-        let binding = entry.binding();
-        if entry.ticket == request.ticket
-            && self.native_transcript_binding() == Some(binding)
-            && let Some(transcript) = self
-                .owner()
-                .and_then(|thread| self.store()?.transcript(thread))
+        if entry.ticket != event.ticket || self.native_transcript_binding() != Some(entry.binding())
         {
-            native_transcript::show(request, native_transcript::snapshot(transcript));
+            return;
         }
+        let Some(entry) = self.native_transcript_entry.as_mut() else {
+            return;
+        };
+        if matches!(event.kind, EventKind::Open) {
+            if entry.open(event.request)
+                && let Some(transcript) = self
+                    .owner()
+                    .and_then(|thread| self.store()?.transcript(thread))
+            {
+                window.blur(cx);
+                native_transcript::show(
+                    event.ticket,
+                    event.request,
+                    native_transcript::snapshot(transcript),
+                );
+                self.publish_native_transcript();
+            }
+            return;
+        }
+        if !entry.accept(&event) {
+            return;
+        }
+        let send = matches!(event.kind, EventKind::Send(_));
+        let text = match event.kind {
+            EventKind::Edit(text) | EventKind::Send(text) => text,
+            EventKind::Close => {
+                entry.close();
+                self.flush_drafts();
+                return;
+            }
+            EventKind::Open => return,
+        };
+        let owner = self.owner();
+        let waiting = self.store().is_some_and(|store| store.sending(owner));
+        // A queued send owns its draft until the host confirms it or the
+        // existing Store restores it. A repeated click cannot put it back.
+        if !waiting {
+            if self.write_native_transcript_draft(text) {
+                self.sync_android_draft(window, cx);
+                self.schedule_draft_save(window, cx);
+                cx.notify();
+            }
+            if send
+                && self.can_submit()
+                && self.store().is_some_and(|store| {
+                    let owner = self.owner();
+                    native_transcript::has_draft_input(
+                        store.draft(owner),
+                        store.draft_images(owner).len(),
+                    )
+                })
+            {
+                self.submit(window, cx);
+            }
+        }
+        self.publish_native_transcript();
     }
 
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -2852,6 +2977,8 @@ impl Mobile {
                     app.directory.projects.push(resolved.project.clone());
                     app.projects_ui.invalidate_home();
                 }
+                #[cfg(target_os = "android")]
+                app.clear_native_transcript_entry();
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
@@ -3025,6 +3152,8 @@ impl Mobile {
                                     );
                                 }
                                 app.refresh_conversation(window, cx);
+                                #[cfg(target_os = "android")]
+                                app.publish_native_transcript();
                                 if from_catalog {
                                     app.advance_catalog_open(window, cx);
                                 }
@@ -3213,18 +3342,18 @@ impl Mobile {
         self.list_prepended = prepended;
         if self.screen == Screen::Conversation {
             #[cfg(target_os = "android")]
-            {
-                let value = self
-                    .store()
-                    .map(|store| store.draft(owner.as_deref()))
-                    .unwrap_or_default();
-                if self.composer.read(cx).value().as_ref() != value {
-                    let value = value.to_owned();
-                    self.composer
-                        .update(cx, |input, cx| input.set_value(value, window, cx));
-                }
-            }
+            self.sync_android_draft(window, cx);
             self.refresh_questions(window, cx);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.store().map_or("", |store| store.draft(self.owner()));
+        if self.composer.read(cx).value().as_ref() != value {
+            let value = value.to_owned();
+            self.composer
+                .update(cx, |input, cx| input.set_value(value, window, cx));
         }
     }
 
@@ -3409,6 +3538,8 @@ impl Mobile {
     }
 
     fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
         self.interrupt_tap();
         if self.action(Action::SelectThread(id), window, cx) {
             self.creating = false;
@@ -4331,6 +4462,8 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
         if let Some(thread) = thread {
             self.creating = false;
             let selected = self
@@ -4563,7 +4696,10 @@ impl Render for Mobile {
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
         #[cfg(target_os = "android")]
-        self.sync_native_transcript_entry();
+        {
+            self.sync_native_transcript_entry();
+            self.publish_native_transcript();
+        }
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
@@ -7345,7 +7481,10 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let can_send = self.can_submit()
             && store.is_some_and(|store| {
-                !store.draft(owner).trim().is_empty() || !store.draft_images(owner).is_empty()
+                native_transcript::has_draft_input(
+                    store.draft(owner),
+                    store.draft_images(owner).len(),
+                )
             });
         #[cfg(target_os = "android")]
         let suggestions = {
