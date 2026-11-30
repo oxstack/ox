@@ -57,8 +57,23 @@ the project's folders (**NEEDS YOU**, **LIVE**). Tapping a project with one
 folder opens its routes; a project with several folders lists them first.
 
 - **New thread** asks the host for a new scratch folder and opens a new
-  conversation there, on the route this phone used last. Without one, the
-  route screen asks once. The host must offer `scratch_threads`.
+  conversation there with one tap: on the host's default route for new
+  threads, else on the route this phone used last. Without either, or when
+  the host's default is no longer offered, the route screen asks.
+  **New thread with…** always asks first. The host must offer
+  `scratch_threads`. The route screen names each route as harness and
+  provider ("Codex · subscription", "Claude Code · fixture/demo"), marks the
+  host's default and offers **Use as default** on the others.
+- At the top of a conversation, the route button shows its harness and
+  provider. On a draft it reopens the route screen, and the draft moves to
+  the chosen route in the same folder, keeping what was typed. In a started
+  conversation it opens **Continue in…**: a running session keeps its
+  harness and billing, so a different one starts a new session with the
+  conversation carried over. **Model** still changes the model on the same
+  route in place.
+- **Settings → New threads** (on a host that offers `new_thread_route`)
+  shows the host's default and changes it, or sets **No default (ask / last
+  used)**. Every phone and desktop paired with the host shares it.
 - **New project** takes a name, an optional repository and folders picked
   in the host's folder browser. **Browse** on that screen opens any folder
   for a one-off session without making a project, and the browser's **Make
@@ -92,6 +107,17 @@ the top. A session in a project's folder is labelled with the project's name.
 
 On a host without `projects`, Home lists the host's folders as before, with
 **Browse** to open any other folder.
+
+### Putting the keyboard away
+
+On every screen, a tap outside the text field (on the background or on
+scrolled content) or a finger drag that scrolls content puts the keyboard
+away. A button still does what it says, and the keyboard stays. While a field
+has the keyboard, a **Done** bar sits right above it. On iPhone the message
+composer is a native text view with its own **Done** bar. Putting the keyboard
+away keeps what was typed and never sends it. Android's Back and the
+keyboard's own action key work as before. The pairing form and the API key
+prompt on Android are system dialogs and keep the system's behaviour.
 
 ## Try a live conversation
 

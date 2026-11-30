@@ -307,6 +307,9 @@ pub(crate) struct Directory {
     pub projects_error: Option<String>,
     /// The projects revision of the newest listing or edit reply this phone holds.
     pub projects_revision: Option<u64>,
+    /// The host's default route for new threads, from the same listing or edit
+    /// reply. Always `None` on a host without `NEW_THREAD_ROUTE`.
+    pub new_thread_route: Option<Route>,
 }
 
 /// What the host says about its saved agent accounts and this device's
@@ -442,6 +445,9 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .then_some(directory.projects),
                         projects_error: directory.projects_error,
                         projects_revision: directory.projects_revision,
+                        new_thread_route: directory
+                            .new_thread_route
+                            .filter(|_| link.directory.support.new_thread_route),
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
@@ -812,6 +818,7 @@ impl Link {
                         defined: None,
                         projects_error: None,
                         projects_revision: None,
+                        new_thread_route: None,
                     },
                     overview,
                     host_start,

@@ -629,8 +629,10 @@ mod tests {
         // A broken project elsewhere in the file: the route survives the repair.
         fs::write(
             dir.join(FILE),
-            serde_json::to_vec(&json!({"version": 2, "revision": 2, "new_thread_route": route,
-                "projects": [{"id": "a", "name": "A", "folders": "nope"}]}))
+            serde_json::to_vec(
+                &json!({"version": 2, "revision": 2, "new_thread_route": route,
+                "projects": [{"id": "a", "name": "A", "folders": "nope"}]}),
+            )
             .unwrap(),
         )
         .unwrap();
@@ -664,7 +666,10 @@ mod tests {
                 )]
             );
             let raw: Value = serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap();
-            assert!(raw.get("new_thread_route").is_none(), "not kept as an unknown field");
+            assert!(
+                raw.get("new_thread_route").is_none(),
+                "not kept as an unknown field"
+            );
             assert_eq!(load(&dir).unwrap().new_thread_route, None);
         }
     }

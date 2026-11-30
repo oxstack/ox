@@ -340,16 +340,29 @@ mod tests {
         use crate::runtime::Runtime;
         for (text, route) in [
             ("codex", Runtime::Codex.route(None)),
-            ("claude:fixture/demo", Runtime::Claude.route(Some("fixture/demo".into()))),
+            (
+                "claude:fixture/demo",
+                Runtime::Claude.route(Some("fixture/demo".into())),
+            ),
             (" antigravity ", Runtime::Antigravity.route(None)),
             ("agy", Runtime::Antigravity.route(None)),
-            ("opencode:sonnet", Runtime::OpenCode.route(Some("sonnet".into()))),
+            (
+                "opencode:sonnet",
+                Runtime::OpenCode.route(Some("sonnet".into())),
+            ),
         ] {
             let parsed = parse_thread_route(text).unwrap();
             assert_eq!(parsed, route, "{text}");
             assert_eq!(parse_thread_route(&route_text(&parsed)).unwrap(), route);
         }
-        for bad in ["", "gpt", "antigravity:x", "opencode", "codex:", "opencode: "] {
+        for bad in [
+            "",
+            "gpt",
+            "antigravity:x",
+            "opencode",
+            "codex:",
+            "opencode: ",
+        ] {
             assert!(parse_thread_route(bad).is_err(), "{bad:?}");
         }
         assert!(validate_thread_route(&Runtime::Codex.route(Some("a\nb".into()))).is_err());

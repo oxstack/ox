@@ -1115,7 +1115,10 @@ mod project_discovery_tests {
             }
         ));
         assert_eq!(serde_json::to_value(&client).unwrap(), unset);
-        let bare: Client = serde_json::from_value(serde_json::json!({"type":"edit_project","id":"n3","edit":{"type":"new_thread_route"}})).unwrap();
+        let bare: Client = serde_json::from_value(
+            serde_json::json!({"type":"edit_project","id":"n3","edit":{"type":"new_thread_route"}}),
+        )
+        .unwrap();
         assert!(matches!(
             bare,
             Client::EditProject {
@@ -1137,7 +1140,10 @@ mod project_discovery_tests {
         assert_eq!(serde_json::to_value(&directory).unwrap(), listing);
         let none: ProjectDirectory =
             serde_json::from_value(serde_json::json!({"checkouts":[],"routes":[]})).unwrap();
-        assert_eq!(none.new_thread_route, None, "absent on older hosts and when unset");
+        assert_eq!(
+            none.new_thread_route, None,
+            "absent on older hosts and when unset"
+        );
 
         let reply = serde_json::json!({"type":"projects","id":"n1","projects":[],"revision":4,"new_thread_route":{"runtime":"antigravity","billing":"subscription"}});
         let parsed: Server = serde_json::from_value(reply.clone()).unwrap();

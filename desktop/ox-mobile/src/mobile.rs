@@ -145,6 +145,40 @@ enum Screen {
     ProviderKeys,
 }
 
+/// What the Routes screen chooses a route for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RoutePick {
+    /// A folder's sessions, as it always has.
+    #[default]
+    Folder,
+    /// A new thread in the scratch folder `start_thread_in` names.
+    NewThread,
+    /// The draft open in Conversation moves to another route before its first
+    /// message, in the same folder.
+    Draft,
+    /// The host's default for new threads, from Settings. Opens nothing.
+    Default,
+}
+
+impl RoutePick {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Folder => "Choose a route",
+            Self::NewThread => "New thread on…",
+            Self::Draft => "Harness and provider",
+            Self::Default => "New threads",
+        }
+    }
+
+    fn back(self) -> Screen {
+        match self {
+            Self::Folder | Self::NewThread => Screen::Projects,
+            Self::Draft => Screen::Conversation,
+            Self::Default => Screen::Settings,
+        }
+    }
+}
+
 enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
@@ -438,6 +472,11 @@ pub(crate) struct Mobile {
     /// A scratch folder "New thread" made: once its subscription opens, the
     /// phone goes straight to a new conversation instead of the session list.
     start_thread_in: Option<PathBuf>,
+    /// What the Routes screen is choosing a route for.
+    route_pick: RoutePick,
+    /// The text of a draft moving to another route, put in the new draft once
+    /// its conversation opens.
+    carry_draft: Option<String>,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     /// The exact conversation the Usage screen was opened for. The screen
@@ -874,6 +913,8 @@ impl Mobile {
             projects_ui: projects_view::ProjectsUi::default(),
             last_route: None,
             start_thread_in: None,
+            route_pick: RoutePick::Folder,
+            carry_draft: None,
             folders: None,
             details,
             usage_open: None,
@@ -1872,6 +1913,10 @@ impl Mobile {
         if screen == Screen::Projects {
             // A scratch folder whose route was never chosen opens like any folder.
             self.start_thread_in = None;
+            self.carry_draft = None;
+        }
+        if screen != Screen::Routes {
+            self.route_pick = RoutePick::Folder;
         }
         // Keep the host-wide catalog watch running across the top-level tabs so
         // the bottom LIVE badge reflects pending approvals from every project.
@@ -2442,6 +2487,7 @@ impl Mobile {
                             directory.defined = app.directory.defined.take();
                             directory.projects_error = app.directory.projects_error.take();
                             directory.projects_revision = app.directory.projects_revision;
+                            directory.new_thread_route = app.directory.new_thread_route.take();
                         }
                         app.directory = directory;
                         app.projects_loaded(_window, cx);
@@ -2894,6 +2940,13 @@ impl Mobile {
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
                     app.creating = true;
+                    if let Some(text) = app.carry_draft.take()
+                        && let Some(store) = app.store_mut()
+                        && store.draft(None).is_empty()
+                    {
+                        store.edit(None, text);
+                        app.schedule_draft_save(window, cx);
+                    }
                     app.navigate(Screen::Conversation, window, cx);
                     app.refresh_conversation(window, cx);
                 } else if !reconnecting && !from_tap {
@@ -4563,7 +4616,7 @@ impl Render for Mobile {
                 self.client.is_some().then_some(Screen::Projects),
             ),
             Screen::Folders => ("Choose a folder", Some(self.folders_back())),
-            Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Routes => (self.route_pick.title(), Some(self.route_pick.back())),
             Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
             Screen::Catalog => ("Activity", Some(Screen::Projects)),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
@@ -4929,6 +4982,8 @@ impl Mobile {
     /// pan anywhere hides the keyboard even when a nested list consumes it.
     fn keyboard_drag_dismissal(&self) -> impl IntoElement {
         let terminal = self.screen == Screen::Terminal;
+        #[cfg(target_os = "android")]
+        let keyboard_px = self.keyboard_px;
         gpui::canvas(
             |_, _, _| {},
             move |_, _, window, _| {
@@ -4936,8 +4991,14 @@ impl Mobile {
                     if phase != gpui::DispatchPhase::Capture {
                         return;
                     }
+                    #[cfg(target_os = "android")]
+                    let keyboard_visible = keyboard_px > 0;
+                    // Read now: the native composer's keyboard changes without a render.
+                    #[cfg(target_os = "ios")]
+                    let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
                     let delta = event.delta.pixel_delta(px(16.)).y;
                     if crate::keyboard_dismiss::scroll_dismisses(
+                        keyboard_visible,
                         event.source == gpui::ScrollSource::Touch,
                         matches!(
                             event.touch_phase,
@@ -6010,43 +6071,13 @@ impl Mobile {
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let pick = self.route_pick;
+        if pick != RoutePick::Folder {
+            return self.route_picker(pick, cx).into_any_element();
+        }
         scroll("routes")
             .when_some(self.project.as_ref(), |view, project| {
-                let name = project
-                    .file_name()
-                    .unwrap_or(project.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                let defined = self.defined_owner(project);
-                let name = defined.map_or(name, |p| p.name.clone());
-                let settings = defined.map(|p| p.id.clone());
-                view.child(
-                    arcade::card(palette)
-                        .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(name),
-                        )
-                        .when_some(settings, |card, id| {
-                            card.child(
-                                button("project-settings", "Project settings")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.open_project_screen(id.clone(), window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .truncate()
-                                .text_color(rgb(palette.muted))
-                                .child(project.display().to_string()),
-                        ),
-                )
+                view.child(self.route_project_card(project, cx))
             })
             .child(arcade::section_rule(palette, "CHOOSE A ROUTE", cx))
             .when(self.directory.routes.is_empty(), |view| {
@@ -6102,6 +6133,269 @@ impl Mobile {
                         )
                     }),
             )
+            .into_any_element()
+    }
+
+    fn route_project_card(&self, project: &std::path::Path, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let name = project
+            .file_name()
+            .unwrap_or(project.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let defined = self.defined_owner(project);
+        let name = defined.map_or(name, |p| p.name.clone());
+        let settings = defined.map(|p| p.id.clone());
+        arcade::card(palette)
+            .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(name),
+            )
+            .when_some(settings, |card, id| {
+                card.child(
+                    button("project-settings", "Project settings")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_project_screen(id.clone(), window, cx);
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(project.display().to_string()),
+            )
+    }
+
+    /// Settings' "New threads" entry: the host's default harness and provider.
+    /// Hidden on a host that does not store one.
+    fn new_threads_setting(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let summary = crate::new_thread_route::default_summary(
+            self.directory.support.new_thread_route,
+            self.directory.new_thread_route.as_ref(),
+            &self.directory.routes,
+        )?;
+        let palette = Palette::get(cx);
+        Some(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "NEW THREADS", cx))
+                .child(div().text_sm().text_color(rgb(palette.fg)).child(summary))
+                .child(
+                    div().flex().flex_wrap().items_center().gap_2().child(
+                        button("new-threads-default", "Choose default")
+                            .disabled(self.busy)
+                            .accessibility_label(
+                                "Choose the default harness and provider for new threads",
+                            )
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.route_pick = RoutePick::Default;
+                                app.navigate(Screen::Routes, window, cx);
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    /// The conversation's harness and provider. On a draft it opens the route
+    /// picker, which moves the draft to another route in the same folder; once
+    /// the conversation has started it opens "Continue in…", since a running
+    /// session keeps its harness and billing and changing them is a handoff.
+    fn route_control(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let scope = self.scope.as_ref()?;
+        let title = crate::new_thread_route::title(&scope.route);
+        let draft = self.owner().is_none();
+        if !draft && self.store().is_none() {
+            return None;
+        }
+        Some(
+            button("conversation-route", title.clone())
+                .max_w_full()
+                .disabled(self.busy)
+                .accessibility_label(if draft {
+                    format!(
+                        "Harness and provider: {title}. Choose another before the first message"
+                    )
+                } else {
+                    format!(
+                        "Harness and provider: {title}. Continue in another harness or provider"
+                    )
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    window.blur(cx);
+                    if app.owner().is_none() {
+                        let Some(project) = app.scope.as_ref().map(|s| s.project.clone()) else {
+                            return;
+                        };
+                        app.project = Some(project);
+                        app.route_pick = RoutePick::Draft;
+                        app.navigate(Screen::Routes, window, cx);
+                    } else {
+                        app.open_handoff(window, cx);
+                    }
+                })),
+        )
+    }
+
+    /// The route picker for a new thread, a draft, or the host's default for new
+    /// threads: harness and provider together, which one is the default, and a
+    /// way to make another one the default.
+    fn route_picker(&self, pick: RoutePick, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let palette = Palette::get(cx);
+        let busy = self.busy;
+        let stores_default = self.directory.support.new_thread_route;
+        let default = self
+            .directory
+            .new_thread_route
+            .as_ref()
+            .filter(|_| stores_default);
+        let rows = crate::new_thread_route::picker_routes(&self.directory.routes, default);
+        let unavailable = default
+            .filter(|route| !crate::new_thread_route::offered(route, &self.directory.routes));
+        let mut view = scroll("routes");
+        if pick != RoutePick::Default
+            && let Some(project) = self.project.as_ref()
+        {
+            view = view.child(self.route_project_card(project, cx));
+        }
+        if let Some(route) = unavailable {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "DEFAULT UNAVAILABLE",
+                format!(
+                    "The default for new threads, {}, is not offered by this host now. Choose a route below, or make another one the default.",
+                    crate::new_thread_route::title(route)
+                ),
+                cx,
+            ));
+        }
+        view = view.child(arcade::section_rule(
+            palette,
+            if pick == RoutePick::Default {
+                "DEFAULT FOR NEW THREADS"
+            } else {
+                "HARNESS AND PROVIDER"
+            },
+            cx,
+        ));
+        if pick == RoutePick::Draft {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Before the first message, the draft moves to the route you choose, in the same folder."),
+            );
+        }
+        if pick == RoutePick::Default {
+            view = view.child(
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Shared by every phone and desktop paired with this host. You can still choose another route for any thread."),
+                    )
+                    .child(
+                        div().flex().flex_wrap().items_center().gap_2().child(
+                            button("new-thread-no-default", "No default (ask / last used)")
+                                .selected(default.is_none())
+                                .disabled(busy || default.is_none())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.set_new_thread_default(None, window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        }
+        if rows.is_empty() {
+            view = view.child(
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Configure a runtime on the host, then refresh projects."),
+                ),
+            );
+        }
+        for (index, (route, available)) in rows.into_iter().enumerate() {
+            let is_default = default == Some(&route);
+            let kind = arcade::cartridge_for_route(&route);
+            let title = crate::new_thread_route::title(&route);
+            let open = route.clone();
+            let make_default = route.clone();
+            let main = button(("route", index), title.clone())
+                .flex_1()
+                .min_w_0()
+                .selected(pick == RoutePick::Default && is_default)
+                .disabled(busy || !available)
+                .on_click(cx.listener(move |app, _, window, cx| match app.route_pick {
+                    RoutePick::Default => {
+                        app.set_new_thread_default(Some(open.clone()), window, cx);
+                    }
+                    RoutePick::NewThread | RoutePick::Draft => {
+                        app.open_new_thread_on(open.clone(), window, cx);
+                    }
+                    RoutePick::Folder => {}
+                }));
+            let status = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(is_default, |row| {
+                    row.child(arcade::status_pill(palette, Tone::Accent, "DEFAULT", cx))
+                })
+                .when(!available, |row| {
+                    row.child(arcade::status_pill(
+                        palette,
+                        Tone::Warning,
+                        "UNAVAILABLE",
+                        cx,
+                    ))
+                })
+                .when(
+                    stores_default && available && !is_default && pick != RoutePick::Default,
+                    |row| {
+                        row.child(
+                            button(("route-make-default", index), "Use as default")
+                                .disabled(busy)
+                                .accessibility_label(format!(
+                                    "Use {title} as the default for new threads"
+                                ))
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.set_new_thread_default(
+                                        Some(make_default.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    },
+                );
+            let has_status = is_default
+                || !available
+                || (stores_default && !is_default && pick != RoutePick::Default);
+            view = view.child(
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, kind, true))
+                            .child(main),
+                    )
+                    .when(has_status, |card| card.child(status)),
+            );
+        }
+        view
     }
 
     fn sessions_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6344,6 +6638,7 @@ impl Mobile {
                     },
                 )),
             )
+            .children(self.new_threads_setting(cx))
             .child(
                 column()
                     .p_2()
@@ -7452,6 +7747,7 @@ impl Mobile {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .when_some(self.route_control(cx), |row, route| row.child(route))
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })

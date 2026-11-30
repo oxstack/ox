@@ -7,8 +7,8 @@
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
-        PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit, ProjectPlacement,
-        ProjectResults, ProjectWorkers, SCRATCH, Scope,
+        NEW_THREAD_ROUTE, PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit,
+        ProjectPlacement, ProjectResults, ProjectWorkers, SCRATCH, Scope,
     },
     modes::Level,
     projects,
@@ -74,6 +74,9 @@ pub(crate) struct Support {
     pub scratch: bool,
     /// The host reports an unreadable projects file and can repair it.
     pub repair: bool,
+    /// The host stores a default route for new threads. Without it Settings
+    /// shows no default and New thread uses the last route, as before.
+    pub new_thread_route: bool,
 }
 
 pub(crate) fn support(capabilities: &[String]) -> Support {
@@ -83,6 +86,7 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
         worker_rules: has(PROJECTS) && has(PROJECT_WORKER_RULES),
         scratch: has(SCRATCH),
         repair: has(PROJECTS) && has(PROJECTS_REPAIR),
+        new_thread_route: has(PROJECTS) && has(NEW_THREAD_ROUTE),
     }
 }
 

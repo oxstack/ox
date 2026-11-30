@@ -23,12 +23,19 @@ pub(crate) const SCROLL_SLOP: f32 = 4.0;
 
 /// Whether one scroll event should put the keyboard away.
 ///
-/// Only a finger pan does: a pointer wheel on a tablet keyboard or a
-/// simulator is not a drag. Only a started or moving pan counts, not its
-/// end, and only once it has moved past `SCROLL_SLOP`. The terminal keeps its keyboard while its
-/// output scrolls, since typing there is the point of the screen.
-pub(crate) fn scroll_dismisses(touch: bool, moving: bool, delta_y: f32, terminal: bool) -> bool {
-    touch && moving && delta_y.abs() >= SCROLL_SLOP && !terminal
+/// Only while the keyboard is on screen, and only for a finger pan: a pointer
+/// wheel on a tablet keyboard or a simulator is not a drag. Only a started or
+/// moving pan counts, not its end, and only once it has moved past
+/// `SCROLL_SLOP`. The terminal keeps its keyboard while its output scrolls,
+/// since typing there is the point of the screen.
+pub(crate) fn scroll_dismisses(
+    keyboard_visible: bool,
+    touch: bool,
+    moving: bool,
+    delta_y: f32,
+    terminal: bool,
+) -> bool {
+    keyboard_visible && touch && moving && delta_y.abs() >= SCROLL_SLOP && !terminal
 }
 
 /// Whether the Done bar shows: a GPUI text field has focus and the keyboard
@@ -44,12 +51,25 @@ mod tests {
 
     #[test]
     fn only_a_moving_finger_pan_outside_the_terminal_dismisses() {
-        assert!(scroll_dismisses(true, true, -12.0, false));
-        assert!(scroll_dismisses(true, true, SCROLL_SLOP, false));
-        assert!(!scroll_dismisses(true, true, 1.0, false), "a wobbling tap");
-        assert!(!scroll_dismisses(false, true, 40.0, false), "a wheel");
-        assert!(!scroll_dismisses(true, false, 40.0, false), "the end of a pan");
-        assert!(!scroll_dismisses(true, true, 40.0, true), "the terminal");
+        assert!(scroll_dismisses(true, true, true, -12.0, false));
+        assert!(scroll_dismisses(true, true, true, SCROLL_SLOP, false));
+        assert!(
+            !scroll_dismisses(false, true, true, 40.0, false),
+            "no keyboard"
+        );
+        assert!(
+            !scroll_dismisses(true, true, true, 1.0, false),
+            "a wobbling tap"
+        );
+        assert!(!scroll_dismisses(true, false, true, 40.0, false), "a wheel");
+        assert!(
+            !scroll_dismisses(true, true, false, 40.0, false),
+            "the end of a pan"
+        );
+        assert!(
+            !scroll_dismisses(true, true, true, 40.0, true),
+            "the terminal"
+        );
     }
 
     #[test]

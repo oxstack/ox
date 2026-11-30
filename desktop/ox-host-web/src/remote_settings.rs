@@ -1174,7 +1174,10 @@ mod lookup_tests {
             let edit: Client =
                 serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
                     .unwrap();
-            let Client::EditProject { id, edit: change, .. } = &edit else {
+            let Client::EditProject {
+                id, edit: change, ..
+            } = &edit
+            else {
                 panic!("an edit");
             };
             // A host that stores a new-thread route reports the one just saved.

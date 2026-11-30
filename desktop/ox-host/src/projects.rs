@@ -345,9 +345,7 @@ pub(crate) fn edit_at(
 ) -> io::Result<Saved> {
     match &edit {
         ProjectEdit::Repair {} => return repair::repair(dir),
-        ProjectEdit::NewThreadRoute { route: Some(route) } => {
-            check_thread_route(route, runnable)?
-        }
+        ProjectEdit::NewThreadRoute { route: Some(route) } => check_thread_route(route, runnable)?,
         _ => {}
     }
     edit_from(dir, revision, move |_| Ok(Some(edit)))
@@ -717,8 +715,9 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
 fn thread_route_line(route: Option<&Route>) -> String {
     match route {
         Some(route) => format!("{}  {}\n", rules::route_text(route), route.label()),
-        None => "Not set. A new thread uses the route last used on that device, or asks.\n"
-            .to_owned(),
+        None => {
+            "Not set. A new thread uses the route last used on that device, or asks.\n".to_owned()
+        }
     }
 }
 
@@ -727,7 +726,10 @@ fn cli_with(dir: &Path, args: &[String], runnable: Runnable) -> io::Result<()> {
     if let ["new-thread-route", rest @ ..] = args.as_slice() {
         let edit = match rest {
             [] | ["show"] => {
-                print!("{}", thread_route_line(load(dir)?.new_thread_route.as_ref()));
+                print!(
+                    "{}",
+                    thread_route_line(load(dir)?.new_thread_route.as_ref())
+                );
                 return Ok(());
             }
             ["set", route] => ProjectEdit::NewThreadRoute {
@@ -1833,11 +1835,19 @@ mod tests {
                 &only_claude,
             )
         };
-        assert_eq!(load(&state).unwrap().new_thread_route, None, "none by default");
+        assert_eq!(
+            load(&state).unwrap().new_thread_route,
+            None,
+            "none by default"
+        );
         let claude = Runtime::Claude.route(Some("fixture/demo".into()));
         let saved = set(Some(claude.clone()), Some(0)).unwrap();
         assert_eq!(
-            (saved.changed, saved.revision, saved.new_thread_route.clone()),
+            (
+                saved.changed,
+                saved.revision,
+                saved.new_thread_route.clone()
+            ),
             (None, 1, Some(claude.clone()))
         );
         assert_eq!(
@@ -1878,7 +1888,10 @@ mod tests {
         assert!(directory.routes.is_empty(), "and offers no route for it");
         let saved = set(None, Some(2)).unwrap();
         assert_eq!((saved.new_thread_route, saved.revision), (None, 3));
-        assert!(raw(&state).get("new_thread_route").is_none(), "unset is absent");
+        assert!(
+            raw(&state).get("new_thread_route").is_none(),
+            "unset is absent"
+        );
         assert_eq!(read(&state).unwrap().len(), 1, "the projects are untouched");
     }
 
@@ -1895,7 +1908,8 @@ mod tests {
         .unwrap();
         let message = load(&state).unwrap_err().to_string();
         assert!(
-            message.contains("the default route for new threads: OpenCode runs OX API models only."),
+            message
+                .contains("the default route for new threads: OpenCode runs OX API models only."),
             "{message}"
         );
         assert!(message.ends_with(REPAIR), "{message}");

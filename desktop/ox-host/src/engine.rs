@@ -1459,25 +1459,24 @@ impl Engine {
                 let tx = self.tx.clone();
                 thread::spawn(move || {
                     let runnable = |runtime| Ok(config.installed(runtime));
-                    let frame = match crate::projects::edit_at(
-                        &state_dir, edit, revision, &runnable,
-                    ) {
-                        Ok(mut saved) => {
-                            crate::projects::annotate(&config, &mut saved.projects);
-                            Server::Projects {
-                                id: key,
-                                project: saved.changed,
-                                projects: saved.projects,
-                                notes: saved.notes,
-                                revision: Some(saved.revision),
-                                new_thread_route: saved.new_thread_route,
+                    let frame =
+                        match crate::projects::edit_at(&state_dir, edit, revision, &runnable) {
+                            Ok(mut saved) => {
+                                crate::projects::annotate(&config, &mut saved.projects);
+                                Server::Projects {
+                                    id: key,
+                                    project: saved.changed,
+                                    projects: saved.projects,
+                                    notes: saved.notes,
+                                    revision: Some(saved.revision),
+                                    new_thread_route: saved.new_thread_route,
+                                }
                             }
-                        }
-                        Err(e) => Server::Error {
-                            id: Some(key),
-                            message: e.to_string(),
-                        },
-                    };
+                            Err(e) => Server::Error {
+                                id: Some(key),
+                                message: e.to_string(),
+                            },
+                        };
                     // `Discovered` delivers any finished reply to its client.
                     let _ = tx.send(Message::Discovered(id, Box::new(frame)));
                 });
@@ -10497,8 +10496,10 @@ mod tests {
             .to_string();
             assert!(refused.contains("ox host project repair"), "{refused}");
             let saved =
-                crate::projects::edit_at(root.path(), wire::ProjectEdit::Repair {}, None, &|_| Ok(true))
-                    .unwrap();
+                crate::projects::edit_at(root.path(), wire::ProjectEdit::Repair {}, None, &|_| {
+                    Ok(true)
+                })
+                .unwrap();
             assert!(saved.projects.is_empty());
             assert!(saved.notes[0].starts_with("OX kept the unreadable projects file as "));
             launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
@@ -10816,7 +10817,14 @@ mod tests {
             edit: wire::ProjectEdit::NewThreadRoute { route: None },
         });
         assert!(
-            matches!(&cleared, Server::Projects { new_thread_route: None, revision: Some(3), .. }),
+            matches!(
+                &cleared,
+                Server::Projects {
+                    new_thread_route: None,
+                    revision: Some(3),
+                    ..
+                }
+            ),
             "{cleared:?}"
         );
         assert_eq!(list(&ask).new_thread_route, None);
