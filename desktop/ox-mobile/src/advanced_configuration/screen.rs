@@ -1,15 +1,15 @@
 use super::{Draft, Reload};
 use crate::{
+    arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::{button, column, keyboard, scroll},
 };
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
+    AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
-    button::ButtonVariants as _,
     input::{InputEvent, Textarea, TextareaState},
 };
 use ox_desk_core::settings_protocol::{Document, Request, model::Outcome};
@@ -224,16 +224,16 @@ impl AdvancedConfiguration {
 
 impl Render for AdvancedConfiguration {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let busy = self.pending.is_some();
         let status = self.notice.as_ref().map(|(success, text)| {
-            div()
-                .text_sm()
-                .text_color(if *success {
-                    cx.theme().success
-                } else {
-                    cx.theme().danger
-                })
-                .child(text.clone())
+            arcade::banner(
+                p,
+                if *success { Tone::Success } else { Tone::Error },
+                if *success { "SAVED" } else { "CONFIG ERROR" },
+                text.clone(),
+                cx,
+            )
         });
         if let Some(editor) = &self.editor {
             let document = &editor.draft.document;
@@ -252,13 +252,35 @@ impl Render for AdvancedConfiguration {
             } else {
                 keyboard_on_tap(input, focus).into_any_element()
             };
+            let badge = match reload {
+                Some(Reload::Conflict) => Some((Tone::Error, "CONFLICT")),
+                Some(Reload::Saved) => Some((Tone::Success, "SAVED")),
+                None if edited => Some((Tone::Warning, "EDITED")),
+                None => None,
+            };
             let body = scroll("advanced-document")
+                .child(arcade::section_rule(p, "CONFIGURATION DOCUMENT", cx))
                 .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(document.title.clone()),
-                )
-                .child(input);
+                    arcade::card(p)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.fg))
+                                        .child(document.title.clone()),
+                                )
+                                .when_some(badge, |row, (tone, label)| {
+                                    row.child(arcade::status_pill(p, tone, label, cx))
+                                }),
+                        )
+                        .child(input),
+                );
             return column()
                 .flex_1()
                 .child(body)
@@ -270,8 +292,7 @@ impl Render for AdvancedConfiguration {
                         (false, Reload::Saved) => "Reload from host",
                     };
                     view.child(
-                        button("reload-advanced-document", label)
-                            .primary()
+                        arcade::primary_keycap(button("reload-advanced-document", label), p)
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view
@@ -288,15 +309,17 @@ impl Render for AdvancedConfiguration {
                 })
                 .when(reload.is_none(), |view| {
                     view.child(
-                        button(
-                            "save-advanced-document",
-                            if busy {
-                                "Saving…"
-                            } else {
-                                "Save configuration"
-                            },
+                        arcade::primary_keycap(
+                            button(
+                                "save-advanced-document",
+                                if busy {
+                                    "Saving…"
+                                } else {
+                                    "Save configuration"
+                                },
+                            ),
+                            p,
                         )
-                        .primary()
                         .disabled(busy || !edited)
                         .on_click(
                             cx.listener(move |view, _, window, cx| view.save(input_id, window, cx)),
@@ -320,29 +343,51 @@ impl Render for AdvancedConfiguration {
         }
         let body = scroll("advanced-documents")
             .children(status)
-            .when(busy, |body| body.child("Loading configuration…"))
+            .when(busy, |body| {
+                body.child(arcade::banner(
+                    p,
+                    Tone::Accent,
+                    "LOADING",
+                    "Loading configuration…",
+                    cx,
+                ))
+            })
             .when_some(self.documents.as_ref(), |body, documents| {
                 body.when(documents.is_empty(), |body| {
-                    body.child("The host has no editable configuration documents.")
+                    body.child(arcade::banner(
+                        p,
+                        Tone::Muted,
+                        "NO DOCUMENTS",
+                        "The host has no editable configuration documents.",
+                        cx,
+                    ))
                 })
-                .children(documents.iter().enumerate().map(|(index, document)| {
-                    let id = document.id.clone();
-                    button(("open-advanced-document", index), document.title.clone())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.notice = None;
-                            view.open(&id, window, cx);
-                        }))
-                }))
+                .when(!documents.is_empty(), |body| {
+                    body.child(arcade::section_rule(p, "HOST DOCUMENTS", cx))
+                        .child(arcade::card(p).children(documents.iter().enumerate().map(
+                            |(index, document)| {
+                                let id = document.id.clone();
+                                button(("open-advanced-document", index), document.title.clone())
+                                    .w_full()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.notice = None;
+                                        view.open(&id, window, cx);
+                                    }))
+                            },
+                        )))
+                })
             })
             .when(!busy && self.documents.is_none(), |body| {
                 body.child(
-                    button("load-advanced-documents", "Reload from host").on_click(cx.listener(
-                        |view, _, window, cx| {
-                            view.notice = None;
-                            view.load(window, cx);
-                        },
-                    )),
+                    arcade::primary_keycap(
+                        button("load-advanced-documents", "Reload from host"),
+                        p,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.notice = None;
+                        view.load(window, cx);
+                    })),
                 )
             });
         column().flex_1().child(body)

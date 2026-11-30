@@ -1,12 +1,16 @@
 use super::{Mobile, Screen, button, column, scroll};
-use crate::{keyboard_on_tap, session_usage::Binding, worker_launch};
+use crate::{
+    arcade::{self, Palette, Tone},
+    keyboard_on_tap,
+    session_usage::Binding,
+    worker_launch,
+};
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
-    button::ButtonVariants as _,
+    Disableable as _, Selectable as _,
     input::{Textarea, TextareaState},
 };
 use ox_desk_core::{
@@ -253,63 +257,131 @@ impl Mobile {
     }
 
     pub(super) fn worker_launch_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let mut view = scroll("worker-launch");
         let Some(form) = self
             .worker_form
             .as_ref()
             .filter(|form| self.worker_binding().as_ref() == Some(&form.binding))
         else {
-            return view.child("This conversation changed. Go back and open Start worker again.");
+            return view.child(arcade::banner(
+                p,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This conversation changed. Go back and open Start worker again.",
+                cx,
+            ));
         };
         if let Some(submission) = &form.submission {
             let linked = form.linked.is_some();
-            return view.child(match submission {
-                Submission::Waiting { .. } => "Waiting for the host to confirm the worker.",
-                Submission::Complete(message) => message,
-                Submission::PreparingLinked => "The source host is preparing the checkout. Follow this worker in the conversation’s Workers list.",
-                Submission::Unknown if linked => "The source host did not confirm the request. Check Workers before starting another worker.",
-                Submission::Unknown => "The host did not confirm the request. Check Live sessions before starting another worker.",
-            }).when(linked && matches!(submission, Submission::PreparingLinked | Submission::Unknown), |view| {
-                view.child(button("check-worker-roster", "View Workers").on_click(
-                    cx.listener(|app, _, window, cx| app.open_placement_workers(window, cx)),
-                ))
-            }).when(matches!(submission, Submission::Unknown), |view| {
-                view.child(button("new-worker-form", "Start a separate worker").on_click(
-                    cx.listener(|app, _, window, cx| {
-                        if app.screen == Screen::WorkerLaunch && app.worker_form.as_ref().is_some_and(|form| matches!(form.submission, Some(Submission::Unknown))) {
-                            app.worker_form = None;
-                            app.navigate(Screen::Conversation, window, cx);
-                        }
-                    }),
-                ))
-            });
+            let (tone, title, message) = match submission {
+                Submission::Waiting { .. } => (
+                    Tone::Accent,
+                    "STARTING WORKER",
+                    "Waiting for the host to confirm the worker.",
+                ),
+                Submission::Complete(message) => (Tone::Success, "WORKER READY", *message),
+                Submission::PreparingLinked => (
+                    Tone::Accent,
+                    "PREPARING CHECKOUT",
+                    "The source host is preparing the checkout. Follow this worker in the conversation’s Workers list.",
+                ),
+                Submission::Unknown if linked => (
+                    Tone::Warning,
+                    "UNCONFIRMED",
+                    "The source host did not confirm the request. Check Workers before starting another worker.",
+                ),
+                Submission::Unknown => (
+                    Tone::Warning,
+                    "UNCONFIRMED",
+                    "The host did not confirm the request. Check Live sessions before starting another worker.",
+                ),
+            };
+            return view
+                .child(arcade::banner(p, tone, title, message, cx))
+                .when(
+                    linked
+                        && matches!(
+                            submission,
+                            Submission::PreparingLinked | Submission::Unknown
+                        ),
+                    |view| {
+                        view.child(
+                            arcade::primary_keycap(
+                                button("check-worker-roster", "View Workers"),
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                |app, _, window, cx| app.open_placement_workers(window, cx),
+                            )),
+                        )
+                    },
+                )
+                .when(matches!(submission, Submission::Unknown), |view| {
+                    view.child(
+                        button("new-worker-form", "Start a separate worker").on_click(cx.listener(
+                            |app, _, window, cx| {
+                                if app.screen == Screen::WorkerLaunch
+                                    && app.worker_form.as_ref().is_some_and(|form| {
+                                        matches!(form.submission, Some(Submission::Unknown))
+                                    })
+                                {
+                                    app.worker_form = None;
+                                    app.navigate(Screen::Conversation, window, cx);
+                                }
+                            },
+                        )),
+                    )
+                });
         }
         if let Some(error) = &form.error {
-            view = view.child(div().text_color(cx.theme().danger).child(error.clone()));
+            view = view.child(arcade::banner(
+                p,
+                Tone::Error,
+                "WORKER ERROR",
+                error.clone(),
+                cx,
+            ));
         }
         if let Some(linked) = &form.linked {
             return view.child(self.linked_placement_screen(form, linked, cx));
         }
         let Some(route) = &form.local_route else {
-            return view.child("No worker route is available on this host.");
+            return view.child(arcade::banner(
+                p,
+                Tone::Warning,
+                "NO ROUTE",
+                "No worker route is available on this host.",
+                cx,
+            ));
         };
         let local_route_offered =
             worker_launch::routes(&self.directory.routes).any(|offered| offered == route);
-        let routes = column().child("Model route").children(
+        let routes = arcade::card(p).children(
             worker_launch::routes(&self.directory.routes)
                 .enumerate()
                 .map(|(index, route)| {
+                    let selected = form.local_route.as_ref() == Some(route);
                     let label = route.label();
+                    let cartridge = arcade::cartridge_for_route(route);
                     let route = route.clone();
-                    button(("worker-model-route", index), label)
-                        .selected(form.local_route.as_ref() == Some(&route))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(form) = app.editable_worker_form() {
-                                form.local_route = Some(route.clone());
-                                form.mode = WorkerMode::Session;
-                                cx.notify();
-                            }
-                        }))
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(arcade::cartridge(p, cartridge, selected))
+                        .child(
+                            button(("worker-model-route", index), label)
+                                .flex_1()
+                                .selected(selected)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if let Some(form) = app.editable_worker_form() {
+                                        form.local_route = Some(route.clone());
+                                        form.mode = WorkerMode::Session;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                 }),
         );
         let permissions = [
@@ -318,22 +390,46 @@ impl Mobile {
             ModeRequest::Level(Level::Write),
             ModeRequest::Level(Level::Classifier),
         ];
-        view.child("The worker starts on this host in this project.")
-            .when(self.supports_linked_placement(), |view| {
-                view.child(
-                    button("choose-linked-worker-host", "Choose linked host").on_click(
-                        cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx)),
-                    ),
+        view.child(
+            arcade::card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(p, Tone::Accent, "LOCAL WORKER", cx))
+                        .child(arcade::status_pill(p, Tone::Muted, "THIS HOST", cx)),
                 )
-            })
-            .child(keyboard_on_tap(
-                Textarea::new(&form.task),
-                form.task.read(cx).focus_handle(cx),
-            ))
-            .child(routes)
-            .child(
-                column()
-                    .child("Run as")
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child("The worker starts on this host in this project."),
+                )
+                .when(self.supports_linked_placement(), |card| {
+                    card.child(
+                        button("choose-linked-worker-host", "Choose linked host").on_click(
+                            cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx)),
+                        ),
+                    )
+                }),
+        )
+        .child(arcade::section_rule(p, "TASK", cx))
+        .child(arcade::card(p).child(keyboard_on_tap(
+            Textarea::new(&form.task),
+            form.task.read(cx).focus_handle(cx),
+        )))
+        .child(arcade::section_rule(p, "MODEL ROUTE", cx))
+        .child(routes)
+        .child(arcade::section_rule(p, "RUN AS", cx))
+        .child(
+            arcade::card(p).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .children(
                         modes(route.runtime)
                             .enumerate()
@@ -348,42 +444,37 @@ impl Mobile {
                                     }))
                             }),
                     ),
-            )
-            .child(
-                column()
-                    .child("Permissions")
-                    .children(
-                        permissions
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, permission)| {
-                                let label = match permission {
-                                    ModeRequest::Inherit => "Inherit from conversation",
-                                    ModeRequest::Level(level) => level.label(route.runtime),
-                                };
-                                button(("worker-permission", index), label)
-                                    .selected(form.permission == permission)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(form) = app.editable_worker_form() {
-                                            form.permission = permission;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                    ),
-            )
-            .child(
-                button("submit-worker", "Start worker")
-                    .primary()
-                    .disabled(
-                        !local_route_offered
-                            || self.ready_worker_parent().is_none()
-                            || form.task.read(cx).value().trim().is_empty(),
-                    )
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx)),
-                    ),
-            )
+            ),
+        )
+        .child(arcade::section_rule(p, "PERMISSIONS", cx))
+        .child(
+            arcade::card(p).children(permissions.into_iter().enumerate().map(
+                |(index, permission)| {
+                    let label = match permission {
+                        ModeRequest::Inherit => "Inherit from conversation",
+                        ModeRequest::Level(level) => level.label(route.runtime),
+                    };
+                    button(("worker-permission", index), label)
+                        .w_full()
+                        .selected(form.permission == permission)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(form) = app.editable_worker_form() {
+                                form.permission = permission;
+                                cx.notify();
+                            }
+                        }))
+                },
+            )),
+        )
+        .child(
+            arcade::primary_keycap(button("submit-worker", "Start worker"), p)
+                .disabled(
+                    !local_route_offered
+                        || self.ready_worker_parent().is_none()
+                        || form.task.read(cx).value().trim().is_empty(),
+                )
+                .on_click(cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx))),
+        )
     }
 }
 

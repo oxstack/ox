@@ -7,12 +7,15 @@
 //! shows and never asks the host for anything else. Revoking, approving and
 //! declining are the existing signed `DeviceAction` requests; the host decides
 //! whether this device may make them.
-use crate::mobile::{Mobile, button, column, scroll};
-use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+use crate::{
+    arcade::{self, Palette, Tone},
+    mobile::{Mobile, button, column, scroll},
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
+use gpui::{
+    AppContext as _, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Task,
+    Window, div, prelude::FluentBuilder as _, rgb,
+};
+use gpui_component::{Disableable as _, button::ButtonVariants as _};
 use ox_host_web::client::{self, PairedClient};
 use serde::Deserialize;
 use serde_json::json;
@@ -283,57 +286,88 @@ fn pairing_window(
     busy: bool,
     cx: &mut Context<Mobile>,
 ) -> impl IntoElement {
+    let p = Palette::get(cx);
     let mut view = column().child(section("Pair another device", cx));
     let Some(client) = app.client.as_ref() else {
         return view;
     };
     let pairing = client.local_pairing_id().to_owned();
     let open = reply.window.is_some();
+    let mut card = arcade::card(p);
     if let Some(window) = reply.window.as_ref() {
-        view = view
-            .child("Enter this host’s address on the other device and leave the pairing code blank. Review its request here.")
-            .child(app.origin.clone())
-            .when(window.paired > 0, |view| view.child(format!("{} paired during this window", window.paired)));
-    } else {
-        view = view.child("Open a five-minute pairing window for another device signed in to the same Tailscale account.");
-    }
-    let label = if open {
-        "Close pairing window"
-    } else {
-        "Open pairing window"
-    };
-    view.child(
-        button("pairing-window", label)
-            .disabled(busy)
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if !app.devices.visible
-                    || app
-                        .client
-                        .as_ref()
-                        .is_none_or(|client| client.local_pairing_id() != pairing)
-                    || app
-                        .devices
-                        .snapshot
-                        .as_ref()
-                        .is_none_or(|reply| reply.window.is_some() != open)
-                {
-                    return;
-                }
-                perform(
-                    app,
-                    window,
+        card = card
+            .border_color(rgb(p.success))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(p, Tone::Success, "PAIRING WINDOW", cx))
+                    .child(arcade::status_pill(p, Tone::Success, "OPEN", cx)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child("Enter this host’s address on the other device and leave the pairing code blank. Review its request here."),
+            )
+            .child(arcade::mono_well(p, cx).child(app.origin.clone()))
+            .when(window.paired > 0, |card| {
+                card.child(arcade::status_pill(
+                    p,
+                    Tone::Accent,
+                    format!("{} PAIRED", window.paired),
                     cx,
-                    if open {
-                        Action::CloseWindow
-                    } else {
-                        Action::OpenWindow
-                    },
-                );
-            })),
-    )
+                ))
+            });
+    } else {
+        card = card.child(
+            div()
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child("Open a five-minute pairing window for another device signed in to the same Tailscale account."),
+        );
+    }
+    let action_button = if open {
+        button("pairing-window", "Close pairing window")
+    } else {
+        arcade::primary_keycap(button("pairing-window", "Open pairing window"), p)
+    };
+    card = card.child(action_button.disabled(busy).on_click(cx.listener(
+        move |app, _, window, cx| {
+            if !app.devices.visible
+                || app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != pairing)
+                || app
+                    .devices
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|reply| reply.window.is_some() != open)
+            {
+                return;
+            }
+            perform(
+                app,
+                window,
+                cx,
+                if open {
+                    Action::CloseWindow
+                } else {
+                    Action::OpenWindow
+                },
+            );
+        },
+    )));
+    view = view.child(card);
+    view
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let p = Palette::get(cx);
     let busy = app.devices.busy;
     let snapshot = app.devices.snapshot.as_ref();
     let content = column()
@@ -351,15 +385,16 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(app.devices.notice.clone(), |view, notice| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(notice),
-            )
+            view.child(arcade::banner(p, Tone::Accent, "DEVICES", notice, cx))
         })
         .when(snapshot.is_none() && !busy, |view| {
-            view.child("No devices loaded yet. Refresh to ask the host.")
+            view.child(arcade::banner(
+                p,
+                Tone::Muted,
+                "NOT LOADED",
+                "No devices loaded yet. Refresh to ask the host.",
+                cx,
+            ))
         })
         .when_some(snapshot, |view, reply| {
             view.child(pairing_window(app, reply, busy, cx))
@@ -377,12 +412,13 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 .when(
                     reply.devices.is_empty() && reply.worker_hosts.is_empty(),
                     |view| {
-                        view.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("No devices are paired with this host."),
-                        )
+                        view.child(arcade::banner(
+                            p,
+                            Tone::Muted,
+                            "NONE PAIRED",
+                            "No devices are paired with this host.",
+                            cx,
+                        ))
                     },
                 )
                 .children(
@@ -400,15 +436,11 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
-    div()
-        .mt_2()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(title)
+    arcade::section_rule(Palette::get(cx), title.to_uppercase(), cx)
 }
 
 fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
+    let p = Palette::get(cx);
     let id = waiting.id.clone();
     let label = waiting.label.clone();
     let detail = match (waiting.approved, waiting.expires_at.map(expires_in)) {
@@ -416,17 +448,41 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
         (false, Some(expiry)) => format!("{} · {}", waiting.class.label(), expiry),
         (false, None) => waiting.class.label().to_owned(),
     };
-    column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .child(div().child(label.clone()))
+    arcade::card(p)
+        .border_color(rgb(if waiting.approved {
+            p.success
+        } else {
+            p.warning
+        }))
         .child(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(detail),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.fg))
+                        .child(label.clone()),
+                )
+                .child(arcade::status_pill(
+                    p,
+                    if waiting.approved {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                    if waiting.approved {
+                        "APPROVED"
+                    } else {
+                        "NEEDS APPROVAL"
+                    },
+                    cx,
+                )),
         )
+        .child(div().text_xs().text_color(rgb(p.muted)).child(detail))
         .when(!waiting.approved, |row| {
             let approved = id.clone();
             let declined = id.clone();
@@ -435,10 +491,10 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
             row.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
-                        button(("approve-pending", index), "Approve")
-                            .primary()
+                        arcade::primary_keycap(button(("approve-pending", index), "Approve"), p)
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 perform(
@@ -478,6 +534,7 @@ fn device_row(
     busy: bool,
     cx: &mut Context<Mobile>,
 ) -> gpui::Div {
+    let p = Palette::get(cx);
     let id = device.id.clone();
     let label = device.label.clone();
     let detail = if this {
@@ -491,17 +548,43 @@ fn device_row(
     } else {
         format!("{} · {}", device.class.label(), used(device.last_used))
     };
-    column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .child(div().child(label.clone()))
+    arcade::card(p)
+        .when(this, |card| card.border_color(rgb(p.accent)))
         .child(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(detail),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.fg))
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(arcade::status_pill(
+                            p,
+                            if this { Tone::Accent } else { Tone::Muted },
+                            if this {
+                                "THIS PHONE"
+                            } else {
+                                device.class.label()
+                            },
+                            cx,
+                        ))
+                        .when(device.terminal, |badges| {
+                            badges.child(arcade::status_pill(p, Tone::Success, "TERMINAL", cx))
+                        }),
+                ),
         )
+        .child(div().text_xs().text_color(rgb(p.muted)).child(detail))
         .when(!this, |row| {
             row.child(
                 button(("revoke-device", index), format!("Revoke {label}"))

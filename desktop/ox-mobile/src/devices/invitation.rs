@@ -1,6 +1,11 @@
 use super::{Mobile, button, column, section};
-use crate::device_invitation::{Owner, PairingCode};
-use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Task, Window};
+use crate::{
+    arcade::{self, Palette, Tone},
+    device_invitation::{Owner, PairingCode},
+};
+use gpui::{
+    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
+};
 use gpui_component::Disableable as _;
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
@@ -105,24 +110,47 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
 }
 
 pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let p = Palette::get(cx);
     let state = &app.devices.invitation;
-    let mut view = column().child(section("One-time pairing code", cx));
+    let view = column().child(section("One-time pairing code", cx));
     if let Some(code) = &state.code
         && let Some(remaining) = code.remaining(Instant::now())
     {
         let minutes = remaining.as_millis().div_ceil(60_000);
-        return view
-            .child("Use the same Tailscale login on the other phone.")
-            .child(format!("Host address: {}", code.address))
-            .child(format!("Pairing code: {}", code.code))
-            .child(if minutes <= 1 {
-                "Expires within a minute".into()
-            } else {
-                format!("Expires within {minutes} minutes")
-            });
+        let expiry = if minutes <= 1 {
+            "Expires within a minute".into()
+        } else {
+            format!("Expires within {minutes} minutes")
+        };
+        return view.child(
+            arcade::card(p)
+                .border_color(rgb(p.accent))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(p, Tone::Accent, "ONE-TIME CODE", cx))
+                        .child(arcade::status_pill(p, Tone::Warning, expiry, cx)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child("Use the same Tailscale login on the other phone."),
+                )
+                .child(
+                    arcade::mono_well(p, cx)
+                        .child(format!("Host address: {}", code.address))
+                        .child(format!("Pairing code: {}", code.code)),
+                ),
+        );
     }
+    let mut card = arcade::card(p);
     if let Some(notice) = state.notice {
-        view = view.child(notice);
+        card = card.child(arcade::banner(p, Tone::Warning, "PAIRING CODE", notice, cx));
     }
     if let Some(client) = &app.client {
         let owner = Owner {
@@ -130,7 +158,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             pairing: client.local_pairing_id().to_owned(),
             origin: app.origin.clone(),
         };
-        view = view.child(
+        card = card.child(
             button(
                 "create-pairing-code",
                 if state.request.is_some() {
@@ -145,5 +173,5 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             })),
         );
     }
-    view
+    view.child(card)
 }
