@@ -89,6 +89,19 @@ short expiry (two minutes, or the relay client's shorter bound). A title,
 prompt, path, thread name, bearer credential or provider routing token never
 reaches the enqueue request.
 
+Each alert follows the phone's own notification preferences, the same ones
+Web Push uses: the master switch and the approval and question choices. A
+phone that turned approvals off gets no approval alert.
+
+With the stateless worker the host also sends a finished or failed session,
+and a reached goal in place of the finished alert for a phone that asked for
+goal alerts. The body names the kind (`question`, `finished`, `goal_reached`,
+`failed`; an approval leaves it out) and the worker shows its own fixed words
+for it. The reference of a session event is a digest of the thread and the
+feed position, used only to tell alerts apart, and the alert lives up to ten
+minutes. A relay with a credential has copy for approvals only and is sent
+asks only.
+
 The host reads the enrollment again immediately before each enqueue, so a
 rotation, local revocation or removed pairing in between stops that send. The
 reference is deterministic, so a repeated `(installation, reference)` is the

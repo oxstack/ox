@@ -3,6 +3,7 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { test } from 'node:test';
 
 import {
+  COPY,
   NOTIFICATION_BODY,
   NOTIFICATION_TITLE,
   handle,
@@ -187,6 +188,9 @@ test('malformed input never reaches the provider', async () => {
     alert({ expiresAt: '1' }),
     alert({ expiresAt: NOW + 11 * 60_000 }),
     alert({ pairingHint: 'x' }),
+    alert({ kind: 'toString' }),
+    alert({ kind: 'Your account is locked' }),
+    alert({ kind: 5 }),
     'x'.repeat(5000),
   ];
   for (const body of bad) {
@@ -241,4 +245,24 @@ test('a body with no declared length is cut off at the limit', async () => {
   assert.ok(cancelled);
   assert.ok(pulled <= 8, `read ${pulled} KiB of an endless body`);
   assert.equal(provider.calls.length, 0);
+});
+
+test('each kind has its own fixed copy and only an ask carries a reference', async () => {
+  for (const kind of Object.keys(COPY)) {
+    const provider = apns();
+    const result = await run(post(alert({ kind, pairingHint: HINT })), env(), provider);
+    assert.equal(result.body.status, 'delivered', kind);
+    const payload = JSON.parse(provider.calls[0].init.body);
+    assert.deepEqual(payload.aps, { alert: COPY[kind] }, kind);
+    const ask = kind === 'approval' || kind === 'question';
+    assert.deepEqual(
+      payload.ox,
+      {
+        ...(ask ? { approval_ref: EVENT_REF } : {}),
+        ...(kind === 'approval' ? {} : { kind }),
+        pairing_hint: HINT,
+      },
+      kind,
+    );
+  }
 });

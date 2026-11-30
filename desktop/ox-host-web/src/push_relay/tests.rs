@@ -614,6 +614,7 @@ fn routed(expires: i64) -> Notification {
         Provider::Apns,
         RoutingToken::new("routing-token-fixture").unwrap(),
         Some("pairing-hint-fixture".to_owned()),
+        Kind::Approval,
     )
 }
 
@@ -669,7 +670,13 @@ async fn a_stateless_worker_gets_the_route_with_each_alert_and_no_registration()
 
     let alert = routed(unix_ms() + 60_000);
     assert_eq!(client.queue(&alert).await, Ok(QueueStatus::Queued));
-    assert_eq!(client.queue(&alert).await, Err(Error::InvalidToken));
+    let finished = alert.clone().with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        None,
+        Kind::GoalReached,
+    );
+    assert_eq!(client.queue(&finished).await, Err(Error::InvalidToken));
     assert_eq!(client.queue(&alert).await, Err(Error::Expired));
     assert_eq!(
         client.queue(&alert).await,
@@ -703,6 +710,10 @@ async fn a_stateless_worker_gets_the_route_with_each_alert_and_no_registration()
             "pairingHint": "pairing-hint-fixture",
         })
     );
+    // Any other kind is named, in the worker's spelling.
+    let body = record_body(&records[1]);
+    assert_eq!(body["kind"], "goal_reached");
+    assert_eq!(body.get("pairingHint"), None);
 }
 
 #[tokio::test]

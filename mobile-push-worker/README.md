@@ -19,12 +19,15 @@ node --test mobile-push-worker/test/*.test.js
   "routingToken": "<hex APNs device token>",
   "eventRef": "<opaque reference, 16-128 base64url characters>",
   "expiresAt": 1800000000000,
-  "pairingHint": "<optional, 43 base64url characters>"
+  "pairingHint": "<optional, 43 base64url characters>",
+  "kind": "<optional: approval, question, finished, goal_reached or failed>"
 }
 ```
 
-sends the fixed alert “OX needs your approval” to that device, with the
-reference and the hint as data. Any other field is refused, so no caller text
+sends that kind's fixed alert to the device; without `kind` it is “OX needs
+your approval”. An approval or a question carries the reference as data so a
+tap can look the request up; the other kinds only open the app. The hint is
+data on all of them. Any other field is refused, so no caller text
 reaches a lock screen. `expiresAt` is Unix milliseconds, at most ten minutes
 ahead.
 
