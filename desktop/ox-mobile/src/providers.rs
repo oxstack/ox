@@ -28,10 +28,13 @@ use ox_desk_core::settings_protocol::{
     model::{Legacy, Outcome, Snapshot},
 };
 use ox_host_web::client::{self, PairedClient};
+use std::collections::BTreeMap;
 use std::io;
 
+mod catalog;
 mod edit;
 mod legacy;
+mod removal;
 
 pub(crate) struct Providers {
     client: PairedClient,
@@ -58,6 +61,8 @@ pub(crate) struct Providers {
     context_window: Entity<InputState>,
     wire: Option<&'static str>,
     connection_test: Option<ConnectionTest>,
+    catalog_endpoints: BTreeMap<String, String>,
+    catalog: Option<Entity<catalog::Screen>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -81,6 +86,7 @@ enum SaveKind {
     ProviderName,
     Model,
     Legacy,
+    RemoveProvider,
 }
 
 struct Message {
@@ -156,6 +162,8 @@ impl Providers {
             context_window,
             wire: None,
             connection_test: None,
+            catalog_endpoints: BTreeMap::new(),
+            catalog: None,
             _subscriptions: subscriptions,
         };
         view.load(window, cx);
@@ -167,6 +175,8 @@ impl Providers {
             return;
         }
         self.busy = true;
+        self.catalog = None;
+        self.catalog_endpoints.clear();
         let client = self.client.clone();
         let task = cx.background_spawn(async move {
             let runtime = client::runtime()?;
@@ -187,6 +197,7 @@ impl Providers {
                         this.presets = provider_setup::presets(&snapshot);
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
+                        this.catalog_endpoints = snapshot.provider_catalog_endpoints;
                         if !snapshot.lossless_input_modalities
                             && let Some(editor) = &mut this.model_editor
                         {
@@ -498,6 +509,7 @@ impl Providers {
                                 window.blur(cx);
                                 this.legacy_editor = None;
                             }
+                            SaveKind::RemoveProvider => {}
                         }
                         this.load(window, cx);
                     }
@@ -505,9 +517,9 @@ impl Providers {
                         match kind {
                             SaveKind::ProviderName => this.provider_editor = None,
                             SaveKind::Model => this.model_editor = None,
-                            SaveKind::Add | SaveKind::Legacy => {}
+                            SaveKind::Add | SaveKind::Legacy | SaveKind::RemoveProvider => {}
                         }
-                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model) {
+                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model | SaveKind::RemoveProvider) {
                             this.loaded = false;
                             this.registry_readable = false;
                             window.blur(cx);
@@ -849,6 +861,13 @@ fn wire_label(wire: &str) -> &'static str {
 
 impl Render for Providers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(catalog) = &self.catalog {
+            return column()
+                .id("provider-catalog")
+                .flex_1()
+                .min_h_0()
+                .child(catalog.clone());
+        }
         let busy = self.busy;
         let mut view = scroll("providers")
             .child(
@@ -1009,13 +1028,14 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             view.begin_model(&add_id, &add_revision, None, window, cx);
         })),
     )
+    .children(view.catalog_entry(provider, cx))
     .child(
         button(
             SharedString::from(format!("test-saved-provider-{id}")),
             if test.is_some_and(|test| test.result.is_none()) {
                 "Testing…"
             } else {
-                "Test saved connection"
+                "Test connection"
             },
         )
         .accessibility_label(format!("Test saved connection for {id}"))
@@ -1039,6 +1059,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             )
         },
     )
+    .child(view.remove_provider_action(provider, cx))
 }
 
 struct ConnectionTest {
