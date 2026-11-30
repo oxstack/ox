@@ -265,4 +265,19 @@ test('each kind has its own fixed copy and only an ask carries a reference', asy
       kind,
     );
   }
+
+test('requests that overlap on a cold start share one provider token', async () => {
+  const provider = apns();
+  const environment = env();
+  let writes = 0;
+  const put = environment.TOKENS.put.bind(environment.TOKENS);
+  environment.TOKENS.put = async (...args) => {
+    writes += 1;
+    return put(...args);
+  };
+  await Promise.all(Array.from({ length: 8 }, () => run(post(alert()), environment, provider)));
+  const tokens = new Set(provider.calls.map((call) => call.init.headers.authorization));
+  assert.equal(provider.calls.length, 8);
+  assert.equal(tokens.size, 1);
+  assert.equal(writes, 1);
 });
