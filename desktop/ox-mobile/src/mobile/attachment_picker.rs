@@ -7,7 +7,6 @@ use gpui::{
     Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::Disableable as _;
 use ox_desk_core::{mentions::ImageInput, store::Connection};
 use std::sync::{
     Arc, Mutex,
@@ -174,7 +173,13 @@ impl Mobile {
             .then(|| image_attachments::remaining(store.draft_images(owner)))
     }
 
-    fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn can_attach_from_composer(&self) -> bool {
+        self.attachment_binding().is_some()
+            && self.image_picker.pending.is_none()
+            && self.attachment_budget().is_some_and(|budget| budget > 0)
+    }
+
+    pub(super) fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(binding) = self.attachment_binding() else {
             return;
         };
@@ -236,6 +241,13 @@ impl Mobile {
             return None;
         }
         let picker_open = self.image_picker.pending.is_some();
+        let warning = store.image_model_warning(owner);
+        // The native iOS composer and Android composer row host the photo
+        // attach control right next to the message box; keep this area focused
+        // on attached image chips, picker feedback, and model warnings.
+        if images.is_empty() && !picker_open && warning.is_none() {
+            return None;
+        }
         let p = Palette::get(cx);
         Some(
             column()
@@ -294,21 +306,16 @@ impl Mobile {
                             ),
                     )
                 }))
-                .when(budget.is_some(), |view| {
-                    view.child(
-                        button(
-                            "attach-image",
-                            if picker_open {
-                                "Choosing image…"
-                            } else {
-                                "Attach image"
-                            },
-                        )
-                        .disabled(picker_open || budget == Some(0))
-                        .on_click(cx.listener(|app, _, window, cx| app.pick_image(window, cx))),
-                    )
+                .when(picker_open && budget.is_some(), |view| {
+                    view.child(arcade::banner(
+                        p,
+                        Tone::Accent,
+                        "PHOTO PICKER",
+                        "Choosing image…",
+                        cx,
+                    ))
                 })
-                .when_some(store.image_model_warning(owner), |view, message| {
+                .when_some(warning, |view, message| {
                     view.child(arcade::banner(
                         p,
                         Tone::Warning,

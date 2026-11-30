@@ -109,73 +109,62 @@ mod gpui_gallery {
     }
 
     fn render_projects(p: Palette, cx: &App) -> impl IntoElement {
+        let projects: [(&str, &str, Option<(Tone, &str)>); 12] = [
+            ("ox", "…/Work/ox", Some((Tone::Warning, "NEEDS YOU"))),
+            (
+                "arcade-synth",
+                "…/Work/arcade-synth",
+                Some((Tone::Success, "LIVE")),
+            ),
+            ("mobile-client", "…/Work/mobile-client", None),
+            ("relay-server", "…/Work/relay-server", None),
+            ("design-tokens", "…/Work/design-tokens", None),
+            ("cli-runner", "…/Work/cli-runner", None),
+            ("testflight-ops", "…/Work/testflight-ops", None),
+            ("docs-site", "…/Work/docs-site", None),
+            ("eval-harness", "…/Work/eval-harness", None),
+            ("audio-engine", "…/Work/audio-engine", None),
+            ("tailscale-mesh", "…/Work/tailscale-mesh", None),
+            ("pixel-sprites", "…/Work/pixel-sprites", None),
+        ];
         scroll("gallery-projects")
-            .child(arcade::section_rule(p, "HOST & DISCOVERY", cx))
             .child(
                 arcade::card(p)
+                    .p(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .justify_between()
                             .gap_2()
-                            .child(arcade::eyebrow(p, Tone::Accent, "PAIRED HOST", cx))
-                            .child(arcade::status_pill(p, Tone::Success, "CONNECTED", cx)),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.fg))
-                            .child("studio-mac.tailnet"),
+                            .min_w_0()
+                            .child(arcade::status_pill(p, Tone::Success, "HOST", cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.fg))
+                                    .child("studio-mac.tailnet"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(button("gal-switch", "Switch host"))
-                            .child(button("gal-live", "Live sessions"))
-                            .child(button("gal-browse", "Browse folders")),
+                            .child(button("gal-hosts", "Hosts"))
+                            .child(button("gal-browse", "Browse"))
+                            .child(button("gal-refresh", "Refresh")),
                     ),
             )
-            .child(arcade::section_rule(p, "PROJECTS", cx))
-            .child(project_card(
-                p,
-                "ox",
-                "/Users/oscar/Work/ox",
-                Cartridge::Codex,
-                Some((Tone::Warning, "NEEDS YOU")),
-                cx,
-            ))
-            .child(project_card(
-                p,
-                "arcade-synth",
-                "/Users/oscar/Work/arcade-synth",
-                Cartridge::Claude,
-                Some((Tone::Success, "LIVE")),
-                cx,
-            ))
-            .child(project_card(
-                p,
-                "mobile-client",
-                "/Users/oscar/Work/mobile-client",
-                Cartridge::Antigravity,
-                None,
-                cx,
-            ))
-            .child(
-                arcade::card(p)
-                    .items_center()
-                    .py(px(16.))
-                    .child(arcade::ox(p, 0, 2.))
-                    .child(arcade::eyebrow(p, Tone::Accent, "READY · PRESS START", cx))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(p.muted))
-                            .child("Tap any project to jump straight into a route."),
-                    ),
+            .child(arcade::section_rule(p, "PROJECTS · 12", cx))
+            .children(
+                projects
+                    .into_iter()
+                    .map(|(name, path, badge)| project_card(p, name, path, badge, cx)),
             )
     }
 
@@ -183,44 +172,57 @@ mod gpui_gallery {
         p: Palette,
         name: &'static str,
         path: &'static str,
-        cartridge: Cartridge,
         badge: Option<(Tone, &'static str)>,
         cx: &App,
     ) -> gpui::Div {
-        let mut card = arcade::card(p);
-        if let Some((Tone::Warning, _)) = badge {
-            card = card.border_color(rgb(p.warning));
+        let border = match badge {
+            Some((Tone::Warning, _)) => p.warning,
+            Some((Tone::Success, _)) => p.success,
+            _ => p.line,
+        };
+        let mut right = div().flex().items_center().gap_2();
+        if let Some((tone, label)) = badge {
+            right = right.child(arcade::status_pill(p, tone, label, cx));
         }
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
+        right = right.child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child("›"),
+        );
+        arcade::card(p)
+            .min_h(px(58.))
+            .py(px(10.))
+            .px(px(12.))
+            .gap(px(4.))
+            .border_color(rgb(border))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(arcade::cartridge(p, cartridge, true))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.fg))
                             .child(name),
-                    ),
-            );
-        if let Some((tone, label)) = badge {
-            row = row.child(arcade::status_pill(p, tone, label, cx));
-        }
-        card.child(row).child(
-            div()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
-                .truncate()
-                .text_color(rgb(p.muted))
-                .child(path),
-        )
+                    )
+                    .child(right),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(p.muted))
+                    .child(path),
+            )
     }
 
     fn render_conversation(p: Palette, cx: &App) -> impl IntoElement {

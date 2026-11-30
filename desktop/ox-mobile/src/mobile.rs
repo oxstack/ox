@@ -180,6 +180,7 @@ struct MovedOpen {
 enum ComposerOwner {
     Hidden,
     Probe,
+    Gallery,
     Conversation(Option<Scope>, Option<String>, Option<String>),
 }
 
@@ -1375,6 +1376,11 @@ impl Mobile {
                     .map(|client| client.local_pairing_id().to_owned()),
             ),
             Screen::InputTest => ComposerOwner::Probe,
+            Screen::ArcadeGallery
+                if self.gallery_scene == Some(arcade::gallery::GalleryScene::Conversation) =>
+            {
+                ComposerOwner::Gallery
+            }
             _ => ComposerOwner::Hidden,
         }
     }
@@ -1404,11 +1410,17 @@ impl Mobile {
                 (true, true, self.can_submit(), running, attachments, text)
             }
             ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
+            ComposerOwner::Gallery => (true, true, true, false, false, ""),
             ComposerOwner::Hidden => (false, false, false, false, false, ""),
+        };
+        let can_attach = match &self.composer_owner {
+            ComposerOwner::Conversation(..) => self.can_attach_from_composer(),
+            ComposerOwner::Gallery => true,
+            ComposerOwner::Probe | ComposerOwner::Hidden => false,
         };
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
-        let suggestions = if conversation {
+        let suggestions = if conversation && self.screen == Screen::Conversation {
             self.ios_suggestions(text, self.caret_in(text))
         } else {
             Vec::new()
@@ -1423,6 +1435,7 @@ impl Mobile {
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
                 attachments,
+                can_attach,
             },
             text,
             &suggestions,
@@ -1514,6 +1527,9 @@ impl Mobile {
                 if let Some(owner) = self.owner().map(str::to_owned) {
                     self.action(Action::Stop(owner), window, cx);
                 }
+            }
+            NativeAction::Attach if self.screen == Screen::Conversation => {
+                self.pick_image(window, cx);
             }
             _ => {}
         }
@@ -4123,11 +4139,15 @@ fn epoch_seconds() -> f64 {
 }
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(arcade::TOUCH_TARGET))
+    Button::new(id)
+        .label(label)
+        .h(px(arcade::TOUCH_TARGET))
+        .min_h(px(arcade::TOUCH_TARGET))
+        .flex_shrink_0()
 }
 
 pub(crate) fn column() -> gpui::Div {
-    div().flex().flex_col().min_h_0().gap_2()
+    div().flex().flex_col().flex_shrink_0().min_h_0().gap_2()
 }
 
 pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -5098,37 +5118,81 @@ impl Mobile {
         } else {
             format!("PROJECTS · {project_count}")
         };
-        let quick_actions = arcade::card(palette)
+        let host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| self.origin.as_str())
+            .to_owned();
+        let host_bar = arcade::card(palette)
+            .p(px(10.))
+            .gap(px(8.))
             .child(
-                button("paired-hosts", "Paired hosts")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(arcade::status_pill(
+                                palette,
+                                if self.busy {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Success
+                                },
+                                if self.busy { "SYNCING" } else { "HOST" },
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(host_label),
+                            ),
+                    ),
             )
             .child(
-                button(
-                    "refresh-projects",
-                    if self.busy {
-                        "Loading projects…"
-                    } else {
-                        "Refresh projects"
-                    },
-                )
-                .disabled(self.busy)
-                .on_click(cx.listener(|app, _, window, cx| app.refresh_projects(window, cx))),
-            )
-            .child(
-                button("browse-folders", "Browse host folders")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.open_browse(window, cx))),
-            )
-            .child(
-                button("live-sessions", "Live sessions")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.open_catalog(window, cx))),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("paired-hosts", "Hosts")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+                    )
+                    .child(
+                        button("browse-folders", "Browse")
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.open_browse(window, cx)),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "refresh-projects",
+                            if self.busy { "Loading…" } else { "Refresh" },
+                        )
+                        .disabled(self.busy)
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.refresh_projects(window, cx)),
+                        ),
+                    ),
             );
         scroll("projects")
-            .child(arcade::section_rule(palette, "HOST & DISCOVERY", cx))
-            .child(quick_actions)
+            .child(host_bar)
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -5141,12 +5205,17 @@ impl Mobile {
             .child(arcade::section_rule(palette, projects_heading, cx))
             .when(!self.busy && self.directory.projects.is_empty(), |view| {
                 view.child(
-                    arcade::card(palette).child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("No projects are registered on this host yet. Browse host folders to choose one."),
-                    ),
+                    arcade::card(palette)
+                        .items_center()
+                        .py(px(18.))
+                        .child(arcade::ox(palette, 0, 2.))
+                        .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Tap Browse above to pick a folder on this host."),
+                        ),
                 )
             })
             .children(
@@ -5161,21 +5230,73 @@ impl Mobile {
                             .unwrap_or(path.as_os_str())
                             .to_string_lossy()
                             .into_owned();
+                        let subtitle = compact_project_path(path);
+                        let status = self.catalog.project_status(path);
+                        let border = match status {
+                            catalog::ProjectStatus::NeedsApproval => palette.warning,
+                            catalog::ProjectStatus::Live => palette.success,
+                            catalog::ProjectStatus::Idle => palette.line,
+                        };
+                        let badge = match status {
+                            catalog::ProjectStatus::NeedsApproval => {
+                                Some((Tone::Warning, "NEEDS YOU"))
+                            }
+                            catalog::ProjectStatus::Live => Some((Tone::Success, "LIVE")),
+                            catalog::ProjectStatus::Idle => None,
+                        };
                         arcade::card(palette)
-                            .child(button(("project", index), label).on_click(cx.listener(
-                                move |app, _, window, cx| {
-                                    app.interrupt_tap();
-                                    app.project = Some(project.clone());
-                                    app.navigate(Screen::Routes, window, cx);
-                                },
-                            )))
+                            .id(("project", index))
+                            .min_h(px(58.))
+                            .py(px(10.))
+                            .px(px(12.))
+                            .gap(px(4.))
+                            .border_color(rgb(border))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.interrupt_tap();
+                                app.project = Some(project.clone());
+                                app.navigate(Screen::Routes, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(badge, |row, (tone, text)| {
+                                                row.child(arcade::status_pill(palette, tone, text, cx))
+                                            })
+                                            .child(
+                                                div()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_sm()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child("›"),
+                                            ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
                                     .truncate()
                                     .text_color(rgb(palette.muted))
-                                    .child(path.display().to_string()),
+                                    .child(subtitle),
                             )
                     }),
             )
@@ -7150,8 +7271,19 @@ impl Mobile {
                     .into_any_element(),
                     div()
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap_2()
+                        .when(self.can_attach_from_composer(), |row| {
+                            row.child(
+                                button("attach-image", "+ Photo")
+                                    .accessibility_label("Attach photo")
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.pick_image(window, cx);
+                                    })),
+                            )
+                        })
                         .when_some(owner.filter(|_| running).map(str::to_owned), |row, id| {
                             row.child(button("stop", "Stop").danger().on_click(cx.listener(
                                 move |app, _, window, cx| {
@@ -7160,10 +7292,12 @@ impl Mobile {
                             )))
                         })
                         .child(
-                            button("send", if running { "Steer" } else { "Send" })
-                                .primary()
-                                .disabled(!can_send)
-                                .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
+                            arcade::primary_keycap(
+                                button("send", if running { "Steer" } else { "Send" }),
+                                palette,
+                            )
+                            .disabled(!can_send)
+                            .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
                         )
                         .into_any_element(),
                 ]);
@@ -8396,6 +8530,21 @@ impl Mobile {
         let mut patches = self.current_review_patches(target)?;
         patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
         Some(patch_page(&patches, target.offset))
+    }
+}
+
+fn compact_project_path(path: &std::path::Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    match parts.len() {
+        0 => path.display().to_string(),
+        1..=2 => parts.join("/"),
+        len => format!("…/{}/{}", parts[len - 2], parts[len - 1]),
     }
 }
 
