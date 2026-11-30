@@ -406,6 +406,24 @@ fn number(value: Option<u32>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
+/// Named placement rules as typed, skipping blank rows.
+fn named_rules(rows: &[(String, String)]) -> Result<BTreeMap<String, String>, String> {
+    let mut named = BTreeMap::new();
+    for (name, selector) in rows {
+        let (name, selector) = (name.trim(), selector.trim());
+        if name.is_empty() && selector.is_empty() {
+            continue;
+        }
+        if name.is_empty() || selector.is_empty() {
+            return Err("A placement rule needs both a name and a host selector.".into());
+        }
+        if named.insert(name.to_owned(), selector.to_owned()).is_some() {
+            return Err(format!("There are two placement rules called {name}."));
+        }
+    }
+    Ok(named)
+}
+
 fn parse_number(text: &str, what: &str) -> Result<Option<u32>, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -441,21 +459,65 @@ impl RulesDraft {
     /// The complete rules to save. The host replaces the whole object, so this
     /// starts from `base` and keeps every field the form does not show, including
     /// fields a newer host or client wrote.
+    /// The rules to save after the host's copy may have changed: the host's
+    /// `fresh` rules with only what this person changed since `opened` applied,
+    /// field by field and placement rule by rule. Clearing a field to "not set"
+    /// is a change. Another device's change to any other field, and fields the
+    /// phone does not know, stay as the host has them.
+    pub(crate) fn rebase(
+        &self,
+        opened: &RulesDraft,
+        fresh: Option<&ProjectWorkers>,
+    ) -> Result<ProjectWorkers, String> {
+        let mut next = Self::from_workers(fresh);
+        macro_rules! text {
+            ($($field:ident),*) => {$(
+                if self.$field.trim() != opened.$field.trim() {
+                    next.$field = self.$field.clone();
+                }
+            )*};
+        }
+        macro_rules! choice {
+            ($($field:ident),*) => {$(
+                if self.$field != opened.$field {
+                    next.$field = self.$field.clone();
+                }
+            )*};
+        }
+        text!(
+            placement_default,
+            placement_os,
+            result_max_age_days,
+            default_max_minutes,
+            max_per_parent
+        );
+        choice!(
+            results,
+            default_route,
+            allowed_routes,
+            max_permission,
+            approvals,
+            yolo_grant
+        );
+        let (mine, before) = (named_rules(&self.named)?, named_rules(&opened.named)?);
+        if mine != before {
+            let mut rules = named_rules(&next.named)?;
+            for key in before.keys().filter(|key| !mine.contains_key(*key)) {
+                rules.remove(key);
+            }
+            for (key, host) in &mine {
+                if before.get(key) != Some(host) {
+                    rules.insert(key.clone(), host.clone());
+                }
+            }
+            next.named = rules.into_iter().collect();
+        }
+        next.build(fresh)
+    }
+
     pub(crate) fn build(&self, base: Option<&ProjectWorkers>) -> Result<ProjectWorkers, String> {
         let mut workers = base.cloned().unwrap_or_default();
-        let mut named = BTreeMap::new();
-        for (name, selector) in &self.named {
-            let (name, selector) = (name.trim(), selector.trim());
-            if name.is_empty() && selector.is_empty() {
-                continue;
-            }
-            if name.is_empty() || selector.is_empty() {
-                return Err("A placement rule needs both a name and a host selector.".into());
-            }
-            if named.insert(name.to_owned(), selector.to_owned()).is_some() {
-                return Err(format!("There are two placement rules called {name}."));
-            }
-        }
+        let named = named_rules(&self.named)?;
         let default = repository(&self.placement_default);
         let os = repository(&self.placement_os);
         workers.placement = (default.is_some() || os.is_some() || !named.is_empty())
@@ -780,6 +842,55 @@ mod tests {
             RulesDraft::default().build(None).unwrap(),
             ProjectWorkers::default()
         );
+    }
+
+    #[test]
+    fn a_retry_keeps_another_devices_rules_and_this_phones_changes() {
+        let opened_rules = ProjectWorkers {
+            max_per_parent: Some(2),
+            approvals: Some(WorkerApprovals::Operator),
+            placement: Some(ProjectPlacement {
+                named: [("gpu".to_owned(), "studio".to_owned())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opened = RulesDraft::from_workers(Some(&opened_rules));
+        // This phone sets a time limit, clears the approvals rule and adds a rule.
+        let mut mine = opened.clone();
+        mine.default_max_minutes = "45".into();
+        mine.approvals = None;
+        mine.named.push(("big".into(), "label:big".into()));
+        // Meanwhile the desktop added a guardrail, changed the gpu rule and wrote a
+        // field this phone does not know.
+        let mut fresh = opened_rules.clone();
+        fresh.allowed_routes = Some(vec![Route::CODEX_SUBSCRIPTION]);
+        fresh
+            .placement
+            .as_mut()
+            .unwrap()
+            .named
+            .insert("gpu".into(), "tower".into());
+        fresh.extra.insert("newer".into(), serde_json::json!(1));
+        let saved = mine.rebase(&opened, Some(&fresh)).unwrap();
+        assert_eq!(saved.allowed_routes, Some(vec![Route::CODEX_SUBSCRIPTION]));
+        assert_eq!(saved.default_max_minutes, Some(45));
+        assert_eq!(
+            saved.approvals, None,
+            "a field the phone cleared stays cleared"
+        );
+        assert_eq!(saved.max_per_parent, Some(2));
+        let named = &saved.placement.as_ref().unwrap().named;
+        assert_eq!(named["gpu"], "tower");
+        assert_eq!(named["big"], "label:big");
+        assert_eq!(saved.extra["newer"], serde_json::json!(1));
+        // Removing a rule the phone opened with removes it, whatever else changed.
+        let mut removed = opened.clone();
+        removed.named.clear();
+        let saved = removed.rebase(&opened, Some(&fresh)).unwrap();
+        assert!(saved.placement.is_none_or(|p| !p.named.contains_key("gpu")));
+        // Nothing changed: the host's fresh rules go back unchanged.
+        assert_eq!(opened.rebase(&opened, Some(&fresh)).unwrap(), fresh);
     }
 
     #[test]

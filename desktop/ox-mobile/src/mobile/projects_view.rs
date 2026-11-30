@@ -82,6 +82,8 @@ struct DetailForm {
 struct RulesForm {
     project: String,
     draft: RulesDraft,
+    /// The rules as the form opened, so a save applies only what was changed.
+    opened: RulesDraft,
     placement_default: Field,
     placement_os: Field,
     result_days: Field,
@@ -360,6 +362,7 @@ impl Mobile {
             ),
             max_per_parent: Field::new("Off · workers at once", &draft.max_per_parent, window, cx),
             named,
+            opened: draft.clone(),
             draft,
         };
         self.projects_ui.detail = Some(detail);
@@ -1722,8 +1725,8 @@ impl Mobile {
             )
     }
 
-    /// The complete rules the form describes, from the project as the host last
-    /// reported it, so every field the form does not show is sent back unchanged.
+    /// The rules to save: the host's current copy with only the fields this
+    /// person changed since opening the form applied.
     fn read_rules(&self, id: &str, cx: &App) -> Result<ProjectEdit, String> {
         let project = self
             .find_project(id)
@@ -1745,7 +1748,9 @@ impl Mobile {
             .iter()
             .map(|(name, host)| (name.text(cx), host.text(cx)))
             .collect();
-        let workers = draft.build(project.workers.as_ref())?;
+        // The host's current rules with only this person's changes applied, so a
+        // retry after a refresh keeps what another device saved meanwhile.
+        let workers = draft.rebase(&rules.opened, project.workers.as_ref())?;
         Ok(defined::save_workers(id, workers))
     }
 }
