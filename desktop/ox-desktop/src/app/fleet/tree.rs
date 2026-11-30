@@ -399,6 +399,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
                 registration: reg,
                 host_name: inv.display_name().into(),
                 repository: repository.map(str::to_owned),
+                defined: project.map(|p| p.id.clone()),
                 route,
             })
         });

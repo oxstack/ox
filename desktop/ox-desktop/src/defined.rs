@@ -43,6 +43,28 @@ pub(crate) struct Edited {
     pub revision: Option<u64>,
 }
 
+/// Send several edits to one host one after another, each made against the revision the
+/// previous answer returned: the host raises its revision with every saved edit, so edits
+/// sent side by side with one revision would all but the first be refused as stale.
+/// Returns the last answer and the refusal that stopped the run, if any.
+pub(crate) fn in_order<E>(
+    edits: Vec<ProjectEdit>,
+    mut revision: Option<u64>,
+    mut send: impl FnMut(ProjectEdit, Option<u64>) -> Result<Edited, E>,
+) -> (Option<Edited>, Option<E>) {
+    let mut last = None;
+    for edit in edits {
+        match send(edit, revision) {
+            Ok(edited) => {
+                revision = edited.revision.or(revision);
+                last = Some(edited);
+            }
+            Err(e) => return (last, Some(e)),
+        }
+    }
+    (last, None)
+}
+
 /// The host's refusal of an edit made against an older revision.
 pub(crate) const STALE: &str = "Projects changed on the host. Refresh and try again.";
 
@@ -836,6 +858,47 @@ mod tests {
         });
         assert_eq!(session.revision, Some(5));
         assert_eq!(session.project.unwrap().folders.len(), 2);
+    }
+
+    #[test]
+    fn edits_to_one_host_go_in_order_with_each_new_revision() {
+        let mut a = fixture("a", &["/w/a"]);
+        let mut b = fixture("b", &["/w/b"]);
+        a.repository_id = Some("same".into());
+        b.repository_id = Some("same".into());
+        // Two projects of one repository on one host share a Projects row.
+        let rows = rows(vec![(None::<String>, vec![a.clone(), b.clone()])]);
+        assert_eq!(rows.len(), 1);
+        let mut host_revision = 7;
+        let mut sent = Vec::new();
+        let (last, refused) = in_order(vec![pin(&a, true), pin(&b, true)], Some(7), |_, rev| {
+            sent.push(rev);
+            if rev != Some(host_revision) {
+                return Err(STALE);
+            }
+            host_revision += 1;
+            Ok(Edited {
+                revision: Some(host_revision),
+                ..Default::default()
+            })
+        });
+        assert_eq!(sent, [Some(7), Some(8)]);
+        assert_eq!((last.unwrap().revision, refused), (Some(9), None));
+        // A refusal stops the run and keeps the last answer that was saved.
+        let (last, refused) = in_order(vec![pin(&a, false), pin(&b, false)], Some(1), |_, rev| {
+            if rev == Some(1) {
+                Ok(Edited {
+                    revision: Some(2),
+                    ..Default::default()
+                })
+            } else {
+                Err("refused")
+            }
+        });
+        assert_eq!(
+            (last.unwrap().revision, refused),
+            (Some(2), Some("refused"))
+        );
     }
 
     #[test]
