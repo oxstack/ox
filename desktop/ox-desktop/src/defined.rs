@@ -93,6 +93,36 @@ impl Repair {
     }
 }
 
+/// The supporting copy beside the repair action.
+pub(crate) const REPAIR_COPY: &str = "Repair keeps a backup copy of the current file on the host and recovers every project it can. It says what it could not keep.";
+
+/// What a window shows about a host's projects file: the host's sentence while it cannot
+/// read it, the repair action when the host offers one, and a repair's outcome until
+/// dismissed. The Projects page and the sidebar show the same thing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Notice {
+    pub sentence: Option<String>,
+    pub offer_repair: bool,
+    pub busy: bool,
+    pub notes: Vec<String>,
+    pub error: Option<String>,
+}
+impl Notice {
+    pub(crate) fn dismissable(&self) -> bool {
+        !self.notes.is_empty() || self.error.is_some()
+    }
+}
+pub(crate) fn notice(defined: &Defined, repair: &Repair) -> Option<Notice> {
+    let notice = Notice {
+        sentence: defined.error.clone(),
+        offer_repair: defined.error.is_some() && defined.repair,
+        busy: repair.busy,
+        notes: repair.notes.clone(),
+        error: repair.error.clone(),
+    };
+    (notice.sentence.is_some() || notice.dismissable()).then_some(notice)
+}
+
 /// What each open host window last learned about its defined projects, by host id (None
 /// for this computer), so a workbench can read its project's worker rules.
 #[derive(Default)]
@@ -568,6 +598,42 @@ mod tests {
         assert_eq!(repair.notes.len(), 2);
         repair.dismiss();
         assert_eq!(repair, Repair::default());
+    }
+
+    #[test]
+    fn a_window_without_paired_hosts_offers_the_same_repair_and_keeps_its_notes() {
+        // The sidebar of a computer with no paired hosts reads its own host's listing.
+        let broken = Defined {
+            error: Some("projects.json cannot be read.".into()),
+            repair: true,
+            ..Default::default()
+        };
+        let mut repair = Repair::default();
+        let shown = notice(&broken, &repair).unwrap();
+        assert!(shown.offer_repair && !shown.busy && !shown.dismissable());
+        assert!(repair.start());
+        assert!(notice(&broken, &repair).unwrap().busy);
+        repair.finish(Ok(vec![
+            "Kept the old file as projects.json.broken.".into(),
+        ]));
+        // The re-read listing reads now: the sentence goes, the notes stay until dismissed.
+        let fixed = Defined {
+            repair: true,
+            ..Default::default()
+        };
+        let after = notice(&fixed, &repair).unwrap();
+        assert_eq!(after.sentence, None);
+        assert!(!after.offer_repair && after.dismissable());
+        assert_eq!(after.notes, ["Kept the old file as projects.json.broken."]);
+        repair.dismiss();
+        assert_eq!(notice(&fixed, &repair), None);
+        // A host without the capability shows its sentence and no action.
+        let old = Defined {
+            error: broken.error.clone(),
+            ..Default::default()
+        };
+        let shown = notice(&old, &Repair::default()).unwrap();
+        assert!(shown.sentence.is_some() && !shown.offer_repair);
     }
 
     #[test]

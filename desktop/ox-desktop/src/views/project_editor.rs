@@ -628,3 +628,62 @@ impl Render for Editor {
             .child(panel)
     }
 }
+
+/// The projects-file notice of the Projects page and the sidebar.
+pub(crate) fn repair_notice(
+    p: Palette,
+    id: &str,
+    notice: &crate::defined::Notice,
+    host_name: Option<&str>,
+    repair: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut col = col().gap_1();
+    if let Some(sentence) = &notice.sentence {
+        col = col.child(small(
+            p,
+            match host_name {
+                Some(name) => format!("{name}: {sentence}"),
+                None => sentence.clone(),
+            },
+        ));
+        if notice.offer_repair {
+            col = col
+                .child(small(p, crate::defined::REPAIR_COPY))
+                .child(button(
+                    p,
+                    SharedString::from(format!("repair-projects-{id}")),
+                    if notice.busy {
+                        "Repairing…"
+                    } else {
+                        "Repair projects file"
+                    },
+                    false,
+                    !notice.busy,
+                    repair,
+                ));
+        } else {
+            col = col.child(small(
+                p,
+                "Fix the file on the host, or update the host to repair it from here.",
+            ));
+        }
+    }
+    if let Some(error) = &notice.error {
+        col = col.child(div().text_color(rgb(p.error)).child(error.clone()));
+    }
+    for note in &notice.notes {
+        col = col.child(small(p, note.clone()));
+    }
+    if notice.dismissable() {
+        col = col.child(button(
+            p,
+            SharedString::from(format!("dismiss-repair-{id}")),
+            "Dismiss",
+            false,
+            true,
+            dismiss,
+        ));
+    }
+    col
+}

@@ -138,21 +138,70 @@ impl Host {
             cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
         ));
         // Until the host can read its projects file, every session shows as outside a
-        // project; say why. Paired hosts can repair it from Projects.
-        let Some(error) = &defined.error else {
+        // project; say why, and offer the repair here too: without paired hosts this
+        // window has no Projects page.
+        let Some(notice) = crate::defined::notice(defined, &self.discovery.repair) else {
             return Some(line.into_any_element());
         };
         Some(
             col()
                 .child(line)
-                .child(
-                    div()
-                        .px(gutter)
-                        .pt(px(SPACE_XS))
-                        .child(crate::kit::small(p, error.clone())),
-                )
+                .child(div().px(gutter).pt(px(SPACE_XS)).child(
+                    crate::views::project_editor::repair_notice(
+                        p,
+                        "sidebar",
+                        &notice,
+                        None,
+                        cx.listener(|s, _, _, cx| s.repair_projects(cx)),
+                        cx.listener(|s, _, _, cx| {
+                            s.discovery.repair.dismiss();
+                            cx.notify();
+                        }),
+                    ),
+                ))
                 .into_any_element(),
         )
+    }
+
+    /// Ask this host to repair its unreadable projects file, then read its projects again.
+    pub(super) fn repair_projects(&mut self, cx: &mut Context<Self>) {
+        if !self.discovery.repair.start() {
+            return;
+        }
+        cx.notify();
+        let link = self.link.clone();
+        let host = link.remote().map(|h| h.id.clone());
+        let workspace = self.workspace.clone();
+        let task =
+            cx.background_spawn(async move { link.edit_project_noted(crate::defined::repair()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let projects = match result {
+                Ok((projects, notes)) => {
+                    let _ = this.update(cx, |s, _| s.discovery.repair.finish(Ok(notes)));
+                    Some(projects)
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |s, _| s.discovery.repair.finish(Err(e.to_string())));
+                    None
+                }
+            };
+            if let Some(projects) = projects {
+                let shared = workspace.as_ref().is_some_and(|ws| {
+                    ws.update(cx, |ws, cx| ws.defined_changed(&host, projects.clone(), cx))
+                        .is_ok()
+                });
+                if !shared {
+                    let _ = this.update(cx, |s, cx| s.take_defined(projects, cx));
+                }
+            }
+            // The listing says whether the file reads now.
+            let _ = this.update(cx, |s, cx| {
+                s.refresh_defined(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Defined project groups as rendered, for Move up and Move down.

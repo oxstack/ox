@@ -128,6 +128,8 @@ pub(super) struct Discovery {
     pub defined: Option<crate::defined::Defined>,
     /// Bumped by every listing and edit, so a slower answer cannot replace a newer one.
     pub defined_request: u64,
+    /// A repair of the host's projects file from this window, and its notes.
+    pub repair: crate::defined::Repair,
     /// When the window last asked the host for its defined projects on activation.
     pub defined_refreshed: Option<std::time::Instant>,
 }
