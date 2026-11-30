@@ -1011,6 +1011,28 @@ mod project_discovery_tests {
             matches!(&parsed, Server::Projects { project: Some(p), projects, .. } if p == "p1" && projects.len() == 1)
         );
         assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+        let repair = serde_json::json!({"type":"edit_project","id":"r1","edit":{"type":"repair"}});
+        let client: Client = serde_json::from_value(repair.clone()).unwrap();
+        assert!(matches!(
+            &client,
+            Client::EditProject {
+                edit: ProjectEdit::Repair {},
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&client).unwrap(), repair);
+        let repaired = serde_json::json!({"type":"projects","id":"r1","projects":[],"notes":["OX kept the unreadable projects file as /s/projects.json.broken-1."]});
+        let parsed: Server = serde_json::from_value(repaired.clone()).unwrap();
+        assert!(matches!(&parsed, Server::Projects { notes, .. } if notes.len() == 1));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), repaired);
+        let broken =
+            serde_json::json!({"checkouts":[],"routes":[],"projects_error":"OX cannot read it."});
+        let directory: ProjectDirectory = serde_json::from_value(broken.clone()).unwrap();
+        assert_eq!(
+            directory.projects_error.as_deref(),
+            Some("OX cannot read it.")
+        );
+        assert_eq!(serde_json::to_value(&directory).unwrap(), broken);
         let scratch = serde_json::json!({"type":"new_scratch","id":"s1"});
         let client: Client = serde_json::from_value(scratch.clone()).unwrap();
         assert!(client.supported_by(MIN_VERSION));

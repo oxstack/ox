@@ -811,6 +811,12 @@ mod tests {
         let (directory, errors) = listing(&config(&root), &state, BTreeSet::new());
         assert!(directory.projects.is_empty());
         assert_eq!(errors.len(), 1);
+        assert_eq!(directory.projects_error.as_ref(), errors.first());
+        let (directory, errors) = {
+            fs::write(state.join(FILE), b"{\"version\":2,\"projects\":[]}").unwrap();
+            listing(&config(&root), &state, BTreeSet::new())
+        };
+        assert_eq!((directory.projects_error, errors.len()), (None, 0));
     }
 
     #[test]

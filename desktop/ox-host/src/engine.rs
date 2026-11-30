@@ -10336,6 +10336,27 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(err.starts_with("OX cannot read "), "{err}");
+            assert!(
+                err.ends_with("Repair it from Projects on your phone or desktop, or run `ox host project repair`."),
+                "{err}"
+            );
+            // Other edits keep refusing until a repair.
+            let refused = crate::projects::edit(
+                root.path(),
+                wire::ProjectEdit::Pin {
+                    project: "p1".into(),
+                    pinned: true,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(refused.contains("ox host project repair"), "{refused}");
+            let (_, projects, notes) =
+                crate::projects::edit_with_notes(root.path(), wire::ProjectEdit::Repair {})
+                    .unwrap();
+            assert!(projects.is_empty());
+            assert!(notes[0].starts_with("OX kept the unreadable projects file as "));
+            launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
         }
     }
 
@@ -10534,11 +10555,13 @@ mod tests {
             id,
             project: Some(project),
             projects,
+            notes,
         } = created
         else {
             panic!("{created:?}")
         };
         assert_eq!(id, "create");
+        assert!(notes.is_empty(), "only a repair reports notes");
         assert_eq!(projects[0].id, project);
         assert_eq!(projects[0].folders, [ox.clone(), scratch.clone()]);
 
