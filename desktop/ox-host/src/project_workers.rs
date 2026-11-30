@@ -1,6 +1,6 @@
-//! The worker rules of the project that owns a parent session, as the engine applies
-//! them to one launch. The project is read from `projects.json` on every launch, so an
-//! edit applies to the next worker without a restart.
+//! The worker rules of the projects around a parent session, as the engine applies them
+//! to one launch. They are read from `projects.json` on every launch (kept in memory
+//! until the file changes), so an edit applies to the next worker without a restart.
 use crate::worker_placement::Overlay;
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
@@ -64,7 +64,13 @@ pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
         let n = p.name.as_str();
         if let Some(placement) = &w.placement {
             let into = merged.placement.get_or_insert_with(Default::default);
-            take(&mut into.default, &placement.default, "placement.default", n, &mut from);
+            take(
+                &mut into.default,
+                &placement.default,
+                "placement.default",
+                n,
+                &mut from,
+            );
             take(&mut into.os, &placement.os, "placement.os", n, &mut from);
             for (rule, host) in &placement.named {
                 if !into.named.contains_key(rule) {
@@ -74,18 +80,66 @@ pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
             }
         }
         take(&mut merged.results, &w.results, "results", n, &mut from);
-        take(&mut merged.result_max_age_days, &w.result_max_age_days, "result_max_age_days", n, &mut from);
-        take(&mut merged.default_route, &w.default_route, "default_route", n, &mut from);
-        take(&mut merged.default_max_minutes, &w.default_max_minutes, "default_max_minutes", n, &mut from);
-        take(&mut merged.allowed_routes, &w.allowed_routes, "allowed_routes", n, &mut from);
-        take(&mut merged.max_permission, &w.max_permission, "max_permission", n, &mut from);
-        take(&mut merged.max_per_parent, &w.max_per_parent, "max_per_parent", n, &mut from);
-        take(&mut merged.approvals, &w.approvals, "approvals", n, &mut from);
+        take(
+            &mut merged.result_max_age_days,
+            &w.result_max_age_days,
+            "result_max_age_days",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.default_route,
+            &w.default_route,
+            "default_route",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.default_max_minutes,
+            &w.default_max_minutes,
+            "default_max_minutes",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.allowed_routes,
+            &w.allowed_routes,
+            "allowed_routes",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.max_permission,
+            &w.max_permission,
+            "max_permission",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.max_per_parent,
+            &w.max_per_parent,
+            "max_per_parent",
+            n,
+            &mut from,
+        );
+        take(
+            &mut merged.approvals,
+            &w.approvals,
+            "approvals",
+            n,
+            &mut from,
+        );
         if w.yolo_grant == Some(true) && merged.yolo_grant != Some(true) {
             merged.yolo_grant = Some(true);
             from.insert("yolo_grant".into(), n.to_owned());
         } else {
-            take(&mut merged.yolo_grant, &w.yolo_grant, "yolo_grant", n, &mut from);
+            take(
+                &mut merged.yolo_grant,
+                &w.yolo_grant,
+                "yolo_grant",
+                n,
+                &mut from,
+            );
         }
     }
     any.then(|| Governing {
@@ -99,7 +153,9 @@ pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
 impl Governing {
     /// The project a setting came from, for messages.
     pub fn source(&self, key: &str) -> &str {
-        self.from.get(key).map_or(self.name.as_str(), String::as_str)
+        self.from
+            .get(key)
+            .map_or(self.name.as_str(), String::as_str)
     }
     fn change(&self, key: &str) -> String {
         format!(

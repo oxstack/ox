@@ -132,9 +132,8 @@ fn parse(path: &Path, bytes: &[u8], resolve: bool) -> io::Result<Current> {
     let disk: OnDisk = serde_json::from_slice(bytes).map_err(|e| unreadable(path, e.into()))?;
     let current = disk.into_current(resolve);
     let projects: Vec<_> = current.projects.iter().map(|s| s.project.clone()).collect();
-    rules::validate(&projects).map_err(|e| {
-        io::Error::other(format!("OX cannot use {}: {e} {REPAIR}", path.display()))
-    })?;
+    rules::validate(&projects)
+        .map_err(|e| io::Error::other(format!("OX cannot use {}: {e} {REPAIR}", path.display())))?;
     Ok(current)
 }
 
@@ -164,15 +163,22 @@ pub(crate) fn load(dir: &Path) -> io::Result<Snapshot> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
     type Key = (u64, u64, u64, i64, i64);
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, (Key, Result<Snapshot, String>)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, (Key, Result<Snapshot, String>)>>,
+    > = OnceLock::new();
     let path = dir.join(FILE);
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
         Err(e) => return Err(e),
     };
-    let key = (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec());
+    let key = (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
     let cache = CACHE.get_or_init(Default::default);
     if let Some((k, hit)) = cache.lock().unwrap().get(&path)
         && *k == key
@@ -185,10 +191,7 @@ pub(crate) fn load(dir: &Path) -> io::Result<Snapshot> {
         Err(e) => return Err(e),
     }
     .map_err(|e| e.to_string());
-    cache
-        .lock()
-        .unwrap()
-        .insert(path, (key, result.clone()));
+    cache.lock().unwrap().insert(path, (key, result.clone()));
     result.map_err(io::Error::other)
 }
 
@@ -271,12 +274,15 @@ fn locked<R>(
     let (write, result) = change(&mut current)?;
     if write {
         current.revision += 1;
-        write_json(&path, &OnDisk::Current(Current {
-            version: current.version,
-            revision: current.revision,
-            projects: current.projects.clone(),
-            extra: current.extra.clone(),
-        }))?;
+        write_json(
+            &path,
+            &OnDisk::Current(Current {
+                version: current.version,
+                revision: current.revision,
+                projects: current.projects.clone(),
+                extra: current.extra.clone(),
+            }),
+        )?;
     }
     Ok((result, snapshot(&current)))
 }
@@ -652,13 +658,15 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
         ["add", path] => {
             let path = folder(&absolute(path)?).map_err(io::Error::other)?;
             Box::new(move |projects| {
-                Ok((!projects.iter().any(|p| p.folders.contains(&path))).then(|| {
-                    ProjectEdit::Create {
-                        name: rules::folder_name(&path),
-                        repository: None,
-                        folders: vec![path],
-                    }
-                }))
+                Ok(
+                    (!projects.iter().any(|p| p.folders.contains(&path))).then(|| {
+                        ProjectEdit::Create {
+                            name: rules::folder_name(&path),
+                            repository: None,
+                            folders: vec![path],
+                        }
+                    }),
+                )
             })
         }
         ["remove", path] => {
@@ -803,8 +811,12 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
     let saved = edit_from(dir, None, build)?;
     match workers_of {
         Some(project) => {
-            let p = find(&saved.projects, &project)
-                .or_else(|_| saved.changed.as_deref().map_or(Err(io::Error::other(USAGE)), |id| find(&saved.projects, id)))?;
+            let p = find(&saved.projects, &project).or_else(|_| {
+                saved
+                    .changed
+                    .as_deref()
+                    .map_or(Err(io::Error::other(USAGE)), |id| find(&saved.projects, id))
+            })?;
             print!("{}", crate::project_workers::show(p.workers.as_ref()));
         }
         None => print!("{}", summary(&saved.projects)),
@@ -1498,7 +1510,11 @@ mod tests {
         assert_eq!(load(&state).unwrap().revision, 1);
         assert!(read(&state).unwrap()[0].pinned_at.is_none());
         assert_eq!(pin(Some(1)).unwrap().revision, 2);
-        assert_eq!(pin(None).unwrap().revision, 3, "no revision applies as before");
+        assert_eq!(
+            pin(None).unwrap().revision,
+            3,
+            "no revision applies as before"
+        );
         assert_eq!(raw(&state)["revision"], 3);
     }
 
@@ -1557,7 +1573,11 @@ mod tests {
         let ox = mkdir(&root, "ox");
         let sub = mkdir(&root, "ox/sub");
         let other = mkdir(&root, "other");
-        let mut projects = vec![rules::find(&[legacy(ox.clone(), false)], "ox").unwrap().clone()];
+        let mut projects = vec![
+            rules::find(&[legacy(ox.clone(), false)], "ox")
+                .unwrap()
+                .clone(),
+        ];
         annotate_with(&[sub.clone(), other, ox.clone()], &mut projects);
         assert_eq!(projects[0].yolo_grant_folders, [sub, ox]);
     }

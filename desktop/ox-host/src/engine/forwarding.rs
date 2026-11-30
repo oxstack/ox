@@ -1026,6 +1026,69 @@ mod tests {
         .unwrap()
     }
 
+    /// A worker forwarded to another host keeps its requests there: the parent agent on
+    /// this host is refused before anything crosses the link, so no `approvals` setting
+    /// of either host can be bypassed through it, and the receiving host's own operators
+    /// answer.
+    #[test]
+    fn a_parent_cannot_answer_a_forwarded_workers_request_through_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: project.clone(),
+        };
+        // Even a project rule that lets the parent answer does not open the link.
+        std::fs::write(
+            dir.path().join("projects.json"),
+            serde_json::to_vec(&json!({"version": 2, "projects": [
+                {"id": "p", "name": "OX", "folders": [project], "workers": {"approvals": "parent"}}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, dir.path(), tx).unwrap();
+        let mut job = saved_job(21, &scope, "lead");
+        job.origin.parent.scope = None;
+        job.origin.parent.session = None;
+        job.origin.launch = crate::workers::launch_digest("terminal", "terminal-1");
+        job.status = "running".into();
+        engine
+            .ledger
+            .change(|d| {
+                d.forwarded.insert(21, job);
+            })
+            .unwrap();
+        let caller = Caller::External(ox_desk_core::origin::ExternalCaller {
+            project,
+            runtime: Runtime::Codex,
+            session: None,
+            launch: "terminal-1".into(),
+        });
+        let (reply, answered) = std::sync::mpsc::sync_channel(1);
+        engine
+            .dispatch_parent_call(
+                &caller,
+                ParentCall::Answer {
+                    job_id: 21,
+                    request: ox_desk_core::runtime::RequestId::Number(1),
+                    choice: Some(0),
+                    answers: None,
+                },
+                Replier::Channel(reply),
+            )
+            .unwrap();
+        let refused = answered.try_recv().unwrap().unwrap_err();
+        assert_eq!(refused, "Answer this worker’s requests on Studio.");
+        assert!(engine.forward.queue.get(&21).is_none_or(|q| q.is_empty()));
+    }
+
     #[test]
     fn linked_roster_updates_only_the_recorded_parent_and_survives_restart() {
         let dir = tempfile::tempdir().unwrap();

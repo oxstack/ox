@@ -82,6 +82,8 @@ struct Editor {
     name: Entity<InputState>,
     repository: Entity<InputState>,
     form: Form,
+    /// The rules as the editor opened them, to tell what this person changed.
+    opened: Form,
     fields: Fields,
     busy: bool,
     error: Option<String>,
@@ -159,6 +161,7 @@ impl Editor {
                 revision: target.revision,
             },
             target,
+            opened: form.clone(),
             form,
             fields,
             busy: false,
@@ -241,8 +244,16 @@ impl Editor {
             None => crate::defined::create(&name, &repository, self.session.folders.clone()),
             Some(project) => {
                 let workers = if self.target.worker_rules {
-                    match self.read_form(cx).workers(project.workers.as_ref()) {
-                        Ok(w) => Some(w),
+                    // Start from the host's current rules, so a change another device made
+                    // since this editor opened survives; apply only this person's changes.
+                    let fresh = self
+                        .session
+                        .others
+                        .iter()
+                        .find(|p| p.id == project.id)
+                        .map_or(project.workers.as_ref(), |p| p.workers.as_ref());
+                    match self.read_form(cx).rebase(&self.opened, fresh) {
+                        Ok(w) => (Some(&w) != fresh).then_some(w),
                         Err(e) => {
                             self.error = Some(e);
                             cx.notify();

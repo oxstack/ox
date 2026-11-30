@@ -975,11 +975,23 @@ request wins, then the project rule, then the repository's `codeox.toml`, then
 `$CODEX_HOME/codeox.toml` or the environment variable, then the default.
 Naming a host in the request bypasses every placement rule.
 
-The guardrails bind workers an agent starts: a hosted session, a terminal
+Projects can be nested, for example `/w/ox` and a separate project for
+`/w/ox/docs`. A session belongs to the innermost one, which is where it is
+listed. For worker rules, each setting comes from the innermost project that
+sets it, then from the next project out. Placement goes key by key, and each
+named rule separately. So a docs project that sets only `placement.default`
+keeps the outer project's `max_permission` and `allowed_routes`. A
+`yolo_grant = true` on any enclosing project grants, whatever a nested project
+says. `list_ox_hosts` names the project each setting came from under
+`project_rules.set_by`.
+
+The guardrails (`allowed_routes`, `max_permission`, `max_per_parent`) bind
+workers an agent starts: a hosted session, a terminal
 `ox` launch, or `ox codex`/`ox claude` through the session host. A worker you
-start yourself from OX Desktop or a phone is not limited by them. An agent
-sees only the allowed routes in `list_ox_hosts`, together with the project's
-rules under `project_rules`. A refusal names the project, the setting and the
+start yourself from OX Desktop or a phone is not limited by them, and the worker
+sheet lists every route. `OX_WORKER_MAX_PER_PARENT` still applies to every
+start. An agent sees only the allowed routes in `list_ox_hosts`, together with
+the project's rules under `project_rules`. A refusal names the project, the setting and the
 command that changes it. With `max_permission = "write"`, a worker of a YOLO
 session starts in write mode, without a YOLO request.
 
@@ -1003,7 +1015,25 @@ or run `ox host project repair`. The repair keeps the unreadable file as
 `projects.json.broken-<unix ms>` in the host's state directory, never deletes
 it, and saves every project and rule it can read. It lists what it dropped,
 project by project, so a guardrail that could not be read is never removed
-silently. A readable file is left as it is.
+silently. A readable file is left as it is. A file that can be read but breaks
+a project rule, such as a folder listed in two projects, counts as unreadable
+and the repair fixes it the same way.
+
+When the rules cannot be read, worker requests wait for a person, as with
+`approvals = "operator"`. A worker forwarded to another host keeps its
+approvals and questions on that host. The parent agent cannot answer them
+through the link, whatever either host's `approvals` setting says.
+
+The projects file carries a `revision` that goes up with every saved edit. OX
+Desktop and the phone send the revision they last saw. If the projects changed
+on the host since then, the edit is refused with "Projects changed on the host.
+Refresh and try again." and nothing changes.
+
+Hosts from before named projects saved `projects.json` as a list of folder
+paths. OX reads that list as one project per folder. The first edit, including
+from `ox host project add`, rewrites the file in version 2. An older OX host
+cannot read version 2 and then lists no registered folders. Keep a copy of the
+file if you may go back to an older OX.
 
 Project rules govern OX workers only. The built-in subagents of Codex and
 Claude Code are shown, not configured. A standalone `ox` launch with no

@@ -77,17 +77,7 @@ impl Form {
     /// The whole rules object to send. It replaces the stored one, so it starts from `base`
     /// and keeps every field this form does not know.
     pub(crate) fn workers(&self, base: Option<&ProjectWorkers>) -> Result<ProjectWorkers, String> {
-        let mut named = BTreeMap::new();
-        for pair in self
-            .placement_named
-            .split(',')
-            .filter(|p| !p.trim().is_empty())
-        {
-            let Some((name, host)) = pair.split_once('=') else {
-                return Err("Write each placement rule as name=host, separated by commas.".into());
-            };
-            named.insert(name.trim().to_owned(), host.trim().to_owned());
-        }
+        let named = named(&self.placement_named)?;
         let placement = ProjectPlacement {
             default: text(&self.placement_default),
             os: text(&self.placement_os),
@@ -133,6 +123,71 @@ impl Form {
     }
 }
 
+fn named(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut named = BTreeMap::new();
+    for pair in text.split(',').filter(|p| !p.trim().is_empty()) {
+        let Some((name, host)) = pair.split_once('=') else {
+            return Err("Write each placement rule as name=host, separated by commas.".into());
+        };
+        named.insert(name.trim().to_owned(), host.trim().to_owned());
+    }
+    Ok(named)
+}
+
+impl Form {
+    /// The rules to send: the host's current rules with only what this person changed
+    /// since `opened` applied, field by field and placement rule by rule. Another
+    /// device's change to any other rule, and fields this client does not know, stay.
+    pub(crate) fn rebase(
+        &self,
+        opened: &Form,
+        fresh: Option<&ProjectWorkers>,
+    ) -> Result<ProjectWorkers, String> {
+        let mut next = Form::new(fresh);
+        macro_rules! changed {
+            ($($field:ident),*) => {$(
+                if self.$field != opened.$field {
+                    next.$field = self.$field.clone();
+                }
+            )*};
+        }
+        changed!(
+            placement_default,
+            placement_os,
+            results,
+            result_max_age_days,
+            default_route,
+            default_max_minutes,
+            allowed_routes,
+            max_permission,
+            max_per_parent,
+            approvals,
+            yolo_grant
+        );
+        let (mine, before) = (
+            named(&self.placement_named)?,
+            named(&opened.placement_named)?,
+        );
+        if mine != before {
+            let mut rules = named(&next.placement_named)?;
+            for key in before.keys().filter(|k| !mine.contains_key(*k)) {
+                rules.remove(key);
+            }
+            for (key, host) in &mine {
+                if before.get(key) != Some(host) {
+                    rules.insert(key.clone(), host.clone());
+                }
+            }
+            next.placement_named = rules
+                .iter()
+                .map(|(name, host)| format!("{name}={host}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        next.workers(fresh)
+    }
+}
+
 /// The routes the host offers that can run workers.
 pub(crate) fn worker_routes(routes: &[Route]) -> Vec<Route> {
     routes
@@ -174,6 +229,49 @@ mod tests {
         assert_eq!(saved.default_max_minutes, None);
         assert_eq!(saved.extra, stored.extra);
         assert_eq!(saved.results, stored.results);
+    }
+
+    #[test]
+    fn a_retry_keeps_another_devices_rule_changes() {
+        let opened_rules = ProjectWorkers {
+            placement: Some(ProjectPlacement {
+                named: [("gpu".to_owned(), "studio".to_owned())].into(),
+                ..Default::default()
+            }),
+            approvals: Some(WorkerApprovals::Operator),
+            ..Default::default()
+        };
+        let opened = Form::new(Some(&opened_rules));
+        // This editor sets a default route, clears approvals and adds a placement rule.
+        let mut mine = opened.clone();
+        mine.default_route = Some(Route::CODEX_SUBSCRIPTION);
+        mine.approvals = None;
+        mine.placement_named = "gpu=studio, big=label:big".into();
+        // Meanwhile the phone set workers per session, moved gpu and added a field this
+        // client does not know.
+        let mut fresh: ProjectWorkers = serde_json::from_value(serde_json::json!({
+            "placement": {"named": {"gpu": "mini"}},
+            "approvals": "operator",
+            "max_per_parent": 2,
+            "from_a_newer_client": 1
+        }))
+        .unwrap();
+        let sent = mine.rebase(&opened, Some(&fresh)).unwrap();
+        assert_eq!(sent.default_route, Some(Route::CODEX_SUBSCRIPTION));
+        assert_eq!(sent.max_per_parent, Some(2));
+        assert_eq!(sent.approvals, None);
+        let named = &sent.placement.as_ref().unwrap().named;
+        assert_eq!(
+            (named["gpu"].as_str(), named["big"].as_str()),
+            ("mini", "label:big")
+        );
+        assert_eq!(sent.extra, fresh.extra);
+        // With nothing changed elsewhere, the result is what the form says.
+        fresh = opened_rules.clone();
+        assert_eq!(
+            mine.rebase(&opened, Some(&fresh)),
+            mine.workers(Some(&fresh))
+        );
     }
 
     #[test]

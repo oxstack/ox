@@ -408,7 +408,9 @@ pub struct Project {
 pub const PROJECT_WORKER_RULES: &str = "project_worker_rules";
 
 /// Worker rules for a project. They govern the OX workers started from a session whose
-/// working directory the project owns (`crate::projects::owner`). Every field is optional;
+/// working directory is in the project's folders. With nested projects each setting
+/// comes from the innermost project that sets it (`crate::projects::owners`), and
+/// `yolo_grant: true` on any of them grants. Every field is optional;
 /// a missing field leaves the host's behaviour as it is without project rules. Fields a
 /// newer host or client writes are kept unchanged through every edit.
 ///

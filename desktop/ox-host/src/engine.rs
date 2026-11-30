@@ -10295,12 +10295,20 @@ mod tests {
             assert_eq!((rules.id.as_str(), rules.name.as_str()), ("d", "Docs"));
             let w = &rules.workers;
             assert_eq!(w.max_permission, Some(ox_desk_core::modes::Level::Write));
-            assert_eq!(w.allowed_routes, Some(vec![Route::CODEX_SUBSCRIPTION]), "from OX");
+            assert_eq!(
+                w.allowed_routes,
+                Some(vec![Route::CODEX_SUBSCRIPTION]),
+                "from OX"
+            );
             assert_eq!(
                 w.approvals,
                 Some(ox_desk_core::desktop_behavior::WorkerApprovals::Operator)
             );
-            assert_eq!(w.yolo_grant, Some(true), "true on any enclosing project grants");
+            assert_eq!(
+                w.yolo_grant,
+                Some(true),
+                "true on any enclosing project grants"
+            );
             let p = w.placement.as_ref().unwrap();
             assert_eq!(
                 (p.default.as_deref(), p.os.as_deref()),
@@ -10703,7 +10711,10 @@ mod tests {
         let directory = list(&ask);
         assert_eq!(directory.projects, projects);
         assert_eq!(directory.projects_revision, Some(1));
-        assert!(directory.projects[0].pinned_at.is_none(), "the stale pin was not saved");
+        assert!(
+            directory.projects[0].pinned_at.is_none(),
+            "the stale pin was not saved"
+        );
         assert_eq!(
             directory
                 .checkouts

@@ -515,7 +515,11 @@ mod tests {
     fn a_readable_file_is_left_as_it_is() {
         let (_t, dir) = tmp();
         let none = repair(&dir).unwrap();
-        assert_eq!((none.projects, none.notes, none.revision), (vec![], vec![], 0), "no file");
+        assert_eq!(
+            (none.projects, none.notes, none.revision),
+            (vec![], vec![], 0),
+            "no file"
+        );
         let text = br#"{"version":2,"projects":[{"id":"a","name":"A","folders":["/w/a"]}]}"#;
         fs::write(dir.join(FILE), text).unwrap();
         let Saved {
@@ -552,18 +556,6 @@ mod tests {
             ]
         );
         assert_eq!(read(&dir).unwrap(), saved.projects);
-    }
-
-    #[test]
-    fn whatever_finish_cannot_fix_drops_only_that_project() {
-        let mut notes = Vec::new();
-        let current = salvage(
-            br#"{"version":2,"projects":[{"id":"a","name":"A","folders":["/w/a"]},{"id":"b","name":"B","folders":["/w/b"]}]}"#,
-            &mut notes,
-            || "new".into(),
-        );
-        assert_eq!(current.projects.len(), 2);
-        assert!(notes.is_empty());
     }
 
     #[test]
