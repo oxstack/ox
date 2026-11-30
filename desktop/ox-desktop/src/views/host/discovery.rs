@@ -1311,8 +1311,10 @@ impl Host {
                 }
             }
             GroupingMode::Folders => {
+                use crate::defined::Group;
+                let defined = self.discovery.defined.as_ref();
                 let mut by_section: HashMap<String, Vec<(&Key, i64, Location)>> = HashMap::new();
-                let mut by_project: HashMap<PathBuf, Vec<(&Key, i64, Location)>> = HashMap::new();
+                let mut by_group: HashMap<Group, Vec<(&Key, i64, Location)>> = HashMap::new();
                 for root in unpinned_roots {
                     let mkey = ThreadMetaKey::new(
                         (root.0).0.clone(),
@@ -1327,15 +1329,13 @@ impl Host {
                     {
                         by_section.entry(sec_id).or_default().push(root);
                     } else {
-                        by_project.entry((root.0).0.clone()).or_default().push(root);
+                        by_group
+                            .entry(crate::defined::group(defined, &(root.0).0))
+                            .or_default()
+                            .push(root);
                     }
                 }
-                // Sort threads inside user sections by explicit order when set, else newest first.
-                for section in &self.sidebar.sections {
-                    let mut list = by_section.remove(&section.id).unwrap_or_default();
-                    if filtering && list.is_empty() {
-                        continue;
-                    }
+                let sort_threads = |list: &mut Vec<(&Key, i64, Location)>| {
                     list.sort_by(|a, b| {
                         let ka =
                             ThreadMetaKey::new((a.0).0.clone(), (a.0).1.runtime, (a.0).2.clone());
@@ -1353,6 +1353,151 @@ impl Host {
                             .unwrap_or(i64::MAX);
                         oa.cmp(&ob).then_with(|| b.1.cmp(&a.1))
                     });
+                };
+                // Ensure the active project always has a header when not filtering, so a
+                // fresh project shows even with zero threads. A pinned defined project
+                // keeps its header too. Sessions outside every project have no header of
+                // their own to keep.
+                let active_project = self.panes[self.active].read(cx).project.clone();
+                if !filtering {
+                    let active = crate::defined::group(defined, &active_project);
+                    if active != Group::Recent {
+                        by_group.entry(active).or_default();
+                    }
+                    for project in defined.iter().flat_map(|d| &d.projects) {
+                        if project.pinned_at.is_some() {
+                            by_group
+                                .entry(Group::Project(project.id.clone()))
+                                .or_default();
+                        }
+                    }
+                }
+                let recent = by_group.remove(&Group::Recent);
+                let mut project_groups: Vec<_> = by_group
+                    .into_iter()
+                    .filter(|(group, _)| match group {
+                        Group::Project(id) => defined.is_some_and(|d| d.find(id).is_some()),
+                        _ => true,
+                    })
+                    .collect();
+                let active_group = crate::defined::group(defined, &active_project);
+                project_groups.sort_by(|(ga, la), (gb, lb)| match (ga, gb) {
+                    (Group::Folder(pa), Group::Folder(pb)) => {
+                        let star_a = self.sidebar.is_project_starred(pa);
+                        let star_b = self.sidebar.is_project_starred(pb);
+                        let order_a = self.sidebar.project_order(pa).unwrap_or(i64::MAX);
+                        let order_b = self.sidebar.project_order(pb).unwrap_or(i64::MAX);
+                        let star_ts_a = self.sidebar.project_starred_at(pa).unwrap_or(0);
+                        let star_ts_b = self.sidebar.project_starred_at(pb).unwrap_or(0);
+                        let active_a = *pa == active_project;
+                        let active_b = *pb == active_project;
+                        let newest_a = la.first().map_or(0, |r| r.1);
+                        let newest_b = lb.first().map_or(0, |r| r.1);
+                        star_b
+                            .cmp(&star_a)
+                            .then_with(|| order_a.cmp(&order_b))
+                            .then_with(|| star_ts_b.cmp(&star_ts_a))
+                            .then_with(|| active_b.cmp(&active_a))
+                            .then_with(|| newest_b.cmp(&newest_a))
+                            .then_with(|| pa.cmp(pb))
+                    }
+                    (Group::Project(a), Group::Project(b)) => {
+                        let rank = |id: &String, list: &[(&Key, i64, Location)]| {
+                            let project = defined.and_then(|d| d.find(id)).expect("kept above");
+                            crate::defined::Rank {
+                                pinned_at: project.pinned_at,
+                                order: self
+                                    .sidebar
+                                    .defined_project(id, &project.folders)
+                                    .order,
+                                active: active_group == Group::Project(id.clone()),
+                                newest: list.iter().map(|r| r.1).max().unwrap_or(0),
+                                name: &project.name,
+                            }
+                        };
+                        crate::defined::compare(&rank(a, la), &rank(b, lb)).then_with(|| a.cmp(b))
+                    }
+                    _ => ga.cmp(gb),
+                });
+                let pinned_projects = project_groups
+                    .iter()
+                    .take_while(|(group, _)| {
+                        matches!(group, Group::Project(id)
+                            if defined.and_then(|d| d.find(id)).is_some_and(|p| p.pinned_at.is_some()))
+                    })
+                    .count();
+                let push_group =
+                    |catalog: &mut Vec<CatalogEntry>,
+                     ordinal: &mut usize,
+                     children: &mut HashMap<&Key, Vec<(&Key, i64, Location)>>,
+                     group: Group,
+                     mut list: Vec<(&Key, i64, Location)>| {
+                        sort_threads(&mut list);
+                        let (running, waiting) = node_rollup(&list, &tree_snapshot);
+                        let count = list.len();
+                        let folded = match group {
+                            Group::Folder(project) => {
+                                let folded =
+                                    !filtering && self.sidebar.is_project_collapsed(&project);
+                                let color = self.sidebar.project_color(&project);
+                                let starred = self.sidebar.is_project_starred(&project);
+                                catalog.push(CatalogEntry::Project {
+                                    project,
+                                    starred,
+                                    color,
+                                    count,
+                                    folded,
+                                    running,
+                                    waiting,
+                                });
+                                folded
+                            }
+                            Group::Project(id) => {
+                                let project = defined.and_then(|d| d.find(&id)).expect("kept");
+                                let meta = self.sidebar.defined_project(&id, &project.folders);
+                                let folded = !filtering && meta.collapsed;
+                                catalog.push(CatalogEntry::Defined {
+                                    id,
+                                    name: project.name.clone(),
+                                    folders: project.folders.clone(),
+                                    pinned: project.pinned_at.is_some(),
+                                    color: meta.color,
+                                    count,
+                                    folded,
+                                    running,
+                                    waiting,
+                                });
+                                folded
+                            }
+                            Group::Recent => {
+                                let folded = !filtering && self.sidebar.recent_collapsed;
+                                catalog.push(CatalogEntry::Unassigned {
+                                    count,
+                                    folded,
+                                    running,
+                                    waiting,
+                                });
+                                folded
+                            }
+                        };
+                        if !folded {
+                            for node in list {
+                                push_tree(catalog, children, ordinal, node);
+                            }
+                        }
+                    };
+                let mut project_groups = project_groups.into_iter();
+                // Pinned projects come right below the pinned threads, above user sections.
+                for (group, list) in project_groups.by_ref().take(pinned_projects) {
+                    push_group(&mut catalog, &mut ordinal, &mut children, group, list);
+                }
+                // Sort threads inside user sections by explicit order when set, else newest first.
+                for section in &self.sidebar.sections {
+                    let mut list = by_section.remove(&section.id).unwrap_or_default();
+                    if filtering && list.is_empty() {
+                        continue;
+                    }
+                    sort_threads(&mut list);
                     let (running, waiting) = node_rollup(&list, &tree_snapshot);
                     let folded = !filtering && section.collapsed;
                     catalog.push(CatalogEntry::Section {
@@ -1370,68 +1515,11 @@ impl Host {
                         }
                     }
                 }
-                // Ensure the active project always has a folder header when not filtering,
-                // so a fresh project shows its folder even with zero threads.
-                let active_project = self.panes[self.active].read(cx).project.clone();
-                if !filtering {
-                    by_project.entry(active_project.clone()).or_default();
+                for (group, list) in project_groups {
+                    push_group(&mut catalog, &mut ordinal, &mut children, group, list);
                 }
-                let mut project_groups: Vec<_> = by_project.into_iter().collect();
-                project_groups.sort_by(|(pa, la), (pb, lb)| {
-                    let star_a = self.sidebar.is_project_starred(pa);
-                    let star_b = self.sidebar.is_project_starred(pb);
-                    let order_a = self.sidebar.project_order(pa).unwrap_or(i64::MAX);
-                    let order_b = self.sidebar.project_order(pb).unwrap_or(i64::MAX);
-                    let star_ts_a = self.sidebar.project_starred_at(pa).unwrap_or(0);
-                    let star_ts_b = self.sidebar.project_starred_at(pb).unwrap_or(0);
-                    let active_a = *pa == active_project;
-                    let active_b = *pb == active_project;
-                    let newest_a = la.first().map_or(0, |r| r.1);
-                    let newest_b = lb.first().map_or(0, |r| r.1);
-                    star_b
-                        .cmp(&star_a)
-                        .then_with(|| order_a.cmp(&order_b))
-                        .then_with(|| star_ts_b.cmp(&star_ts_a))
-                        .then_with(|| active_b.cmp(&active_a))
-                        .then_with(|| newest_b.cmp(&newest_a))
-                        .then_with(|| pa.cmp(pb))
-                });
-                for (project, mut list) in project_groups {
-                    list.sort_by(|a, b| {
-                        let ka =
-                            ThreadMetaKey::new((a.0).0.clone(), (a.0).1.runtime, (a.0).2.clone());
-                        let kb =
-                            ThreadMetaKey::new((b.0).0.clone(), (b.0).1.runtime, (b.0).2.clone());
-                        let oa = self
-                            .sidebar
-                            .thread(&ka)
-                            .and_then(|m| m.order)
-                            .unwrap_or(i64::MAX);
-                        let ob = self
-                            .sidebar
-                            .thread(&kb)
-                            .and_then(|m| m.order)
-                            .unwrap_or(i64::MAX);
-                        oa.cmp(&ob).then_with(|| b.1.cmp(&a.1))
-                    });
-                    let (running, waiting) = node_rollup(&list, &tree_snapshot);
-                    let folded = !filtering && self.sidebar.is_project_collapsed(&project);
-                    let color = self.sidebar.project_color(&project);
-                    let starred = self.sidebar.is_project_starred(&project);
-                    catalog.push(CatalogEntry::Project {
-                        project,
-                        starred,
-                        color,
-                        count: list.len(),
-                        folded,
-                        running,
-                        waiting,
-                    });
-                    if !folded {
-                        for node in list {
-                            push_tree(&mut catalog, &mut children, &mut ordinal, node);
-                        }
-                    }
+                if let Some(list) = recent {
+                    push_group(&mut catalog, &mut ordinal, &mut children, Group::Recent, list);
                 }
             }
         }

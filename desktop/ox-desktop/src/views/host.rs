@@ -57,6 +57,26 @@ enum CatalogEntry {
         running: usize,
         waiting: usize,
     },
+    /// A project the host defines: every session whose folder it owns, from any of its
+    /// folders. Its settings are keyed by `id`.
+    Defined {
+        id: String,
+        name: String,
+        folders: Vec<PathBuf>,
+        pinned: bool,
+        color: Option<AccentColor>,
+        count: usize,
+        folded: bool,
+        running: usize,
+        waiting: usize,
+    },
+    /// Sessions outside every defined project, newest first, with no folder headers.
+    Unassigned {
+        count: usize,
+        folded: bool,
+        running: usize,
+        waiting: usize,
+    },
     /// A day group header: its thread count and whether it is folded.
     Day {
         day: Option<chrono::NaiveDate>,

@@ -33,7 +33,8 @@ struct HandoffLaunch {
 impl Engine {
     /// The grant covering a YOLO child of this session: one stored with the
     /// session or an ancestor (worker parents and handoff sources), or the
-    /// project default from `[workers] yolo_grant_projects`.
+    /// project default from `[workers] yolo_grant_projects` (that exact folder) or from
+    /// the owning host project's `workers.yolo_grant` (all its folders).
     pub(super) fn yolo_grant(&mut self, scope: &Scope, session: &str) -> Option<YoloAllowance> {
         let now = crate::durable::unix_now();
         if self.ledger.data.grants.iter().any(|g| !g.live(now)) {
@@ -66,10 +67,30 @@ impl Engine {
             .yolo_projects()
             .iter()
             .any(|p| p == &scope.project || p.canonicalize().ok().as_ref() == Some(&scope.project));
+        // Only the host's own projects.json grants this; a repository cannot grant itself.
+        let by_project = (!by_default)
+            .then(|| {
+                crate::project_workers::governing(&self.state_dir, &scope.project)
+                    .ok()
+                    .flatten()
+                    .filter(|g| g.grants_yolo())
+            })
+            .flatten();
         if by_default {
-            self.announce_yolo_default(scope);
+            self.announce_yolo_default(
+                scope,
+                "YOLO is on for this project by default. Change it in Settings.".into(),
+            );
+        } else if let Some(project) = &by_project {
+            self.announce_yolo_default(
+                scope,
+                format!(
+                    "YOLO is on for project {} by its worker rules. Change it in the project's worker rules.",
+                    project.name
+                ),
+            );
         }
-        by_default.then(|| YoloAllowance::Grant {
+        (by_default || by_project.is_some()).then(|| YoloAllowance::Grant {
             project: scope.project.clone(),
             session: None,
         })
@@ -77,7 +98,7 @@ impl Engine {
 
     /// Tell the operator, once per project and host run, that a session started under the
     /// project's YOLO default, and log it.
-    fn announce_yolo_default(&mut self, scope: &Scope) {
+    fn announce_yolo_default(&mut self, scope: &Scope, notice: String) {
         if !self.yolo_announced.insert(scope.project.clone()) {
             return;
         }
@@ -86,8 +107,7 @@ impl Engine {
             scope.project.display()
         ));
         if let Some(live) = self.running.get_mut(scope) {
-            live.store
-                .post_notice("YOLO is on for this project by default. Change it in Settings.");
+            live.store.post_notice(notice);
         }
     }
 
@@ -101,12 +121,20 @@ impl Engine {
         })
     }
 
-    /// Refuse a worker start when this parent already runs the maximum number of workers.
-    pub(super) fn check_worker_cap(&self, parent: &ParentRef) -> Result<(), String> {
-        self.check_worker_cap_with(
-            parent,
-            crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
-        )
+    /// Refuse a worker start when this parent already runs the maximum number of workers:
+    /// the project's `max_per_parent`, else `OX_WORKER_MAX_PER_PARENT`.
+    pub(super) fn check_worker_cap(
+        &self,
+        parent: &ParentRef,
+        rules: Option<&crate::project_workers::Governing>,
+    ) -> Result<(), String> {
+        match rules.and_then(|g| g.cap()) {
+            Some(cap) => self.check_worker_cap_limit(parent, Some(cap)),
+            None => self.check_worker_cap_with(
+                parent,
+                crate::workers::env_limit("OX_WORKER_MAX_PER_PARENT").map(|c| c as usize),
+            ),
+        }
     }
 
     /// The cap check with the limit given. No limit by default: it is opt-in.
@@ -115,7 +143,18 @@ impl Engine {
         parent: &ParentRef,
         cap: Option<usize>,
     ) -> Result<(), String> {
-        let Some(cap) = cap else {
+        self.check_worker_cap_limit(
+            parent,
+            cap.map(|c| (c, "The limit is OX_WORKER_MAX_PER_PARENT.".to_owned())),
+        )
+    }
+
+    fn check_worker_cap_limit(
+        &self,
+        parent: &ParentRef,
+        cap: Option<(usize, String)>,
+    ) -> Result<(), String> {
+        let Some((cap, source)) = cap else {
             return Ok(());
         };
         let started = self
@@ -144,7 +183,7 @@ impl Engine {
             .count();
         if started + starting + remote >= cap {
             return Err(format!(
-                "This session already runs {cap} workers. Wait for one to finish or cancel one. The limit is OX_WORKER_MAX_PER_PARENT."
+                "This session already runs {cap} workers. Wait for one to finish or cancel one. {source}"
             ));
         }
         Ok(())

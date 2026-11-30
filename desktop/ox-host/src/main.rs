@@ -15,6 +15,7 @@ mod move_target;
 mod move_writer;
 mod pairing;
 mod policy;
+mod project_workers;
 mod projects;
 mod receipts;
 mod replay;

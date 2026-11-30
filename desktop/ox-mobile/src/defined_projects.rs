@@ -19,6 +19,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Hosts that create a fresh scratch folder for a new thread that belongs to no
+/// project. Proposed host frame: `{"type":"new_scratch","id":ID}` answered by
+/// `{"type":"scratch","id":ID,"path":PATH}` or an error with that id. Until a
+/// host advertises it, the phone offers no "New thread" action.
+pub(crate) const SCRATCH: &str = "scratch_threads";
+
 /// How many unassigned recent sessions the Projects screen shows before "Show more".
 pub(crate) const RECENT_PAGE: usize = 8;
 
@@ -57,6 +63,8 @@ pub(crate) struct Support {
     pub projects: bool,
     /// The host applies `ProjectWorkers`, so the worker rules editor is shown.
     pub worker_rules: bool,
+    /// The host makes scratch folders for project-less threads (`SCRATCH`).
+    pub scratch: bool,
 }
 
 pub(crate) fn support(capabilities: &[String]) -> Support {
@@ -64,6 +72,7 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
     Support {
         projects: has(PROJECTS),
         worker_rules: has(PROJECTS) && has(PROJECT_WORKER_RULES),
+        scratch: has(SCRATCH),
     }
 }
 
@@ -438,7 +447,6 @@ impl RulesDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ox_desk_core::host_protocol::SessionView;
 
     fn project(id: &str, folders: &[&str]) -> Project {
         Project {
@@ -479,18 +487,20 @@ mod tests {
             support(&caps(&["project_directory", PROJECTS])),
             Support {
                 projects: true,
-                worker_rules: false
+                ..Support::default()
             }
         );
         assert_eq!(
             support(&caps(&[PROJECTS, PROJECT_WORKER_RULES])),
             Support {
                 projects: true,
-                worker_rules: true
+                worker_rules: true,
+                scratch: false
             }
         );
         // Worker rules belong to defined projects; one without the other is not offered.
         assert!(!support(&caps(&[PROJECT_WORKER_RULES])).worker_rules);
+        assert!(support(&caps(&[SCRATCH])).scratch);
     }
 
     #[test]
@@ -562,15 +572,6 @@ mod tests {
         // The live row wins over history; between two history rows the newer one.
         assert_eq!(got, [("t3", 8, false), ("t2", 7, false), ("t1", 3, true)]);
         assert!(recent_unassigned(&projects, [recent("/w/ox", "x", 1, false)]).is_empty());
-        let _ = SessionView {
-            id: String::new(),
-            title: String::new(),
-            parent: None,
-            status: String::new(),
-            updated_at: 0,
-            capabilities: vec![],
-            detail: serde_json::Value::Null,
-        };
     }
 
     #[test]
