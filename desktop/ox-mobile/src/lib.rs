@@ -53,7 +53,7 @@ mod linked_worker_open;
 mod mobile;
 mod move_open;
 mod move_status;
-#[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+#[cfg(target_os = "android")]
 mod native_pairing;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;

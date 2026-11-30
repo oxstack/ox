@@ -26,7 +26,7 @@ import android.widget.TextView;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
-/** Opt-in native prototype. Rust handles pairing and owns the result. */
+/** Accessible native pairing entry. Rust handles pairing and owns the result. */
 public final class NativePairing {
     private NativePairing() {}
 

@@ -58,14 +58,12 @@ CARGO_TARGET_DIR="$(mkdir -p "$CARGO_TARGET_DIR" && cd "$CARGO_TARGET_DIR" && pw
 
 cargo_args=(rustc --locked -p ox-mobile --lib --crate-type cdylib --target "$target")
 cargo_args+=("${profile_args[@]}")
-prototype_sources=()
 if [[ "${OX_ANDROID_PAIRING_PROTOTYPE:-0}" == 1 ]]; then
     if [[ "${OX_ANDROID_NATIVE_ONLY:-0}" == 1 ]]; then
         echo "Build the native pairing prototype with build-android.sh so its Java form is packaged." >&2
         exit 2
     fi
     cargo_args+=(--features native-pairing-prototype)
-    prototype_sources+=(android/java/dev/ox/mobile/NativePairing.java)
 fi
 if [[ "${OX_ANDROID_FCM_ADAPTER:-0}" == 1 ]]; then
     # Only build-android-fcm.sh sets this. The normal no-config build leaves
@@ -93,7 +91,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/co
     android/java/dev/ox/mobile/OxKeyboardInset.java \
     android/java/dev/ox/mobile/OXImagePickerActivity.java \
     android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java \
-    "${prototype_sources[@]}"
+    android/java/dev/ox/mobile/NativePairing.java
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
 "$tools/aapt2" link --manifest android/AndroidManifest.xml -I "$android_jar" \

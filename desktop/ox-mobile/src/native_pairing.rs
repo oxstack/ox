@@ -1,4 +1,4 @@
-//! Android pairing form used by the opt-in accessibility prototype.
+//! Android pairing form and first-run entry for touch exploration.
 
 use gpui_mobile::android::jni as bridge;
 use jni::objects::{JObject, JObjectArray, JValue};

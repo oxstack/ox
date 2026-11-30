@@ -481,11 +481,11 @@ pub(crate) struct Mobile {
     keyboard_px: i32,
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
-    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    #[cfg(target_os = "android")]
     no_saved_pairing: bool,
-    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    #[cfg(target_os = "android")]
     native_pairing_entry: i64,
-    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    #[cfg(target_os = "android")]
     _native_pairing_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
@@ -736,7 +736,7 @@ impl Mobile {
                 }
             })
         };
-        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        #[cfg(target_os = "android")]
         let native_pairing_events = {
             let openings = crate::native_pairing::openings();
             cx.spawn_in(window, async move |this, cx| {
@@ -876,11 +876,11 @@ impl Mobile {
             keyboard_px: 0,
             #[cfg(target_os = "android")]
             _keyboard_events: None,
-            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            #[cfg(target_os = "android")]
             no_saved_pairing: false,
-            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            #[cfg(target_os = "android")]
             native_pairing_entry: 0,
-            #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+            #[cfg(target_os = "android")]
             _native_pairing_events: native_pairing_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
@@ -996,7 +996,7 @@ impl Mobile {
                             all(target_os = "android", feature = "android-fcm")
                         ))]
                         app.discard_taps();
-                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        #[cfg(target_os = "android")]
                         {
                             app.no_saved_pairing = true;
                             app.sync_native_pairing_entry();
@@ -1851,7 +1851,7 @@ impl Mobile {
         }
         self.error = None;
         self.notice = None;
-        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+        #[cfg(target_os = "android")]
         self.sync_native_pairing_entry();
         if returning_to_conversation || returning_from_linked_workers || returning_from_find {
             self.refresh_conversation(window, cx);
@@ -1948,7 +1948,7 @@ impl Mobile {
                         } else {
                             error
                         };
-                        #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+                        #[cfg(target_os = "android")]
                         {
                             app.sync_native_pairing_entry();
                             if _native_form {
@@ -4934,7 +4934,7 @@ impl Mobile {
         self.navigate(Screen::ProviderKeys, window, cx);
     }
 
-    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    #[cfg(target_os = "android")]
     fn sync_native_pairing_entry(&mut self) {
         let eligible = self.no_saved_pairing
             && self.screen == Screen::Pair
@@ -4950,7 +4950,7 @@ impl Mobile {
         }
     }
 
-    #[cfg(all(target_os = "android", feature = "native-pairing-prototype"))]
+    #[cfg(target_os = "android")]
     fn open_native_pairing(&mut self, ticket: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.qr_scanning
