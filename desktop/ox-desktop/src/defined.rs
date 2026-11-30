@@ -72,7 +72,12 @@ pub(crate) const STALE: &str = "Projects changed on the host. Refresh and try ag
 /// the folders as edited, the host's other projects and the revision it edits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Session {
+    /// The project as the editor opened it. What the person changed is measured against
+    /// this, never against a copy refreshed since.
+    pub opened: Option<Project>,
+    /// The host's current copy of the project, which an edit is applied onto.
     pub project: Option<Project>,
+    /// The folders as edited.
     pub folders: Vec<PathBuf>,
     pub others: Vec<Project>,
     pub revision: Option<u64>,
@@ -97,9 +102,32 @@ impl Session {
     /// it diffs against and everything the person typed stay, so a retry sends only the
     /// person's own changes.
     pub(crate) fn reread(&mut self, fresh: &Defined) {
+        if let Some(p) = &mut self.project
+            && let Some(now) = fresh.find(&p.id)
+        {
+            *p = now.clone();
+        }
         self.others.clone_from(&fresh.projects);
         self.revision = fresh.revision;
     }
+}
+
+/// The folders to save: the host's current folders with only this person's additions and
+/// removals since `opened` applied. A folder another device added stays; removing one it
+/// already removed is no error.
+pub(crate) fn rebase_folders(
+    opened: &[PathBuf],
+    mine: &[PathBuf],
+    current: &[PathBuf],
+) -> Vec<PathBuf> {
+    let removed: Vec<_> = opened.iter().filter(|f| !mine.contains(f)).collect();
+    let mut folders: Vec<PathBuf> = current
+        .iter()
+        .filter(|f| !removed.contains(f))
+        .cloned()
+        .collect();
+    folders.extend(mine.iter().filter(|f| !opened.contains(f)).cloned());
+    ox_desk_core::projects::dedup_folders(folders)
 }
 
 /// Whether something at `incoming` may replace what is held at `held`. Without revisions
@@ -496,26 +524,35 @@ pub(crate) fn add_folders(project: &Project, added: &[PathBuf]) -> Result<Projec
     Ok(with_folders(project, folders))
 }
 
-/// One update carrying what the editor changed, or None when nothing did.
+/// One update carrying what the person changed since `opened`, applied onto `current`, the
+/// host's copy now; None when that changes nothing. Name and repository are sent only when
+/// the person changed them, folders as `rebase_folders` merges them, and `workers` is
+/// already merged onto the current rules by `workers::Form::rebase`.
 pub(crate) fn changes(
-    project: &Project,
+    opened: &Project,
+    current: &Project,
     name: &str,
     repository_text: &str,
     folders: Vec<PathBuf>,
     workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
 ) -> Result<Option<ProjectEdit>, String> {
     let name = ox_desk_core::projects::name(name)?;
-    let folders = ox_desk_core::projects::dedup_folders(folders);
+    let folders = rebase_folders(
+        &opened.folders,
+        &ox_desk_core::projects::dedup_folders(folders),
+        &current.folders,
+    );
     if folders.is_empty() {
         return Err("A project keeps at least one folder. Delete the project to remove it.".into());
     }
     let repository = repository(repository_text);
-    let stored = project.workers.clone().unwrap_or_default();
+    let stored = current.workers.clone().unwrap_or_default();
     let edit = ProjectEdit::Update {
-        project: project.id.clone(),
-        name: (name != project.name).then_some(name),
-        repository: (repository != project.repository).then_some(repository),
-        folders: (folders != project.folders).then_some(folders),
+        project: current.id.clone(),
+        name: (name != opened.name && name != current.name).then_some(name),
+        repository: (repository != opened.repository && repository != current.repository)
+            .then_some(repository),
+        folders: (folders != current.folders).then_some(folders),
         workers: workers.filter(|w| *w != stored),
     };
     Ok(match &edit {
@@ -822,6 +859,7 @@ mod tests {
     fn a_stale_refusal_keeps_what_was_typed_and_moves_to_the_hosts_revision() {
         let ox = fixture("p1", &["/w/ox"]);
         let mut session = Session {
+            opened: Some(ox.clone()),
             project: Some(ox.clone()),
             folders: vec!["/w/ox".into(), "/w/tools".into()],
             others: vec![ox.clone()],
@@ -838,9 +876,12 @@ mod tests {
         });
         assert_eq!(session.revision, Some(4));
         assert_eq!(session.folders, ["/w/ox", "/w/tools"].map(PathBuf::from));
-        // The retry diffs against what the person started from: only their folder is sent.
-        assert_eq!(session.project.as_ref(), Some(&ox));
-        let retry = changes(&ox, "p1", "", session.folders.clone(), None)
+        // The retry measures against what the person started from and applies onto the
+        // host's copy: the phone's rename is kept, only this person's folder is added.
+        assert_eq!(session.opened.as_ref(), Some(&ox));
+        assert_eq!(session.project.as_ref().unwrap().name, "OX (phone)");
+        let current = session.project.clone().unwrap();
+        let retry = changes(&ox, &current, "p1", "", session.folders.clone(), None)
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -899,6 +940,45 @@ mod tests {
             (last.unwrap().revision, refused),
             (Some(2), Some("refused"))
         );
+    }
+
+    #[test]
+    fn a_retry_applies_this_persons_folder_changes_onto_the_hosts_folders() {
+        let f = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // Opened with [A]; B added here; another device added C.
+        assert_eq!(
+            rebase_folders(&f(&["/A"]), &f(&["/A", "/B"]), &f(&["/A", "/C"])),
+            f(&["/A", "/C", "/B"])
+        );
+        // Opened with [A, B]; B removed here; another device added C.
+        assert_eq!(
+            rebase_folders(&f(&["/A", "/B"]), &f(&["/A"]), &f(&["/A", "/B", "/C"])),
+            f(&["/A", "/C"])
+        );
+        // B removed here and by the other device as well: no error, nothing to send.
+        assert_eq!(
+            rebase_folders(&f(&["/A", "/B"]), &f(&["/A"]), &f(&["/A"])),
+            f(&["/A"])
+        );
+        let mut opened = fixture("p1", &["/A", "/B"]);
+        opened.name = "OX".into();
+        let mut current = fixture("p1", &["/A"]);
+        current.name = "OX (phone)".into();
+        assert_eq!(
+            changes(&opened, &current, "OX", "", f(&["/A"]), None),
+            Ok(None),
+            "neither the phone's rename nor its folder removal is undone"
+        );
+        let ProjectEdit::Update { folders, name, .. } =
+            changes(&opened, &current, "OX", "", f(&["/A", "/B", "/D"]), None)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("an update")
+        };
+        assert_eq!((folders, name), (Some(f(&["/A", "/D"])), None));
+        // Removing every folder the host still has is refused before anything is sent.
+        assert!(changes(&opened, &current, "OX", "", f(&["/B"]), None).is_err());
     }
 
     #[test]
@@ -983,6 +1063,7 @@ mod tests {
         let edit = |name, repo, folders: &[&str]| {
             changes(
                 &ox,
+                &ox,
                 name,
                 repo,
                 folders.iter().map(PathBuf::from).collect(),
@@ -1018,12 +1099,13 @@ mod tests {
             serde_json::json!({"type":"pin","project":"p1","pinned":true})
         );
         assert_eq!(
-            changes(&ox, "p1", "github.com/o/ox", ox.folders.clone(), None),
+            changes(&ox, &ox, "p1", "github.com/o/ox", ox.folders.clone(), None),
             Ok(None)
         );
         // Blank space around the repository and empty rules equal to none change nothing.
         assert_eq!(
             changes(
+                &ox,
                 &ox,
                 " p1",
                 " github.com/o/ox ",
@@ -1034,13 +1116,13 @@ mod tests {
         );
         assert_eq!(
             frame(
-                changes(&ox, "OX", "", vec!["/w/ox".into()], None)
+                changes(&ox, &ox, "OX", "", vec!["/w/ox".into()], None)
                     .unwrap()
                     .unwrap()
             ),
             serde_json::json!({"type":"update","project":"p1","name":"OX","repository":null,"folders":["/w/ox"]})
         );
-        assert!(changes(&ox, "OX", "", vec![], None).is_err());
+        assert!(changes(&ox, &ox, "OX", "", vec![], None).is_err());
         assert_eq!(frame(repair()), serde_json::json!({"type":"repair"}));
         assert_eq!(
             frame(delete(&ox)),

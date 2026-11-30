@@ -155,6 +155,7 @@ impl Editor {
                 cx,
             ),
             session: crate::defined::Session {
+                opened: project.clone(),
                 project,
                 folders,
                 others: target.others.clone(),
@@ -240,20 +241,16 @@ impl Editor {
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().to_string();
         let repository = self.repository.read(cx).value().to_string();
-        let edit = match &self.session.project {
-            None => crate::defined::create(&name, &repository, self.session.folders.clone()),
-            Some(project) => {
+        let edit = match (&self.session.opened, &self.session.project) {
+            (Some(opened), Some(current)) => {
+                // Apply onto the host's current copy only what this person changed since
+                // the editor opened, so a change another device made meanwhile survives.
                 let workers = if self.target.worker_rules {
-                    // Start from the host's current rules, so a change another device made
-                    // since this editor opened survives; apply only this person's changes.
-                    let fresh = self
-                        .session
-                        .others
-                        .iter()
-                        .find(|p| p.id == project.id)
-                        .map_or(project.workers.as_ref(), |p| p.workers.as_ref());
-                    match self.read_form(cx).rebase(&self.opened, fresh) {
-                        Ok(w) => (Some(&w) != fresh).then_some(w),
+                    match self
+                        .read_form(cx)
+                        .rebase(&self.opened, current.workers.as_ref())
+                    {
+                        Ok(w) => Some(w),
                         Err(e) => {
                             self.error = Some(e);
                             cx.notify();
@@ -264,7 +261,8 @@ impl Editor {
                     None
                 };
                 match crate::defined::changes(
-                    project,
+                    opened,
+                    current,
                     &name,
                     &repository,
                     self.session.folders.clone(),
@@ -278,6 +276,7 @@ impl Editor {
                     Err(e) => Err(e),
                 }
             }
+            _ => crate::defined::create(&name, &repository, self.session.folders.clone()),
         };
         match edit {
             Ok(edit) => self.send(edit, true, w, cx),
