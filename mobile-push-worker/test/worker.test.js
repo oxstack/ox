@@ -265,6 +265,7 @@ test('each kind has its own fixed copy and only an ask carries a reference', asy
       kind,
     );
   }
+});
 
 test('requests that overlap on a cold start share one provider token', async () => {
   const provider = apns();
