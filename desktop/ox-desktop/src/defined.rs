@@ -214,7 +214,7 @@ pub(crate) fn notice(defined: &Defined, repair: &Repair) -> Option<Notice> {
 pub(crate) struct Known(pub std::collections::HashMap<Option<String>, Defined>);
 impl gpui::Global for Known {}
 
-/// The worker rules of the project that owns `folder`, and the routes its host offers.
+/// The worker rules that apply in `folder`, inherited outward, and the routes its host offers.
 pub(crate) fn rules_for<'a>(
     cx: &'a gpui::App,
     host: &Option<String>,

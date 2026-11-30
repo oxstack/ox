@@ -1429,6 +1429,99 @@ mod tests {
     }
 
     #[test]
+    fn a_cli_change_reads_the_projects_inside_the_lock_and_keeps_a_concurrent_edit() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let run = |args: &[&str]| {
+            cli(
+                &state,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        run(&["create", "OX", ox.to_str().unwrap()]).unwrap();
+        run(&["workers", "OX", "set", "yolo_grant", "true"]).unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        let held = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                // Another writer turns the grant off while holding the lock.
+                edit_from(&state, None, |projects| {
+                    started.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let p = &projects[0];
+                    let mut workers = p.workers.clone().unwrap();
+                    workers.yolo_grant = None;
+                    Ok(Some(update(
+                        p.id.clone(),
+                        Change {
+                            workers: Some(workers),
+                            ..Change::default()
+                        },
+                    )))
+                })
+                .unwrap()
+            })
+        };
+        wait.recv().unwrap();
+        run(&["workers", "OX", "set", "approvals", "operator"]).unwrap();
+        let first = held.join().unwrap();
+        let w = read(&state).unwrap()[0].workers.clone().unwrap();
+        assert_eq!(w.yolo_grant, None, "the grant turned off stays off");
+        assert_eq!(
+            w.approvals,
+            Some(ox_desk_core::desktop_behavior::WorkerApprovals::Operator)
+        );
+        assert_eq!(load(&state).unwrap().revision, first.revision + 1);
+    }
+
+    #[test]
+    fn an_edit_against_an_old_revision_changes_nothing() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let saved = edit_at(&state, create("OX", &[&ox]), Some(0)).unwrap();
+        assert_eq!(saved.revision, 1);
+        let id = saved.changed.unwrap();
+        let pin = |revision| {
+            edit_at(
+                &state,
+                ProjectEdit::Pin {
+                    project: id.clone(),
+                    pinned: true,
+                },
+                revision,
+            )
+        };
+        assert_eq!(pin(Some(0)).unwrap_err().to_string(), STALE);
+        assert_eq!(pin(Some(7)).unwrap_err().to_string(), STALE);
+        assert_eq!(load(&state).unwrap().revision, 1);
+        assert!(read(&state).unwrap()[0].pinned_at.is_none());
+        assert_eq!(pin(Some(1)).unwrap().revision, 2);
+        assert_eq!(pin(None).unwrap().revision, 3, "no revision applies as before");
+        assert_eq!(raw(&state)["revision"], 3);
+    }
+
+    #[test]
+    fn a_legacy_folder_with_a_control_character_gets_a_usable_name() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let odd = mkdir(&root, "a\nb");
+        fs::write(state.join(FILE), serde_json::to_vec(&json!([odd])).unwrap()).unwrap();
+        let p = read(&state).unwrap().remove(0);
+        assert_eq!(p.name, "a b");
+        edit(
+            &state,
+            ProjectEdit::Pin {
+                project: p.id,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(read(&state).unwrap()[0].name, "a b");
+    }
+
+    #[test]
     fn typed_worker_rules_keep_fields_a_newer_ox_wrote() {
         let (_root, root) = dir();
         let state = mkdir(&root, "state");
@@ -1464,7 +1557,7 @@ mod tests {
         let ox = mkdir(&root, "ox");
         let sub = mkdir(&root, "ox/sub");
         let other = mkdir(&root, "other");
-        let mut projects = vec![rules::find(&[legacy(ox.clone())], "ox").unwrap().clone()];
+        let mut projects = vec![rules::find(&[legacy(ox.clone(), false)], "ox").unwrap().clone()];
         annotate_with(&[sub.clone(), other, ox.clone()], &mut projects);
         assert_eq!(projects[0].yolo_grant_folders, [sub, ox]);
     }

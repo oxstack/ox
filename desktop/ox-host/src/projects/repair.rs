@@ -527,6 +527,46 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_parses_but_breaks_a_project_rule_is_repaired() {
+        let (_t, dir) = tmp();
+        let original = serde_json::to_vec(&json!({"version": 2, "revision": 4, "projects": [
+            {"id": "a", "name": "A", "folders": ["/w/a"]},
+            {"id": "b", "name": "bad\nname", "folders": ["/w/b"]},
+            {"id": "a", "name": "C", "folders": ["/w/c"]}
+        ]}))
+        .unwrap();
+        fs::write(dir.join(FILE), &original).unwrap();
+        let message = read(&dir).unwrap_err().to_string();
+        assert!(message.starts_with("OX cannot use "), "{message}");
+        let saved = repair(&dir).unwrap();
+        assert_eq!(saved.revision, 5);
+        assert_eq!(fs::read(&backups(&dir)[0]).unwrap(), original);
+        let names: Vec<_> = saved.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "b", "C"]);
+        assert_ne!(saved.projects[2].id, "a");
+        assert_eq!(
+            saved.notes[1..],
+            [
+                "b: renamed from \"bad\\nname\", which a project name cannot be.",
+                "C: shared its id with another project and was given a new one.",
+            ]
+        );
+        assert_eq!(read(&dir).unwrap(), saved.projects);
+    }
+
+    #[test]
+    fn whatever_finish_cannot_fix_drops_only_that_project() {
+        let mut notes = Vec::new();
+        let current = salvage(
+            br#"{"version":2,"projects":[{"id":"a","name":"A","folders":["/w/a"]},{"id":"b","name":"B","folders":["/w/b"]}]}"#,
+            &mut notes,
+            || "new".into(),
+        );
+        assert_eq!(current.projects.len(), 2);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
     fn a_backup_never_overwrites_an_earlier_one() {
         let (_t, dir) = tmp();
         let first = keep(&dir, b"one").unwrap();

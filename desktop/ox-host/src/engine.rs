@@ -10135,6 +10135,26 @@ mod tests {
                 {"routes": [Runtime::Codex.route(Some("fixture".into())), Runtime::Claude.route(Some("fixture".into()))]},
                 {"status": "unavailable"}
             ]});
+            let unfiltered = list.clone();
+            let (agent_tx, agent_rx) = std::sync::mpsc::sync_channel(1);
+            let (sheet_tx, sheet_rx) = std::sync::mpsc::sync_channel(1);
+            engine.host_queries.insert(
+                parent.project.clone(),
+                vec![
+                    placement::HostQuery::List(Replier::Channel(agent_tx), true),
+                    placement::HostQuery::List(Replier::Channel(sheet_tx), false),
+                ],
+            );
+            engine
+                .hosts_listed(parent.project.clone(), Ok(unfiltered.clone()))
+                .unwrap();
+            assert_eq!(
+                sheet_rx.try_recv().unwrap().unwrap(),
+                unfiltered,
+                "the operator's worker sheet sees every route"
+            );
+            let agent = agent_rx.try_recv().unwrap().unwrap();
+            assert_eq!(agent["hosts"][0]["routes"].as_array().unwrap().len(), 1);
             engine.agent_view(&parent.project, &mut list);
             assert_eq!(
                 list["hosts"][0]["routes"],
@@ -10241,9 +10261,92 @@ mod tests {
                     .accept_launch(&thread(&parent, "a"), start(false))
                     .is_err()
             );
+            // The operator's own start is not bound by the project's cap.
+            launched(engine.accept_launch(&operator(&parent), start(false)));
             project_rules(root.path(), &[root.path()], json!({"max_per_parent": 2}));
             let rules = rules_for(root.path(), root.path());
             assert!(engine.check_worker_cap(&parent_ref, rules.as_ref()).is_ok());
+        }
+
+        #[test]
+        fn nested_projects_inherit_each_rule_they_leave_out() {
+            let root = tempfile::tempdir().unwrap();
+            let outer = root.path().canonicalize().unwrap();
+            let docs = outer.join("docs");
+            std::fs::create_dir_all(docs.join("empty")).unwrap();
+            std::fs::write(
+                root.path().join("projects.json"),
+                serde_json::to_vec(&json!({"version": 2, "projects": [
+                    {"id": "o", "name": "OX", "folders": [outer], "workers": {
+                        "max_permission": "read", "allowed_routes": [Route::CODEX_SUBSCRIPTION],
+                        "approvals": "operator", "yolo_grant": true,
+                        "placement": {"default": "big", "os": "linux", "named": {"gpu": "g1"}}}},
+                    {"id": "d", "name": "Docs", "folders": [docs], "workers": {
+                        "max_permission": "write", "yolo_grant": false,
+                        "placement": {"default": "small", "named": {"gpu": "g2", "web": "w"}}}},
+                    {"id": "e", "name": "Empty", "folders": [docs.join("empty")]}
+                ]}))
+                .unwrap(),
+            )
+            .unwrap();
+            let rules = crate::project_workers::governing(root.path(), &docs.join("x"))
+                .unwrap()
+                .unwrap();
+            assert_eq!((rules.id.as_str(), rules.name.as_str()), ("d", "Docs"));
+            let w = &rules.workers;
+            assert_eq!(w.max_permission, Some(ox_desk_core::modes::Level::Write));
+            assert_eq!(w.allowed_routes, Some(vec![Route::CODEX_SUBSCRIPTION]), "from OX");
+            assert_eq!(
+                w.approvals,
+                Some(ox_desk_core::desktop_behavior::WorkerApprovals::Operator)
+            );
+            assert_eq!(w.yolo_grant, Some(true), "true on any enclosing project grants");
+            let p = w.placement.as_ref().unwrap();
+            assert_eq!(
+                (p.default.as_deref(), p.os.as_deref()),
+                (Some("small"), Some("linux"))
+            );
+            assert_eq!(p.named["gpu"], "g2");
+            assert_eq!(p.named["web"], "w");
+            assert_eq!(p.named.len(), 2);
+            assert_eq!(rules.source("allowed_routes"), "OX");
+            assert_eq!(rules.source("max_permission"), "Docs");
+            assert_eq!(rules.source("yolo_grant"), "OX");
+            assert!(
+                rules
+                    .check_route(&Runtime::Claude.route(None))
+                    .unwrap_err()
+                    .contains("Project OX")
+            );
+            assert_eq!(rules.report()["set_by"]["allowed_routes"], "OX");
+            // A project without rules of its own still inherits.
+            let inner = crate::project_workers::governing(root.path(), &docs.join("empty"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(inner.name, "Empty");
+            assert_eq!(
+                inner.workers.max_permission,
+                Some(ox_desk_core::modes::Level::Write)
+            );
+            // Grouping still uses the innermost project.
+            let all = crate::projects::read(root.path()).unwrap();
+            assert_eq!(
+                ox_desk_core::projects::owner(&all, &docs.join("empty/x"))
+                    .unwrap()
+                    .id,
+                "e"
+            );
+            // The YOLO grant of the enclosing project reaches a session under docs.
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let scope = Scope {
+                project: docs.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            with_parent(&mut engine, &scope, "yolo");
+            assert!(engine.yolo_grant(&scope, "a").is_some());
+            let notice = engine.running[&scope].store.notice().unwrap().to_owned();
+            assert!(notice.contains("project OX"), "{notice}");
         }
 
         #[test]
@@ -10262,6 +10365,9 @@ mod tests {
                 project_rules(root.path(), &[root.path()], json!({"approvals": rule}));
                 assert_eq!(engine.worker_approvals(&o), expect);
             }
+            // Rules that cannot be read leave the answer to a person.
+            std::fs::write(root.path().join("projects.json"), b"{").unwrap();
+            assert_eq!(engine.worker_approvals(&o), WorkerApprovals::Operator);
         }
 
         #[test]
