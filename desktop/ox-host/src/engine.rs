@@ -3192,10 +3192,14 @@ impl Engine {
     /// its parent's working directory, else the Desktop preference. When the rules cannot
     /// be read, a person answers: an `approvals: operator` rule is never dropped.
     fn worker_approvals(&self, origin: &Origin) -> ox_desk_core::desktop_behavior::WorkerApprovals {
-        let Some(scope) = origin.parent.scope.as_ref() else {
-            return worker_approvals();
+        // A terminal parent has no host scope but its directory is on this host. A linked
+        // parent's paths belong to its own host, which applied its rules before forwarding.
+        let project = match origin.parent.scope.as_ref() {
+            Some(scope) => &scope.project,
+            None if origin.linked.is_none() => &origin.parent.project,
+            None => return worker_approvals(),
         };
-        match crate::project_workers::governing(&self.state_dir, &scope.project) {
+        match crate::project_workers::governing(&self.state_dir, project) {
             Ok(rules) => rules
                 .and_then(|g| g.approvals())
                 .unwrap_or_else(worker_approvals),
@@ -10365,6 +10369,10 @@ mod tests {
             let (parent, _) = scopes(root.path());
             let o = origin(workers_parent(&parent, "a"), Ceiling::Write);
             assert_eq!(engine.worker_approvals(&o), worker_approvals());
+            let mut terminal = o.clone();
+            terminal.parent.scope = None;
+            assert!(terminal.linked.is_none());
+            assert_eq!(engine.worker_approvals(&terminal), worker_approvals());
             use ox_desk_core::desktop_behavior::WorkerApprovals;
             for (rule, expect) in [
                 ("operator", WorkerApprovals::Operator),
@@ -10372,10 +10380,16 @@ mod tests {
             ] {
                 project_rules(root.path(), &[root.path()], json!({"approvals": rule}));
                 assert_eq!(engine.worker_approvals(&o), expect);
+                // A terminal parent has no host scope; its directory decides.
+                assert_eq!(engine.worker_approvals(&terminal), expect);
             }
             // Rules that cannot be read leave the answer to a person.
             std::fs::write(root.path().join("projects.json"), b"{").unwrap();
             assert_eq!(engine.worker_approvals(&o), WorkerApprovals::Operator);
+            assert_eq!(
+                engine.worker_approvals(&terminal),
+                WorkerApprovals::Operator
+            );
         }
 
         #[test]
