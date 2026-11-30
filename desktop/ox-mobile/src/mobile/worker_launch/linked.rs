@@ -332,8 +332,8 @@ impl Mobile {
                                 .w_full()
                                 .disabled(row.unavailable.is_some())
                                 .selected(linked.host == Some(id))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(linked) = app
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    let switched = if let Some(linked) = app
                                         .editable_worker_form()
                                         .and_then(|form| form.linked.as_mut())
                                         && linked.review.snapshot().is_some_and(
@@ -352,6 +352,12 @@ impl Mobile {
                                         linked.host = Some(id);
                                         linked.route = None;
                                         linked.mode = WorkerMode::Session;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if switched {
+                                        app.route_picker.seed(None, window, cx);
                                         cx.notify();
                                     }
                                 }))
@@ -366,50 +372,38 @@ impl Mobile {
             return view;
         };
         let id = host.id;
-        view = view
-            .child(arcade::section_rule(p, "MODEL ROUTE", cx))
-            .child(
-                arcade::card(p).children(host.routes.iter().cloned().enumerate().map(
-                    |(index, route)| {
-                        let selected = linked.route.as_ref() == Some(&route);
-                        let cartridge = arcade::cartridge_for_route(&route);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(arcade::cartridge(p, cartridge, selected))
-                            .child(
-                                button(("linked-worker-route", index), route.label())
-                                    .flex_1()
-                                    .selected(selected)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(linked) = app
-                                            .editable_worker_form()
-                                            .and_then(|form| form.linked.as_mut())
-                                            && linked.host == Some(id)
-                                            && linked.review.snapshot().is_some_and(
-                                                |(current, inventory)| {
-                                                    current == snapshot
-                                                        && inventory
-                                                            .matching_destination(
-                                                                id,
-                                                                linked.review.needs(),
-                                                            )
-                                                            .is_some_and(|host| {
-                                                                host.routes.contains(&route)
-                                                            })
-                                                },
-                                            )
-                                        {
-                                            linked.route = Some(route.clone());
-                                            linked.mode = WorkerMode::Session;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                    },
-                )),
-            );
+        let selected: Vec<Route> = linked.route.clone().into_iter().collect();
+        let on_pick: super::RouteCallback = std::rc::Rc::new(move |app, route, _, cx| {
+            if let Some(linked) = app
+                .editable_worker_form()
+                .and_then(|form| form.linked.as_mut())
+                && linked.host == Some(id)
+                && linked
+                    .review
+                    .snapshot()
+                    .is_some_and(|(current, inventory)| {
+                        current == snapshot
+                            && inventory
+                                .matching_destination(id, linked.review.needs())
+                                .is_some_and(|host| host.routes.contains(&route))
+                    })
+            {
+                linked.route = Some(route);
+                linked.mode = WorkerMode::Session;
+                cx.notify();
+            }
+        });
+        view = view.child(self.route_selector(
+            "worker-linked",
+            &host.routes,
+            linked.route.as_ref(),
+            &selected,
+            super::ActionMode::SelectSingle,
+            false,
+            "No supported worker routes on this host.",
+            on_pick,
+            cx,
+        ));
         let Some(choice) = linked.choice() else {
             return view;
         };
