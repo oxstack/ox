@@ -17,6 +17,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | Primitive | When to use |
 | --- | --- |
 | `arcade::card(palette)` | Every grouped panel, row card, or form block (`panel` fill, `1px` `line` border, `8pt` radius, `12pt` padding). Do not hand-roll `div().p_2().rounded_md().bg(cx.theme().secondary)`. |
+| `arcade::selectable_card(palette, selected)` | Tappable list rows, route/model choices, and harness cards (`12pt` horizontal padding, `44pt` min height, left-aligned title + `22pt`-indented subtitle under a `14pt` cartridge; highlights with `raised` fill and `accent` border when selected). |
 | `arcade::section_rule(palette, "SECTION", cx)` | Every section heading (12px accent dash, uppercase monospaced label, crisp hairline). |
 | `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `READY`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
 | `arcade::banner(palette, Tone::*, "LABEL", msg, cx)` | Errors, warnings, notices, and recovery prompts (`3px` semantic left stripe on a bordered `panel` card). |

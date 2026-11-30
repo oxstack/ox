@@ -3,14 +3,18 @@
 //! The host owns every definition. These screens list what the host last
 //! reported, send one `ProjectEdit` at a time over the paired link, and show
 //! the host's answer: the saved projects, or its sentence when it refuses.
-use super::{Mobile, RoutePick, Screen, SessionOpen, button, column, keyboard, scroll};
+use super::{
+    Mobile, RoutePick, Screen, SessionOpen, button, column, keyboard,
+    route_selector::{ActionMode, RouteCallback},
+    scroll,
+};
 use crate::{
     arcade::{self, Palette, Tone},
     catalog,
     defined_projects::{self as defined, Recent, RulesDraft},
     keyboard_on_tap,
     new_thread_route::{self as new_thread, Start},
-    remote,
+    remote, route_picker,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -29,7 +33,7 @@ use ox_desk_core::{
     projects,
     runtime::Route,
 };
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, rc::Rc};
 
 /// One text field and the subscription that shows the phone keyboard for it.
 struct Field {
@@ -129,8 +133,12 @@ enum After {
     Created,
     /// Show what the repair did, then read the list again.
     Repaired,
-    /// Stay on the screen that sent it, with a short notice.
-    Notice(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RulesRoutePicker {
+    Default,
+    Allowed,
 }
 
 #[derive(Default)]
@@ -138,6 +146,7 @@ pub(super) struct ProjectsUi {
     open: Option<String>,
     detail: Option<DetailForm>,
     rules: Option<RulesForm>,
+    rules_picker: Option<RulesRoutePicker>,
     new_form: Option<NewForm>,
     pick: Option<Pick>,
     /// The folder "Add folder to project…" adds.
@@ -152,6 +161,12 @@ pub(super) struct ProjectsUi {
     shown: usize,
     /// Whether the host could read its projects file, and the last repair's notes.
     health: defined::FileHealth,
+    /// The route picker's "Use as default for new threads" toggle, cleared each
+    /// time the picker opens.
+    pub(super) make_default: bool,
+    /// The one default-route edit in flight. It has its own slot so it can run
+    /// while the picked route's conversation opens.
+    default_task: Option<Task<()>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -205,6 +220,9 @@ impl ProjectsUi {
             Screen::Folders | Screen::NewProject | Screen::Project
         ) {
             self.pick = None;
+        }
+        if screen != Screen::Project {
+            self.rules_picker = None;
         }
     }
 }
@@ -269,6 +287,7 @@ impl Mobile {
         self.projects_ui.invalidate_home();
         let error = self.directory.projects_error.clone();
         self.projects_ui.health.listed(error);
+        self.refresh_favorites(window, cx);
         if self.directory.support.projects {
             self.load_history(window, cx);
         }
@@ -362,6 +381,7 @@ impl Mobile {
         };
         self.init_project_forms(&project, window, cx);
         self.projects_ui.open = Some(id);
+        self.projects_ui.rules_picker = None;
         self.navigate(Screen::Project, window, cx);
     }
 
@@ -539,7 +559,6 @@ impl Mobile {
                 self.notice = Some(notice);
             }
             After::Repaired => {}
-            After::Notice(notice) => self.notice = Some(notice),
             After::Created => {
                 self.projects_ui.new_form = None;
                 match changed {
@@ -578,7 +597,7 @@ impl Mobile {
     /// The route "New thread" starts on: the host's default for new threads,
     /// else the last one this phone used, else the newest live session's, while
     /// the host still offers it (`new_thread_route::choose`).
-    fn new_thread_route(&self) -> Start {
+    pub(super) fn new_thread_route(&self) -> Start {
         let newest = || {
             self.catalog
                 .recent()
@@ -595,22 +614,57 @@ impl Mobile {
     }
 
     /// Save, or with `None` clear, the host's default route for new threads.
+    /// It travels like every project edit, at the revision last seen, but does
+    /// not hold the screen busy: a route picked with "Use as default" opens its
+    /// conversation at the same time.
     pub(super) fn set_new_thread_default(
         &mut self,
         route: Option<Route>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
         let notice = match &route {
             Some(route) => format!("New threads start on {}.", new_thread::title(route)),
             None => "No default: a new thread uses the route you used last, or asks.".to_owned(),
         };
-        self.send_edit(
-            Ok(new_thread::set_default(route)),
-            After::Notice(notice),
-            window,
-            cx,
-        );
+        let edit = new_thread::set_default(route);
+        let revision = self.directory.projects_revision;
+        let task = cx.background_spawn(async move { remote::edit_project(client, edit, revision) });
+        self.projects_ui.default_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(reply) => {
+                        if defined::is_current(app.directory.projects_revision, reply.revision) {
+                            app.directory.defined = Some(reply.projects);
+                            app.directory.projects_revision =
+                                reply.revision.or(app.directory.projects_revision);
+                            if app.directory.support.new_thread_route {
+                                app.directory.new_thread_route = reply.new_thread_route;
+                            }
+                            app.projects_ui.invalidate_home();
+                        }
+                        app.notice = Some(notice);
+                    }
+                    Err(error) => {
+                        app.refresh_projects(window, cx);
+                        app.failure(error, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Open a new conversation on `route` in the folder the Routes screen shows,
@@ -801,8 +855,6 @@ impl Mobile {
             .unwrap_or(self.origin.as_str())
             .to_owned();
         arcade::card(palette)
-            .p(px(10.))
-            .gap(px(8.))
             .child(
                 div()
                     .flex()
@@ -834,6 +886,7 @@ impl Mobile {
                 row()
                     .child(
                         button("paired-hosts", "Hosts")
+                            .flex_1()
                             .disabled(self.busy)
                             .on_click(window.listener_for(entity, |app, _, window, cx| {
                                 app.open_hosts(window, cx)
@@ -844,6 +897,7 @@ impl Mobile {
                             "refresh-projects",
                             if self.busy { "Loading…" } else { "Refresh" },
                         )
+                        .flex_1()
                         .disabled(self.busy)
                         .on_click(
                             window.listener_for(entity, |app, _, window, cx| {
@@ -1206,48 +1260,71 @@ impl Mobile {
         let kind = arcade::cartridge_for_route(&recent.scope.route);
         let title = recent.title.clone();
         let opened = recent.clone();
+        let disabled = self.busy || pending;
         arcade::card(palette)
-            .gap(px(6.))
+            .gap(px(8.))
             .border_color(rgb(catalog::status_border(palette, recent.status)))
             .child(
                 div()
+                    .id(("recent-open", index))
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(arcade::cartridge(palette, kind, true))
+                    .flex_col()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .justify_center()
+                    .gap(px(4.))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        if !disabled {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_recent(opened.clone(), window, cx);
+                        }
+                    }))
                     .child(
                         div()
-                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, kind, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            )
+                            .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
+                                row.child(arcade::status_pill(palette, tone, text, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
                             .min_w_0()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
                             .truncate()
                             .text_color(rgb(palette.muted))
                             .child(defined::compact_path(&folder)),
-                    )
-                    .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
-                        row.child(arcade::status_pill(palette, tone, text, cx))
-                    }),
-            )
-            .child(
-                button(("recent-open", index), title)
-                    .disabled(self.busy || pending)
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        app.open_recent(opened.clone(), window, cx);
-                    })),
+                    ),
             )
             .child(
                 row()
                     .child(
-                        button(
-                            ("recent-make-project", index),
-                            "Make project from this folder",
-                        )
-                        .disabled(self.busy)
-                        .on_click(window.listener_for(
-                            entity,
-                            move |app, _, window, cx| {
+                        button(("recent-make-project", index), "Make project")
+                            .flex_1()
+                            .disabled(self.busy)
+                            .accessibility_label("Make project from this folder")
+                            .on_click(window.listener_for(entity, move |app, _, window, cx| {
                                 let name = projects::folder_name(&folder);
                                 app.send_edit(
                                     Ok(defined::create_from_folder(&folder)),
@@ -1255,13 +1332,14 @@ impl Mobile {
                                     window,
                                     cx,
                                 );
-                            },
-                        )),
+                            })),
                     )
                     .when(has_projects, |row| {
                         row.child(
-                            button(("recent-join", index), "Add folder to project…")
+                            button(("recent-join", index), "Add to project…")
+                                .flex_1()
                                 .disabled(self.busy)
+                                .accessibility_label("Add folder to project")
                                 .on_click(window.listener_for(
                                     entity,
                                     move |app, _, window, cx| {
@@ -1738,40 +1816,127 @@ impl Mobile {
             );
         }
 
-        let mut default_route = row().child(
-            chip(("rules-route", 0), "Not set", draft.default_route.is_none())
-                .disabled(busy)
-                .on_click(
-                    cx.listener(|app, _, _, cx| app.rules_choice(cx, |d| d.default_route = None)),
-                ),
-        );
-        for (index, route) in routes.iter().enumerate() {
-            let value = route.clone();
-            default_route = default_route.child(
-                chip(
-                    ("rules-route", index + 1),
-                    route.label(),
-                    draft.default_route.as_ref() == Some(route),
+        let picking_default = self.projects_ui.rules_picker == Some(RulesRoutePicker::Default);
+        let default_selected: Vec<Route> = draft.default_route.clone().into_iter().collect();
+        let default_summary = draft
+            .default_route
+            .as_ref()
+            .map(route_picker::compact_route_parts);
+        let default_seed = draft.default_route.clone();
+        let default_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
+            app.rules_choice(cx, |d| d.default_route = Some(picked));
+        });
+        let default_route = column()
+            .when_some(default_summary, |col, (title, subtitle)| {
+                let kind = draft
+                    .default_route
+                    .as_ref()
+                    .map(arcade::cartridge_for_route)
+                    .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+                col.child(
+                    arcade::selectable_card(palette, true)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(palette, kind, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.))
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(subtitle),
+                        ),
                 )
-                .disabled(busy)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let value = value.clone();
-                    app.rules_choice(cx, |d| d.default_route = Some(value))
-                })),
-            );
-        }
+            })
+            .when(draft.default_route.is_none(), |col| {
+                col.child(note("Not set", palette))
+            })
+            .child(
+                row()
+                    .child(
+                        button(
+                            "rules-route-toggle",
+                            if picking_default {
+                                "Done choosing"
+                            } else if draft.default_route.is_some() {
+                                "Change route"
+                            } else {
+                                "Choose route"
+                            },
+                        )
+                        .flex_1()
+                        .selected(picking_default)
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if app.projects_ui.rules_picker == Some(RulesRoutePicker::Default) {
+                                    app.projects_ui.rules_picker = None;
+                                } else {
+                                    app.route_picker.seed(default_seed.as_ref(), window, cx);
+                                    app.projects_ui.rules_picker = Some(RulesRoutePicker::Default);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(draft.default_route.is_some(), |row| {
+                        row.child(
+                            button("rules-route-clear", "Clear")
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.rules_choice(cx, |d| d.default_route = None);
+                                })),
+                        )
+                    }),
+            )
+            .when(picking_default, |col| {
+                col.child(self.route_selector(
+                    "rules-default",
+                    &routes,
+                    draft.default_route.as_ref(),
+                    &default_selected,
+                    ActionMode::SelectSingle,
+                    busy,
+                    "The host offers no worker routes.",
+                    default_pick,
+                    cx,
+                ))
+            });
 
         let limited = draft.allowed_routes.is_some();
+        let picking_allowed =
+            limited && self.projects_ui.rules_picker == Some(RulesRoutePicker::Allowed);
         let mut allowed = row()
             .child(
                 chip(("rules-allowed", 0), "Off", !limited)
+                    .flex_1()
                     .disabled(busy)
                     .on_click(cx.listener(|app, _, _, cx| {
+                        if app.projects_ui.rules_picker == Some(RulesRoutePicker::Allowed) {
+                            app.projects_ui.rules_picker = None;
+                        }
                         app.rules_choice(cx, |d| d.allowed_routes = None)
                     })),
             )
             .child(
                 chip(("rules-allowed", 1), "Only these routes", limited)
+                    .flex_1()
                     .disabled(busy)
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.rules_choice(cx, |d| {
@@ -1779,32 +1944,79 @@ impl Mobile {
                         })
                     })),
             );
-        let mut allowed_routes = row();
+        let mut allowed_routes = column();
         if let Some(chosen) = &draft.allowed_routes {
-            for (index, route) in routes.iter().enumerate() {
-                let on = chosen.contains(route);
-                let value = route.clone();
-                allowed_routes = allowed_routes.child(
-                    chip(("rules-allowed-route", index), route.label(), on)
-                        .disabled(busy)
-                        .accessibility_label(format!(
-                            "{} {}",
-                            if on { "Disallow" } else { "Allow" },
-                            route.label()
-                        ))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let value = value.clone();
-                            app.rules_choice(cx, |d| {
-                                let list = d.allowed_routes.get_or_insert_with(Vec::new);
-                                if let Some(at) = list.iter().position(|r| r == &value) {
-                                    list.remove(at);
-                                } else {
-                                    list.push(value);
-                                }
-                            })
-                        })),
-                );
+            if chosen.is_empty() {
+                allowed_routes = allowed_routes
+                    .child(note("No routes allowed yet. Choose routes below.", palette));
+            } else {
+                let mut selected_chips = row();
+                for (index, route) in chosen.iter().enumerate() {
+                    let (title, _) = route_picker::compact_route_parts(route);
+                    let value = route.clone();
+                    selected_chips = selected_chips.child(
+                        chip(("rules-allowed-chosen", index), format!("{title} ×"), true)
+                            .disabled(busy)
+                            .accessibility_label(format!("Disallow {}", route.label()))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let value = value.clone();
+                                app.rules_choice(cx, |d| {
+                                    if let Some(list) = d.allowed_routes.as_mut() {
+                                        list.retain(|r| r != &value);
+                                    }
+                                });
+                            })),
+                    );
+                }
+                allowed_routes = allowed_routes.child(selected_chips);
             }
+            let allowed_seed = chosen.first().cloned();
+            let allowed_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
+                app.rules_choice(cx, |d| {
+                    let list = d.allowed_routes.get_or_insert_with(Vec::new);
+                    if let Some(at) = list.iter().position(|r| r == &picked) {
+                        list.remove(at);
+                    } else {
+                        list.push(picked);
+                    }
+                });
+            });
+            allowed_routes = allowed_routes
+                .child(
+                    button(
+                        "rules-allowed-toggle",
+                        if picking_allowed {
+                            "Done editing routes"
+                        } else {
+                            "Add or remove routes"
+                        },
+                    )
+                    .w_full()
+                    .selected(picking_allowed)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.projects_ui.rules_picker == Some(RulesRoutePicker::Allowed) {
+                            app.projects_ui.rules_picker = None;
+                        } else {
+                            app.route_picker.seed(allowed_seed.as_ref(), window, cx);
+                            app.projects_ui.rules_picker = Some(RulesRoutePicker::Allowed);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .when(picking_allowed, |col| {
+                    col.child(self.route_selector(
+                        "rules-allowed",
+                        &routes,
+                        chosen.first(),
+                        chosen,
+                        ActionMode::ToggleMulti,
+                        busy,
+                        "The host offers no worker routes.",
+                        allowed_pick,
+                        cx,
+                    ))
+                });
         }
         allowed = allowed.when(routes.is_empty() && limited, |row| {
             row.child(note("The host offers no worker routes.", palette))

@@ -81,6 +81,8 @@ mod providers;
 mod qr_decode;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod route_picker;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

@@ -379,6 +379,17 @@ pub(crate) fn saved_accounts(client: PairedClient) -> io::Result<Accounts> {
     Ok(accounts(&rows))
 }
 
+/// Read the host's starred model aliases from the shared settings snapshot so
+/// the mobile route picker orders API favorites identically to OX Desktop.
+pub(crate) fn favorite_models(client: PairedClient) -> io::Result<Vec<String>> {
+    let runtime = client::runtime()?;
+    let rows = runtime.block_on(client.settings(json!({"action":"read_rows"})))?;
+    let snapshot: ox_desk_core::settings_protocol::model::Snapshot =
+        serde_json::from_value(rows)
+            .map_err(|_| io::Error::other("The host returned an unsupported settings response."))?;
+    Ok(snapshot.favorites)
+}
+
 pub(crate) fn login(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
     let runtime = client::runtime()?;
     runtime.block_on(client.operator(request))

@@ -105,18 +105,6 @@ pub(crate) fn set_default(route: Option<Route>) -> ProjectEdit {
     ProjectEdit::NewThreadRoute { route }
 }
 
-/// The routes a picker lists: what the host offers, then a saved default it no
-/// longer offers, so the person can see it and replace it.
-pub(crate) fn picker_routes(routes: &[Route], default: Option<&Route>) -> Vec<(Route, bool)> {
-    let mut rows: Vec<(Route, bool)> = routes.iter().map(|r| (r.clone(), true)).collect();
-    if let Some(default) = default
-        && !offered(default, routes)
-    {
-        rows.push((default.clone(), false));
-    }
-    rows
-}
-
 /// A draft moving to another route before its first message. One draft moves
 /// between routes in the same folder; the phone does not keep one per route.
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -272,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_default_asks_and_is_kept_in_the_picker() {
+    fn an_unavailable_default_asks_and_is_reported_as_unavailable() {
         let gone = Runtime::Claude.route(Some("removed".into()));
         let routes = [codex()];
         assert_eq!(
@@ -282,14 +270,11 @@ mod tests {
             },
             "a default that is gone is not replaced silently"
         );
-        assert_eq!(
-            picker_routes(&routes, Some(&gone)),
-            vec![(codex(), true), (gone.clone(), false)]
+        assert!(
+            !offered(&gone, &routes),
+            "the picker reports it unavailable"
         );
-        assert_eq!(
-            picker_routes(&routes, Some(&codex())),
-            vec![(codex(), true)]
-        );
+        assert!(offered(&codex(), &routes));
         assert_eq!(
             default_summary(true, Some(&gone), &routes).unwrap(),
             "Claude Code · removed · not available on this host now. New threads ask until you choose another."

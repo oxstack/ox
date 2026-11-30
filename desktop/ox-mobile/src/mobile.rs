@@ -22,7 +22,7 @@ use crate::{
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
-    running,
+    route_picker, running,
     terminal::Terminal,
     turn_review, updates,
 };
@@ -64,6 +64,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     io,
     path::PathBuf,
+    rc::Rc,
     time::Instant,
 };
 #[cfg(target_os = "ios")]
@@ -94,6 +95,7 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 mod linked_worker;
 mod memory_view;
 mod projects_view;
+mod route_selector;
 pub(crate) mod scroll_rows;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 mod scroll_test;
@@ -489,6 +491,10 @@ pub(crate) struct Mobile {
     usage_open: Option<usage::Binding>,
     session_details_open: Option<crate::session_usage::Binding>,
     model_open: Option<model_picker::Binding>,
+    model_search: Entity<InputState>,
+    route_picker: route_selector::RoutePickerWidget,
+    favorite_models: Vec<String>,
+    favorites_task: Option<Task<()>>,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -660,9 +666,17 @@ impl Mobile {
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
+        let route_picker = route_selector::RoutePickerWidget::new(window, cx);
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded messages"));
         let mut subscriptions = vec![
+            cx.subscribe_in(&model_search, window, |_, _, event, _, cx| {
+                keyboard(event);
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&find_input, window, |app, _, event, _, cx| {
                 keyboard(event);
                 if matches!(event, InputEvent::Change) {
@@ -942,6 +956,10 @@ impl Mobile {
             usage_open: None,
             session_details_open: None,
             model_open: None,
+            model_search,
+            route_picker,
+            favorite_models: Vec::new(),
+            favorites_task: None,
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -2090,6 +2108,7 @@ impl Mobile {
         }
         if self.screen == Screen::StarredModels && screen != Screen::StarredModels {
             self.starred_models = None;
+            self.refresh_favorites(window, cx);
         }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
@@ -2177,6 +2196,17 @@ impl Mobile {
             self.worker_links = None;
         }
         self.screen = screen;
+        if screen == Screen::Routes {
+            let preferred = self.route_picker_preferred();
+            self.projects_ui.make_default = false;
+            self.route_picker.seed(preferred.as_ref(), window, cx);
+        } else if screen == Screen::Handoff {
+            let preferred = self.handoff.as_ref().and_then(|form| form.route.clone());
+            self.route_picker.seed(preferred.as_ref(), window, cx);
+        } else if screen == Screen::Model {
+            self.model_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         if screen == Screen::Conversation {
             self.refresh_move_offer(window, cx);
         }
@@ -2506,6 +2536,8 @@ impl Mobile {
         self.browsing_unavailable = false;
         self.directory = Directory::default();
         self.projects_ui.reset();
+        self.favorite_models.clear();
+        self.favorites_task = None;
         self.last_route = None;
         self.start_thread_in = None;
         self.sessions_list.replace(Vec::new());
@@ -2615,6 +2647,32 @@ impl Mobile {
         self.code
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.navigate(back, window, cx);
+    }
+
+    /// Silently read the host's starred model aliases so the mobile route
+    /// picker prioritizes the same favorites as OX Desktop.
+    fn refresh_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let task = cx.background_spawn(async move { remote::favorite_models(client) });
+        self.favorites_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                if let Ok(favorites) = result {
+                    app.favorite_models = favorites;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4695,12 +4753,7 @@ fn set_android_system_chrome(cx: &mut Context<Mobile>, dark: bool) {
 }
 
 fn key_transfer_section(title: &str, cx: &mut Context<Mobile>) -> gpui::Div {
-    div()
-        .mt_2()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(title.to_owned())
+    arcade::section_rule(Palette::get(cx), title.to_uppercase(), cx)
 }
 
 fn key_transfer_row(
@@ -4710,11 +4763,10 @@ fn key_transfer_row(
     disabled: bool,
     cx: &mut Context<Mobile>,
 ) -> gpui::Div {
+    let palette = Palette::get(cx);
     let selection = row.selection();
-    let mut card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
+    let mut card = arcade::card(palette)
+        .gap(px(4.))
         .child(
             Checkbox::new(("key-transfer-row", index))
                 .label(row.label())
@@ -4727,20 +4779,20 @@ fn key_transfer_row(
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(rgb(palette.muted))
                 .child(row.key.scope.clone()),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(rgb(palette.muted))
                 .child(row.status.clone()),
         );
     if !row.available {
         card = card.child(
             div()
                 .text_xs()
-                .text_color(cx.theme().danger)
+                .text_color(rgb(palette.error))
                 .child("Unavailable on this destination"),
         );
     }
@@ -4808,7 +4860,10 @@ impl Render for Mobile {
             Screen::Folders => ("Choose a folder", Some(self.folders_back())),
             Screen::Routes => (self.route_pick.title(), Some(self.route_pick.back())),
             Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
-            Screen::Catalog => ("Activity", Some(Screen::Projects)),
+            Screen::Catalog => (
+                "Activity",
+                self.client.is_none().then_some(Screen::Projects),
+            ),
             Screen::Sessions => ("Sessions", Some(Screen::Projects)),
             Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
             Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
@@ -4824,7 +4879,10 @@ impl Render for Mobile {
             Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
             Screen::WorkerLinks => ("Worker links", Some(Screen::Settings)),
             Screen::LinkedWorkers => ("Workers", Some(Screen::Conversation)),
-            Screen::Settings => ("Host settings", Some(Screen::Projects)),
+            Screen::Settings => (
+                "Host settings",
+                self.client.is_none().then_some(Screen::Projects),
+            ),
             Screen::Connection => ("Host connection", Some(Screen::Settings)),
             Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
             Screen::KeyTransfer => ("Review key transfer", Some(Screen::Settings)),
@@ -4901,8 +4959,10 @@ impl Render for Mobile {
             (Some(title), None)
         };
         let back_locked = self.navigation_locked;
+        let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
         let header = div()
             .flex()
+            .min_h(px(arcade::TOUCH_TARGET))
             .justify_between()
             .items_center()
             .gap_2()
@@ -4926,7 +4986,7 @@ impl Render for Mobile {
                 header.child(arcade::marquee(palette, false, true))
             })
             .children(inline_title)
-            .when(self.screen == Screen::Projects, |header| {
+            .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
                         app.navigate(Screen::Settings, window, cx);
@@ -5767,41 +5827,31 @@ impl Mobile {
             .unwrap_or_else(|| self.origin.as_str())
             .to_owned();
         let host_bar = arcade::card(palette)
-            .p(px(10.))
-            .gap(px(8.))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
+                    .min_w_0()
+                    .child(arcade::status_pill(
+                        palette,
+                        if self.busy {
+                            Tone::Warning
+                        } else {
+                            Tone::Success
+                        },
+                        if self.busy { "SYNCING" } else { "HOST" },
+                        cx,
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            .flex_1()
                             .min_w_0()
-                            .child(arcade::status_pill(
-                                palette,
-                                if self.busy {
-                                    Tone::Warning
-                                } else {
-                                    Tone::Success
-                                },
-                                if self.busy { "SYNCING" } else { "HOST" },
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(host_label),
-                            ),
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(host_label),
                     ),
             )
             .child(
@@ -5811,6 +5861,7 @@ impl Mobile {
                     .gap_2()
                     .child(
                         button("paired-hosts", "Hosts")
+                            .flex_1()
                             .disabled(self.busy)
                             .on_click(window.listener_for(entity, |app, _, window, cx| {
                                 app.open_hosts(window, cx)
@@ -5818,6 +5869,7 @@ impl Mobile {
                     )
                     .child(
                         button("browse-folders", "Browse")
+                            .flex_1()
                             .disabled(self.busy)
                             .on_click(window.listener_for(entity, |app, _, window, cx| {
                                 app.open_browse(window, cx)
@@ -5828,6 +5880,7 @@ impl Mobile {
                             "refresh-projects",
                             if self.busy { "Loading…" } else { "Refresh" },
                         )
+                        .flex_1()
                         .disabled(self.busy)
                         .on_click(
                             window.listener_for(entity, |app, _, window, cx| {
@@ -6216,58 +6269,132 @@ impl Mobile {
     }
 
     fn folders_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let view = scroll("host-folders");
         if self.browsing_unavailable {
-            return view.child(
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "HOST UPDATE",
                 "This host does not offer folder browsing. Update OX on the host, then try again.",
-            );
+                cx,
+            ));
         }
         let Some(folders) = self.folders.as_ref() else {
             return view
-                .when(self.busy, |view| view.child("Loading folders…"))
-                .when(!self.busy, |view| {
-                    view.child("Could not load the host's folders.").child(
-                        button("retry-folders", "Try again").on_click(
-                            cx.listener(|app, _, window, cx| app.browse(None, None, window, cx)),
+                .when(self.busy, |view| {
+                    view.child(
+                        arcade::card(palette).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Loading folders…"),
                         ),
+                    )
+                })
+                .when(!self.busy, |view| {
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "FOLDERS",
+                        "Could not load the host's folders.",
+                        cx,
+                    ))
+                    .child(
+                        arcade::primary_keycap(button("retry-folders", "Try again"), palette)
+                            .w_full()
+                            .on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    app.browse(None, None, window, cx)
+                                }),
+                            ),
                     )
                 });
         };
         let here = folders.path.clone();
+        let busy = self.busy;
         view.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(folders.path.display().to_string()),
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "CURRENT FOLDER", cx))
+                .child(arcade::mono_well(palette, cx).child(folders.path.display().to_string()))
+                .when_some(folders.parent.clone(), |card, parent| {
+                    card.child(
+                        button("parent-folder", "Parent folder")
+                            .w_full()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.browse(Some(parent.clone()), None, window, cx);
+                            })),
+                    )
+                })
+                .child(self.folder_actions(here, cx)),
         )
-        .when_some(folders.parent.clone(), |view, parent| {
+        .child(arcade::section_rule(palette, "SUBFOLDERS", cx))
+        .when(busy, |view| {
             view.child(
-                button("parent-folder", "Parent folder")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.browse(Some(parent.clone()), None, window, cx);
-                    })),
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Loading folders…"),
+                ),
             )
         })
-        .child(self.folder_actions(here, cx))
-        .when(self.busy, |view| view.child("Loading folders…"))
-        .when(!self.busy && folders.folders.is_empty(), |view| {
-            view.child("This folder has no subfolders.")
+        .when(!busy && folders.folders.is_empty(), |view| {
+            view.child(
+                arcade::card(palette).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("This folder has no subfolders."),
+                ),
+            )
         })
         .children(folders.folders.iter().enumerate().map(|(index, name)| {
             let path = folders.path.join(name);
-            button(("folder", index), name.clone())
-                .disabled(self.busy)
+            let label = name.clone();
+            arcade::selectable_card(palette, false)
+                .id(("folder", index))
+                .justify_center()
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.browse(Some(path.clone()), None, window, cx);
+                    if !busy {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.browse(Some(path.clone()), None, window, cx);
+                    }
                 }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("›"),
+                        ),
+                )
         }))
         .when(folders.more, |view| {
             let path = folders.path.clone();
             let after = folders.folders.last().cloned().unwrap_or_default();
             view.child(
                 button("more-folders", "More folders")
-                    .disabled(self.busy)
+                    .w_full()
+                    .disabled(busy)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.browse(Some(path.clone()), Some(after.clone()), window, cx);
                     })),
@@ -6278,68 +6405,193 @@ impl Mobile {
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         let pick = self.route_pick;
-        if pick != RoutePick::Folder {
-            return self.route_picker(pick, cx).into_any_element();
+        let stores_default = self.directory.support.new_thread_route;
+        let default = self
+            .directory
+            .new_thread_route
+            .as_ref()
+            .filter(|_| stores_default);
+        let preferred = self.route_picker_preferred();
+        // Rows marked CURRENT: the folder's open route, or the draft's route.
+        let current_selected: Vec<Route> = match pick {
+            RoutePick::Folder => self
+                .scope
+                .as_ref()
+                .filter(|scope| self.project.as_ref() == Some(&scope.project))
+                .map(|scope| scope.route.clone())
+                .into_iter()
+                .collect(),
+            RoutePick::Draft => self.scope.iter().map(|scope| scope.route.clone()).collect(),
+            // The default carries its own DEFAULT mark (`route_default_mark`).
+            RoutePick::NewThread | RoutePick::Default => Vec::new(),
+        };
+        let on_pick: route_selector::RouteCallback = match pick {
+            RoutePick::Folder => Rc::new(|app, route, window, cx| {
+                app.interrupt_tap();
+                if let Some(project) = app.project.clone() {
+                    let scope = Scope { project, route };
+                    if app.scope.as_ref() == Some(&scope)
+                        && app
+                            .store()
+                            .is_some_and(|store| !matches!(store.state(), Connection::Closed(_)))
+                    {
+                        app.navigate(Screen::Sessions, window, cx);
+                    } else {
+                        app.connect_scope(scope, window, cx);
+                    }
+                }
+            }),
+            RoutePick::NewThread | RoutePick::Draft => Rc::new(|app, route, window, cx| {
+                if app.projects_ui.make_default {
+                    app.set_new_thread_default(Some(route.clone()), window, cx);
+                }
+                app.open_new_thread_on(route, window, cx);
+            }),
+            RoutePick::Default => Rc::new(|app, route, window, cx| {
+                app.set_new_thread_default(Some(route), window, cx);
+            }),
+        };
+        let mut view = scroll("routes");
+        if pick != RoutePick::Default
+            && let Some(project) = self.project.as_ref()
+        {
+            view = view.child(self.route_project_card(project, cx));
         }
-        scroll("routes")
-            .when_some(self.project.as_ref(), |view, project| {
-                view.child(self.route_project_card(project, cx))
-            })
-            .child(arcade::section_rule(palette, "CHOOSE A ROUTE", cx))
-            .when(self.directory.routes.is_empty(), |view| {
-                view.child(
-                    arcade::card(palette).child(
+        if pick != RoutePick::Folder
+            && let Some(route) = default
+                .filter(|route| !crate::new_thread_route::offered(route, &self.directory.routes))
+        {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "DEFAULT UNAVAILABLE",
+                format!(
+                    "The default for new threads, {}, is not offered by this host now. Choose a route below, or make another one the default.",
+                    crate::new_thread_route::title(route)
+                ),
+                cx,
+            ));
+        }
+        if pick == RoutePick::Draft {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Before the first message, the draft moves to the route you choose, in the same folder."),
+            );
+        }
+        if stores_default && matches!(pick, RoutePick::NewThread | RoutePick::Draft) {
+            let on = self.projects_ui.make_default;
+            view = view.child(
+                arcade::selectable_card(palette, on)
+                    .id("route-make-default")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.projects_ui.make_default = !app.projects_ui.make_default;
+                        cx.notify();
+                    }))
+                    .child(
                         div()
-                            .text_sm()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("Use as default for new threads"),
+                            )
+                            .when(on, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "ON", cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child("Configure a runtime on the host, then refresh projects."),
+                            .child("The route you choose below also becomes the host's default, marked DEFAULT."),
                     ),
+            );
+        }
+        if pick == RoutePick::Default {
+            let none = default.is_none();
+            view = view
+                .child(arcade::section_rule(palette, "DEFAULT FOR NEW THREADS", cx))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Shared by every phone and desktop paired with this host. You can still choose another route for any thread."),
                 )
-            })
-            .children(
-                self.directory
-                    .routes
-                    .iter()
-                    .enumerate()
-                    .map(|(index, route)| {
-                        let route = route.clone();
-                        let kind = arcade::cartridge_for_route(&route);
-                        arcade::card(palette).child(
+                .child(
+                    arcade::selectable_card(palette, none)
+                        .id("new-thread-no-default")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if !app.busy && app.directory.new_thread_route.is_some() {
+                                app.set_new_thread_default(None, window, cx);
+                            }
+                        }))
+                        .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap(px(10.))
-                                .child(arcade::cartridge(palette, kind, true))
+                                .justify_between()
+                                .gap_2()
                                 .child(
-                                    button(("route", index), route.label())
-                                        .flex_1()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |app, _, window, cx| {
-                                            app.interrupt_tap();
-                                            if let Some(project) = app.project.clone() {
-                                                let scope = Scope {
-                                                    project,
-                                                    route: route.clone(),
-                                                };
-                                                if app.scope.as_ref() == Some(&scope)
-                                                    && app.store().is_some_and(|store| {
-                                                        !matches!(
-                                                            store.state(),
-                                                            Connection::Closed(_)
-                                                        )
-                                                    })
-                                                {
-                                                    app.navigate(Screen::Sessions, window, cx);
-                                                } else {
-                                                    app.connect_scope(scope, window, cx);
-                                                }
-                                            }
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-            .into_any_element()
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("No default (ask / last used)"),
+                                )
+                                .when(none, |row| {
+                                    row.child(arcade::status_pill(palette, Tone::Accent, "DEFAULT", cx))
+                                }),
+                        ),
+                );
+        }
+        view.child(self.route_selector(
+            "routes",
+            &self.directory.routes,
+            preferred.as_ref(),
+            &current_selected,
+            route_selector::ActionMode::Open,
+            self.busy,
+            "Configure a runtime on the host, then refresh projects.",
+            on_pick,
+            cx,
+        ))
+    }
+
+    /// The route the picker opens on for what it is choosing.
+    fn route_picker_preferred(&self) -> Option<Route> {
+        let last = || {
+            self.last_route
+                .clone()
+                .or_else(|| self.scope.as_ref().map(|scope| scope.route.clone()))
+        };
+        match self.route_pick {
+            RoutePick::Folder => last(),
+            RoutePick::Draft => self.scope.as_ref().map(|scope| scope.route.clone()),
+            RoutePick::NewThread => match self.new_thread_route() {
+                crate::new_thread_route::Start::Open(route, _) => Some(route),
+                crate::new_thread_route::Start::Ask { .. } => last(),
+            },
+            RoutePick::Default => self.directory.new_thread_route.clone().or_else(last),
+        }
+    }
+
+    /// Whether the route selector marks `route` as the host's default for new
+    /// threads: only on the Routes screen while it picks for a new thread, a
+    /// draft or the default itself.
+    pub(super) fn route_default_mark(&self, route: &Route) -> bool {
+        self.screen == Screen::Routes
+            && self.route_pick != RoutePick::Folder
+            && self.directory.support.new_thread_route
+            && self.directory.new_thread_route.as_ref() == Some(route)
     }
 
     fn route_project_card(&self, project: &std::path::Path, cx: &mut Context<Self>) -> gpui::Div {
@@ -6357,18 +6609,10 @@ impl Mobile {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
                     .truncate()
                     .child(name),
             )
-            .when_some(settings, |card, id| {
-                card.child(
-                    button("project-settings", "Project settings")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_project_screen(id.clone(), window, cx);
-                        })),
-                )
-            })
             .child(
                 div()
                     .font_family(cx.theme().mono_font_family.clone())
@@ -6377,6 +6621,16 @@ impl Mobile {
                     .text_color(rgb(palette.muted))
                     .child(project.display().to_string()),
             )
+            .when_some(settings, |card, id| {
+                card.child(
+                    button("project-settings", "Project settings")
+                        .w_full()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_project_screen(id.clone(), window, cx);
+                        })),
+                )
+            })
     }
 
     /// Settings' "New threads" entry: the host's default harness and provider.
@@ -6408,19 +6662,25 @@ impl Mobile {
         )
     }
 
-    /// The conversation's harness and provider. On a draft it opens the route
-    /// picker, which moves the draft to another route in the same folder; once
-    /// the conversation has started it opens "Continue in…", since a running
-    /// session keeps its harness and billing and changing them is a handoff.
-    fn route_control(&self, cx: &mut Context<Self>) -> Option<Button> {
+    /// The header's harness and provider control where main's Model button is
+    /// not shown. On a draft (no message yet) it opens the route picker, which
+    /// moves the draft and its text to the chosen route in the same folder. In a
+    /// started conversation without model choices it opens the same Routes
+    /// screen as the Model screen's "Switch harness or route". When the Model
+    /// button is shown, that button is the one way to change route.
+    fn route_control(&self, model_button: bool, cx: &mut Context<Self>) -> Option<Button> {
+        if model_button {
+            return None;
+        }
         let scope = self.scope.as_ref()?;
-        let title = crate::new_thread_route::title(&scope.route);
         let draft = self.owner().is_none();
         if !draft && self.store().is_none() {
             return None;
         }
+        let label = route_picker::conversation_model_label(&scope.route, None);
+        let title = crate::new_thread_route::title(&scope.route);
         Some(
-            button("conversation-route", title.clone())
+            button("conversation-route", label)
                 .max_w_full()
                 .disabled(self.busy)
                 .accessibility_label(if draft {
@@ -6428,180 +6688,21 @@ impl Mobile {
                         "Harness and provider: {title}. Choose another before the first message"
                     )
                 } else {
-                    format!(
-                        "Harness and provider: {title}. Continue in another harness or provider"
-                    )
+                    format!("Harness and provider: {title}. Switch harness or route")
                 })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     window.blur(cx);
+                    app.interrupt_tap();
+                    let Some(project) = app.scope.as_ref().map(|s| s.project.clone()) else {
+                        return;
+                    };
+                    app.project = Some(project);
                     if app.owner().is_none() {
-                        let Some(project) = app.scope.as_ref().map(|s| s.project.clone()) else {
-                            return;
-                        };
-                        app.project = Some(project);
                         app.route_pick = RoutePick::Draft;
-                        app.navigate(Screen::Routes, window, cx);
-                    } else {
-                        app.open_handoff(window, cx);
                     }
+                    app.navigate(Screen::Routes, window, cx);
                 })),
         )
-    }
-
-    /// The route picker for a new thread, a draft, or the host's default for new
-    /// threads: harness and provider together, which one is the default, and a
-    /// way to make another one the default.
-    fn route_picker(&self, pick: RoutePick, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let palette = Palette::get(cx);
-        let busy = self.busy;
-        let stores_default = self.directory.support.new_thread_route;
-        let default = self
-            .directory
-            .new_thread_route
-            .as_ref()
-            .filter(|_| stores_default);
-        let rows = crate::new_thread_route::picker_routes(&self.directory.routes, default);
-        let unavailable = default
-            .filter(|route| !crate::new_thread_route::offered(route, &self.directory.routes));
-        let mut view = scroll("routes");
-        if pick != RoutePick::Default
-            && let Some(project) = self.project.as_ref()
-        {
-            view = view.child(self.route_project_card(project, cx));
-        }
-        if let Some(route) = unavailable {
-            view = view.child(arcade::banner(
-                palette,
-                Tone::Warning,
-                "DEFAULT UNAVAILABLE",
-                format!(
-                    "The default for new threads, {}, is not offered by this host now. Choose a route below, or make another one the default.",
-                    crate::new_thread_route::title(route)
-                ),
-                cx,
-            ));
-        }
-        view = view.child(arcade::section_rule(
-            palette,
-            if pick == RoutePick::Default {
-                "DEFAULT FOR NEW THREADS"
-            } else {
-                "HARNESS AND PROVIDER"
-            },
-            cx,
-        ));
-        if pick == RoutePick::Draft {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child("Before the first message, the draft moves to the route you choose, in the same folder."),
-            );
-        }
-        if pick == RoutePick::Default {
-            view = view.child(
-                arcade::card(palette)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("Shared by every phone and desktop paired with this host. You can still choose another route for any thread."),
-                    )
-                    .child(
-                        div().flex().flex_wrap().items_center().gap_2().child(
-                            button("new-thread-no-default", "No default (ask / last used)")
-                                .selected(default.is_none())
-                                .disabled(busy || default.is_none())
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.set_new_thread_default(None, window, cx);
-                                })),
-                        ),
-                    ),
-            );
-        }
-        if rows.is_empty() {
-            view = view.child(
-                arcade::card(palette).child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .child("Configure a runtime on the host, then refresh projects."),
-                ),
-            );
-        }
-        for (index, (route, available)) in rows.into_iter().enumerate() {
-            let is_default = default == Some(&route);
-            let kind = arcade::cartridge_for_route(&route);
-            let title = crate::new_thread_route::title(&route);
-            let open = route.clone();
-            let make_default = route.clone();
-            let main = button(("route", index), title.clone())
-                .flex_1()
-                .min_w_0()
-                .selected(pick == RoutePick::Default && is_default)
-                .disabled(busy || !available)
-                .on_click(cx.listener(move |app, _, window, cx| match app.route_pick {
-                    RoutePick::Default => {
-                        app.set_new_thread_default(Some(open.clone()), window, cx);
-                    }
-                    RoutePick::NewThread | RoutePick::Draft => {
-                        app.open_new_thread_on(open.clone(), window, cx);
-                    }
-                    RoutePick::Folder => {}
-                }));
-            let status = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .when(is_default, |row| {
-                    row.child(arcade::status_pill(palette, Tone::Accent, "DEFAULT", cx))
-                })
-                .when(!available, |row| {
-                    row.child(arcade::status_pill(
-                        palette,
-                        Tone::Warning,
-                        "UNAVAILABLE",
-                        cx,
-                    ))
-                })
-                .when(
-                    stores_default && available && !is_default && pick != RoutePick::Default,
-                    |row| {
-                        row.child(
-                            button(("route-make-default", index), "Use as default")
-                                .disabled(busy)
-                                .accessibility_label(format!(
-                                    "Use {title} as the default for new threads"
-                                ))
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.set_new_thread_default(
-                                        Some(make_default.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    },
-                );
-            let has_status = is_default
-                || !available
-                || (stores_default && !is_default && pick != RoutePick::Default);
-            view = view.child(
-                arcade::card(palette)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .min_w_0()
-                            .child(arcade::cartridge(palette, kind, true))
-                            .child(main),
-                    )
-                    .when(has_status, |card| card.child(status)),
-            );
-        }
-        view
     }
 
     fn sessions_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
@@ -6674,6 +6775,8 @@ impl Mobile {
                     .unwrap_or(scope.project.as_os_str())
                     .to_string_lossy()
                     .into_owned();
+                let (route_title, route_subtitle) = route_picker::compact_route_parts(&scope.route);
+                let switch_project = scope.project.clone();
                 view.child(
                     arcade::card(palette)
                         .child(
@@ -6681,6 +6784,7 @@ impl Mobile {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
+                                .min_w_0()
                                 .child(arcade::cartridge(palette, route_cartridge, true))
                                 .child(
                                     div()
@@ -6688,28 +6792,48 @@ impl Mobile {
                                         .min_w_0()
                                         .truncate()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
                                         .child(project_name),
-                                )
-                                .child(arcade::status_pill(
-                                    palette,
-                                    Tone::Accent,
-                                    scope.route.label(),
-                                    cx,
-                                )),
+                                ),
                         )
                         .child(
                             div()
+                                .pl(px(22.))
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.accent))
+                                .child(format!("{route_title} · {route_subtitle}")),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.))
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
                                 .truncate()
                                 .text_color(rgb(palette.muted))
                                 .child(scope.project.display().to_string()),
+                        )
+                        .child(
+                            button("sessions-switch-route", "Switch harness or route")
+                                .w_full()
+                                .disabled(self.busy)
+                                .on_click(window.listener_for(
+                                    entity,
+                                    move |app, _, window, cx| {
+                                        app.interrupt_tap();
+                                        app.project = Some(switch_project.clone());
+                                        app.navigate(Screen::Routes, window, cx);
+                                    },
+                                )),
                         ),
                 )
             })
             .child(self.connection(entity, window, cx))
             .child(
                 arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
+                    .w_full()
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.interrupt_tap();
                         app.creating = true;
@@ -6719,6 +6843,7 @@ impl Mobile {
             )
             .child(
                 button("project-terminal", "Project terminal")
+                    .w_full()
                     .disabled(self.busy || terminal_scope.is_none() || terminal_pairing.is_none())
                     .accessibility_label("Open the reviewed shell for this project")
                     .on_click(window.listener_for(entity, move |app, _, window, cx| {
@@ -6785,39 +6910,60 @@ impl Mobile {
         } else {
             route_cartridge
         };
+        let border = if waiting {
+            palette.warning
+        } else if live {
+            palette.success
+        } else {
+            palette.line
+        };
         column().pb_2().child(
-            arcade::card(palette)
+            arcade::selectable_card(palette, false)
+                .id((
+                    gpui::ElementId::from("thread"),
+                    SharedString::from(id.clone()),
+                ))
+                .border_color(rgb(border))
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_thread(id.clone(), window, cx)
+                }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
+                        .min_w_0()
                         .child(arcade::cartridge(palette, kind, waiting || live))
                         .child(
-                            button(
-                                (
-                                    gpui::ElementId::from("thread"),
-                                    SharedString::from(id.clone()),
-                                ),
-                                thread.title().to_owned(),
-                            )
-                            .flex_1()
-                            .on_click(
-                                window.listener_for(entity, move |app, _, window, cx| {
-                                    app.open_thread(id.clone(), window, cx)
-                                }),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(thread.title().to_owned()),
                         )
                         .when(waiting, |row| {
                             row.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
                         })
                         .when(!waiting && live, |row| {
                             row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
-                        }),
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("›"),
+                        ),
                 )
                 .when(!thread.preview.is_empty(), |row| {
                     row.child(
                         div()
+                            .pl(px(22.))
+                            .min_w_0()
                             .text_xs()
                             .truncate()
                             .text_color(rgb(palette.muted))
@@ -6855,6 +7001,7 @@ impl Mobile {
     }
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
         #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
@@ -6867,202 +7014,349 @@ impl Mobile {
             .client
             .as_ref()
             .map(|client| client.local_pairing_id().to_owned());
-        // Keep the full controls column taller than the viewport when it needs
-        // to scroll, so flexible account cards cannot shrink under later rows.
-        let settings = column()
-            .flex_shrink_0()
-            .child(self.origin.clone())
+        let host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(self.origin.as_str())
+            .to_owned();
+
+        let host_card = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(arcade::status_pill(palette, Tone::Success, "HOST", cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(host_label),
+                    ),
+            )
+            .when(!self.origin.is_empty(), |card| {
+                card.child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .truncate()
+                        .text_color(rgb(palette.muted))
+                        .child(self.origin.clone()),
+                )
+            })
             .child(
                 button("host-terminal", "Host terminal")
+                    .w_full()
                     .disabled(self.busy || terminal_pairing.is_none())
                     .accessibility_label("Open the reviewed shell in the host home folder")
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.open_host_terminal(terminal_pairing.as_deref(), window, cx);
                     })),
             )
-            .child(button("host-details", "Host details").on_click(cx.listener(
-                |app, _, window, cx| {
-                    app.navigate(Screen::HostDetails, window, cx);
-                    host_details::refresh(app, window, cx);
-                },
-            )))
-            .children(android_alert_controls)
             .child(
-                button("host-connection", "Host connection").on_click(cx.listener(
-                    |app, _, window, cx| {
+                button("host-details", "Host details")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::HostDetails, window, cx);
+                        host_details::refresh(app, window, cx);
+                    })),
+            )
+            .child(
+                button("host-connection", "Host connection")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
                         app.navigate(Screen::Connection, window, cx);
                         host_connection::refresh(app, window, cx);
-                    },
-                )),
+                    })),
             )
-            .children(self.new_threads_setting(cx))
             .child(
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                button("host-running", "Running processes")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Running, window, cx);
+                        running::refresh(app, window, cx);
+                    })),
+            )
+            .child(
+                button("host-updates", "Host updates")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Updates, window, cx);
+                        updates::refresh(app, window, cx);
+                    })),
+            );
+
+        let chatgpt_card = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(
+                        palette,
+                        ox_desk_core::cartridge::Cartridge::Codex,
+                        true,
+                    ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("ChatGPT"),
-                    )
-                    .child(div().text_sm().child(self.chatgpt_status()))
+                            .text_color(rgb(palette.fg))
+                            .child("ChatGPT · Codex"),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(22.))
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(self.chatgpt_status()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         button("chatgpt-sign-in", "Sign in with ChatGPT")
+                            .flex_1()
                             .primary()
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.navigate(Screen::ChatGpt, window, cx);
                                 app.refresh_sign_in_status(window, cx);
                             })),
                     )
-                    .child(button("refresh-chatgpt", "Refresh account").on_click(
-                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
-                    )),
-            )
+                    .child(
+                        button("refresh-chatgpt", "Refresh")
+                            .accessibility_label("Refresh ChatGPT account")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.refresh_sign_in_status(window, cx)
+                            })),
+                    ),
+            );
+
+        let claude_card = arcade::card(palette)
             .child(
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(
+                        palette,
+                        ox_desk_core::cartridge::Cartridge::Claude,
+                        true,
+                    ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
                             .child("Claude Code"),
-                    )
-                    .child(div().text_sm().child(self.claude_status()))
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(22.))
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(self.claude_status()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         button("claude-sign-in", "Sign in with Claude")
+                            .flex_1()
                             .primary()
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.navigate(Screen::Claude, window, cx);
                                 app.refresh_sign_in_status(window, cx);
                             })),
                     )
-                    .child(button("refresh-claude", "Refresh account").on_click(
-                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
-                    )),
-            )
-            .child(
-                column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
                     .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Antigravity"),
-                    )
-                    .child(div().text_sm().child(self.antigravity_status()))
-                    .child(
-                        button("antigravity-sign-in", "Sign in with Google")
-                            .primary()
+                        button("refresh-claude", "Refresh")
+                            .accessibility_label("Refresh Claude account")
                             .on_click(cx.listener(|app, _, window, cx| {
-                                app.navigate(Screen::Antigravity, window, cx);
-                                app.refresh_sign_in_status(window, cx);
+                                app.refresh_sign_in_status(window, cx)
                             })),
                     ),
-            )
-            .child(button("host-updates", "Host updates").on_click(cx.listener(
-                |app, _, window, cx| {
-                    app.navigate(Screen::Updates, window, cx);
-                    updates::refresh(app, window, cx);
-                },
-            )))
+            );
+
+        let antigravity_card = arcade::card(palette)
             .child(
-                button("paired-devices", "Paired devices").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.navigate(Screen::Devices, window, cx);
-                        devices::refresh(app, window, cx);
-                    },
-                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(
+                        palette,
+                        ox_desk_core::cartridge::Cartridge::Antigravity,
+                        true,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("Antigravity · Google ACP"),
+                    ),
             )
             .child(
-                button("worker-links", "Worker links")
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
+                div()
+                    .pl(px(22.))
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(self.antigravity_status()),
             )
-            .children(notification_controls)
             .child(
-                button("host-running", "Running processes").on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.navigate(Screen::Running, window, cx);
-                        running::refresh(app, window, cx);
-                    },
-                )),
-            )
+                button("antigravity-sign-in", "Sign in with Google")
+                    .w_full()
+                    .primary()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Antigravity, window, cx);
+                        app.refresh_sign_in_status(window, cx);
+                    })),
+            );
+
+        let models_card = arcade::card(palette)
             .child(
                 button("host-providers", "Providers")
+                    .w_full()
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
             )
             .child(
                 button("host-starred-models", "Starred models")
+                    .w_full()
                     .disabled(self.busy || self.client.is_none())
                     .on_click(
                         cx.listener(|app, _, window, cx| app.open_starred_models(window, cx)),
                     ),
             )
             .child(
-                button("forget-pairing", "Remove paired host")
-                    .danger()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
-            )
-            .child(self.text_size_button(cx))
-            .child(self.appearance_button(cx))
-            .child(self.enter_key_button(cx))
-            .child(
                 button("provider-keys", "API keys")
+                    .w_full()
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
             )
             .child(
                 button("key-transfer", "Review key transfer")
+                    .w_full()
                     .disabled(self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
+            );
+
+        let fleet_card = arcade::card(palette)
+            .child(
+                button("paired-devices", "Paired devices")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Devices, window, cx);
+                        devices::refresh(app, window, cx);
+                    })),
+            )
+            .child(
+                button("worker-links", "Worker links")
+                    .w_full()
+                    .disabled(self.busy || self.client.is_none())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
             )
             .child(
                 button("host-advanced-configuration", "Advanced configuration")
+                    .w_full()
                     .disabled(self.busy || self.client.is_none())
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.open_advanced_configuration(window, cx);
                     })),
             )
+            .children(android_alert_controls)
+            .children(notification_controls);
+
+        #[cfg(target_os = "ios")]
+        let fleet_card = fleet_card
+            .child(
+                Switch::new("terminal-protection")
+                    .label("Require Face ID or passcode for terminal")
+                    .checked(device_auth::required_for_terminal())
+                    .disabled(self.device_protection_request.is_some())
+                    .on_change(cx.listener(|app, required: &bool, window, cx| {
+                        app.change_device_protection(
+                            device_auth::Protection::Terminal,
+                            *required,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Switch::new("key-transfer-protection")
+                    .label("Require Face ID or passcode for key transfer")
+                    .checked(device_auth::Protection::KeyTransfer.required())
+                    .disabled(self.device_protection_request.is_some())
+                    .on_change(cx.listener(|app, required: &bool, window, cx| {
+                        app.change_device_protection(
+                            device_auth::Protection::KeyTransfer,
+                            *required,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+
+        let app_card = arcade::card(palette)
+            .child(self.text_size_button(cx).w_full())
+            .child(self.appearance_button(cx).w_full())
+            .child(self.enter_key_button(cx).w_full())
             .child(
                 button("settings-input-test", "Input test")
+                    .w_full()
                     .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
             );
-        #[cfg(target_os = "ios")]
-        let settings = settings.child(
-            Switch::new("terminal-protection")
-                .label("Require Face ID or passcode for terminal")
-                .checked(device_auth::required_for_terminal())
-                .disabled(self.device_protection_request.is_some())
-                .on_change(cx.listener(|app, required: &bool, window, cx| {
-                    app.change_device_protection(
-                        device_auth::Protection::Terminal,
-                        *required,
-                        window,
-                        cx,
-                    );
-                })),
-        );
-        #[cfg(target_os = "ios")]
-        let settings = settings.child(
-            Switch::new("key-transfer-protection")
-                .label("Require Face ID or passcode for key transfer")
-                .checked(device_auth::Protection::KeyTransfer.required())
-                .disabled(self.device_protection_request.is_some())
-                .on_change(cx.listener(|app, required: &bool, window, cx| {
-                    app.change_device_protection(
-                        device_auth::Protection::KeyTransfer,
-                        *required,
-                        window,
-                        cx,
-                    );
-                })),
-        );
-        scroll("host-settings").child(settings)
+
+        let danger_card = arcade::card(palette)
+            .border_color(rgb(palette.error))
+            .child(
+                button("forget-pairing", "Remove paired host")
+                    .w_full()
+                    .danger()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+            );
+
+        // Keep each section a flat child of the scroll container so iOS stays
+        // well within the main-thread stack budget while scrolling.
+        scroll("host-settings")
+            .child(host_card)
+            .child(arcade::section_rule(palette, "ACCOUNTS", cx))
+            .child(chatgpt_card)
+            .child(claude_card)
+            .child(antigravity_card)
+            .child(arcade::section_rule(palette, "MODELS & PROVIDERS", cx))
+            .child(models_card)
+            .children(self.new_threads_setting(cx))
+            .child(arcade::section_rule(palette, "DEVICES & SECURITY", cx))
+            .child(fleet_card)
+            .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
+            .child(app_card)
+            .child(arcade::section_rule(palette, "DANGER ZONE", cx))
+            .child(danger_card)
     }
 
     #[cfg(target_os = "ios")]
@@ -7096,9 +7390,16 @@ impl Mobile {
     }
 
     fn handoff_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let view = scroll("handoff");
         let Some(form) = self.handoff.as_ref() else {
-            return view.child("Open Continue in… from a conversation.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "CONTINUE IN…",
+                "Open Continue in… from a conversation.",
+                cx,
+            ));
         };
         let source = form.binding.scope.route.clone();
         let current = form
@@ -7122,106 +7423,150 @@ impl Mobile {
             .as_ref()
             .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
         let request = self.handoff_request.read(cx).value().trim().to_owned();
+        let locked = form.request_id.is_some() || form.done;
         let can_start = current
             && self
                 .store()
                 .is_some_and(|store| store.state() == &Connection::Ready)
-            && form.request_id.is_none()
-            && !form.done
+            && !locked
             && form.route.is_some()
             && !routes.is_empty()
             && !request.is_empty();
 
+        let selected: Vec<Route> = form.route.clone().into_iter().collect();
+        let on_pick: route_selector::RouteCallback = Rc::new(|app, route, _, cx| {
+            if let Some(form) = app.handoff.as_mut() {
+                if form.request_id.is_some() || form.done {
+                    return;
+                }
+                if form.route.as_ref() != Some(&route) {
+                    form.route = Some(route);
+                    form.status = None;
+                    form.error = None;
+                }
+            }
+            cx.notify();
+        });
+        let (source_title, source_sub) = route_picker::compact_route_parts(&source);
+        let source_cartridge = arcade::cartridge_for_route(&source);
+
         let mut view = view
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Starts a new session from {title} on {}.",
-                        source.label()
-                    )),
+                arcade::card(palette)
+                    .child(arcade::eyebrow(palette, Tone::Accent, "CONTINUE FROM", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, source_cartridge, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{source_title} · {source_sub}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("Permission mode: inherited from this session."),
+                    ),
             )
-            .when(routes.is_empty(), |view| {
-                view.child("No runtime or model route is configured on this host. Configure one on the host, then refresh projects.")
-            })
-            .children(routes.iter().enumerate().map(|(index, route)| {
-                let chosen = form.route.as_ref() == Some(route);
-                let route = route.clone();
-                button(("handoff-route", index), route.label())
-                    .selected(chosen)
-                    .disabled(form.request_id.is_some() || form.done)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if let Some(form) = app.handoff.as_mut() {
-                            if form.request_id.is_some() || form.done {
-                                return;
-                            }
-                            if form.route.as_ref() != Some(&route) {
-                                form.route = Some(route.clone());
-                                form.status = None;
-                                form.error = None;
-                            }
-                        }
-                        cx.notify();
-                    }))
-            }))
+            .child(self.route_selector(
+                "handoff",
+                &routes,
+                form.route.as_ref(),
+                &selected,
+                route_selector::ActionMode::SelectSingle,
+                locked,
+                "No runtime or model route is configured on this host. Configure one on the host, then refresh projects.",
+                on_pick,
+                cx,
+            ))
             .when_some(provider_notice, |view, notice| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child(notice),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "PROVIDER CHANGE",
+                    notice,
+                    cx,
+                ))
             })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Permission mode: inherited from this session."),
-            )
-            .child(keyboard_on_tap(
-                Input::new(&self.handoff_request).disabled(form.request_id.is_some() || form.done),
+            .child(arcade::section_rule(palette, "REQUEST", cx))
+            .child(arcade::card(palette).child(keyboard_on_tap(
+                Input::new(&self.handoff_request).disabled(locked),
                 self.handoff_request.read(cx).focus_handle(cx),
-            ));
+            )));
         if !current && !form.done {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().warning)
-                    .child("This form belongs to a conversation that is no longer selected. Open Continue in… again."),
-            );
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This form belongs to a conversation that is no longer selected. Open Continue in… again.",
+                cx,
+            ));
         }
         if let Some(error) = form.error.clone() {
-            view = view.child(div().text_sm().text_color(cx.theme().danger).child(error));
+            view = view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx));
         }
         if form.request_id.is_some() {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Waiting for the host to answer…"),
-            );
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "STARTING",
+                "Waiting for the host to answer…",
+                cx,
+            ));
         }
         if let Some(status) = form.status.clone() {
-            view = view.child(div().text_sm().child(status));
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Success,
+                "HANDOFF",
+                status,
+                cx,
+            ));
         }
         view.child(
-            button(
-                "start-handoff",
-                if form.request_id.is_some() {
-                    "Starting…"
-                } else {
-                    "Start"
-                },
+            arcade::primary_keycap(
+                button(
+                    "start-handoff",
+                    if form.request_id.is_some() {
+                        "Starting…"
+                    } else {
+                        "Start handoff"
+                    },
+                ),
+                palette,
             )
-            .primary()
+            .w_full()
             .disabled(!can_start)
             .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
         )
         .when(form.done, |view| {
-            view.child(button("handoff-back", "Back to conversation").on_click(
-                cx.listener(|app, _, window, cx| app.navigate(Screen::Conversation, window, cx)),
-            ))
+            view.child(
+                button("handoff-back", "Back to conversation")
+                    .w_full()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.navigate(Screen::Conversation, window, cx)
+                    })),
+            )
         })
     }
 
@@ -7846,27 +8191,60 @@ impl Mobile {
                     .child("This conversation has no available workers."),
             );
         }
+        let palette = Palette::get(cx);
         view.when(!local.is_empty(), |view| {
-            view.child("This host")
+            view.child(arcade::section_rule(palette, "THIS HOST", cx))
                 .children(local.into_iter().map(|row| {
                     let id = row.id.clone();
                     let open_id = id.clone();
                     let binding = binding.clone();
-                    button(
-                        SharedString::from(format!("local-worker-{id}")),
-                        row.title().to_owned(),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.screen == Screen::LinkedWorkers
-                            && app.worker_binding().as_ref() == Some(&binding)
-                            && app.local_workers().any(|row| row.id == open_id)
-                        {
-                            app.open_thread(open_id.clone(), window, cx);
-                        }
-                    }))
+                    let title = row.title().to_owned();
+                    arcade::selectable_card(palette, false)
+                        .id(SharedString::from(format!("local-worker-{id}")))
+                        .justify_center()
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if app.screen == Screen::LinkedWorkers
+                                && app.worker_binding().as_ref() == Some(&binding)
+                                && app.local_workers().any(|row| row.id == open_id)
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.open_thread(open_id.clone(), window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(
+                                    palette,
+                                    ox_desk_core::cartridge::Cartridge::Worker,
+                                    true,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child("›"),
+                                ),
+                        )
                 }))
         })
-        .when(!workers.is_empty(), |view| view.child("Linked hosts"))
+        .when(!workers.is_empty(), |view| {
+            view.child(arcade::section_rule(palette, "LINKED HOSTS", cx))
+        })
         .children(workers.iter().map(|worker| {
             let title = worker
                 .title
@@ -7878,16 +8256,37 @@ impl Mobile {
                 "" => title.to_owned(),
                 host => format!("{title} on {host}"),
             };
-            let meta = format!("{} · {}", worker.status_label(), worker.route.label());
-            column()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().secondary)
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            let (route_title, route_sub) = route_picker::compact_route_parts(&worker.route);
+            let meta = format!("{} · {route_title} · {route_sub}", worker.status_label());
+            arcade::card(palette)
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(arcade::cartridge(
+                            palette,
+                            arcade::cartridge_for_route(&worker.route),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
                         .child(meta),
                 )
                 .children(self.linked_worker_action(worker, cx))
@@ -7968,14 +8367,18 @@ impl Mobile {
             || self.can_start_worker();
         let tools_open = self.conversation_tools_open && has_tools;
         let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
+        let route_subtitle = self.scope.as_ref().map(|scope| {
+            let (route_title, route_sub) = route_picker::compact_route_parts(&scope.route);
+            format!("{route_title} · {route_sub}")
+        });
         let header_card = arcade::card(palette)
             .flex_shrink_0()
-            .p(px(10.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .min_w_0()
                     .child(arcade::cartridge(palette, route_cartridge, true))
                     .child(
                         div()
@@ -7983,6 +8386,7 @@ impl Mobile {
                             .min_w_0()
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
                             .child(title.to_owned()),
                     )
                     .when(has_tools, |row| {
@@ -8003,13 +8407,27 @@ impl Mobile {
                         )
                     }),
             )
+            .when_some(route_subtitle, |card, subtitle| {
+                card.child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(subtitle),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .when_some(self.route_control(cx), |row, route| row.child(route))
+                    .when_some(self.route_control(model_btn.is_some(), cx), |row, route| {
+                        row.child(route)
+                    })
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
@@ -8305,7 +8723,9 @@ impl Mobile {
         let mut content = column()
             .flex_1()
             .min_w_0()
-            .p(px(12.))
+            .pl(px(9.))
+            .pr(px(12.))
+            .py(px(12.))
             .child(div().flex().items_center().justify_between().gap_2().child(
                 arcade::status_pill(palette, Tone::Warning, "NEEDS YOU · INSERT COIN", cx),
             ))
@@ -8689,7 +9109,8 @@ impl Mobile {
                                         .flex_1()
                                         .min_w_0()
                                         .gap(px(4.))
-                                        .px(px(12.))
+                                        .pl(px(9.))
+                                        .pr(px(12.))
                                         .py(px(10.))
                                         .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
                                         .child(
@@ -8700,6 +9121,7 @@ impl Mobile {
                         .into_any_element()
                 }
                 Item::AgentMessage { text, .. } => column()
+                    .px(px(12.))
                     .py(px(8.))
                     .gap(px(4.))
                     .child(arcade::eyebrow(palette, Tone::Accent, "AGENT", cx))

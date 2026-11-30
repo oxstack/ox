@@ -64,16 +64,18 @@ folder opens its routes; a project with several folders lists them first.
   threads, else on the route this phone used last. Without either, or when
   the host's default is no longer offered, the route screen asks.
   **New thread with…** always asks first. The host must offer
-  `scratch_threads`. The route screen names each route as harness and
-  provider ("Codex · subscription", "Claude Code · fixture/demo"), marks the
-  host's default and offers **Use as default** on the others.
-- At the top of a conversation, the route button shows its harness and
-  provider. On a draft it reopens the route screen, and the draft moves to
-  the chosen route in the same folder, keeping what was typed. In a started
-  conversation it opens **Continue in…**: a running session keeps its
-  harness and billing, so a different one starts a new session with the
-  conversation carried over. **Model** still changes the model on the same
-  route in place.
+  `scratch_threads`. Both use the same harness-first route selector as
+  **Choose a route**, with the host's default marked **DEFAULT** and a
+  **Use as default for new threads** toggle that also saves the route you
+  pick as the host's default.
+- In a conversation, the **Model** button (`<Runtime> · <Model>`) is the way
+  to change route: its screen changes the model in place and offers
+  **Switch harness or route**. A draft has no Model button yet; its header
+  button shows the harness and provider and opens the route selector, and
+  the draft moves to the chosen route in the same folder, keeping what was
+  typed. A started conversation without model choices shows the same header
+  button, which opens **Switch harness or route** directly. **Continue in…**
+  carries a started conversation over to a new session on another route.
 - **Settings → New threads** (on a host that offers `new_thread_route`)
   shows the host's default and changes it, or sets **No default (ask / last
   used)**. Every phone and desktop paired with the host shares it.
