@@ -4331,9 +4331,9 @@ impl Render for Mobile {
         // show the compact cabinet marquee on the Projects root header.
         let show_marquee = self.screen == Screen::Projects;
         // Give large titles their own row when navigation controls share a narrow header.
-        let separate_title = (show_marquee || back.is_some())
-            && window.viewport_size().width < px(380.)
+        let narrow_large_text = window.viewport_size().width < px(380.)
             && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        let separate_title = narrow_large_text && (show_marquee || back.is_some());
         let title = div()
             .min_w_0()
             .text_lg()
@@ -4343,7 +4343,10 @@ impl Render for Mobile {
         let (inline_title, below_controls) = if separate_title {
             (None, Some(title))
         } else {
-            (Some(title.flex_1().truncate()), None)
+            let title = title
+                .flex_1()
+                .when(!narrow_large_text, |title| title.truncate());
+            (Some(title), None)
         };
         let back_locked = self.navigation_locked;
         let header = div()
