@@ -5,6 +5,7 @@
 //! shared with OX Desktop (`ox-desktop/src/appearance.rs`, `docs/design/polish-plan.md`),
 //! while transcripts, code, diffs, and forms stay calm and legible on phones.
 
+pub(crate) mod gallery;
 pub(crate) mod haptics;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod runner;
@@ -718,6 +719,7 @@ mod gpui_impl {
         div()
             .flex()
             .flex_row()
+            .flex_shrink_0()
             .overflow_hidden()
             .rounded(px(CONTROL_RADIUS))
             .bg(rgb(p.panel))
@@ -751,6 +753,7 @@ mod gpui_impl {
         div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(8.))
             .p(px(12.))
             .rounded(px(CARD_RADIUS))

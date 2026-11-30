@@ -133,6 +133,7 @@ enum Screen {
     Antigravity,
     Providers,
     InputTest,
+    ArcadeGallery,
     ProviderKeys,
 }
 
@@ -512,6 +513,7 @@ pub(crate) struct Mobile {
     arcade_runner: Entity<Runner>,
     conversation_tools_open: bool,
     copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
+    gallery_scene: Option<arcade::gallery::GalleryScene>,
 }
 
 #[path = "signin.rs"]
@@ -906,6 +908,7 @@ impl Mobile {
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
             conversation_tools_open: false,
             copied_ask_id: None,
+            gallery_scene: None,
         };
         #[cfg(target_os = "android")]
         {
@@ -955,6 +958,21 @@ impl Mobile {
         #[cfg(target_os = "ios")]
         if std::env::args_os().any(|arg| arg == "--input-test") {
             app.open_probe(window, cx);
+            return app;
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(config) = arcade::gallery::from_env() {
+            app.appearance = if config.light {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            };
+            if config.largest_text {
+                app.text_size = TextSize::Largest;
+            }
+            app.apply_appearance(cx);
+            app.gallery_scene = Some(config.scene);
+            app.screen = Screen::ArcadeGallery;
             return app;
         }
         let task = cx.background_spawn(async { remote::cached_client() });
@@ -4346,6 +4364,14 @@ impl Render for Mobile {
             Screen::Antigravity => ("Sign in to Antigravity", Some(Screen::Settings)),
             Screen::Providers => ("Providers", Some(Screen::Settings)),
             Screen::InputTest => ("Input test", Some(self.before_test)),
+            Screen::ArcadeGallery => (
+                self.gallery_scene
+                    .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
+                match self.gallery_scene {
+                    Some(arcade::gallery::GalleryScene::Projects) => None,
+                    _ => Some(Screen::Projects),
+                },
+            ),
             Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
         };
         let palette = Palette::get(cx);
@@ -4353,6 +4379,11 @@ impl Render for Mobile {
             Screen::Conversation => self
                 .owner()
                 .and_then(|id| scene::live_for_thread(self.store()?, id)),
+            Screen::ArcadeGallery
+                if self.gallery_scene == Some(arcade::gallery::GalleryScene::Conversation) =>
+            {
+                Some((Scene::Waiting, 0))
+            }
             Screen::Pair => Some((Scene::Loading, 0)),
             _ if self.busy => Some((Scene::Loading, 0)),
             _ => None,
@@ -4369,7 +4400,9 @@ impl Render for Mobile {
         }
         // Pair already showcases the full-size OX marquee in its hero card;
         // show the compact cabinet marquee on the Projects root header.
-        let show_marquee = self.screen == Screen::Projects;
+        let show_marquee = self.screen == Screen::Projects
+            || (self.screen == Screen::ArcadeGallery
+                && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects));
         // Give large titles their own row when navigation controls share a narrow header.
         let narrow_large_text = window.viewport_size().width < px(380.)
             && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
@@ -4478,6 +4511,12 @@ impl Render for Mobile {
                 .probe
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::ArcadeGallery => arcade::gallery::render(
+                self.gallery_scene
+                    .unwrap_or(arcade::gallery::GalleryScene::Projects),
+                cx,
+            )
+            .into_any_element(),
             Screen::ProviderKeys => self
                 .provider_keys
                 .clone()
@@ -4622,18 +4661,24 @@ impl Mobile {
         insets: gpui::Edges<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        if self.client.is_none()
-            || !matches!(
-                self.screen,
-                Screen::Projects | Screen::Catalog | Screen::Settings
-            )
+        let gallery_projects = self.screen == Screen::ArcadeGallery
+            && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects);
+        if !gallery_projects
+            && (self.client.is_none()
+                || !matches!(
+                    self.screen,
+                    Screen::Projects | Screen::Catalog | Screen::Settings
+                ))
         {
             return None;
         }
-        let approvals = self
-            .catalog
-            .approval_count()
-            .max(self.store().map_or(0, |store| store.asks().len()));
+        let approvals = if gallery_projects {
+            2
+        } else {
+            self.catalog
+                .approval_count()
+                .max(self.store().map_or(0, |store| store.asks().len()))
+        };
         let locked = self.navigation_locked;
         let mono = cx.theme().mono_font_family.clone();
         let tab = |id: &'static str,
@@ -4703,11 +4748,14 @@ impl Mobile {
                     tab(
                         "tab-projects",
                         "PROJECTS",
-                        self.screen == Screen::Projects,
+                        self.screen == Screen::Projects || gallery_projects,
                         None,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked && app.screen != Screen::Projects {
+                        if !locked
+                            && app.screen != Screen::Projects
+                            && app.screen != Screen::ArcadeGallery
+                        {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.navigate(Screen::Projects, window, cx);
@@ -4722,7 +4770,10 @@ impl Mobile {
                         Some(approvals),
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked && app.screen != Screen::Catalog {
+                        if !locked
+                            && app.screen != Screen::Catalog
+                            && app.screen != Screen::ArcadeGallery
+                        {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.open_catalog(window, cx);
@@ -4737,7 +4788,10 @@ impl Mobile {
                         None,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked && app.screen != Screen::Settings {
+                        if !locked
+                            && app.screen != Screen::Settings
+                            && app.screen != Screen::ArcadeGallery
+                        {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.navigate(Screen::Settings, window, cx);
@@ -4830,6 +4884,7 @@ impl Mobile {
             | Screen::Providers
             | Screen::ProviderKeys => Some(Screen::Settings),
             Screen::InputTest => Some(self.before_test),
+            Screen::ArcadeGallery => None,
         }
     }
 
@@ -7495,6 +7550,7 @@ impl Mobile {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_shrink_0()
                                 .overflow_hidden()
                                 .rounded(px(arcade::CARD_RADIUS))
                                 .bg(rgb(palette.panel))

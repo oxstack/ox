@@ -81,4 +81,8 @@ check_launch() {
 
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
-echo 'OX Mobile reached the pairing screen, checked Keychain, and laid out the native editor.'
+check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
+check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
+check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
+check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
+echo 'OX Mobile reached the pairing screen, checked Keychain, laid out the native editor, and verified OX Arcade gallery screens.'
