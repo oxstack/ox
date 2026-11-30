@@ -2,6 +2,7 @@
 use super::Workspace;
 use crate::{appearance::Palette, kit, workspace_state::Checkout};
 use gpui::*;
+use gpui_component::menu::DropdownMenu as _;
 use ox_desk_core::{host_protocol::ProjectDirectory, store::Route};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -338,17 +339,59 @@ impl Workspace {
     }
     /// Start a thread outside every project on `host`: the host makes its folder, which
     /// then opens as a chosen checkout does, on the route last used there.
-    fn new_thread(&mut self, host: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+    fn new_thread(
+        &mut self,
+        host: Option<String>,
+        chosen: Option<Route>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.inventory.get(&host) else {
             return;
         };
-        let link = entry.read(cx).link.clone();
+        let inv = entry.read(cx);
+        let route = match chosen {
+            Some(route) => route,
+            None => {
+                let view = match &host {
+                    None => self.local.as_ref(),
+                    Some(id) => self.hosts.get(id),
+                };
+                let in_use = view.map(|v| v.read(cx).active_route(cx));
+                let last = inv.recent.saved_route(&inv.recent.project);
+                let offered = inv
+                    .directory
+                    .as_ref()
+                    .map_or(&[][..], |d| d.routes.as_slice());
+                let default = inv
+                    .defined
+                    .as_ref()
+                    .and_then(|d| d.new_thread_route.as_ref());
+                match crate::defined::thread_route(default, offered, in_use.as_ref(), last.as_ref())
+                {
+                    crate::defined::ThreadRoute::Start(route) => route,
+                    crate::defined::ThreadRoute::Ask { unavailable } => {
+                        let name = self.host_name(&host, cx);
+                        self.error = Some(match unavailable {
+                            Some(route) => format!(
+                                "{name}: the default for new threads, {}, is not available. Choose a route with New thread with….",
+                                route.label()
+                            ),
+                            None => format!("{name}: choose a route with New thread with…."),
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+        let link = inv.link.clone();
         let task = cx.background_spawn(async move { link.new_scratch() });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 match result {
-                    Ok(path) => s.open_scratch(host, path, w, cx),
+                    Ok(path) => s.open_scratch(host, path, route, w, cx),
                     Err(e) => s.error = Some(e.to_string()),
                 }
                 cx.notify();
@@ -360,6 +403,7 @@ impl Workspace {
         &mut self,
         host: Option<String>,
         path: PathBuf,
+        route: Route,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -367,23 +411,6 @@ impl Workspace {
             return;
         };
         let inv = entry.read(cx);
-        let view = match &host {
-            None => self.local.clone(),
-            Some(id) => self.hosts.get(id).cloned(),
-        };
-        let last = view
-            .as_ref()
-            .map(|v| v.read(cx).active_route(cx))
-            .or_else(|| inv.recent.saved_route(&inv.recent.project));
-        let Some(route) = inv
-            .directory
-            .as_ref()
-            .and_then(|d| available_route(&d.routes, None, last.as_ref()))
-            .or(last)
-        else {
-            self.error = Some("This host offers no route to start a thread on.".into());
-            return;
-        };
         let remote = inv.link.remote().and_then(|previous| {
             cx.global::<crate::preferences::HostDirectory>()
                 .0
@@ -847,8 +874,42 @@ impl Workspace {
                     },
                     false,
                     true,
-                    cx.listener(move |s, _, w, cx| s.new_thread(host.clone(), w, cx)),
+                    cx.listener(move |s, _, w, cx| s.new_thread(host.clone(), None, w, cx)),
                 ));
+                let routes = self.inventory[&id]
+                    .read(cx)
+                    .defined
+                    .as_ref()
+                    .map(crate::defined::thread_routes)
+                    .unwrap_or_default();
+                let ws = cx.weak_entity();
+                let host = id.clone();
+                actions = actions.child(
+                    kit::button(
+                        p,
+                        ("new-thread-with", index),
+                        "New thread with…",
+                        false,
+                        !routes.is_empty(),
+                        |_, _, _| {},
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (route, default) in &routes {
+                            let (ws, host, r) = (ws.clone(), host.clone(), route.clone());
+                            let label = if *default {
+                                format!("{} · default", route.label())
+                            } else {
+                                route.label()
+                            };
+                            menu = menu.item(kit::menu_item(label).on_click(move |_, w, cx| {
+                                let _ = ws.update(cx, |s, cx| {
+                                    s.new_thread(host.clone(), Some(r.clone()), w, cx)
+                                });
+                            }));
+                        }
+                        menu
+                    }),
+                );
             }
             let label = if sole_host {
                 "New project".to_owned()
@@ -1150,6 +1211,7 @@ mod tests {
             projects: vec![],
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         };
         let start = |repository: Option<&str>, defined: Option<&str>| TreeStart {
             checkout: checkout.clone(),
@@ -1206,6 +1268,7 @@ mod tests {
             projects: vec![],
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];

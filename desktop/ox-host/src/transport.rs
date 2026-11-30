@@ -319,6 +319,7 @@ mod tests {
                 projects: vec![],
                 projects_error: None,
                 projects_revision: None,
+                new_thread_route: None,
             }),
         };
         assert!(

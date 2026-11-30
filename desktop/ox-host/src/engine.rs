@@ -889,6 +889,7 @@ impl Engine {
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
+                    wire::NEW_THREAD_ROUTE,
                     "host_status",
                     "host_mode_policy",
                     "end",
@@ -1457,22 +1458,25 @@ impl Engine {
                 let config = self.config.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let frame = match crate::projects::edit_at(&state_dir, edit, revision) {
-                        Ok(mut saved) => {
-                            crate::projects::annotate(&config, &mut saved.projects);
-                            Server::Projects {
-                                id: key,
-                                project: saved.changed,
-                                projects: saved.projects,
-                                notes: saved.notes,
-                                revision: Some(saved.revision),
+                    let runnable = |runtime| Ok(config.installed(runtime));
+                    let frame =
+                        match crate::projects::edit_at(&state_dir, edit, revision, &runnable) {
+                            Ok(mut saved) => {
+                                crate::projects::annotate(&config, &mut saved.projects);
+                                Server::Projects {
+                                    id: key,
+                                    project: saved.changed,
+                                    projects: saved.projects,
+                                    notes: saved.notes,
+                                    revision: Some(saved.revision),
+                                    new_thread_route: saved.new_thread_route,
+                                }
                             }
-                        }
-                        Err(e) => Server::Error {
-                            id: Some(key),
-                            message: e.to_string(),
-                        },
-                    };
+                            Err(e) => Server::Error {
+                                id: Some(key),
+                                message: e.to_string(),
+                            },
+                        };
                     // `Discovered` delivers any finished reply to its client.
                     let _ = tx.send(Message::Discovered(id, Box::new(frame)));
                 });
@@ -10492,7 +10496,10 @@ mod tests {
             .to_string();
             assert!(refused.contains("ox host project repair"), "{refused}");
             let saved =
-                crate::projects::edit_at(root.path(), wire::ProjectEdit::Repair {}, None).unwrap();
+                crate::projects::edit_at(root.path(), wire::ProjectEdit::Repair {}, None, &|_| {
+                    Ok(true)
+                })
+                .unwrap();
             assert!(saved.projects.is_empty());
             assert!(saved.notes[0].starts_with("OX kept the unreadable projects file as "));
             launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
@@ -10633,12 +10640,20 @@ mod tests {
         let state = root.join("state");
         let ox = root.join("ox");
         let scratch = root.join("ox-scratch");
-        for dir in [&state, &ox, &scratch] {
+        let bin = root.join("bin");
+        for dir in [&state, &ox, &scratch, &bin] {
             std::fs::create_dir_all(dir).unwrap();
+        }
+        // Claude Code is the one runtime this host can run.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let claude = bin.join("claude");
+            std::fs::write(&claude, b"").unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
-            path: "/nonexistent".into(),
+            path: bin.clone().into_os_string(),
             desktop: root.join("desktop"),
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
@@ -10669,6 +10684,7 @@ mod tests {
             panic!("hello")
         };
         assert!(capabilities.iter().any(|c| c == wire::PROJECTS));
+        assert!(capabilities.iter().any(|c| c == wire::NEW_THREAD_ROUTE));
         let list = |ask: &dyn Fn(Client) -> Server| match ask(Client::Discover {
             id: "list".into(),
             projects: Some(wire::ProjectQuery::List),
@@ -10698,6 +10714,7 @@ mod tests {
             projects,
             notes,
             revision,
+            new_thread_route: None,
         } = created
         else {
             panic!("{created:?}")
@@ -10753,6 +10770,64 @@ mod tests {
                 if id == "again" && message.ends_with("A folder can be in one project only.")),
             "{refused:?}"
         );
+
+        // The default route for new threads rides the same edits and revision.
+        assert_eq!(list(&ask).new_thread_route, None, "none by default");
+        let refused = ask(Client::EditProject {
+            revision: Some(1),
+            id: "route-codex".into(),
+            edit: wire::ProjectEdit::NewThreadRoute {
+                route: Some(Route::CODEX_SUBSCRIPTION),
+            },
+        });
+        assert!(
+            matches!(&refused, Server::Error { id: Some(id), message }
+                if id == "route-codex" && message == "Codex is not installed on this host, so a new thread cannot start on it."),
+            "{refused:?}"
+        );
+        let claude = Runtime::Claude.route(Some("fixture/demo".into()));
+        let set = ask(Client::EditProject {
+            revision: Some(1),
+            id: "route".into(),
+            edit: wire::ProjectEdit::NewThreadRoute {
+                route: Some(claude.clone()),
+            },
+        });
+        assert!(
+            matches!(&set, Server::Projects { id, project: None, projects: p, revision: Some(2), new_thread_route: Some(r), .. }
+                if id == "route" && r == &claude && p.len() == 1),
+            "{set:?}"
+        );
+        let directory = list(&ask);
+        assert_eq!(directory.new_thread_route, Some(claude.clone()));
+        assert_eq!(directory.projects_revision, Some(2));
+        let stale = ask(Client::EditProject {
+            revision: Some(1),
+            id: "route-stale".into(),
+            edit: wire::ProjectEdit::NewThreadRoute { route: None },
+        });
+        assert!(
+            matches!(&stale, Server::Error { id: Some(id), .. } if id == "route-stale"),
+            "{stale:?}"
+        );
+        assert_eq!(list(&ask).new_thread_route, Some(claude));
+        let cleared = ask(Client::EditProject {
+            revision: Some(2),
+            id: "route-clear".into(),
+            edit: wire::ProjectEdit::NewThreadRoute { route: None },
+        });
+        assert!(
+            matches!(
+                &cleared,
+                Server::Projects {
+                    new_thread_route: None,
+                    revision: Some(3),
+                    ..
+                }
+            ),
+            "{cleared:?}"
+        );
+        assert_eq!(list(&ask).new_thread_route, None);
 
         let deleted = ask(Client::EditProject {
             revision: None,

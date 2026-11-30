@@ -22,6 +22,7 @@ enum {
 
 @interface OXComposer () <UITextViewDelegate>
 - (void)setAppearanceStyle:(int32_t)style;
+- (void)dismissKeyboard;
 - (void)showWithEpoch:(uint64_t)epoch
              revision:(uint64_t)revision
               visible:(BOOL)visible
@@ -125,6 +126,23 @@ static __weak OXComposer *composer;
     _editor.textContainer.lineFragmentPadding = 0;
     _editorHeight = [_editor.heightAnchor constraintEqualToConstant:64];
     _editorHeight.priority = UILayoutPriorityDefaultHigh;
+
+    // A Done bar above the keyboard hides it and keeps the draft; it never sends.
+    UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+    keyboardBar.barTintColor = OXCNav();
+    keyboardBar.tintColor = OXCAccent();
+    UIBarButtonItem *keyboardSpace =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                      target:nil
+                                                      action:nil];
+    UIBarButtonItem *keyboardDone =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(dismissKeyboard)];
+    keyboardDone.accessibilityLabel = @"Hide keyboard";
+    keyboardBar.items = @[keyboardSpace, keyboardDone];
+    [keyboardBar sizeToFit];
+    _editor.inputAccessoryView = keyboardBar;
 
     _placeholder = [[UILabel alloc] init];
     _placeholder.text = @"Message";
@@ -566,7 +584,13 @@ static __weak OXComposer *composer;
 
 - (void)textViewDidEndEditing:(UITextView *)textView {
     (void)textView;
+    // Whatever was typed stays the draft when the keyboard goes away.
+    [self deliverCommittedText];
     [self updateArcadeLayerColors];
+}
+
+- (void)dismissKeyboard {
+    [_editor resignFirstResponder];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
@@ -711,6 +735,14 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
                       canSubmit:can_submit running:running enterSends:enter_sends
                     attachments:attachments canAttach:can_attach
                            text:value ?: @"" suggestions:rows];
+    });
+}
+
+void ox_ios_composer_end_editing(void) {
+    // Rust calls this while GPUI dispatches a scroll; ending editing lays out the
+    // embedded GPUI view, so it runs on the next turn of the main queue.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer dismissKeyboard];
     });
 }
 

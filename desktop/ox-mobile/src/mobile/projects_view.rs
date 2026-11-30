@@ -4,7 +4,7 @@
 //! reported, send one `ProjectEdit` at a time over the paired link, and show
 //! the host's answer: the saved projects, or its sentence when it refuses.
 use super::{
-    Mobile, Screen, SessionOpen, button, column, keyboard,
+    Mobile, RoutePick, Screen, SessionOpen, button, column, keyboard,
     route_selector::{ActionMode, RouteCallback},
     scroll,
 };
@@ -12,7 +12,9 @@ use crate::{
     arcade::{self, Palette, Tone},
     catalog,
     defined_projects::{self as defined, Recent, RulesDraft},
-    keyboard_on_tap, remote, route_picker,
+    keyboard_on_tap,
+    new_thread_route::{self as new_thread, Start},
+    remote, route_picker,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -159,6 +161,12 @@ pub(super) struct ProjectsUi {
     shown: usize,
     /// Whether the host could read its projects file, and the last repair's notes.
     health: defined::FileHealth,
+    /// The route picker's "Use as default for new threads" toggle, cleared each
+    /// time the picker opens.
+    pub(super) make_default: bool,
+    /// The one default-route edit in flight. It has its own slot so it can run
+    /// while the picked route's conversation opens.
+    default_task: Option<Task<()>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -498,6 +506,10 @@ impl Mobile {
                             app.projects_ui.invalidate_home();
                             app.directory.projects_revision =
                                 reply.revision.or(app.directory.projects_revision);
+                            // Every reply from such a host carries the default as saved.
+                            if app.directory.support.new_thread_route {
+                                app.directory.new_thread_route = reply.new_thread_route;
+                            }
                         }
                         if matches!(after, After::Repaired) {
                             app.projects_ui.health.repaired(reply.notes);
@@ -582,9 +594,10 @@ impl Mobile {
         }
     }
 
-    /// The route "New thread" starts on: the last one this phone used, else the
-    /// newest live session's, while the host still offers it.
-    fn new_thread_route(&self) -> Option<Route> {
+    /// The route "New thread" starts on: the host's default for new threads,
+    /// else the last one this phone used, else the newest live session's, while
+    /// the host still offers it (`new_thread_route::choose`).
+    pub(super) fn new_thread_route(&self) -> Start {
         let newest = || {
             self.catalog
                 .recent()
@@ -592,15 +605,110 @@ impl Mobile {
                 .max_by_key(|row| row.updated_at)
                 .map(|row| row.scope.route)
         };
-        self.last_route
-            .clone()
-            .or_else(newest)
-            .filter(|route| self.directory.routes.contains(route) || route.is_api())
+        new_thread::choose(
+            self.directory.support.new_thread_route,
+            self.directory.new_thread_route.as_ref(),
+            self.last_route.clone().or_else(newest),
+            &self.directory.routes,
+        )
+    }
+
+    /// Save, or with `None` clear, the host's default route for new threads.
+    /// It travels like every project edit, at the revision last seen, but does
+    /// not hold the screen busy: a route picked with "Use as default" opens its
+    /// conversation at the same time.
+    pub(super) fn set_new_thread_default(
+        &mut self,
+        route: Option<Route>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        let notice = match &route {
+            Some(route) => format!("New threads start on {}.", new_thread::title(route)),
+            None => "No default: a new thread uses the route you used last, or asks.".to_owned(),
+        };
+        let edit = new_thread::set_default(route);
+        let revision = self.directory.projects_revision;
+        let task = cx.background_spawn(async move { remote::edit_project(client, edit, revision) });
+        self.projects_ui.default_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                match result {
+                    Ok(reply) => {
+                        if defined::is_current(app.directory.projects_revision, reply.revision) {
+                            app.directory.defined = Some(reply.projects);
+                            app.directory.projects_revision =
+                                reply.revision.or(app.directory.projects_revision);
+                            if app.directory.support.new_thread_route {
+                                app.directory.new_thread_route = reply.new_thread_route;
+                            }
+                            app.projects_ui.invalidate_home();
+                        }
+                        app.notice = Some(notice);
+                    }
+                    Err(error) => {
+                        app.refresh_projects(window, cx);
+                        app.failure(error, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Open a new conversation on `route` in the folder the Routes screen shows,
+    /// for "New thread" or a draft moving to another route. The folder is the
+    /// same one, so a scratch thread never gets a second folder.
+    pub(super) fn open_new_thread_on(
+        &mut self,
+        route: Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.interrupt_tap();
+        if self.route_pick == RoutePick::Draft {
+            // What was typed moves with the draft to the new route.
+            self.carry_draft = self
+                .scope
+                .clone()
+                .zip(self.store().map(|store| store.draft(None).to_owned()))
+                .map(|(from, text)| new_thread::DraftMove { from, text });
+        }
+        self.start_thread_in = Some(project.clone());
+        let scope = Scope { project, route };
+        if self.scope.as_ref() == Some(&scope)
+            && self.store().is_some_and(|store| {
+                !matches!(store.state(), ox_desk_core::store::Connection::Closed(_))
+            })
+        {
+            self.start_thread_in = None;
+            self.carry_draft = None;
+            self.creating = true;
+            self.navigate(Screen::Conversation, window, cx);
+            self.refresh_conversation(window, cx);
+        } else {
+            self.connect_scope(scope, window, cx);
+        }
     }
 
     /// Ask the host for a fresh scratch folder and open a new conversation in it.
-    /// Without a remembered route the Routes screen asks once.
-    fn start_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Without a usable default or remembered route, or when `choose` is set,
+    /// the Routes screen asks.
+    fn start_new_thread(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -627,7 +735,7 @@ impl Mobile {
                     Ok(path) => {
                         app.start_thread_in = Some(path.clone());
                         match app.new_thread_route() {
-                            Some(route) => app.connect_scope(
+                            Start::Open(route, _) if !choose => app.connect_scope(
                                 Scope {
                                     project: path,
                                     route,
@@ -635,8 +743,9 @@ impl Mobile {
                                 window,
                                 cx,
                             ),
-                            None => {
+                            _ => {
                                 app.project = Some(path);
+                                app.route_pick = RoutePick::NewThread;
                                 app.navigate(Screen::Routes, window, cx);
                             }
                         }
@@ -1023,7 +1132,7 @@ impl Mobile {
                         .disabled(busy)
                         .accessibility_label("Start a new thread outside any project")
                         .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            app.start_new_thread(window, cx)
+                            app.start_new_thread(false, window, cx)
                         })),
                 )
             })
@@ -1035,10 +1144,22 @@ impl Mobile {
                         app.open_new_project(window, cx)
                     })),
             );
+        // Choosing the harness and provider first never depends on a long press.
+        let choose = support.scratch.then(|| {
+            row().child(
+                button("new-thread-with", "New thread with…")
+                    .disabled(busy)
+                    .accessibility_label("Choose the harness and provider, then start a new thread")
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.start_new_thread(true, window, cx)
+                    })),
+            )
+        });
         let mut view = column()
             .pb_2()
             .child(self.host_bar(entity, window, cx))
             .child(start)
+            .children(choose)
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));

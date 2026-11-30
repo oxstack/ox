@@ -107,8 +107,45 @@ impl Host {
     /// Start a thread outside every project: the host makes a folder for it, and it opens
     /// as any chosen folder does, on the route in use.
     pub(super) fn new_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.new_thread_on(None, w, cx);
+    }
+
+    /// Start a thread outside every project on `chosen`, or else on the route
+    /// `defined::thread_route` picks. When none is usable, ask instead of starting.
+    pub(super) fn new_thread_on(
+        &mut self,
+        chosen: Option<Route>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let route = match chosen {
+            Some(route) => route,
+            None => {
+                let in_use = self.panes[self.active].read(cx).route.clone();
+                let last = self
+                    .recent
+                    .recent
+                    .first()
+                    .map(|r| r.runtime.route(r.api_model.clone()));
+                let (default, offered) = self
+                    .discovery
+                    .defined
+                    .as_ref()
+                    .map_or((None, &[][..]), |d| {
+                        (d.new_thread_route.as_ref(), d.routes.as_slice())
+                    });
+                match crate::defined::thread_route(default, offered, Some(&in_use), last.as_ref()) {
+                    crate::defined::ThreadRoute::Start(route) => route,
+                    crate::defined::ThreadRoute::Ask { unavailable } => {
+                        self.discovery.thread_ask = Some(unavailable);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+        self.discovery.thread_ask = None;
         let link = self.link.clone();
-        let route = self.panes[self.active].read(cx).route.clone();
         let task = cx.background_spawn(async move { link.new_scratch() });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
@@ -126,6 +163,96 @@ impl Host {
         .detach();
     }
 
+    /// The routes a new thread can start on, the default marked, and with a host that
+    /// stores one, the choice of default.
+    fn thread_route_menu(
+        host: WeakEntity<Self>,
+        routes: Vec<(Route, bool)>,
+        thread_default: bool,
+        has_default: bool,
+        mut menu: gpui_component::menu::PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<gpui_component::menu::PopupMenu>,
+    ) -> gpui_component::menu::PopupMenu {
+        for (route, default) in &routes {
+            let (h, r) = (host.clone(), route.clone());
+            let label = if *default {
+                format!("{} · default", route.label())
+            } else {
+                route.label()
+            };
+            menu = menu.item(crate::kit::menu_item(label).on_click(move |_, w, cx| {
+                let _ = h.update(cx, |s, cx| s.new_thread_on(Some(r.clone()), w, cx));
+            }));
+        }
+        if !thread_default {
+            return menu;
+        }
+        menu.separator().submenu(
+            "Use as default for new threads",
+            window,
+            cx,
+            move |mut sub, _, _| {
+                for (route, default) in &routes {
+                    let (h, r) = (host.clone(), route.clone());
+                    sub = sub.item(
+                        crate::kit::menu_item(route.label())
+                            .checked(*default)
+                            .on_click(move |_, _, cx| {
+                                let _ = h.update(cx, |s, cx| {
+                                    s.edit_defined(
+                                        crate::defined::set_thread_route(Some(r.clone())),
+                                        cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
+                let h = host.clone();
+                sub.separator().item(
+                    crate::kit::menu_item("No default")
+                        .checked(!has_default)
+                        .on_click(move |_, _, cx| {
+                            let _ = h.update(cx, |s, cx| {
+                                s.edit_defined(crate::defined::set_thread_route(None), cx)
+                            });
+                        }),
+                )
+            },
+        )
+    }
+
+    /// A "New thread with…" control that opens `thread_route_menu`.
+    fn new_thread_with(
+        &self,
+        p: Palette,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use gpui_component::menu::DropdownMenu as _;
+        let defined = self.discovery.defined.as_ref()?;
+        let routes = crate::defined::thread_routes(defined);
+        let (thread_default, has_default) =
+            (defined.thread_default, defined.new_thread_route.is_some());
+        let host = cx.weak_entity();
+        Some(
+            crate::kit::toolbar_button(p, id, label, !routes.is_empty(), |_, _, _| {})
+                .dropdown_menu(move |menu, window, cx| {
+                    Self::thread_route_menu(
+                        host.clone(),
+                        routes.clone(),
+                        thread_default,
+                        has_default,
+                        menu,
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// New thread and New project under New session, on a host that defines projects.
     pub(super) fn defined_actions(
         &self,
@@ -136,13 +263,15 @@ impl Host {
         let defined = self.discovery.defined.as_ref()?;
         let mut line = row().gap(px(SPACE_XS)).pt(px(SPACE_XS)).px(gutter);
         if defined.scratch {
-            line = line.child(crate::kit::toolbar_button(
-                p,
-                "new-thread",
-                "New thread",
-                true,
-                cx.listener(|s, _, w, cx| s.new_thread(w, cx)),
-            ));
+            line = line
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "new-thread",
+                    "New thread",
+                    true,
+                    cx.listener(|s, _, w, cx| s.new_thread(w, cx)),
+                ))
+                .children(self.new_thread_with(p, "new-thread-with", "With…", cx));
         }
         line = line.child(crate::kit::toolbar_button(
             p,
@@ -151,6 +280,40 @@ impl Host {
             true,
             cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
         ));
+        // New thread found no usable route: say why and let the person choose.
+        let line = match &self.discovery.thread_ask {
+            Some(unavailable) => col()
+                .child(line)
+                .child(
+                    div().px(gutter).pt(px(SPACE_XS)).child(crate::kit::small(
+                        p,
+                        match unavailable {
+                            Some(route) => format!(
+                                "The default for new threads, {}, is not available on this host. Choose a route for the new thread.",
+                                route.label()
+                            ),
+                            None => "Choose a route for the new thread.".to_owned(),
+                        },
+                    )),
+                )
+                .child(
+                    row()
+                        .gap(px(SPACE_XS))
+                        .px(gutter)
+                        .children(self.new_thread_with(p, "ask-thread-route", "Choose route…", cx))
+                        .child(crate::kit::toolbar_button(
+                            p,
+                            "cancel-thread-route",
+                            "Cancel",
+                            true,
+                            cx.listener(|s, _, _, cx| {
+                                s.discovery.thread_ask = None;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+            None => col().child(line),
+        };
         // Until the host can read its projects file, every session shows as outside a
         // project; say why, and offer the repair here too: without paired hosts this
         // window has no Projects page.

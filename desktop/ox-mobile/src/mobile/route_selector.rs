@@ -251,6 +251,7 @@ impl Mobile {
             BillingMode::Subscription => {
                 if let Some(route) = sub_route {
                     let is_selected = selected.contains(&route);
+                    let marked = self.route_default_mark(&route);
                     let label = route.label();
                     let subtitle = route_picker::subscription_subtitle(active_runtime);
                     let cartridge = arcade::cartridge_for_route(&route);
@@ -282,6 +283,14 @@ impl Mobile {
                                             .text_color(rgb(p.fg))
                                             .child(label),
                                     )
+                                    .when(marked, |row| {
+                                        row.child(arcade::status_pill(
+                                            p,
+                                            Tone::Accent,
+                                            "DEFAULT",
+                                            cx,
+                                        ))
+                                    })
                                     .child(Self::route_trailing(p, mode, is_selected, cx)),
                             )
                             .child(
@@ -458,6 +467,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_selected = selected.contains(&item.route);
+        let marked = self.route_default_mark(&item.route);
         let route = item.route;
         arcade::selectable_card(p, is_selected)
             .id(id)
@@ -492,6 +502,9 @@ impl Mobile {
                         item.starred && !is_selected && mode == ActionMode::Open,
                         |row| row.child(arcade::status_pill(p, Tone::Accent, "STARRED", cx)),
                     )
+                    .when(marked, |row| {
+                        row.child(arcade::status_pill(p, Tone::Accent, "DEFAULT", cx))
+                    })
                     .child(Self::route_trailing(p, mode, is_selected, cx)),
             )
             .child(

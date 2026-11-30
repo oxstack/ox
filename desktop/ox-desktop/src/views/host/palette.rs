@@ -20,6 +20,8 @@ enum Target {
     Refresh,
     /// A thread in a folder the host makes for it, outside every project.
     NewThread,
+    /// A new thread on a route chosen here instead of the default.
+    NewThreadOn(Route),
     NewProject,
     RepairProjects,
     LocalTerminal,
@@ -380,6 +382,17 @@ impl Host {
                     "Start a session without a project or folder".into(),
                     Target::NewThread,
                 );
+                for (route, default) in crate::defined::thread_routes(defined) {
+                    add(
+                        format!("New thread with {}", route.label()),
+                        if default {
+                            "The default for new threads".into()
+                        } else {
+                            "Start a session without a project, on this route".into()
+                        },
+                        Target::NewThreadOn(route),
+                    );
+                }
             }
             add(
                 "New project".into(),
@@ -818,6 +831,10 @@ impl Host {
             Target::NewThread => {
                 self.close_palette(window, cx);
                 self.new_thread(window, cx);
+            }
+            Target::NewThreadOn(route) => {
+                self.close_palette(window, cx);
+                self.new_thread_on(Some(route), window, cx);
             }
             Target::NewProject => {
                 self.close_palette(window, cx);

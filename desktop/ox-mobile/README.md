@@ -60,8 +60,25 @@ the project's folders (**NEEDS YOU**, **LIVE**). Tapping a project with one
 folder opens its routes; a project with several folders lists them first.
 
 - **New thread** asks the host for a new scratch folder and opens a new
-  conversation there, on the route this phone used last. Without one, the
-  route screen asks once. The host must offer `scratch_threads`.
+  conversation there with one tap: on the host's default route for new
+  threads, else on the route this phone used last. Without either, or when
+  the host's default is no longer offered, the route screen asks.
+  **New thread with…** always asks first. The host must offer
+  `scratch_threads`. Both use the same harness-first route selector as
+  **Choose a route**, with the host's default marked **DEFAULT** and a
+  **Use as default for new threads** toggle that also saves the route you
+  pick as the host's default.
+- In a conversation, the **Model** button (`<Runtime> · <Model>`) is the way
+  to change route: its screen changes the model in place and offers
+  **Switch harness or route**. A draft has no Model button yet; its header
+  button shows the harness and provider and opens the route selector, and
+  the draft moves to the chosen route in the same folder, keeping what was
+  typed. A started conversation without model choices shows the same header
+  button, which opens **Switch harness or route** directly. **Continue in…**
+  carries a started conversation over to a new session on another route.
+- **Settings → New threads** (on a host that offers `new_thread_route`)
+  shows the host's default and changes it, or sets **No default (ask / last
+  used)**. Every phone and desktop paired with the host shares it.
 - **New project** takes a name, an optional repository and folders picked
   in the host's folder browser. **Browse** on that screen opens any folder
   for a one-off session without making a project, and the browser's **Make
@@ -95,6 +112,17 @@ the top. A session in a project's folder is labelled with the project's name.
 
 On a host without `projects`, Home lists the host's folders as before, with
 **Browse** to open any other folder.
+
+### Putting the keyboard away
+
+On every screen, a tap outside the text field (on the background or on
+scrolled content) or a finger drag that scrolls content puts the keyboard
+away. A button still does what it says, and the keyboard stays. While a field
+has the keyboard, a **Done** bar sits right above it. On iPhone the message
+composer is a native text view with its own **Done** bar. Putting the keyboard
+away keeps what was typed and never sends it. Android's Back and the
+keyboard's own action key work as before. The pairing form and the API key
+prompt on Android are system dialogs and keep the system's behaviour.
 
 ## Try a live conversation
 

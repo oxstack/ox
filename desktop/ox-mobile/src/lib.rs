@@ -53,6 +53,8 @@ mod ios_composer;
 mod ios_qr;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod key_transfer;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod keyboard_dismiss;
 mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
@@ -62,6 +64,8 @@ mod move_status;
 mod native_pairing;
 #[cfg(any(target_os = "android", test))]
 mod native_transcript;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod new_thread_route;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]

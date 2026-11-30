@@ -1186,8 +1186,16 @@ mod lookup_tests {
             let edit: Client =
                 serde_json::from_slice(&crate::bridge::line(&mut reader, &mut buf).await.unwrap())
                     .unwrap();
-            let Client::EditProject { id, .. } = &edit else {
+            let Client::EditProject {
+                id, edit: change, ..
+            } = &edit
+            else {
                 panic!("an edit");
+            };
+            // A host that stores a new-thread route reports the one just saved.
+            let new_thread_route = match change {
+                ox_desk_core::host_protocol::ProjectEdit::NewThreadRoute { route } => route.clone(),
+                _ => None,
             };
             crate::bridge::write(
                 &mut writer,
@@ -1197,6 +1205,7 @@ mod lookup_tests {
                     projects: vec![],
                     notes: vec!["kept".into()],
                     revision: Some(4),
+                    new_thread_route,
                 },
             )
             .await
@@ -1263,6 +1272,44 @@ mod lookup_tests {
         // The client helper reads the same answer.
         let reply: crate::client::ProjectEditReply = serde_json::from_value(reply).unwrap();
         assert_eq!(reply.revision, Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_signed_new_thread_route_reaches_the_host_and_comes_back() {
+        use ox_desk_core::{host_protocol::ProjectEdit, runtime::Runtime};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let host = serve_projects(socket).await;
+        let route = Runtime::Claude.route(Some("fixture/demo".into()));
+        let edit = ProjectEdit::NewThreadRoute {
+            route: Some(route.clone()),
+        };
+        let request = json!({"action":"edit_project","edit":edit,"revision":3}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reply["new_thread_route"],
+            json!({"runtime":"claude","billing":{"api":"fixture/demo"}})
+        );
+        let Client::EditProject {
+            edit: received,
+            revision,
+            ..
+        } = host.await.unwrap()
+        else {
+            panic!("an edit");
+        };
+        assert_eq!((received, revision), (edit, Some(3)));
+        let reply: crate::client::ProjectEditReply = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.new_thread_route, Some(route));
     }
 
     /// A host that answers one hello listing `route`, for the phone's route check.

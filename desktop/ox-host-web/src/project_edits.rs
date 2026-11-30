@@ -110,13 +110,18 @@ async fn forward(
                 projects,
                 notes,
                 revision,
+                new_thread_route,
             } if got == id => {
-                return Ok(json!({
+                let mut reply = json!({
                     "project": project,
                     "projects": projects,
                     "notes": notes,
                     "revision": revision,
-                }));
+                });
+                if let Some(route) = new_thread_route {
+                    reply["new_thread_route"] = serde_json::to_value(route)?;
+                }
+                return Ok(reply);
             }
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Ok(json!({"error": message}));

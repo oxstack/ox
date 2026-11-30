@@ -1059,6 +1059,31 @@ path in the host's environment to use another parent folder. The folder is
 listed as an unassigned folder; add it to a project to keep it with one. OX
 never deletes these folders.
 
+A new thread starts on the host's default route for new threads when one is
+set and the host offers it, otherwise on the route that device used last, and
+otherwise it asks. Nothing is set by default. **New thread with…** always asks
+first, and before the first message the thread can move to another harness
+and provider in the same folder. A host default the host no longer offers (its
+runtime was uninstalled or its alias removed) is kept and shown as
+unavailable, and new threads ask until it is changed. Set it from **Settings →
+New threads** on a paired phone or OX Desktop, from the route picker's **Use as
+default**, or on the host:
+
+```sh
+ox host project new-thread-route                  # show it
+ox host project new-thread-route set claude:sonnet
+ox host project new-thread-route set antigravity
+ox host project new-thread-route unset
+```
+
+A route is `codex`, `claude`, `antigravity`, `codex:ALIAS` or `claude:ALIAS`.
+The host refuses a runtime it does not have installed. OpenCode cannot be the
+default: OpenCode threads are started from OX Desktop on the computer that runs
+them, and the host offers them to no other client. The
+default is saved in the host's projects file, so it shares the projects'
+revision check and **Repair**, which keeps it when it is a route OX can open
+and otherwise drops it with a note.
+
 ### Continue a session in another runtime, route or model
 
 In OX Desktop, use **Continue in…** in the command palette or type one of these commands in the source session.

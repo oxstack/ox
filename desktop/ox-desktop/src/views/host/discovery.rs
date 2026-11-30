@@ -130,6 +130,9 @@ pub(super) struct Discovery {
     pub defined_request: u64,
     /// A repair of the host's projects file from this window, and its notes.
     pub repair: crate::defined::Repair,
+    /// New thread found no usable route and asks for one; holds a default the host no
+    /// longer offers, when that is why.
+    pub thread_ask: Option<Option<Route>>,
     /// When the window last asked the host for its defined projects on activation.
     pub defined_refreshed: Option<std::time::Instant>,
 }

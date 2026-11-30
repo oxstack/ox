@@ -151,6 +151,40 @@ enum Screen {
     ProviderKeys,
 }
 
+/// What the Routes screen chooses a route for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RoutePick {
+    /// A folder's sessions, as it always has.
+    #[default]
+    Folder,
+    /// A new thread in the scratch folder `start_thread_in` names.
+    NewThread,
+    /// The draft open in Conversation moves to another route before its first
+    /// message, in the same folder.
+    Draft,
+    /// The host's default for new threads, from Settings. Opens nothing.
+    Default,
+}
+
+impl RoutePick {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Folder => "Choose a route",
+            Self::NewThread => "New thread on…",
+            Self::Draft => "Harness and provider",
+            Self::Default => "New threads",
+        }
+    }
+
+    fn back(self) -> Screen {
+        match self {
+            Self::Folder | Self::NewThread => Screen::Projects,
+            Self::Draft => Screen::Conversation,
+            Self::Default => Screen::Settings,
+        }
+    }
+}
+
 enum SessionOpen {
     Normal,
     Catalog(catalog::PendingOpen),
@@ -444,6 +478,11 @@ pub(crate) struct Mobile {
     /// A scratch folder "New thread" made: once its subscription opens, the
     /// phone goes straight to a new conversation instead of the session list.
     start_thread_in: Option<PathBuf>,
+    /// What the Routes screen is choosing a route for.
+    route_pick: RoutePick,
+    /// A draft moving to another route, applied once the new route's
+    /// conversation opens (`new_thread_route::draft_plan`).
+    carry_draft: Option<crate::new_thread_route::DraftMove>,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     /// The exact conversation the Usage screen was opened for. The screen
@@ -506,6 +545,9 @@ pub(crate) struct Mobile {
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     qr_scanning: bool,
     _qr_events: Task<()>,
+    /// The screen itself takes focus when a tap lands outside every field, which
+    /// blurs the field and so hides the keyboard. See `crate::keyboard_dismiss`.
+    root_focus: gpui::FocusHandle,
     /// Software-keyboard height in physical pixels; zero while it is hidden.
     /// Only the Android host needs this: an edge-to-edge window no longer
     /// resizes for the keyboard. See `crate::android_ime`.
@@ -908,6 +950,8 @@ impl Mobile {
             projects_ui: projects_view::ProjectsUi::default(),
             last_route: None,
             start_thread_in: None,
+            route_pick: RoutePick::Folder,
+            carry_draft: None,
             folders: None,
             details,
             usage_open: None,
@@ -954,6 +998,7 @@ impl Mobile {
             preview: None,
             qr_scanning: false,
             _qr_events: qr_events,
+            root_focus: cx.focus_handle(),
             #[cfg(target_os = "android")]
             keyboard_px: 0,
             #[cfg(target_os = "android")]
@@ -2037,6 +2082,10 @@ impl Mobile {
         if screen == Screen::Projects {
             // A scratch folder whose route was never chosen opens like any folder.
             self.start_thread_in = None;
+            self.carry_draft = None;
+        }
+        if screen != Screen::Routes {
+            self.route_pick = RoutePick::Folder;
         }
         // Keep the host-wide catalog watch running across the top-level tabs so
         // the bottom LIVE badge reflects pending approvals from every project.
@@ -2150,10 +2199,8 @@ impl Mobile {
         }
         self.screen = screen;
         if screen == Screen::Routes {
-            let preferred = self
-                .last_route
-                .clone()
-                .or_else(|| self.scope.as_ref().map(|scope| scope.route.clone()));
+            let preferred = self.route_picker_preferred();
+            self.projects_ui.make_default = false;
             self.route_picker.seed(preferred.as_ref(), window, cx);
         } else if screen == Screen::Handoff {
             let preferred = self.handoff.as_ref().and_then(|form| form.route.clone());
@@ -2653,6 +2700,7 @@ impl Mobile {
                             directory.defined = app.directory.defined.take();
                             directory.projects_error = app.directory.projects_error.take();
                             directory.projects_revision = app.directory.projects_revision;
+                            directory.new_thread_route = app.directory.new_thread_route.take();
                         }
                         app.directory = directory;
                         app.projects_loaded(_window, cx);
@@ -3043,6 +3091,9 @@ impl Mobile {
                 #[cfg(target_os = "android")]
                 app.clear_native_transcript_entry();
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
+                // This open is the new conversation a route switch is waiting for.
+                let start_thread_in_here =
+                    !from_tap && app.start_thread_in.as_ref() == Some(&resolved.project);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
                         session.store.recover_from(previous);
@@ -3054,6 +3105,16 @@ impl Mobile {
                     ))]
                     {
                         app.opened_ask = None;
+                    }
+                    // A draft moving to this route leaves its old route empty, so
+                    // switching back cannot bring back text that has moved on.
+                    if let Some(moving) = &app.carry_draft
+                        && app.scope.as_ref() == Some(&moving.from)
+                        && start_thread_in_here
+                        && crate::new_thread_route::draft_plan(&moving.text).clear_source
+                        && let Some(store) = app.store_mut()
+                    {
+                        store.edit(None, String::new());
                     }
                     app.flush_drafts();
                     if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
@@ -3113,6 +3174,14 @@ impl Mobile {
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
                     app.creating = true;
+                    // The text on screen wins over a draft this route cached.
+                    if let Some(text) = app.carry_draft.take().and_then(|moving| {
+                        crate::new_thread_route::draft_plan(&moving.text).destination
+                    }) && let Some(store) = app.store_mut()
+                    {
+                        store.edit(None, text);
+                        app.schedule_draft_save(window, cx);
+                    }
                     app.navigate(Screen::Conversation, window, cx);
                     app.refresh_conversation(window, cx);
                 } else if !reconnecting && !from_tap {
@@ -4597,6 +4666,20 @@ fn platform_is_dark() -> bool {
     ios_appearance::system_is_dark()
 }
 
+/// The native composer's keyboard, put away by a pan over GPUI content.
+#[cfg(target_os = "ios")]
+mod ios_keyboard {
+    unsafe extern "C" {
+        fn ox_ios_composer_end_editing();
+    }
+
+    pub(super) fn end_editing() {
+        // UIKit ends editing on its own next turn; a composer that is not
+        // editing ignores it.
+        unsafe { ox_ios_composer_end_editing() }
+    }
+}
+
 /// The UIKit surfaces behind the GPUI view: the window's interface style and
 /// the native composer's keyboard. Both use system colours, so they need the
 /// same choice the GPUI theme uses to stay legible.
@@ -4779,7 +4862,7 @@ impl Render for Mobile {
                 self.client.is_some().then_some(Screen::Projects),
             ),
             Screen::Folders => ("Choose a folder", Some(self.folders_back())),
-            Screen::Routes => ("Choose a route", Some(Screen::Projects)),
+            Screen::Routes => (self.route_pick.title(), Some(self.route_pick.back())),
             Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
             Screen::Catalog => (
                 "Activity",
@@ -5065,8 +5148,14 @@ impl Render for Mobile {
         let alert_offer = self.alert_offer(cx);
         #[cfg(not(target_os = "ios"))]
         let alert_offer: Option<AnyElement> = None;
-        let bottom_bar = self.bottom_nav_bar(palette, insets, cx);
-        let body_bottom = if bottom_bar.is_some() {
+        // While the keyboard is up its Done bar takes the bottom edge, and the
+        // tab bar waits under the keyboard as a UIKit tab bar does.
+        let done_bar = self.keyboard_done_bar(window, padding, insets.bottom, cx);
+        let bottom_bar = done_bar
+            .is_none()
+            .then(|| self.bottom_nav_bar(palette, insets, cx))
+            .flatten();
+        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
             padding
         } else {
             insets.bottom + padding
@@ -5078,6 +5167,9 @@ impl Render for Mobile {
             .min_h_0()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
+            // A tap that no field or button claims focuses the screen itself.
+            .track_focus(&self.root_focus)
+            .child(self.keyboard_drag_dismissal())
             .child(header_bar)
             .when_some(activity_strip, |root, strip| root.child(strip))
             .child(
@@ -5125,10 +5217,112 @@ impl Render for Mobile {
                     .child(body),
             )
             .when_some(bottom_bar, |root, bar| root.child(bar))
+            .when_some(done_bar, |root, bar| root.child(bar))
     }
 }
 
 impl Mobile {
+    /// A text field other than the screen itself holds focus.
+    fn field_focused(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_some_and(|focused| focused != self.root_focus)
+    }
+
+    /// Put the keyboard away and keep what was typed: blur the GPUI field, and
+    /// on iOS end editing in the native composer.
+    fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
+        window.blur(cx);
+        #[cfg(target_os = "ios")]
+        ios_keyboard::end_editing();
+    }
+
+    /// Listens to every scroll before the scrolled element does, so a finger
+    /// pan anywhere hides the keyboard even when a nested list consumes it.
+    fn keyboard_drag_dismissal(&self) -> impl IntoElement {
+        let terminal = self.screen == Screen::Terminal;
+        #[cfg(target_os = "android")]
+        let keyboard_px = self.keyboard_px;
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    #[cfg(target_os = "android")]
+                    let keyboard_visible = keyboard_px > 0;
+                    // Read now: the native composer's keyboard changes without a render.
+                    #[cfg(target_os = "ios")]
+                    let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
+                    let delta = event.delta.pixel_delta(px(16.)).y;
+                    if crate::keyboard_dismiss::scroll_dismisses(
+                        keyboard_visible,
+                        event.source == gpui::ScrollSource::Touch,
+                        matches!(
+                            event.touch_phase,
+                            gpui::TouchPhase::Started | gpui::TouchPhase::Moved
+                        ),
+                        f32::from(delta),
+                        terminal,
+                    ) {
+                        Self::dismiss_keyboard(window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// A Done bar directly above the keyboard while a GPUI field holds it. The
+    /// iOS message composer is native and has its own.
+    fn keyboard_done_bar(
+        &self,
+        window: &Window,
+        padding: gpui::Pixels,
+        bottom: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        // The TalkBack conversation panel is a system dialog with its own
+        // field and keyboard; nothing behind it may compete for focus.
+        #[cfg(target_os = "android")]
+        let visible = self.keyboard_px > 0
+            && !self
+                .native_transcript_entry
+                .as_ref()
+                .is_some_and(native_transcript::Entry::is_open);
+        #[cfg(target_os = "ios")]
+        let visible = gpui_mobile::keyboard_height() > 0.0;
+        if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .px(padding)
+                .pt(px(4.))
+                .pb(bottom + px(4.))
+                .bg(rgb(palette.nav))
+                .border_t_1()
+                .border_color(rgb(palette.line))
+                .child(
+                    button("keyboard-done", "Done")
+                        .accessibility_label("Hide keyboard")
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            Self::dismiss_keyboard(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     fn settings_test_button(button: Button, cx: &Context<Self>) -> impl IntoElement {
         use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase};
@@ -6214,83 +6408,305 @@ impl Mobile {
 
     fn routes_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let preferred = self
-            .last_route
-            .clone()
-            .or_else(|| self.scope.as_ref().map(|scope| scope.route.clone()));
-        let current_selected: Vec<Route> = self
-            .scope
+        let pick = self.route_pick;
+        let stores_default = self.directory.support.new_thread_route;
+        let default = self
+            .directory
+            .new_thread_route
             .as_ref()
-            .filter(|scope| self.project.as_ref() == Some(&scope.project))
-            .map(|scope| scope.route.clone())
-            .into_iter()
-            .collect();
-        let on_pick: route_selector::RouteCallback = Rc::new(|app, route, window, cx| {
-            app.interrupt_tap();
-            if let Some(project) = app.project.clone() {
-                let scope = Scope { project, route };
-                if app.scope.as_ref() == Some(&scope)
-                    && app
-                        .store()
-                        .is_some_and(|store| !matches!(store.state(), Connection::Closed(_)))
-                {
-                    app.navigate(Screen::Sessions, window, cx);
-                } else {
-                    app.connect_scope(scope, window, cx);
+            .filter(|_| stores_default);
+        let preferred = self.route_picker_preferred();
+        // Rows marked CURRENT: the folder's open route, or the draft's route.
+        let current_selected: Vec<Route> = match pick {
+            RoutePick::Folder => self
+                .scope
+                .as_ref()
+                .filter(|scope| self.project.as_ref() == Some(&scope.project))
+                .map(|scope| scope.route.clone())
+                .into_iter()
+                .collect(),
+            RoutePick::Draft => self.scope.iter().map(|scope| scope.route.clone()).collect(),
+            // The default carries its own DEFAULT mark (`route_default_mark`).
+            RoutePick::NewThread | RoutePick::Default => Vec::new(),
+        };
+        let on_pick: route_selector::RouteCallback = match pick {
+            RoutePick::Folder => Rc::new(|app, route, window, cx| {
+                app.interrupt_tap();
+                if let Some(project) = app.project.clone() {
+                    let scope = Scope { project, route };
+                    if app.scope.as_ref() == Some(&scope)
+                        && app
+                            .store()
+                            .is_some_and(|store| !matches!(store.state(), Connection::Closed(_)))
+                    {
+                        app.navigate(Screen::Sessions, window, cx);
+                    } else {
+                        app.connect_scope(scope, window, cx);
+                    }
                 }
-            }
-        });
-        scroll("routes")
-            .when_some(self.project.as_ref(), |view, project| {
-                let name = project
-                    .file_name()
-                    .unwrap_or(project.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                let defined = self.defined_owner(project);
-                let name = defined.map_or(name, |p| p.name.clone());
-                let settings = defined.map(|p| p.id.clone());
-                view.child(
-                    arcade::card(palette)
-                        .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .truncate()
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .truncate()
-                                .text_color(rgb(palette.muted))
-                                .child(project.display().to_string()),
-                        )
-                        .when_some(settings, |card, id| {
-                            card.child(
-                                button("project-settings", "Project settings")
-                                    .w_full()
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.open_project_screen(id.clone(), window, cx);
-                                    })),
+            }),
+            RoutePick::NewThread | RoutePick::Draft => Rc::new(|app, route, window, cx| {
+                if app.projects_ui.make_default {
+                    app.set_new_thread_default(Some(route.clone()), window, cx);
+                }
+                app.open_new_thread_on(route, window, cx);
+            }),
+            RoutePick::Default => Rc::new(|app, route, window, cx| {
+                app.set_new_thread_default(Some(route), window, cx);
+            }),
+        };
+        let mut view = scroll("routes");
+        if pick != RoutePick::Default
+            && let Some(project) = self.project.as_ref()
+        {
+            view = view.child(self.route_project_card(project, cx));
+        }
+        if pick != RoutePick::Folder
+            && let Some(route) = default
+                .filter(|route| !crate::new_thread_route::offered(route, &self.directory.routes))
+        {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "DEFAULT UNAVAILABLE",
+                format!(
+                    "The default for new threads, {}, is not offered by this host now. Choose a route below, or make another one the default.",
+                    crate::new_thread_route::title(route)
+                ),
+                cx,
+            ));
+        }
+        if pick == RoutePick::Draft {
+            view = view.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Before the first message, the draft moves to the route you choose, in the same folder."),
+            );
+        }
+        if stores_default && matches!(pick, RoutePick::NewThread | RoutePick::Draft) {
+            let on = self.projects_ui.make_default;
+            view = view.child(
+                arcade::selectable_card(palette, on)
+                    .id("route-make-default")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.projects_ui.make_default = !app.projects_ui.make_default;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("Use as default for new threads"),
                             )
-                        }),
+                            .when(on, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "ON", cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("The route you choose below also becomes the host's default, marked DEFAULT."),
+                    ),
+            );
+        }
+        if pick == RoutePick::Default {
+            let none = default.is_none();
+            view = view
+                .child(arcade::section_rule(palette, "DEFAULT FOR NEW THREADS", cx))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Shared by every phone and desktop paired with this host. You can still choose another route for any thread."),
+                )
+                .child(
+                    arcade::selectable_card(palette, none)
+                        .id("new-thread-no-default")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if !app.busy && app.directory.new_thread_route.is_some() {
+                                app.set_new_thread_default(None, window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("No default (ask / last used)"),
+                                )
+                                .when(none, |row| {
+                                    row.child(arcade::status_pill(palette, Tone::Accent, "DEFAULT", cx))
+                                }),
+                        ),
+                );
+        }
+        view.child(self.route_selector(
+            "routes",
+            &self.directory.routes,
+            preferred.as_ref(),
+            &current_selected,
+            route_selector::ActionMode::Open,
+            self.busy,
+            "Configure a runtime on the host, then refresh projects.",
+            on_pick,
+            cx,
+        ))
+    }
+
+    /// The route the picker opens on for what it is choosing.
+    fn route_picker_preferred(&self) -> Option<Route> {
+        let last = || {
+            self.last_route
+                .clone()
+                .or_else(|| self.scope.as_ref().map(|scope| scope.route.clone()))
+        };
+        match self.route_pick {
+            RoutePick::Folder => last(),
+            RoutePick::Draft => self.scope.as_ref().map(|scope| scope.route.clone()),
+            RoutePick::NewThread => match self.new_thread_route() {
+                crate::new_thread_route::Start::Open(route, _) => Some(route),
+                crate::new_thread_route::Start::Ask { .. } => last(),
+            },
+            RoutePick::Default => self.directory.new_thread_route.clone().or_else(last),
+        }
+    }
+
+    /// Whether the route selector marks `route` as the host's default for new
+    /// threads: only on the Routes screen while it picks for a new thread, a
+    /// draft or the default itself.
+    pub(super) fn route_default_mark(&self, route: &Route) -> bool {
+        self.screen == Screen::Routes
+            && self.route_pick != RoutePick::Folder
+            && self.directory.support.new_thread_route
+            && self.directory.new_thread_route.as_ref() == Some(route)
+    }
+
+    fn route_project_card(&self, project: &std::path::Path, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let name = project
+            .file_name()
+            .unwrap_or(project.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let defined = self.defined_owner(project);
+        let name = defined.map_or(name, |p| p.name.clone());
+        let settings = defined.map(|p| p.id.clone());
+        arcade::card(palette)
+            .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .truncate()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(project.display().to_string()),
+            )
+            .when_some(settings, |card, id| {
+                card.child(
+                    button("project-settings", "Project settings")
+                        .w_full()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_project_screen(id.clone(), window, cx);
+                        })),
                 )
             })
-            .child(self.route_selector(
-                "routes",
-                &self.directory.routes,
-                preferred.as_ref(),
-                &current_selected,
-                route_selector::ActionMode::Open,
-                self.busy,
-                "Configure a runtime on the host, then refresh projects.",
-                on_pick,
-                cx,
-            ))
+    }
+
+    /// Settings' "New threads" entry: the host's default harness and provider.
+    /// Hidden on a host that does not store one.
+    fn new_threads_setting(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let summary = crate::new_thread_route::default_summary(
+            self.directory.support.new_thread_route,
+            self.directory.new_thread_route.as_ref(),
+            &self.directory.routes,
+        )?;
+        let palette = Palette::get(cx);
+        Some(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "NEW THREADS", cx))
+                .child(div().text_sm().text_color(rgb(palette.fg)).child(summary))
+                .child(
+                    div().flex().flex_wrap().items_center().gap_2().child(
+                        button("new-threads-default", "Choose default")
+                            .disabled(self.busy)
+                            .accessibility_label(
+                                "Choose the default harness and provider for new threads",
+                            )
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.route_pick = RoutePick::Default;
+                                app.navigate(Screen::Routes, window, cx);
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    /// The header's harness and provider control where main's Model button is
+    /// not shown. On a draft (no message yet) it opens the route picker, which
+    /// moves the draft and its text to the chosen route in the same folder. In a
+    /// started conversation without model choices it opens the same Routes
+    /// screen as the Model screen's "Switch harness or route". When the Model
+    /// button is shown, that button is the one way to change route.
+    fn route_control(&self, model_button: bool, cx: &mut Context<Self>) -> Option<Button> {
+        if model_button {
+            return None;
+        }
+        let scope = self.scope.as_ref()?;
+        let draft = self.owner().is_none();
+        if !draft && self.store().is_none() {
+            return None;
+        }
+        let label = route_picker::conversation_model_label(&scope.route, None);
+        let title = crate::new_thread_route::title(&scope.route);
+        Some(
+            button("conversation-route", label)
+                .max_w_full()
+                .disabled(self.busy)
+                .accessibility_label(if draft {
+                    format!(
+                        "Harness and provider: {title}. Choose another before the first message"
+                    )
+                } else {
+                    format!("Harness and provider: {title}. Switch harness or route")
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    window.blur(cx);
+                    app.interrupt_tap();
+                    let Some(project) = app.scope.as_ref().map(|s| s.project.clone()) else {
+                        return;
+                    };
+                    app.project = Some(project);
+                    if app.owner().is_none() {
+                        app.route_pick = RoutePick::Draft;
+                    }
+                    app.navigate(Screen::Routes, window, cx);
+                })),
+        )
     }
 
     fn sessions_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
@@ -6938,6 +7354,7 @@ impl Mobile {
             .child(antigravity_card)
             .child(arcade::section_rule(palette, "MODELS & PROVIDERS", cx))
             .child(models_card)
+            .children(self.new_threads_setting(cx))
             .child(arcade::section_rule(palette, "DEVICES & SECURITY", cx))
             .child(fleet_card)
             .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
@@ -8012,6 +8429,9 @@ impl Mobile {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .when_some(self.route_control(model_btn.is_some(), cx), |row, route| {
+                        row.child(route)
+                    })
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
