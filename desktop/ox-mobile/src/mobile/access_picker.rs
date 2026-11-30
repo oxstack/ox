@@ -641,6 +641,11 @@ impl Mobile {
             })
         {
             self.access_picker.select(mode);
+            arcade::haptics::trigger(if mode.bypasses_permissions() {
+                arcade::haptics::Haptic::Warning
+            } else {
+                arcade::haptics::Haptic::Light
+            });
         }
         cx.notify();
     }
