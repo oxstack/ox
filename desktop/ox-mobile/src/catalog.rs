@@ -113,6 +113,19 @@ impl Catalog {
                 .is_some_and(|sessions| sessions.contains_key(id))
     }
 
+    /// Number of non-archived live sessions currently waiting for operator approval.
+    pub(crate) fn approval_count(&self) -> usize {
+        self.waiting
+            .iter()
+            .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
+            .sum()
+    }
+
+    /// Whether a catalog watch or startup handshake is currently active.
+    pub(crate) fn is_active(&self) -> bool {
+        self.watch.is_some() || self.startup.is_some()
+    }
+
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
@@ -176,6 +189,7 @@ impl Catalog {
         if token != self.token {
             return;
         }
+        self.startup = None;
         let watch = match result {
             Ok(watch) => watch,
             Err(error) => {
