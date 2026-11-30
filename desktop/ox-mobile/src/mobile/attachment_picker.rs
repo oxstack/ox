@@ -251,6 +251,9 @@ impl Mobile {
         let p = Palette::get(cx);
         Some(
             column()
+                .when(self.conversation_tools_open, |footer| {
+                    footer.flex_shrink_0()
+                })
                 .children(images.iter().enumerate().map(|(index, image)| {
                     let expected = image.clone();
                     let binding = binding.clone();
