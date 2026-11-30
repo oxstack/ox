@@ -61,8 +61,9 @@ pub(crate) enum ThreadRoute {
 
 /// The route a one-click New thread starts on: the host's default when it offers it, then
 /// the route in use, then the last one used. A default the host no longer offers is shown
-/// as unavailable and the person chooses. Without a list of offered routes (an older
-/// host) the route in use is taken as before.
+/// as unavailable and the person chooses, also when the host offers no route at all.
+/// Without a default and without a list of offered routes (an older host) the route in
+/// use is taken as before.
 pub(crate) fn thread_route(
     default: Option<&ox_desk_core::store::Route>,
     offered: &[ox_desk_core::store::Route],
@@ -71,11 +72,15 @@ pub(crate) fn thread_route(
 ) -> ThreadRoute {
     let usable = |r: &&ox_desk_core::store::Route| offered.is_empty() || offered.contains(r);
     if let Some(default) = default {
-        return match Some(default).filter(usable) {
-            Some(route) => ThreadRoute::Start(route.clone()),
-            None => ThreadRoute::Ask {
+        // Only a host that lists its routes stores a default, so an empty list here is a
+        // host with no runtime left installed, not an older host: the default must be
+        // among the routes offered.
+        return if offered.contains(default) {
+            ThreadRoute::Start(default.clone())
+        } else {
+            ThreadRoute::Ask {
                 unavailable: Some(default.clone()),
-            },
+            }
         };
     }
     in_use
@@ -1085,6 +1090,14 @@ mod tests {
         );
         // An older host lists no routes: the route in use, as before.
         assert_eq!(thread_route(None, &[], Some(&api), None), start(&api));
+        // A host that stores a default and offers no route has no runtime installed:
+        // the default is unavailable, not usable because the list is empty.
+        assert_eq!(
+            thread_route(Some(&claude), &[], Some(&codex), None),
+            ThreadRoute::Ask {
+                unavailable: Some(claude.clone())
+            }
+        );
     }
 
     #[test]
