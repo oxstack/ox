@@ -22,7 +22,8 @@ mod repair;
 
 const FILE: &str = "projects.json";
 /// How a user gets past an unreadable projects file.
-pub(crate) const REPAIR: &str = "Repair it from Projects on your phone or desktop, or run `ox host project repair`.";
+pub(crate) const REPAIR: &str =
+    "Repair it from Projects on your phone or desktop, or run `ox host project repair`.";
 const VERSION: u32 = 2;
 
 /// One saved project and the fields this host does not know.
@@ -119,10 +120,7 @@ fn unreadable(path: &Path, e: io::Error) -> io::Error {
         e.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
     ) {
-        io::Error::other(format!(
-            "OX cannot read {}: {e}. {REPAIR}",
-            path.display()
-        ))
+        io::Error::other(format!("OX cannot read {}: {e}. {REPAIR}", path.display()))
     } else {
         e
     }

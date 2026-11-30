@@ -997,8 +997,13 @@ still decides first, and linked and terminal launches still cannot start YOLO
 workers.
 
 If the projects file cannot be read, the host refuses worker launches with
-the reason rather than start them without the rules you set. Fix or move the
-file.
+the reason rather than start them without the rules you set, and refuses
+project edits. Choose **Repair** in Projects on OX Desktop or a paired phone,
+or run `ox host project repair`. The repair keeps the unreadable file as
+`projects.json.broken-<unix ms>` in the host's state directory, never deletes
+it, and saves every project and rule it can read. It lists what it dropped,
+project by project, so a guardrail that could not be read is never removed
+silently. A readable file is left as it is.
 
 Project rules govern OX workers only. The built-in subagents of Codex and
 Claude Code are shown, not configured. A standalone `ox` launch with no

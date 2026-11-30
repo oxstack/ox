@@ -320,7 +320,10 @@ fn finish(
             ));
         }
         if p.folders.is_empty() {
-            notes.push(format!("{}: removed the project, it has no folder left.", p.name));
+            notes.push(format!(
+                "{}: removed the project, it has no folder left.",
+                p.name
+            ));
             return false;
         }
         true
@@ -372,11 +375,17 @@ mod tests {
         let (projects, notes) = repair(&dir).unwrap();
         assert!(projects.is_empty());
         let [backup] = backups(&dir).try_into().unwrap();
-        assert_eq!(fs::read(&backup).unwrap(), b"{\"version\":2,\"projects\":[{");
+        assert_eq!(
+            fs::read(&backup).unwrap(),
+            b"{\"version\":2,\"projects\":[{"
+        );
         assert_eq!(
             notes,
             [
-                format!("OX kept the unreadable projects file as {}.", backup.display()),
+                format!(
+                    "OX kept the unreadable projects file as {}.",
+                    backup.display()
+                ),
                 "The file was not JSON, so no project could be recovered. Projects start empty."
                     .into()
             ]
@@ -385,6 +394,11 @@ mod tests {
         // Repairing again is a no-op that keeps no second copy.
         assert_eq!(repair(&dir).unwrap(), (vec![], vec![]));
         assert_eq!(backups(&dir).len(), 1);
+        // The CLI runs the same repair.
+        fs::write(dir.join(FILE), b"not json").unwrap();
+        super::super::cli(&dir, &["repair".to_owned()]).unwrap();
+        assert_eq!(read(&dir).unwrap(), vec![]);
+        assert_eq!(backups(&dir).len(), 2);
     }
 
     #[test]

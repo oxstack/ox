@@ -2591,6 +2591,13 @@
           },
           "type": "array"
         },
+        "projects_error": {
+          "description": "Why the host could not read its projects file, as a sentence for the user. Filled\nfor `ProjectQuery::List` by hosts that advertise `PROJECTS_REPAIR`; such a host\naccepts `ProjectEdit::Repair`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "routes": {
           "items": {
             "$ref": "#/$defs/Route"
@@ -2722,6 +2729,20 @@
           "required": [
             "type",
             "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Make an unreadable projects file usable again. The host keeps the file as\n`projects.json.broken-<unix ms>`, saves every project and rule it can recover, and\nsays in `Server::Projects::notes` what it dropped. A readable file is left as it is.",
+          "properties": {
+            "type": {
+              "const": "repair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }
@@ -3569,6 +3590,13 @@
           "properties": {
             "id": {
               "type": "string"
+            },
+            "notes": {
+              "description": "Sentences for the user after `ProjectEdit::Repair`: where the old file was kept\nand what was dropped from each project. Empty for every other edit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "project": {
               "type": [
