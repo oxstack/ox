@@ -11,3 +11,9 @@ gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5f6
 
 [profile.dev]
 debug = 0
+
+[profile.ios]
+inherits = "dev"
+# Unoptimized GPUI builders keep large intermediate values on the main-thread
+# stack. The iPhone build needs optimization even when retaining debug checks.
+opt-level = 1

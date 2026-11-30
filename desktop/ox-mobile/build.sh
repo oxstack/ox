@@ -39,7 +39,6 @@ case "$platform" in
 esac
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$probe_dir/target}"
-export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 if [[ "$(uname)" == Darwin ]]; then
   SDKROOT="$(xcrun -sdk "$platform" --show-sdk-path)"
@@ -68,7 +67,7 @@ features=()
 if [[ "$live_activity" == 1 ]]; then
   features=(--features live-activity)
 fi
-cargo rustc --locked -p ox-mobile --lib --target "$target" \
+cargo rustc --locked -p ox-mobile --lib --profile ios --target "$target" \
   ${features[@]+"${features[@]}"} -- --print native-static-libs 2>&1 |
   tee "$out/build.log"
 read -r -a native_libraries <<< "$(sed -n 's/.*note: native-static-libs: //p' "$out/build.log" | awk 'END { print }')"
@@ -78,7 +77,7 @@ if (("${#native_libraries[@]}" == 0)); then
 fi
 
 objects=("$out/ProbeApp.o" "$out/Composer.o" "$out/PushBridge.o" "$out/DraftStorage.o")
-archive="$out/debug/libox_mobile.a"
+archive="$out/ios/libox_mobile.a"
 binary="$app/OXGPUIProbe"
 triple="$arch-apple-ios$IPHONEOS_DEPLOYMENT_TARGET$suffix"
 
@@ -113,7 +112,10 @@ from pathlib import Path
 bundle = plistlib.loads(Path(sys.argv[1]).read_bytes())["CFBundleIdentifier"]
 Path(sys.argv[2]).write_bytes(plistlib.dumps({"application-identifier": f"OXMOBILECI.{bundle}"}))
 PY
-  simulator_link_flags=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements")
+  # Exercise layouts against the 1008 KiB usable stack reported on the iPhone.
+  # The simulator would otherwise use the more generous macOS stack.
+  simulator_link_flags=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements"
+    -Xlinker -stack_size -Xlinker 0xfc000)
 fi
 
 # Opt-in only: compile the existing app-side ActivityKit bridge and its C shim
