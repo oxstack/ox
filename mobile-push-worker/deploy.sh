@@ -88,3 +88,22 @@ if [[ "$status" != invalid_token ]]; then
   echo "Expected invalid_token (BadDeviceToken) from APNs." >&2
   exit 1
 fi
+
+# The limit is counted before the body is read, so empty requests reach
+# neither Apple nor the key. Cloudflare counts loosely; well past the limit,
+# at least one request must be refused.
+echo "Checking the rate limit"
+limited=0
+for _ in $(seq 1 150); do
+  code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 20 \
+    -X POST "${origin}/v2/push" -H 'Content-Type: application/json' --data '{}' || true)"
+  if [[ "$code" == 429 ]]; then
+    limited=1
+    break
+  fi
+done
+if [[ "$limited" != 1 ]]; then
+  echo "150 requests from one address were all accepted." >&2
+  exit 1
+fi
+echo "Refused after the limit"
