@@ -103,7 +103,7 @@ def run(gui, codex, claude, root, failure_image=None):
                      beta, native_env)
                 calls_before_refresh = len(vendor.requests)
                 window.choose("Refresh sessions")
-                window.word("Maple")
+                window.control("Maple history")
                 window.word("Birch", click=True)
                 window.wait(lambda s: s["connected"] and s["selected_thread"] == thread, "imported relay session")
                 # The permission chip (id access-preset): a session that is not running yet starts
