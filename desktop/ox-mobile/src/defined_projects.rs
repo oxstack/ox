@@ -7,8 +7,8 @@
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
-        PROJECT_WORKER_RULES, PROJECTS, Project, ProjectEdit, ProjectPlacement, ProjectResults,
-        ProjectWorkers, SCRATCH, Scope, Server,
+        PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit, ProjectPlacement,
+        ProjectResults, ProjectWorkers, SCRATCH, Scope, Server,
     },
     modes::Level,
     projects,
@@ -72,6 +72,8 @@ pub(crate) struct Support {
     /// The host makes scratch folders for project-less threads (`SCRATCH`).
     /// Without it the phone offers no "New thread" action.
     pub scratch: bool,
+    /// The host reports an unreadable projects file and can repair it.
+    pub repair: bool,
 }
 
 pub(crate) fn support(capabilities: &[String]) -> Support {
@@ -80,6 +82,7 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
         projects: has(PROJECTS),
         worker_rules: has(PROJECTS) && has(PROJECT_WORKER_RULES),
         scratch: has(SCRATCH),
+        repair: has(PROJECTS) && has(PROJECTS_REPAIR),
     }
 }
 
@@ -315,12 +318,46 @@ pub(crate) fn delete(project: &Project) -> ProjectEdit {
     }
 }
 
+/// Ask the host to make an unreadable projects file usable again.
+pub(crate) fn repair() -> ProjectEdit {
+    ProjectEdit::Repair {}
+}
+
 pub(crate) fn save_workers(project: &str, workers: ProjectWorkers) -> ProjectEdit {
     let mut edit = update(project);
     if let ProjectEdit::Update { workers: w, .. } = &mut edit {
         *w = Some(workers);
     }
     edit
+}
+
+/// Whether the host could read its projects file, and what the last repair
+/// reported. Home shows the error until a listing comes back without one, and
+/// the repair notes until the person dismisses them, so a dropped rule is
+/// never silent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FileHealth {
+    /// The host's sentence when it cannot read the file.
+    pub error: Option<String>,
+    /// What the last repair kept, dropped and where it put the backup copy.
+    pub notes: Vec<String>,
+}
+
+impl FileHealth {
+    /// A project listing arrived. A later listing never hides repair notes.
+    pub(crate) fn listed(&mut self, error: Option<String>) {
+        self.error = error.filter(|e| !e.trim().is_empty());
+    }
+
+    /// The host repaired the file and said what it did.
+    pub(crate) fn repaired(&mut self, notes: Vec<String>) {
+        self.error = None;
+        self.notes = notes;
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        self.notes.clear();
+    }
 }
 
 /// The host's answer to one `EditProject`.
@@ -330,6 +367,8 @@ pub(crate) enum Reply {
     Saved {
         project: Option<String>,
         projects: Vec<Project>,
+        /// What a repair did, for the person to read.
+        notes: Vec<String>,
     },
     /// The host's sentence, shown as it is.
     Refused(String),
@@ -342,7 +381,12 @@ pub(crate) fn reply(id: &str, frame: Server) -> Option<Reply> {
             id: got,
             project,
             projects,
-        } if got == id => Some(Reply::Saved { project, projects }),
+            notes,
+        } if got == id => Some(Reply::Saved {
+            project,
+            projects,
+            notes,
+        }),
         Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
             Some(Reply::Refused(message))
         }
@@ -509,12 +553,14 @@ mod tests {
             Support {
                 projects: true,
                 worker_rules: true,
-                scratch: false
+                ..Support::default()
             }
         );
         // Worker rules belong to defined projects; one without the other is not offered.
         assert!(!support(&caps(&[PROJECT_WORKER_RULES])).worker_rules);
         assert!(support(&caps(&[SCRATCH])).scratch);
+        assert!(support(&caps(&[PROJECTS, PROJECTS_REPAIR])).repair);
+        assert!(!support(&caps(&[PROJECTS_REPAIR])).repair);
     }
 
     #[test]
@@ -643,6 +689,7 @@ mod tests {
             json(&pin(&p, true)),
             serde_json::json!({"type":"pin","project":"p1","pinned":true})
         );
+        assert_eq!(json(&repair()), serde_json::json!({"type":"repair"}));
         assert_eq!(
             json(&delete(&p)),
             serde_json::json!({"type":"delete","project":"p1"})
@@ -658,10 +705,37 @@ mod tests {
             serde_json::json!({"type":"update","project":"p1","workers":{"max_per_parent":2}})
         );
         // Every request parses as the host reads it.
-        for edit in [create_from_folder(Path::new("/x")), set_repository("p", "")] {
+        for edit in [
+            create_from_folder(Path::new("/x")),
+            set_repository("p", ""),
+            repair(),
+        ] {
             let back: ProjectEdit = serde_json::from_value(json(&edit)).unwrap();
             assert_eq!(back, edit);
         }
+    }
+
+    #[test]
+    fn a_repaired_file_shows_its_notes_until_dismissed() {
+        let mut health = FileHealth::default();
+        health.listed(Some(
+            "The projects file is not valid JSON at line 3.".into(),
+        ));
+        assert!(health.error.is_some() && health.notes.is_empty());
+        health.listed(Some("  ".into()));
+        assert_eq!(health.error, None, "a blank sentence is no error");
+        health.listed(Some("unreadable".into()));
+        health.repaired(vec![
+            "Kept a backup copy at /s/projects.json.bak.".into(),
+            "Dropped the worker rules of OX: unknown route.".into(),
+        ]);
+        assert_eq!(health.error, None);
+        assert_eq!(health.notes.len(), 2);
+        // The refresh after a repair keeps the notes on screen.
+        health.listed(None);
+        assert_eq!(health.notes.len(), 2);
+        health.dismiss();
+        assert_eq!(health, FileHealth::default());
     }
 
     #[test]
@@ -670,11 +744,26 @@ mod tests {
             id: "e1".into(),
             project: Some("p1".into()),
             projects: vec![project("p1", &["/a"])],
+            notes: vec![],
         };
         assert!(
             matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1")
         );
         assert_eq!(reply("e2", saved), None);
+        let repaired = Server::Projects {
+            id: "r1".into(),
+            project: None,
+            projects: vec![],
+            notes: vec!["Kept a backup copy.".into()],
+        };
+        assert_eq!(
+            reply("r1", repaired),
+            Some(Reply::Saved {
+                project: None,
+                projects: vec![],
+                notes: vec!["Kept a backup copy.".into()]
+            })
+        );
         let refused = Server::Error {
             id: Some("e1".into()),
             message: "/a already belongs to ox.".into(),

@@ -577,17 +577,7 @@ impl HostLink {
         loop {
             match read_frame(&mut input)? {
                 Server::DiscoveredEnd { id, directory, .. } if id == "defined" => {
-                    let (projects, routes) = directory
-                        .map(|d| (d.projects, d.routes))
-                        .unwrap_or_default();
-                    return Ok(Some(crate::defined::Defined {
-                        projects,
-                        worker_rules: caps.iter().any(|c| c == crate::defined::WORKER_RULES),
-                        routes,
-                        scratch: caps
-                            .iter()
-                            .any(|c| c == ox_desk_core::host_protocol::SCRATCH),
-                    }));
+                    return Ok(Some(crate::defined::Defined::listed(directory, &caps)));
                 }
                 Server::Error { message, .. } => return Err(io::Error::other(message)),
                 _ => (),
@@ -600,6 +590,14 @@ impl HostLink {
         &self,
         edit: ox_desk_core::host_protocol::ProjectEdit,
     ) -> io::Result<Vec<ox_desk_core::host_protocol::Project>> {
+        self.edit_project_noted(edit).map(|(projects, _)| projects)
+    }
+    /// Like `edit_project`, with the host's notes: where a repair kept the old file and
+    /// what it dropped.
+    pub(crate) fn edit_project_noted(
+        &self,
+        edit: ox_desk_core::host_protocol::ProjectEdit,
+    ) -> io::Result<(Vec<ox_desk_core::host_protocol::Project>, Vec<String>)> {
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
@@ -700,16 +698,15 @@ fn scratch_reply(id: &str, frame: Server) -> Option<io::Result<PathBuf>> {
     }
 }
 /// The answer to the project edit `id`, or None for any other frame.
-fn edit_reply(
-    id: &str,
-    frame: Server,
-) -> Option<io::Result<Vec<ox_desk_core::host_protocol::Project>>> {
+type Edited = (Vec<ox_desk_core::host_protocol::Project>, Vec<String>);
+fn edit_reply(id: &str, frame: Server) -> Option<io::Result<Edited>> {
     match frame {
         Server::Projects {
             id: reply,
             projects,
+            notes,
             ..
-        } if reply == id => Some(Ok(projects)),
+        } if reply == id => Some(Ok((projects, notes))),
         Server::Error {
             id: Some(reply),
             message,
@@ -855,7 +852,15 @@ mod process_monitor_tests {
             serde_json::json!({"type":"projects","id":"e1","project":"p1",
             "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}),
         );
-        assert_eq!(edit_reply("e1", ours).unwrap().unwrap()[0].id, "p1");
+        assert_eq!(edit_reply("e1", ours).unwrap().unwrap().0[0].id, "p1");
+        let repaired = frame(
+            serde_json::json!({"type":"projects","id":"r1","projects":[],
+            "notes":["Kept the old file as projects.json.broken."]}),
+        );
+        assert_eq!(
+            edit_reply("r1", repaired).unwrap().unwrap().1,
+            ["Kept the old file as projects.json.broken."]
+        );
         let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
         assert!(edit_reply("e1", other).is_none());
         let refused = frame(serde_json::json!({"type":"error","id":"e1",

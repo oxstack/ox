@@ -887,6 +887,7 @@ impl Engine {
                     "project_directory",
                     wire::PROJECTS,
                     wire::PROJECT_WORKER_RULES,
+                    wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     "host_status",
                     "host_mode_policy",
@@ -1452,13 +1453,14 @@ impl Engine {
                 let config = self.config.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let frame = match crate::projects::edit(&state_dir, edit) {
-                        Ok((project, mut projects)) => {
+                    let frame = match crate::projects::edit_with_notes(&state_dir, edit) {
+                        Ok((project, mut projects, notes)) => {
                             crate::projects::annotate(&config, &mut projects);
                             Server::Projects {
                                 id: key,
                                 project,
                                 projects,
+                                notes,
                             }
                         }
                         Err(e) => Server::Error {
@@ -10571,7 +10573,7 @@ mod tests {
             edit: wire::ProjectEdit::Delete { project },
         });
         assert!(
-            matches!(&deleted, Server::Projects { id, project: None, projects } if id == "delete" && projects.is_empty()),
+            matches!(&deleted, Server::Projects { id, project: None, projects, .. } if id == "delete" && projects.is_empty()),
             "{deleted:?}"
         );
         assert!(list(&ask).projects.is_empty());

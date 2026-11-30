@@ -120,6 +120,8 @@ enum After {
     Home(String),
     /// Open the project the host created.
     Created,
+    /// Show what the repair did, then read the list again.
+    Repaired,
 }
 
 #[derive(Default)]
@@ -137,6 +139,8 @@ pub(super) struct ProjectsUi {
     history_epoch: u64,
     /// Recent unassigned threads shown, beyond the first page.
     shown: usize,
+    /// Whether the host could read its projects file, and the last repair's notes.
+    health: defined::FileHealth,
 }
 
 impl ProjectsUi {
@@ -214,6 +218,8 @@ impl Mobile {
 
     /// The host's projects were read again: refresh the recent threads too.
     pub(super) fn projects_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.directory.projects_error.clone();
+        self.projects_ui.health.listed(error);
         if self.directory.support.projects {
             self.load_history(window, cx);
         }
@@ -418,9 +424,18 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(defined::Reply::Saved { project, projects }) => {
+                    Ok(defined::Reply::Saved {
+                        project,
+                        projects,
+                        notes,
+                    }) => {
                         app.directory.defined = Some(projects);
-                        app.edit_saved(project, after, window, cx);
+                        if matches!(after, After::Repaired) {
+                            app.projects_ui.health.repaired(notes);
+                            app.refresh_projects(window, cx);
+                        } else {
+                            app.edit_saved(project, after, window, cx);
+                        }
                     }
                     Ok(defined::Reply::Refused(message)) => {
                         app.failure(io::Error::other(message), cx)
@@ -459,6 +474,7 @@ impl Mobile {
                 self.navigate(Screen::Projects, window, cx);
                 self.notice = Some(notice);
             }
+            After::Repaired => {}
             After::Created => {
                 self.projects_ui.new_form = None;
                 match changed {
@@ -794,7 +810,10 @@ impl Mobile {
                     .disabled(busy)
                     .on_click(cx.listener(|app, _, window, cx| app.open_new_project(window, cx))),
             );
-        let mut view = scroll("projects").child(self.host_bar(cx)).child(start);
+        let mut view = scroll("projects")
+            .child(self.host_bar(cx))
+            .child(start)
+            .child(self.file_health(cx));
         let Some(projects) = self.directory.defined.as_deref() else {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
         };
@@ -835,6 +854,70 @@ impl Mobile {
             }
         }
         view.child(self.recent_section(cx))
+    }
+
+    /// The host's projects file: why it cannot be read and how to repair it, or
+    /// what the last repair did. Edits stay visible while it is unreadable; the
+    /// host refuses them and its sentence shows in the error banner.
+    fn file_health(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let health = &self.projects_ui.health;
+        let mut view = div().flex().flex_col().flex_shrink_0().gap_2();
+        if let Some(error) = &health.error {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Error,
+                "PROJECTS FILE",
+                error.clone(),
+                cx,
+            ));
+            if self.directory.support.repair {
+                view = view.child(
+                    arcade::card(palette)
+                        .child(note(
+                            "Repair keeps a backup copy of the current file on the host and recovers every project and rule it can. It then lists here everything it dropped.",
+                            palette,
+                        ))
+                        .child(
+                            row().child(
+                                button("repair-projects", "Repair projects file")
+                                    .h(px(arcade::PRIMARY_HEIGHT))
+                                    .min_h(px(arcade::PRIMARY_HEIGHT))
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.send_edit(
+                                            Ok(defined::repair()),
+                                            After::Repaired,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                        ),
+                );
+            }
+        }
+        if !health.notes.is_empty() {
+            view = view.child(
+                arcade::card(palette)
+                    .child(arcade::eyebrow(palette, Tone::Warning, "REPAIRED", cx))
+                    .children(health.notes.iter().map(|line| {
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.fg))
+                            .child(line.clone())
+                    }))
+                    .child(
+                        row().child(button("repair-notes-dismiss", "Dismiss").on_click(
+                            cx.listener(|app, _, _, cx| {
+                                app.projects_ui.health.dismiss();
+                                cx.notify();
+                            }),
+                        )),
+                    ),
+            );
+        }
+        view
     }
 
     fn recent_section(&self, cx: &mut Context<Self>) -> gpui::Div {

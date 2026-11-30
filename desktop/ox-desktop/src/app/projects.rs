@@ -392,6 +392,111 @@ impl Workspace {
             view.update(cx, |h, cx| h.new_project_draft(path, route, w, cx));
         }
     }
+    /// Ask a host to repair its unreadable projects file, then read its projects again.
+    fn repair_projects(&mut self, host: Option<String>, cx: &mut Context<Self>) {
+        let Some(entry) = self.inventory.get(&host).cloned() else {
+            return;
+        };
+        if !entry.update(cx, |inv, cx| {
+            cx.notify();
+            inv.repair.start()
+        }) {
+            return;
+        }
+        let link = entry.read(cx).link.clone();
+        let task =
+            cx.background_spawn(async move { link.edit_project_noted(crate::defined::repair()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let projects = match result {
+                    Ok((projects, notes)) => {
+                        entry.update(cx, |inv, _| inv.repair.finish(Ok(notes)));
+                        Some(projects)
+                    }
+                    Err(e) => {
+                        entry.update(cx, |inv, _| inv.repair.finish(Err(e.to_string())));
+                        None
+                    }
+                };
+                if let Some(projects) = projects {
+                    s.defined_changed(&host, projects, cx);
+                }
+                // The listing says whether the file reads now.
+                entry.update(cx, |inv, cx| inv.refresh_defined(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// The Projects page notice for a host whose projects file cannot be read.
+    fn projects_file_notice(
+        &self,
+        host: &Option<String>,
+        index: usize,
+        p: crate::appearance::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let inv = self.inventory.get(host)?.read(cx);
+        let defined = inv.defined.as_ref()?;
+        let repair = &inv.repair;
+        if defined.error.is_none() && repair.notes.is_empty() && repair.error.is_none() {
+            return None;
+        }
+        let name = self.host_name(host, cx);
+        let mut notice = kit::col().gap_1();
+        if let Some(error) = &defined.error {
+            notice = notice.child(format!("{name}: {error}"));
+            if defined.repair {
+                let host = host.clone();
+                notice = notice
+                    .child(kit::small(
+                        p,
+                        "Repair keeps a backup copy of the current file on the host and recovers every project it can. It says what it could not keep.",
+                    ))
+                    .child(kit::button(
+                        p,
+                        ("repair-projects", index),
+                        if repair.busy {
+                            "Repairing…"
+                        } else {
+                            "Repair projects file"
+                        },
+                        false,
+                        !repair.busy,
+                        cx.listener(move |s, _, _, cx| s.repair_projects(host.clone(), cx)),
+                    ));
+            } else {
+                notice = notice.child(kit::small(
+                    p,
+                    format!("Fix the file on {name}, or update its host to repair it from here."),
+                ));
+            }
+        }
+        if let Some(error) = &repair.error {
+            notice = notice.child(div().text_color(rgb(p.error)).child(error.clone()));
+        }
+        for note in &repair.notes {
+            notice = notice.child(kit::small(p, note.clone()));
+        }
+        if !repair.notes.is_empty() || repair.error.is_some() {
+            let entry = self.inventory[host].clone();
+            notice = notice.child(kit::button(
+                p,
+                ("dismiss-repair", index),
+                "Dismiss",
+                false,
+                true,
+                cx.listener(move |_, _, _, cx| {
+                    entry.update(cx, |inv, cx| {
+                        inv.repair.dismiss();
+                        cx.notify();
+                    })
+                }),
+            ));
+        }
+        Some(notice)
+    }
     /// Pin or unpin a row: every project in it, on each host.
     fn pin_row(&mut self, row: &crate::defined::Row<Option<String>>, cx: &mut Context<Self>) {
         let pinned = row.pinned_at().is_none();
@@ -773,6 +878,13 @@ impl Workspace {
             ));
         }
         page = page.child(actions);
+        let mut hosts: Vec<_> = self.inventory.keys().cloned().collect();
+        hosts.sort();
+        for (index, host) in hosts.iter().enumerate() {
+            if let Some(notice) = self.projects_file_notice(host, index, p, cx) {
+                page = page.child(notice);
+            }
+        }
         let defined = self.defined_rows(cx);
         let any_defined = !defined.is_empty();
         let covered: BTreeSet<_> = defined
@@ -1051,6 +1163,7 @@ mod tests {
                 repository: Some("repo".into()),
             }],
             projects: vec![],
+            projects_error: None,
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];

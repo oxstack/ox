@@ -107,10 +107,6 @@ impl HostLink {
                     let defines = caps
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::PROJECTS);
-                    let worker_rules = caps.iter().any(|c| c == crate::defined::WORKER_RULES);
-                    let scratch = caps
-                        .iter()
-                        .any(|c| c == ox_desk_core::host_protocol::SCRATCH);
                     // The sidebar asks for the defined projects even without resources.
                     let has_projects =
                         caps.iter().any(|c| c == "project_directory") && (resources || defines);
@@ -169,16 +165,9 @@ impl HostLink {
                             {
                                 pending_projects = false;
                                 if defines {
-                                    let (projects, routes) = directory
-                                        .as_ref()
-                                        .map(|d| (d.projects.clone(), d.routes.clone()))
-                                        .unwrap_or_default();
-                                    emit(CatalogEvent::Defined(Some(crate::defined::Defined {
-                                        projects,
-                                        worker_rules,
-                                        routes,
-                                        scratch,
-                                    })))?;
+                                    emit(CatalogEvent::Defined(Some(
+                                        crate::defined::Defined::listed(directory.clone(), &caps),
+                                    )))?;
                                 }
                                 if resources {
                                     emit(CatalogEvent::Projects(directory))?;

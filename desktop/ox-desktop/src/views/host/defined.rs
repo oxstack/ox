@@ -137,7 +137,22 @@ impl Host {
             true,
             cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
         ));
-        Some(line.into_any_element())
+        // Until the host can read its projects file, every session shows as outside a
+        // project; say why. Paired hosts can repair it from Projects.
+        let Some(error) = &defined.error else {
+            return Some(line.into_any_element());
+        };
+        Some(
+            col()
+                .child(line)
+                .child(
+                    div()
+                        .px(gutter)
+                        .pt(px(SPACE_XS))
+                        .child(crate::kit::small(p, error.clone())),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Defined project groups as rendered, for Move up and Move down.

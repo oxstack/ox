@@ -303,6 +303,8 @@ pub(crate) struct Directory {
     /// from a host that stores them. `None` until then, and always on a host
     /// without `projects`, where the phone lists folders as before.
     pub defined: Option<Vec<Project>>,
+    /// Why the host could not read its projects file, from the last listing.
+    pub projects_error: Option<String>,
 }
 
 /// What the host says about its saved agent accounts and this device's
@@ -436,6 +438,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .support
                             .projects
                             .then_some(directory.projects),
+                        projects_error: directory.projects_error,
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
@@ -821,6 +824,7 @@ impl Link {
                         routes,
                         host_name: host.and_then(|host| host.name),
                         defined: None,
+                        projects_error: None,
                     },
                     overview,
                     host_start,

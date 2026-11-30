@@ -49,6 +49,8 @@ pub(super) struct Inventory {
     /// The projects the host defines; None for a host without them.
     pub(crate) defined: Option<crate::defined::Defined>,
     defined_request: u64,
+    /// A repair of the host's projects file from the Projects page, and its notes.
+    pub(crate) repair: crate::defined::Repair,
     projects: HashMap<Scope, Project>,
     saved: Library,
     previous: Vec<(Scope, Option<String>, String)>,
@@ -966,6 +968,7 @@ mod tests {
             }],
             routes: vec![scope.route.clone()],
             projects: vec![],
+            projects_error: None,
         })));
         host.receive(CatalogEvent::Disconnected(io::ErrorKind::UnexpectedEof));
         host.receive(CatalogEvent::Reset);

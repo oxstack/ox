@@ -79,6 +79,14 @@ folder opens its routes; a project with several folders lists them first.
   Every field can be left not set, and fields the phone does not know are
   saved back unchanged.
 
+If the host cannot read its projects file, Home shows the host's sentence in
+a red banner. Worker launches and project edits are refused until it is fixed,
+and the host's refusal shows in the error banner. On a host that offers
+`projects_repair`, **Repair projects file** asks the host to keep a backup copy
+of the current file and recover every project and rule it can. Home then lists
+every note the host returns, including where the copy is and what was
+dropped, until you tap **Dismiss**.
+
 **Activity** shows active sessions across projects, with pinned projects at
 the top. A session in a project's folder is labelled with the project's name.
 

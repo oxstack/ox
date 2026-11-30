@@ -18,7 +18,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod repair;
+
 const FILE: &str = "projects.json";
+/// How a user gets past an unreadable projects file.
+pub(crate) const REPAIR: &str = "Repair it from Projects on your phone or desktop, or run `ox host project repair`.";
 const VERSION: u32 = 2;
 
 /// One saved project and the fields this host does not know.
@@ -116,7 +120,7 @@ fn unreadable(path: &Path, e: io::Error) -> io::Error {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
     ) {
         io::Error::other(format!(
-            "OX cannot read {}: {e}. Fix or move the file; OX does not replace it.",
+            "OX cannot read {}: {e}. {REPAIR}",
             path.display()
         ))
     } else {
@@ -174,6 +178,17 @@ fn annotate_with(granted: &[PathBuf], projects: &mut [Project]) {
 
 /// Applies an edit and saves it. Returns the project created or changed and every project.
 pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
+    edit_with_notes(dir, edit).map(|(changed, projects, _)| (changed, projects))
+}
+
+/// `edit`, with the sentences a repair reports.
+pub(crate) fn edit_with_notes(
+    dir: &Path,
+    edit: ProjectEdit,
+) -> io::Result<(Option<String>, Vec<Project>, Vec<String>)> {
+    if matches!(edit, ProjectEdit::Repair {}) {
+        return repair::repair(dir).map(|(projects, notes)| (None, projects, notes));
+    }
     let path = dir.join(FILE);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -188,7 +203,7 @@ pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>,
         })
         .map_err(io::Error::other)?;
         let projects = current.projects.iter().map(|s| s.project.clone()).collect();
-        Ok((OnDisk::Current(current), (changed, projects)))
+        Ok((OnDisk::Current(current), (changed, projects, Vec::new())))
     })
     .map_err(|e| unreadable(&path, e))
 }
@@ -322,6 +337,8 @@ fn apply(
             projects.remove(at);
             None
         }
+        // Handled by `edit_with_notes` before the file is read.
+        ProjectEdit::Repair {} => None,
     };
     let all: Vec<_> = projects.iter().map(|s| s.project.clone()).collect();
     rules::validate(&all)?;
@@ -379,6 +396,7 @@ pub(crate) fn listing(
     let mut projects = projects;
     annotate(config, &mut projects);
     directory.projects = projects;
+    directory.projects_error = errors.first().cloned();
     (directory, errors)
 }
 
@@ -411,6 +429,7 @@ fn build(
         checkouts,
         routes,
         projects: Vec::new(),
+        projects_error: None,
     }
 }
 
@@ -450,6 +469,8 @@ const USAGE: &str = "Usage: ox host project [list [--json]]
   set-repo PROJECT REPO|--clear     REPO is owner/repo (GitHub) or a Git URL
   pin PROJECT | unpin PROJECT
   delete PROJECT                    forget the project; files and sessions stay
+  repair                            make an unreadable projects file usable again;
+                                    the old file is kept beside it
   workers PROJECT [show|--json]     show the project's worker rules
   workers PROJECT set KEY VALUE     set one worker rule
   workers PROJECT unset KEY         remove one; unset placement removes every
@@ -586,6 +607,17 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
         ["delete", project] => Some(ProjectEdit::Delete {
             project: find(project)?.id,
         }),
+        ["repair"] => {
+            let (projects, notes) = repair::repair(dir)?;
+            for note in &notes {
+                println!("{note}");
+            }
+            if notes.is_empty() {
+                println!("The projects file is readable. Nothing to repair.");
+            }
+            print!("{}", summary(&projects));
+            return Ok(());
+        }
         ["workers", project, rest @ ..] => {
             let p = find(project)?;
             let mut workers = p.workers.clone().unwrap_or_default();
@@ -769,7 +801,7 @@ mod tests {
         fs::write(state.join(FILE), b"{\"version\":2,\"projects\":[{").unwrap();
         let message = read(&state).unwrap_err().to_string();
         assert!(message.starts_with("OX cannot read "), "{message}");
-        assert!(message.ends_with("OX does not replace it."), "{message}");
+        assert!(message.ends_with(REPAIR), "{message}");
         let message = edit(&state, create("OX", &[&ox])).unwrap_err().to_string();
         assert!(message.starts_with("OX cannot read "), "{message}");
         assert_eq!(

@@ -25,10 +25,71 @@ pub(crate) struct Defined {
     pub routes: Vec<ox_desk_core::store::Route>,
     /// The host starts threads in a new folder of their own (`host_protocol::SCRATCH`).
     pub scratch: bool,
+    /// Why the host cannot read its projects file, as its sentence for the user.
+    pub error: Option<String>,
+    /// The host can repair that file (`host_protocol::PROJECTS_REPAIR`).
+    pub repair: bool,
+}
+impl Defined {
+    /// What a host that defines projects reported for a project listing.
+    pub(crate) fn listed(
+        directory: Option<ox_desk_core::host_protocol::ProjectDirectory>,
+        caps: &[String],
+    ) -> Self {
+        let has = |cap: &str| caps.iter().any(|c| c == cap);
+        let directory = directory.unwrap_or(ox_desk_core::host_protocol::ProjectDirectory {
+            checkouts: Vec::new(),
+            routes: Vec::new(),
+            projects: Vec::new(),
+            projects_error: None,
+        });
+        Self {
+            projects: directory.projects,
+            worker_rules: has(WORKER_RULES),
+            routes: directory.routes,
+            scratch: has(ox_desk_core::host_protocol::SCRATCH),
+            error: directory.projects_error,
+            repair: has(ox_desk_core::host_protocol::PROJECTS_REPAIR),
+        }
+    }
 }
 impl Defined {
     pub(crate) fn find(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
+    }
+}
+
+/// Repairing a host's unreadable projects file from the Projects page. The host keeps a
+/// backup of the file and recovers what it can; its notes stay on screen until dismissed,
+/// so nothing it dropped goes unnoticed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Repair {
+    pub busy: bool,
+    /// What the host said it did: where the backup is and what it dropped.
+    pub notes: Vec<String>,
+    /// The host's refusal, or why it could not be asked.
+    pub error: Option<String>,
+}
+impl Repair {
+    /// Whether a request may go out now; marks it as sent.
+    pub(crate) fn start(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.error = None;
+        true
+    }
+    pub(crate) fn finish(&mut self, result: Result<Vec<String>, String>) {
+        self.busy = false;
+        match result {
+            Ok(notes) => self.notes.extend(notes),
+            Err(e) => self.error = Some(e),
+        }
+    }
+    pub(crate) fn dismiss(&mut self) {
+        self.notes.clear();
+        self.error = None;
     }
 }
 
@@ -297,6 +358,11 @@ pub(crate) fn pin(project: &Project, pinned: bool) -> ProjectEdit {
     }
 }
 
+/// Asks the host to repair its unreadable projects file.
+pub(crate) fn repair() -> ProjectEdit {
+    ProjectEdit::Repair {}
+}
+
 pub(crate) fn delete(project: &Project) -> ProjectEdit {
     ProjectEdit::Delete {
         project: project.id.clone(),
@@ -456,6 +522,55 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_carries_the_hosts_sentence_and_what_it_can_do() {
+        let directory: ox_desk_core::host_protocol::ProjectDirectory =
+            serde_json::from_value(serde_json::json!({
+                "checkouts": [], "routes": [],
+                "projects_error": "projects.json is not valid JSON at line 3."
+            }))
+            .unwrap();
+        let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let broken = Defined::listed(
+            Some(directory.clone()),
+            &caps(&["projects", "projects_repair"]),
+        );
+        assert_eq!(
+            broken.error.as_deref(),
+            Some("projects.json is not valid JSON at line 3.")
+        );
+        assert!(broken.repair && !broken.scratch && !broken.worker_rules);
+        // Without the capability the sentence is shown and no repair is offered.
+        assert!(!Defined::listed(Some(directory), &caps(&["projects"])).repair);
+        let empty = Defined::listed(None, &caps(&["scratch_threads", "project_worker_rules"]));
+        assert!(empty.error.is_none() && empty.scratch && empty.worker_rules);
+    }
+
+    #[test]
+    fn a_repair_runs_once_at_a_time_and_keeps_its_notes_until_dismissed() {
+        let mut repair = Repair::default();
+        assert!(repair.start());
+        assert!(
+            !repair.start(),
+            "a second press while one is out sends nothing"
+        );
+        repair.finish(Err("The host could not write the file.".into()));
+        assert_eq!(
+            repair.error.as_deref(),
+            Some("The host could not write the file.")
+        );
+        assert!(!repair.busy);
+        assert!(repair.start());
+        assert_eq!(repair.error, None, "a new attempt clears the old refusal");
+        repair.finish(Ok(vec![
+            "Kept a copy at projects.json.bak.".into(),
+            "Dropped worker rules of OX: results was \"cloud\".".into(),
+        ]));
+        assert_eq!(repair.notes.len(), 2);
+        repair.dismiss();
+        assert_eq!(repair, Repair::default());
+    }
+
+    #[test]
     fn edits_carry_only_what_changed() {
         let mut ox = fixture("p1", &["/w/ox", "/w/ox-docs"]);
         ox.repository = Some("github.com/o/ox".into());
@@ -552,6 +667,7 @@ mod tests {
             serde_json::json!({"type":"update","project":"p1","name":"OX","repository":null,"folders":["/w/ox"]})
         );
         assert!(changes(&ox, "OX", "", vec![], None).is_err());
+        assert_eq!(frame(repair()), serde_json::json!({"type":"repair"}));
         assert_eq!(
             frame(delete(&ox)),
             serde_json::json!({"type":"delete","project":"p1"})

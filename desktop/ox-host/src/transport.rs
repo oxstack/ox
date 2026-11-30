@@ -317,6 +317,7 @@ mod tests {
                 checkouts: vec![],
                 routes,
                 projects: vec![],
+                projects_error: None,
             }),
         };
         assert!(

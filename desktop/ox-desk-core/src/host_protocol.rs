@@ -348,7 +348,15 @@ pub struct ProjectDirectory {
     /// advertise `PROJECTS`; older hosts omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
+    /// Why the host could not read its projects file, as a sentence for the user. Filled
+    /// for `ProjectQuery::List` by hosts that advertise `PROJECTS_REPAIR`; such a host
+    /// accepts `ProjectEdit::Repair`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_error: Option<String>,
 }
+
+/// Hosts that report `ProjectDirectory::projects_error` and accept `ProjectEdit::Repair`.
+pub const PROJECTS_REPAIR: &str = "projects_repair";
 
 /// Hosts that accept `Client::NewScratch`.
 pub const SCRATCH: &str = "scratch_threads";
@@ -520,6 +528,10 @@ pub enum ProjectEdit {
     Delete {
         project: String,
     },
+    /// Make an unreadable projects file usable again. The host keeps the file as
+    /// `projects.json.broken-<unix ms>`, saves every project and rule it can recover, and
+    /// says in `Server::Projects::notes` what it dropped. A readable file is left as it is.
+    Repair {},
 }
 
 /// Distinguishes a field set to null from a missing one.
@@ -618,6 +630,10 @@ pub enum Server {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
         projects: Vec<Project>,
+        /// Sentences for the user after `ProjectEdit::Repair`: where the old file was kept
+        /// and what was dropped from each project. Empty for every other edit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// A new empty scratch folder on the host, listed as an unassigned checkout from now
     /// on. Answers `Client::NewScratch`.
