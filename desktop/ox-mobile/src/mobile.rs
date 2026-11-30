@@ -973,6 +973,12 @@ impl Mobile {
             app.open_probe(window, cx);
             return app;
         }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--settings-test") {
+            app.screen = Screen::Projects;
+            Self::check_settings_tap(window, cx);
+            return app;
+        }
         #[cfg(target_os = "ios")]
         if let Some(config) = arcade::gallery::from_env() {
             app.appearance = if config.light {
@@ -4746,6 +4752,40 @@ impl Render for Mobile {
 }
 
 impl Mobile {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    fn check_settings_tap(window: &Window, cx: &Context<Self>) {
+        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase, point};
+
+        let view = cx.weak_entity();
+        // Frame callbacks run before layout. Wait until Projects has drawn so
+        // the tap hits the actual header button in GPUI's rendered frame.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                let position = point(window.viewport_size().width - px(32.), px(30.));
+                for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                    window.dispatch_event(
+                        PlatformInput::Touch(TouchEvent {
+                            id: TouchId(1),
+                            position,
+                            phase,
+                            ..TouchEvent::default()
+                        }),
+                        cx,
+                    );
+                }
+                if view
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).screen == Screen::Settings)
+                {
+                    window.refresh();
+                    window.on_next_frame(|_, _| {
+                        eprintln!("OX Mobile Settings opened and drew after a tap");
+                    });
+                }
+            });
+        });
+    }
+
     /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.
     fn bottom_nav_bar(
         &self,
