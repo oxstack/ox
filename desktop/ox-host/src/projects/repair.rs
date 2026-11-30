@@ -559,6 +559,33 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_rule_the_edit_path_would_refuse_is_reported_and_repaired() {
+        let (_t, dir) = tmp();
+        let original = serde_json::to_vec(&json!({"version": 2, "revision": 1, "projects": [
+            {"id": "a", "name": "A", "folders": ["/w/a"],
+             "workers": {"default_max_minutes": 0, "max_per_parent": 2}}
+        ]}))
+        .unwrap();
+        fs::write(dir.join(FILE), &original).unwrap();
+        let message = read(&dir).unwrap_err().to_string();
+        assert!(message.starts_with("OX cannot use "), "{message}");
+        let saved = repair(&dir).unwrap();
+        assert_eq!(fs::read(&backups(&dir)[0]).unwrap(), original);
+        let rules = saved.projects[0].workers.as_ref().unwrap();
+        assert_eq!(rules.default_max_minutes, None);
+        assert_eq!(rules.max_per_parent, Some(2));
+        assert!(
+            saved
+                .notes
+                .iter()
+                .any(|n| n.starts_with("A: removed default_max_minutes,")),
+            "{:?}",
+            saved.notes
+        );
+        assert_eq!(read(&dir).unwrap(), saved.projects);
+    }
+
+    #[test]
     fn a_backup_never_overwrites_an_earlier_one() {
         let (_t, dir) = tmp();
         let first = keep(&dir, b"one").unwrap();

@@ -132,7 +132,16 @@ fn parse(path: &Path, bytes: &[u8], resolve: bool) -> io::Result<Current> {
     let disk: OnDisk = serde_json::from_slice(bytes).map_err(|e| unreadable(path, e.into()))?;
     let current = disk.into_current(resolve);
     let projects: Vec<_> = current.projects.iter().map(|s| s.project.clone()).collect();
+    // A saved worker rule the edit path would refuse (a time limit of 0, say) must not
+    // pass as a healthy file: the launch that reads it would fail, and repair would
+    // leave it alone.
     rules::validate(&projects)
+        .and_then(|()| {
+            projects.iter().try_for_each(|p| match &p.workers {
+                Some(w) => rules::validate_workers(w).map_err(|e| format!("{}: {e}", p.name)),
+                None => Ok(()),
+            })
+        })
         .map_err(|e| io::Error::other(format!("OX cannot use {}: {e} {REPAIR}", path.display())))?;
     Ok(current)
 }
