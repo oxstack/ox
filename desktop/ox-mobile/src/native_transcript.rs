@@ -12,6 +12,10 @@ pub(crate) struct Snapshot {
     pub(crate) limited: bool,
 }
 
+pub(crate) fn has_draft_input(text: &str, attachments: usize) -> bool {
+    !text.trim().is_empty() || attachments != 0
+}
+
 pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
     let first = transcript.len().saturating_sub(MAX_SCANNED_ROWS);
     let mut limited = first > 0 || transcript.has_older();
@@ -557,6 +561,14 @@ mod tests {
         assert!(panel.begin(2));
         assert!(!panel.accept(1, 5));
         assert!(panel.accept(2, 1));
+    }
+
+    #[test]
+    fn a_draft_can_contain_text_photos_or_both() {
+        assert!(has_draft_input("A prompt", 0));
+        assert!(has_draft_input(" \n", 1));
+        assert!(has_draft_input("Describe these", 2));
+        assert!(!has_draft_input(" \n", 0));
     }
 
     #[test]

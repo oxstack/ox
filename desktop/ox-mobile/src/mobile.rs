@@ -640,10 +640,11 @@ impl Mobile {
                         .as_ref()
                         .is_some_and(|entry| entry.is_open())
                     && this.can_submit()
-                    && (!input.read(cx).value().trim().is_empty()
-                        || this
-                            .store()
-                            .is_some_and(|store| !store.draft_images(this.owner()).is_empty()))
+                    && native_transcript::has_draft_input(
+                        &input.read(cx).value(),
+                        this.store()
+                            .map_or(0, |store| store.draft_images(this.owner()).len()),
+                    )
                     && input.update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_none()
                     })
@@ -1298,18 +1299,20 @@ impl Mobile {
         // A queued send owns its draft until the host confirms it or the
         // existing Store restores it. A repeated click cannot put it back.
         if !waiting {
-            let has_text = !text.trim().is_empty();
             if self.write_native_transcript_draft(text) {
                 self.sync_android_draft(window, cx);
                 self.schedule_draft_save(window, cx);
                 cx.notify();
             }
             if send
-                && has_text
                 && self.can_submit()
-                && self
-                    .store()
-                    .is_some_and(|store| store.draft_images(self.owner()).is_empty())
+                && self.store().is_some_and(|store| {
+                    let owner = self.owner();
+                    native_transcript::has_draft_input(
+                        store.draft(owner),
+                        store.draft_images(owner).len(),
+                    )
+                })
             {
                 self.submit(window, cx);
             }
@@ -7242,7 +7245,10 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let can_send = self.can_submit()
             && store.is_some_and(|store| {
-                !store.draft(owner).trim().is_empty() || !store.draft_images(owner).is_empty()
+                native_transcript::has_draft_input(
+                    store.draft(owner),
+                    store.draft_images(owner).len(),
+                )
             });
         #[cfg(target_os = "android")]
         let suggestions = {

@@ -343,8 +343,12 @@ public final class NativeTranscript {
             Button primary = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             String action = composing ? (running ? "Steer" : "Send") : "Close";
             if (!action.contentEquals(primary.getText())) primary.setText(action);
-            primary.setEnabled(!composing || canSend && attachments == 0 && !waiting
-                    && !sendPending && !message.getText().toString().trim().isEmpty());
+            primary.setEnabled(!composing || canSendDraft());
+        }
+
+        boolean canSendDraft() {
+            return canSend && !waiting && !sendPending
+                    && (attachments > 0 || !message.getText().toString().trim().isEmpty());
         }
 
         void present(long accepted, String draft, String notice, int attachments,
@@ -366,14 +370,14 @@ public final class NativeTranscript {
             }
             message.setEnabled(!waiting);
             String state = notice;
-            if (attachments > 0) {
-                String count = attachments == 1 ? "1 photo" : attachments + " photos";
-                state = count + " in this draft. Return to the conversation to review or remove "
-                        + "attachments before sending.";
-            } else if (waiting) {
+            if (waiting) {
                 state = "Waiting for the host…";
             } else if (state.isEmpty() && !canSend) {
                 state = "This conversation isn’t ready to send.";
+            }
+            if (attachments > 0) {
+                String photos = attachments == 1 ? "1 photo attached" : attachments + " photos attached";
+                state = state.isEmpty() ? photos : photos + "\n" + state;
             }
             if (!state.contentEquals(status.getText())) status.setText(state);
             status.setVisibility(state.isEmpty() ? View.GONE : View.VISIBLE);
@@ -381,9 +385,8 @@ public final class NativeTranscript {
         }
 
         void send() {
-            if (!owner.available() || sendPending || waiting || !canSend || attachments != 0) return;
+            if (!owner.available() || !canSendDraft()) return;
             String text = message.getText().toString();
-            if (text.trim().isEmpty()) return;
             sendPending = true;
             message.setEnabled(false);
             buttons();
