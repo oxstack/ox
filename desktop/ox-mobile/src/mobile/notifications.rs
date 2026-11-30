@@ -37,6 +37,9 @@ pub(super) struct Notifications {
     checks_remaining: u8,
     /// The host's record of which kinds this phone wants, once read.
     preferences: Option<Preferences>,
+    /// One preferences request at a time: a second edit waits for the first
+    /// answer, which is what its control shows.
+    preferences_busy: bool,
     preferences_task: Option<Task<()>>,
     host_push_task: Option<Task<()>>,
 }
@@ -234,6 +237,7 @@ impl Mobile {
                                 .children(Event::ALL.map(|event| {
                                     let next = !preferences.get(event);
                                     button(event.control_id(), preferences.control_label(event))
+                                        .disabled(alerts.preferences_busy)
                                         .on_click(cx.listener(move |app, _, window, cx| {
                                             app.alert_preferences(Some((event, next)), window, cx)
                                         }))
@@ -314,6 +318,10 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self.notifications.preferences_busy {
+            return;
+        }
+        self.notifications.preferences_busy = true;
         let binding = client.local_pairing_id().to_owned();
         let epoch = self.pairing_epoch;
         let task = cx.background_spawn(async move { alert_settings::preferences(&client, change) });
@@ -328,6 +336,7 @@ impl Mobile {
                 {
                     return;
                 }
+                app.notifications.preferences_busy = false;
                 match result {
                     Ok(preferences) => app.notifications.preferences = Some(preferences),
                     // A failed read leaves the kinds hidden; a failed change
@@ -391,7 +400,6 @@ impl Mobile {
             }
         }
         self.check_alerts(window, cx);
-        self.alert_preferences(None, window, cx);
     }
 
     /// A tap has already checked signed enrollment. Keep the saved opt-in
@@ -466,6 +474,10 @@ impl Mobile {
         self.notifications.error = None;
         self.refresh_alert_permission();
         self.enrollment(EnrollmentCommand::Status, window, cx);
+        // A read that failed while pairing is tried again with each check.
+        if self.notifications.preferences.is_none() {
+            self.alert_preferences(None, window, cx);
+        }
     }
 
     fn refresh_alert_permission(&mut self) {
