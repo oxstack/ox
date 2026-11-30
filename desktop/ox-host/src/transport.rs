@@ -316,6 +316,7 @@ mod tests {
             directory: Some(ProjectDirectory {
                 checkouts: vec![],
                 routes,
+                projects: vec![],
             }),
         };
         assert!(

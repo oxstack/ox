@@ -923,6 +923,7 @@ mod tests {
                 repository: None,
             }],
             routes: vec![scope.route.clone()],
+            projects: vec![],
         })));
         host.receive(CatalogEvent::Disconnected(io::ErrorKind::UnexpectedEof));
         host.receive(CatalogEvent::Reset);

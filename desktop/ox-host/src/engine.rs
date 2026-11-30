@@ -37,7 +37,7 @@ pub(crate) enum Message {
     Runtime(Scope, u64),
     Schema(Scope, u64, Box<ox_desk_core::slash::Capabilities>),
     Discovered(u64, Box<Server>),
-    ProjectDirectory(wire::ProjectDirectory),
+    ProjectDirectory(wire::ProjectDirectory, Vec<String>),
     HandoffTarget(u64, String, Result<Value, String>),
     HostsListed(PathBuf, Result<Value, String>),
     Outbound(Box<forwarding::Event>),
@@ -760,13 +760,13 @@ impl Engine {
                 Some(Message::HandoffTarget(id, key, result)) => {
                     self.answer(Replier::Client(id, key), result)?
                 }
-                Some(Message::ProjectDirectory(directory)) => {
+                Some(Message::ProjectDirectory(directory, errors)) => {
                     for (client, key) in std::mem::take(&mut self.project_queries) {
                         self.reply(
                             client,
                             Server::DiscoveredEnd {
                                 id: key,
-                                errors: Vec::new(),
+                                errors: errors.clone(),
                                 directory: Some(directory.clone()),
                             },
                         )?;
@@ -879,6 +879,7 @@ impl Engine {
                     "workers",
                     "live_catalog",
                     "project_directory",
+                    wire::PROJECTS,
                     "host_status",
                     "host_mode_policy",
                     "end",
@@ -1387,13 +1388,13 @@ impl Engine {
                 let state_dir = self.state_dir.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let directory = crate::projects::directory(
-                        &config,
-                        &state_dir,
-                        scopes,
-                        checkout.as_deref(),
-                    );
-                    let message = if checkout.is_some() {
+                    let message = if let Some(checkout) = checkout {
+                        let directory = crate::projects::directory(
+                            &config,
+                            &state_dir,
+                            scopes,
+                            Some(&checkout),
+                        );
                         Message::Discovered(
                             id,
                             Box::new(Server::DiscoveredEnd {
@@ -1403,9 +1404,33 @@ impl Engine {
                             }),
                         )
                     } else {
-                        Message::ProjectDirectory(directory)
+                        let (directory, errors) =
+                            crate::projects::listing(&config, &state_dir, scopes);
+                        Message::ProjectDirectory(directory, errors)
                     };
                     let _ = tx.send(message);
+                });
+                Ok(())
+            }
+            Client::EditProject { id: key, edit } => {
+                // Saving can wait on the file lock and reading a remote spawns git,
+                // so neither runs on the engine thread.
+                let state_dir = self.state_dir.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let frame = match crate::projects::edit(&state_dir, edit) {
+                        Ok((project, projects)) => Server::Projects {
+                            id: key,
+                            project,
+                            projects,
+                        },
+                        Err(e) => Server::Error {
+                            id: Some(key),
+                            message: e.to_string(),
+                        },
+                    };
+                    // `Discovered` delivers any finished reply to its client.
+                    let _ = tx.send(Message::Discovered(id, Box::new(frame)));
                 });
                 Ok(())
             }
@@ -9849,5 +9874,122 @@ mod tests {
             assert!(engine.abort_launch(41).unwrap().is_none());
             assert!(engine.running[&worker].launching.is_some());
         }
+    }
+
+    #[test]
+    fn clients_list_and_edit_the_projects_defined_on_the_host() {
+        const WAIT: Duration = Duration::from_secs(20);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let ox = root.join("ox");
+        let scratch = root.join("ox-scratch");
+        for dir in [&state, &ox, &scratch] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        };
+        let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("a reply")).unwrap()
+        };
+        let Server::Hello { capabilities, .. } = ask(Client::Hello {
+            version: wire::VERSION,
+        }) else {
+            panic!("hello")
+        };
+        assert!(capabilities.iter().any(|c| c == wire::PROJECTS));
+        let list = |ask: &dyn Fn(Client) -> Server| match ask(Client::Discover {
+            id: "list".into(),
+            projects: Some(wire::ProjectQuery::List),
+        }) {
+            Server::DiscoveredEnd {
+                id,
+                errors,
+                directory: Some(directory),
+            } if id == "list" && errors.is_empty() => directory,
+            other => panic!("{other:?}"),
+        };
+        assert!(list(&ask).projects.is_empty());
+
+        let created = ask(Client::EditProject {
+            id: "create".into(),
+            edit: wire::ProjectEdit::Create {
+                name: "OX".into(),
+                repository: Some("oxstack/ox".into()),
+                folders: vec![ox.clone(), scratch.clone()],
+            },
+        });
+        let Server::Projects {
+            id,
+            project: Some(project),
+            projects,
+        } = created
+        else {
+            panic!("{created:?}")
+        };
+        assert_eq!(id, "create");
+        assert_eq!(projects[0].id, project);
+        assert_eq!(projects[0].folders, [ox.clone(), scratch.clone()]);
+
+        let directory = list(&ask);
+        assert_eq!(directory.projects, projects);
+        assert_eq!(
+            directory
+                .checkouts
+                .iter()
+                .map(|c| c.path.clone())
+                .collect::<Vec<_>>(),
+            [ox.clone(), scratch.clone()],
+            "checkouts keep listing every known folder for older clients"
+        );
+
+        let refused = ask(Client::EditProject {
+            id: "again".into(),
+            edit: wire::ProjectEdit::Create {
+                name: "Again".into(),
+                repository: None,
+                folders: vec![ox.clone()],
+            },
+        });
+        assert!(
+            matches!(&refused, Server::Error { id: Some(id), message }
+                if id == "again" && message.ends_with("A folder can be in one project only.")),
+            "{refused:?}"
+        );
+
+        let deleted = ask(Client::EditProject {
+            id: "delete".into(),
+            edit: wire::ProjectEdit::Delete { project },
+        });
+        assert!(
+            matches!(&deleted, Server::Projects { id, project: None, projects } if id == "delete" && projects.is_empty()),
+            "{deleted:?}"
+        );
+        assert!(list(&ask).projects.is_empty());
+        assert!(ox.is_dir() && scratch.is_dir());
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
     }
 }

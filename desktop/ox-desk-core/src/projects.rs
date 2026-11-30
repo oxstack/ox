@@ -8,11 +8,11 @@ use std::{
 /// Whether `path` is `folder` or inside it. Compares whole path components, so
 /// `/a/ox-background` is not inside `/a/ox`. Neither path is resolved on disk.
 pub fn contains(folder: &Path, path: &Path) -> bool {
-    let normal = |p: &Path| -> Vec<Component<'_>> {
+    fn normal(p: &Path) -> Vec<Component<'_>> {
         p.components()
             .filter(|c| !matches!(c, Component::CurDir))
             .collect()
-    };
+    }
     let (folder, path) = (normal(folder), normal(path));
     !folder.is_empty() && path.starts_with(&folder)
 }

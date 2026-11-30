@@ -676,6 +676,7 @@ mod tests {
                 path: location.path,
                 repository: Some("repo".into()),
             }],
+            projects: vec![],
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];

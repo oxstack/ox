@@ -35,11 +35,16 @@ pub fn repository(input: &str) -> Option<Repository> {
         return remote_repository(input);
     }
     let parts: Vec<_> = input.trim_end_matches('/').split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || matches!(*p, "." | "..")) {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || matches!(*p, "." | ".."))
+    {
         return None;
     }
     match parts.as_slice() {
-        [owner, _] if !owner.contains('.') => remote_repository(&format!("https://github.com/{input}")),
+        [owner, _] if !owner.contains('.') => {
+            remote_repository(&format!("https://github.com/{input}"))
+        }
         [host, _, ..] if host.contains('.') => remote_repository(&format!("https://{input}")),
         _ => None,
     }
@@ -254,7 +259,16 @@ mod tests {
             repository("git.example.test/Team/Tool").unwrap().display,
             "git.example.test/Team/Tool"
         );
-        for bad in ["", "ox", "/tmp/ox", "../ox", "a//b", "./a/b", "file:///tmp/ox", "localhost/a/b"] {
+        for bad in [
+            "",
+            "ox",
+            "/tmp/ox",
+            "../ox",
+            "a//b",
+            "./a/b",
+            "file:///tmp/ox",
+            "localhost/a/b",
+        ] {
             assert_eq!(repository(bad), None, "{bad}");
         }
     }

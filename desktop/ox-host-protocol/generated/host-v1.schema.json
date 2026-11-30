@@ -1501,6 +1501,28 @@
         },
         {
           "additionalProperties": false,
+          "description": "Change the projects defined on this host. Send only to a host that lists `PROJECTS`.\nAnswered by `Server::Projects` or `Server::Error { id: Some(id) }`.",
+          "properties": {
+            "edit": {
+              "$ref": "#/$defs/ProjectEdit"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "edit_project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "edit"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The parent-agent tools of such a gateway.",
           "properties": {
             "call": {
@@ -2452,6 +2474,64 @@
       ],
       "type": "object"
     },
+    "Project": {
+      "description": "A project defined on one host: a name, an optional repository and the folders it covers.\nA session belongs to the project with the longest folder that contains its working\ndirectory (`crate::projects::owner`).",
+      "properties": {
+        "folders": {
+          "description": "Absolute paths on the reporting host. Never empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Stable and opaque. Unique on its host only.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pinned_at": {
+          "description": "Unix milliseconds when the project was pinned.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repository": {
+          "description": "For display, such as `github.com/owner/repo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository_id": {
+          "description": "The `ox-repository-v1` identity of `repository`, equal to `ProjectCheckout::repository`\nfor a checkout of it, so clients can match projects across hosts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectWorkers"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "folders"
+      ],
+      "type": "object"
+    },
     "ProjectCheckout": {
       "description": "Operator-visible checkouts. The path belongs to the reporting host.",
       "properties": {
@@ -2473,8 +2553,16 @@
     "ProjectDirectory": {
       "properties": {
         "checkouts": {
+          "description": "Every checkout the host knows: workspace history, project folders and session scopes.\nA client that reads `projects` shows a checkout outside every project folder as an\nunassigned folder (`crate::projects::unassigned`).",
           "items": {
             "$ref": "#/$defs/ProjectCheckout"
+          },
+          "type": "array"
+        },
+        "projects": {
+          "description": "The projects defined on this host. Filled for `ProjectQuery::List` by hosts that\nadvertise `PROJECTS`; older hosts omit it.",
+          "items": {
+            "$ref": "#/$defs/Project"
           },
           "type": "array"
         },
@@ -2490,6 +2578,129 @@
         "routes"
       ],
       "type": "object"
+    },
+    "ProjectEdit": {
+      "description": "A change to the projects defined on a host. Answered by `Server::Projects`, or by\n`Server::Error` with the request id and a sentence for the user. Deleting a project\nremoves only its definition, never files or sessions.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Without a repository the host reads the first folder's `origin` remote.",
+          "properties": {
+            "folders": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": "string"
+            },
+            "repository": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "create",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "folders"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Changes only the fields that are present. `repository: null` clears it.",
+          "properties": {
+            "folders": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "repository": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "update",
+              "type": "string"
+            },
+            "workers": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectWorkers"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "pinned": {
+              "type": "boolean"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project",
+            "pinned"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ProjectQuery": {
       "description": "A checkout query revalidates a specific known path after a user selects it.",
@@ -2513,6 +2724,11 @@
           "type": "object"
         }
       ]
+    },
+    "ProjectWorkers": {
+      "additionalProperties": true,
+      "description": "Worker rules for a project. Reserved: no field is defined yet, and the fields a newer\nhost or client writes are kept unchanged through every edit.",
+      "type": "object"
     },
     "Question": {
       "properties": {
@@ -3183,6 +3399,36 @@
             "type",
             "id",
             "processes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every project defined on the host after an edit. Answers `Client::EditProject`;\n`project` names the project created or changed, and is absent after a delete.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "projects": {
+              "items": {
+                "$ref": "#/$defs/Project"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "projects",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "projects"
           ],
           "type": "object"
         },

@@ -1,34 +1,356 @@
-//! Checkouts an operator keeps available on a headless host, across sessions and restarts.
-use ox_desk_core::state_file::update_preference_at;
+//! Projects defined on this host, and the checkouts it keeps available across
+//! sessions and restarts.
+//!
+//! `projects.json` in the state directory holds `{"version":2,"projects":[...]}`.
+//! Earlier hosts wrote an array of paths; it reads as one project per path until
+//! the first edit rewrites it. Fields a newer OX writes are kept through every edit.
+use ox_desk_core::{
+    host_protocol::{Project, ProjectEdit},
+    projects as rules,
+    state_file::try_update_preference_at,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
+const FILE: &str = "projects.json";
+const VERSION: u32 = 2;
+
+/// One saved project and the fields this host does not know.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    project: Project,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Current {
+    version: u32,
+    projects: Vec<Stored>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum OnDisk {
+    /// The paths `ox host project add` registered before projects had names.
+    Legacy(Vec<PathBuf>),
+    Current(Current),
+}
+impl<'de> Deserialize<'de> for OnDisk {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = Value::deserialize(d)?;
+        if value.is_array() {
+            serde_json::from_value(value).map(OnDisk::Legacy)
+        } else {
+            serde_json::from_value(value).map(OnDisk::Current)
+        }
+        .map_err(D::Error::custom)
+    }
+}
+impl OnDisk {
+    fn empty() -> Self {
+        OnDisk::Current(Current {
+            version: VERSION,
+            projects: Vec::new(),
+            extra: Map::new(),
+        })
+    }
+    fn into_current(self) -> Current {
+        match self {
+            OnDisk::Current(mut current) => {
+                current.version = current.version.max(VERSION);
+                current
+            }
+            OnDisk::Legacy(paths) => Current {
+                version: VERSION,
+                projects: rules::dedup_folders(paths)
+                    .into_iter()
+                    .map(|path| Stored {
+                        project: legacy(path),
+                        extra: Map::new(),
+                    })
+                    .collect(),
+                extra: Map::new(),
+            },
+        }
+    }
+}
+
+/// A registered path from before projects had names. The id depends only on the path,
+/// so it stays the same on every read until an edit saves it.
+fn legacy(path: PathBuf) -> Project {
+    let mut digest = Sha256::new();
+    digest.update(b"ox-project-v1\0");
+    digest.update(path.as_os_str().as_encoded_bytes());
+    let id = format!("{:x}", digest.finalize())[..32].to_owned();
+    let repository = path
+        .is_dir()
+        .then(|| ox_host_service::checkout::origin_repository(&path))
+        .flatten();
+    Project {
+        id,
+        name: rules::folder_name(&path),
+        repository_id: repository.as_ref().map(|r| r.id.clone()),
+        repository: repository.map(|r| r.display),
+        folders: vec![path],
+        pinned_at: None,
+        workers: None,
+    }
+}
+
+fn unreadable(path: &Path, e: io::Error) -> io::Error {
+    // serde_json reports a truncated file as an unexpected end of file.
+    if matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        io::Error::other(format!(
+            "OX cannot read {}: {e}. Fix or move the file; OX does not replace it.",
+            path.display()
+        ))
+    } else {
+        e
+    }
+}
+
+/// The projects defined on this host. A file OX cannot read is an error.
+pub(crate) fn read(dir: &Path) -> io::Result<Vec<Project>> {
+    let path = dir.join(FILE);
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let disk: OnDisk = serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| unreadable(&path, e.into()))?;
+    Ok(disk
+        .into_current()
+        .projects
+        .into_iter()
+        .map(|s| s.project)
+        .collect())
+}
+
+/// Applies an edit and saves it. Returns the project created or changed and every project.
+pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
+    let path = dir.join(FILE);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    try_update_preference_at(&path, OnDisk::empty, |disk: OnDisk| {
+        let mut current = disk.into_current();
+        let changed = apply(&mut current.projects, edit, now, || {
+            uuid::Uuid::new_v4().simple().to_string()
+        })
+        .map_err(io::Error::other)?;
+        let projects = current.projects.iter().map(|s| s.project.clone()).collect();
+        Ok((OnDisk::Current(current), (changed, projects)))
+    })
+    .map_err(|e| unreadable(&path, e))
+}
+
+fn folder(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{} is not an absolute path on this host.",
+            path.display()
+        ));
+    }
+    path.canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| format!("{} is not a folder on this host.", path.display()))
+}
+
+fn repository(typed: &str) -> Result<ox_host_service::checkout::Repository, String> {
+    ox_host_service::checkout::repository(typed).ok_or_else(|| {
+        format!("OX cannot read {typed} as a repository. Use owner/repo or a Git URL.")
+    })
+}
+
+fn apply(
+    projects: &mut Vec<Stored>,
+    edit: ProjectEdit,
+    now: u64,
+    new_id: impl FnOnce() -> String,
+) -> Result<Option<String>, String> {
+    let position = |projects: &[Stored], id: &str| {
+        projects
+            .iter()
+            .position(|s| s.project.id == id)
+            .ok_or_else(|| "That project no longer exists on this host.".to_owned())
+    };
+    let changed = match edit {
+        ProjectEdit::Create {
+            name,
+            repository: typed,
+            folders,
+        } => {
+            let name = rules::name(&name)?;
+            let folders = rules::dedup_folders(
+                folders
+                    .iter()
+                    .map(|f| folder(f))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            let Some(first) = folders.first() else {
+                return Err("Choose at least one folder for the project.".into());
+            };
+            let repository = match typed.as_deref().map(str::trim) {
+                Some(typed) if !typed.is_empty() => Some(repository(typed)?),
+                _ => ox_host_service::checkout::origin_repository(first),
+            };
+            let id = new_id();
+            projects.push(Stored {
+                project: Project {
+                    id: id.clone(),
+                    name,
+                    repository_id: repository.as_ref().map(|r| r.id.clone()),
+                    repository: repository.map(|r| r.display),
+                    folders,
+                    pinned_at: None,
+                    workers: None,
+                },
+                extra: Map::new(),
+            });
+            Some(id)
+        }
+        ProjectEdit::Update {
+            project,
+            name,
+            repository: typed,
+            folders,
+            workers,
+        } => {
+            let at = position(projects, &project)?;
+            let p = &mut projects[at].project;
+            if let Some(name) = name {
+                p.name = rules::name(&name)?;
+            }
+            if let Some(typed) = typed {
+                let resolved = match typed.as_deref().map(str::trim) {
+                    Some(typed) if !typed.is_empty() => Some(repository(typed)?),
+                    _ => None,
+                };
+                p.repository_id = resolved.as_ref().map(|r| r.id.clone());
+                p.repository = resolved.map(|r| r.display);
+            }
+            if let Some(folders) = folders {
+                // A folder the project already has is kept as saved, even if it is gone.
+                let folders = folders
+                    .iter()
+                    .map(|f| {
+                        if p.folders.contains(f) {
+                            Ok(f.clone())
+                        } else {
+                            folder(f)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                p.folders = rules::dedup_folders(folders);
+                if p.folders.is_empty() {
+                    return Err(format!(
+                        "{} needs at least one folder. Delete the project to remove it.",
+                        p.name
+                    ));
+                }
+            }
+            if let Some(workers) = workers {
+                p.workers = Some(workers);
+            }
+            Some(project)
+        }
+        ProjectEdit::Pin { project, pinned } => {
+            let at = position(projects, &project)?;
+            let p = &mut projects[at].project;
+            if pinned {
+                p.pinned_at.get_or_insert(now);
+            } else {
+                p.pinned_at = None;
+            }
+            Some(project)
+        }
+        ProjectEdit::Delete { project } => {
+            let at = position(projects, &project)?;
+            projects.remove(at);
+            None
+        }
+    };
+    let all: Vec<_> = projects.iter().map(|s| s.project.clone()).collect();
+    rules::validate(&all)?;
+    Ok(changed)
+}
+
 /// Existing operator registrations and workspace history, plus scopes known to the engine.
 pub(crate) fn known(
     config: &crate::runtime::RuntimeConfig,
     state_dir: &Path,
+    scopes: BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
+    with_projects(config, &read(state_dir).unwrap_or_default(), scopes)
+}
+
+fn with_projects(
+    config: &crate::runtime::RuntimeConfig,
+    projects: &[Project],
     mut scopes: BTreeSet<PathBuf>,
 ) -> Vec<PathBuf> {
     scopes.extend(config.projects());
     scopes.extend(
-        registered(state_dir)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.is_dir()),
+        projects
+            .iter()
+            .flat_map(|p| p.folders.iter())
+            .filter(|p| p.is_dir())
+            .cloned(),
     );
     scopes.into_iter().collect()
 }
+
+/// The checkouts for a project query, without the defined projects.
 pub(crate) fn directory(
     config: &crate::runtime::RuntimeConfig,
     state_dir: &Path,
     scopes: BTreeSet<PathBuf>,
     checkout: Option<&Path>,
 ) -> ox_desk_core::host_protocol::ProjectDirectory {
+    let projects = read(state_dir).unwrap_or_default();
+    build(config, &projects, scopes, checkout)
+}
+
+/// The whole directory for `ProjectQuery::List`, and why the defined projects are missing
+/// from it when the file cannot be read.
+pub(crate) fn listing(
+    config: &crate::runtime::RuntimeConfig,
+    state_dir: &Path,
+    scopes: BTreeSet<PathBuf>,
+) -> (ox_desk_core::host_protocol::ProjectDirectory, Vec<String>) {
+    let (projects, errors) = match read(state_dir) {
+        Ok(projects) => (projects, Vec::new()),
+        Err(e) => (Vec::new(), vec![e.to_string()]),
+    };
+    let mut directory = build(config, &projects, scopes, None);
+    directory.projects = projects;
+    (directory, errors)
+}
+
+fn build(
+    config: &crate::runtime::RuntimeConfig,
+    projects: &[Project],
+    scopes: BTreeSet<PathBuf>,
+    checkout: Option<&Path>,
+) -> ox_desk_core::host_protocol::ProjectDirectory {
     use ox_desk_core::host_protocol::{ProjectCheckout, ProjectDirectory};
-    let checkouts = known(config, state_dir, scopes)
+    let checkouts = with_projects(config, projects, scopes)
         .into_iter()
         .filter(|path| checkout.is_none_or(|selected| selected == path) && path.is_dir())
         .map(|path| {
@@ -46,52 +368,631 @@ pub(crate) fn directory(
                 .collect()
         })
         .unwrap_or_default();
-    ProjectDirectory { checkouts, routes }
+    ProjectDirectory {
+        checkouts,
+        routes,
+        projects: Vec::new(),
+    }
 }
 
-pub(crate) fn registered(dir: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    match fs::File::open(dir.join("projects.json")) {
-        Ok(f) => Ok(serde_json::from_reader(f)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(e) => Err(e),
+/// The fields of `ProjectEdit::Update`; each one left at None stays as it is.
+#[derive(Default)]
+struct Change {
+    name: Option<String>,
+    repository: Option<Option<String>>,
+    folders: Option<Vec<PathBuf>>,
+    workers: Option<ox_desk_core::host_protocol::ProjectWorkers>,
+}
+fn update(project: impl Into<String>, change: Change) -> ProjectEdit {
+    let Change {
+        name,
+        repository,
+        folders,
+        workers,
+    } = change;
+    ProjectEdit::Update {
+        project: project.into(),
+        name,
+        repository,
+        folders,
+        workers,
     }
 }
+
+const USAGE: &str = "Usage: ox host project [list [--json]]
+  list [--json]                     show the projects defined on this host
+  create NAME [--repo REPO] PATH... define a project with one or more folders
+  add PATH                          define a project for one folder, named after it
+  remove PATH                       take a folder out of its project; a project left
+                                    without folders is deleted
+  rename PROJECT NAME
+  add-folder PROJECT PATH...
+  remove-folder PROJECT PATH...
+  set-repo PROJECT REPO|--clear     REPO is owner/repo (GitHub) or a Git URL
+  pin PROJECT | unpin PROJECT
+  delete PROJECT                    forget the project; files and sessions stay
+PROJECT is a project's id or its name. Without --repo, create reads the first
+folder's origin remote. A session belongs to the project whose folder contains
+its working directory most closely.";
+
+fn absolute(path: &str) -> io::Result<PathBuf> {
+    std::path::absolute(path)
+}
+
 pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
-    match args {
-        [] => (),
-        [flag] if matches!(flag.as_str(), "-h" | "--help") => {
-            println!("Usage: ox host project [list | add PATH | remove PATH]");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let find = |key: &str| -> io::Result<Project> {
+        rules::find(&read(dir)?, key)
+            .cloned()
+            .map_err(io::Error::other)
+    };
+    let edit = match args.as_slice() {
+        [] | ["list"] => None,
+        ["list", "--json"] => {
+            println!("{}", serde_json::to_string_pretty(&read(dir)?)?);
             return Ok(());
         }
-        [action] if action == "list" => (),
-        [action, path] if matches!(action.as_str(), "add" | "remove") => {
-            let path = std::path::absolute(path)?;
-            let path = if action == "add" {
-                let p = path.canonicalize()?;
-                if !p.is_dir() {
-                    return Err(io::Error::other("Choose a project directory."));
-                }
-                p
+        [flag] if matches!(*flag, "-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        ["add", path] => {
+            let path = folder(&absolute(path)?).map_err(io::Error::other)?;
+            if read(dir)?.iter().any(|p| p.folders.contains(&path)) {
+                None
             } else {
-                path.canonicalize().unwrap_or(path)
+                Some(ProjectEdit::Create {
+                    name: rules::folder_name(&path),
+                    repository: None,
+                    folders: vec![path],
+                })
+            }
+        }
+        ["remove", path] => {
+            let path = absolute(path)?;
+            let path = path.canonicalize().unwrap_or(path);
+            read(dir)?
+                .into_iter()
+                .find(|p| p.folders.contains(&path))
+                .map(|p| {
+                    if p.folders.len() == 1 {
+                        ProjectEdit::Delete { project: p.id }
+                    } else {
+                        update(
+                            p.id,
+                            Change {
+                                folders: Some(
+                                    p.folders.into_iter().filter(|f| *f != path).collect(),
+                                ),
+                                ..Change::default()
+                            },
+                        )
+                    }
+                })
+        }
+        ["create", name, rest @ ..] => {
+            let (repository, paths) = match rest {
+                ["--repo", repo, paths @ ..] => (Some(repo.to_string()), paths),
+                paths => (None, paths),
             };
-            update_preference_at(&dir.join("projects.json"), BTreeSet::new, |mut projects| {
-                if action == "add" {
-                    projects.insert(path);
-                } else {
-                    projects.remove(&path);
-                }
-                projects
-            })?;
+            if paths.is_empty() || paths.iter().any(|p| p.starts_with('-')) {
+                return Err(io::Error::other(USAGE));
+            }
+            Some(ProjectEdit::Create {
+                name: name.to_string(),
+                repository,
+                folders: paths
+                    .iter()
+                    .map(|p| absolute(p))
+                    .collect::<io::Result<_>>()?,
+            })
         }
-        _ => {
-            return Err(io::Error::other(
-                "Usage: ox host project [list | add PATH | remove PATH]",
-            ));
+        ["rename", project, name] => Some(update(
+            find(project)?.id,
+            Change {
+                name: Some(name.to_string()),
+                ..Change::default()
+            },
+        )),
+        ["add-folder" | "remove-folder", project, paths @ ..] if !paths.is_empty() => {
+            let p = find(project)?;
+            let paths = paths
+                .iter()
+                .map(|p| absolute(p))
+                .collect::<io::Result<Vec<_>>>()?;
+            let folders = if args[0] == "add-folder" {
+                p.folders.iter().cloned().chain(paths).collect()
+            } else {
+                let paths: Vec<_> = paths
+                    .into_iter()
+                    .map(|p| p.canonicalize().unwrap_or(p))
+                    .collect();
+                p.folders
+                    .iter()
+                    .filter(|f| !paths.contains(f))
+                    .cloned()
+                    .collect()
+            };
+            Some(update(
+                p.id,
+                Change {
+                    folders: Some(folders),
+                    ..Change::default()
+                },
+            ))
         }
-    }
-    for path in registered(dir)? {
-        println!("{}", path.display());
-    }
+        ["set-repo", project, repo] => Some(update(
+            find(project)?.id,
+            Change {
+                repository: Some((*repo != "--clear").then(|| repo.to_string())),
+                ..Change::default()
+            },
+        )),
+        [action @ ("pin" | "unpin"), project] => Some(ProjectEdit::Pin {
+            project: find(project)?.id,
+            pinned: *action == "pin",
+        }),
+        ["delete", project] => Some(ProjectEdit::Delete {
+            project: find(project)?.id,
+        }),
+        _ => return Err(io::Error::other(USAGE)),
+    };
+    let projects = match edit {
+        Some(e) => self::edit(dir, e)?.1,
+        None => read(dir)?,
+    };
+    print!("{}", summary(&projects));
     Ok(())
+}
+
+fn summary(projects: &[Project]) -> String {
+    let mut out = String::new();
+    for p in projects {
+        out.push_str(&format!("{}  {}", p.name, p.id));
+        if p.pinned_at.is_some() {
+            out.push_str("  pinned");
+        }
+        out.push('\n');
+        if let Some(repository) = &p.repository {
+            out.push_str(&format!("  repository {repository}\n"));
+        }
+        for folder in &p.folders {
+            out.push_str(&format!("  {}\n", folder.display()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dir() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        (root, path)
+    }
+    fn mkdir(root: &Path, name: &str) -> PathBuf {
+        let p = root.join(name);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn create(name: &str, folders: &[&Path]) -> ProjectEdit {
+        ProjectEdit::Create {
+            name: name.into(),
+            repository: None,
+            folders: folders.iter().map(|f| f.to_path_buf()).collect(),
+        }
+    }
+    fn raw(state: &Path) -> Value {
+        serde_json::from_slice(&fs::read(state.join(FILE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_legacy_list_reads_as_projects_with_stable_ids_until_an_edit_saves_them() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let gone = root.join("gone");
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!([ox, gone])).unwrap(),
+        )
+        .unwrap();
+        let first = read(&state).unwrap();
+        assert_eq!(first, read(&state).unwrap(), "ids are stable across reads");
+        let [a, b] = first.as_slice() else {
+            panic!("one project per path")
+        };
+        assert_eq!((a.name.as_str(), &a.folders), ("ox", &vec![ox.clone()]));
+        assert_eq!(b.name, "gone");
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.repository, None, "a folder without git has no repository");
+        assert_eq!(
+            known(&config(&root), &state, BTreeSet::new()),
+            vec![ox.clone()],
+            "a missing legacy folder is not offered as a checkout"
+        );
+        assert!(raw(&state).is_array(), "reading never rewrites");
+
+        let (changed, after) = edit(
+            &state,
+            ProjectEdit::Pin {
+                project: a.id.clone(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(changed.as_deref(), Some(a.id.as_str()));
+        assert_eq!(after[0].id, a.id);
+        assert_eq!(after[1].id, b.id);
+        let saved = raw(&state);
+        assert_eq!(saved["version"], 2);
+        assert_eq!(saved["projects"][0]["id"], a.id.as_str());
+        assert_eq!(read(&state).unwrap(), after);
+    }
+
+    #[test]
+    fn fields_from_a_newer_ox_survive_an_edit() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!({
+                "version": 2,
+                "layout": {"order": ["p1"]},
+                "projects": [{
+                    "id": "p1",
+                    "name": "OX",
+                    "folders": [ox],
+                    "colour": "teal",
+                    "workers": {"max": 3, "hosts": ["a"]}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, projects) = edit(
+            &state,
+            update(
+                "p1",
+                Change {
+                    name: Some("OX core".into()),
+                    ..Change::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(projects[0].name, "OX core");
+        let saved = raw(&state);
+        assert_eq!(saved["layout"], json!({"order": ["p1"]}));
+        assert_eq!(saved["projects"][0]["colour"], "teal");
+        assert_eq!(
+            saved["projects"][0]["workers"],
+            json!({"max": 3, "hosts": ["a"]})
+        );
+        assert_eq!(saved["projects"][0]["name"], "OX core");
+    }
+
+    #[test]
+    fn a_corrupt_file_is_reported_and_kept() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        fs::write(state.join(FILE), b"{\"version\":2,\"projects\":[{").unwrap();
+        let message = read(&state).unwrap_err().to_string();
+        assert!(message.starts_with("OX cannot read "), "{message}");
+        assert!(message.ends_with("OX does not replace it."), "{message}");
+        let message = edit(&state, create("OX", &[&ox])).unwrap_err().to_string();
+        assert!(message.starts_with("OX cannot read "), "{message}");
+        assert_eq!(
+            fs::read(state.join(FILE)).unwrap(),
+            b"{\"version\":2,\"projects\":[{"
+        );
+        let (directory, errors) = listing(&config(&root), &state, BTreeSet::new());
+        assert!(directory.projects.is_empty());
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn creating_checks_names_folders_and_repositories() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let docs = mkdir(&root, "ox/docs");
+        let file = root.join("file");
+        fs::write(&file, b"").unwrap();
+        let fail = |e: ProjectEdit| edit(&state, e).unwrap_err().to_string();
+        assert_eq!(fail(create(" ", &[&ox])), "Give the project a name.");
+        assert_eq!(
+            fail(create("OX", &[])),
+            "Choose at least one folder for the project."
+        );
+        assert_eq!(
+            fail(create("OX", &[&file])),
+            format!("{} is not a folder on this host.", file.display())
+        );
+        assert_eq!(
+            fail(create("OX", &[Path::new("ox")])),
+            "ox is not an absolute path on this host."
+        );
+        assert_eq!(
+            fail(ProjectEdit::Create {
+                name: "OX".into(),
+                repository: Some("not a repo".into()),
+                folders: vec![ox.clone()],
+            }),
+            "OX cannot read not a repo as a repository. Use owner/repo or a Git URL."
+        );
+        assert!(!state.join(FILE).exists(), "a refused edit writes nothing");
+
+        let (id, projects) = edit(
+            &state,
+            ProjectEdit::Create {
+                name: " OX ".into(),
+                repository: Some("https://github.com/OxStack/ox.git".into()),
+                // The same folder twice, once through `..`, is one folder.
+                folders: vec![ox.clone(), docs.join("..")],
+            },
+        )
+        .unwrap();
+        let ox_project = &projects[0];
+        assert_eq!(id.as_deref(), Some(ox_project.id.as_str()));
+        assert_eq!(ox_project.name, "OX");
+        assert_eq!(ox_project.folders, std::slice::from_ref(&ox));
+        assert_eq!(
+            ox_project.repository.as_deref(),
+            Some("github.com/oxstack/ox")
+        );
+        assert_eq!(
+            ox_project.repository_id,
+            ox_host_service::checkout::repository("oxstack/ox").map(|r| r.id)
+        );
+        assert_eq!(
+            fail(create("Again", &[&ox])),
+            format!(
+                "{} already belongs to OX. A folder can be in one project only.",
+                ox.display()
+            )
+        );
+        let (_, projects) = edit(&state, create("Docs", &[&docs])).unwrap();
+        assert_eq!(projects.len(), 2, "a nested folder can be its own project");
+    }
+
+    #[test]
+    fn create_without_a_repository_reads_the_origin_remote() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&ox)
+                    .args(args)
+                    .env_remove("GIT_DIR")
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "git@github.com:OxStack/OX.git"]);
+        let (_, projects) = edit(&state, create("OX", &[&ox])).unwrap();
+        assert_eq!(
+            projects[0].repository.as_deref(),
+            Some("github.com/oxstack/ox")
+        );
+        assert_eq!(
+            projects[0].repository_id,
+            ox_host_service::checkout::repository_id(&ox)
+        );
+    }
+
+    #[test]
+    fn each_edit_changes_only_what_it_names() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let web = mkdir(&root, "ox-web");
+        let (id, _) = edit(&state, create("OX", &[&ox])).unwrap();
+        let id = id.unwrap();
+        let only = |projects: Vec<Project>| projects.into_iter().next().unwrap();
+
+        let p = only(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        name: Some("OX app".into()),
+                        repository: Some(Some("oxstack/ox".into())),
+                        folders: Some(vec![ox.clone(), web.clone()]),
+                        workers: Some(serde_json::from_value(json!({"future": 1})).unwrap()),
+                    },
+                ),
+            )
+            .unwrap()
+            .1,
+        );
+        assert_eq!(p.name, "OX app");
+        assert_eq!(p.repository.as_deref(), Some("github.com/oxstack/ox"));
+        assert_eq!(p.folders, [ox.clone(), web.clone()]);
+        assert_eq!(p.workers.unwrap().extra["future"], 1);
+
+        let p = only(edit(&state, update(&id, Change::default())).unwrap().1);
+        assert_eq!(p.name, "OX app", "an empty update changes nothing");
+        assert!(p.repository.is_some());
+
+        let p = only(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        repository: Some(None),
+                        ..Change::default()
+                    },
+                ),
+            )
+            .unwrap()
+            .1,
+        );
+        assert_eq!((p.repository, p.repository_id), (None, None));
+
+        let p = only(
+            edit(
+                &state,
+                ProjectEdit::Pin {
+                    project: id.clone(),
+                    pinned: true,
+                },
+            )
+            .unwrap()
+            .1,
+        );
+        let pinned = p.pinned_at.unwrap();
+        let p = only(
+            edit(
+                &state,
+                ProjectEdit::Pin {
+                    project: id.clone(),
+                    pinned: true,
+                },
+            )
+            .unwrap()
+            .1,
+        );
+        assert_eq!(p.pinned_at, Some(pinned), "pinning again keeps the order");
+        let p = only(
+            edit(
+                &state,
+                ProjectEdit::Pin {
+                    project: id.clone(),
+                    pinned: false,
+                },
+            )
+            .unwrap()
+            .1,
+        );
+        assert_eq!(p.pinned_at, None);
+
+        // A folder deleted from disk can stay in the project; a new one must exist.
+        fs::remove_dir(&web).unwrap();
+        let p = only(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        folders: Some(vec![web.clone(), ox.clone()]),
+                        ..Change::default()
+                    },
+                ),
+            )
+            .unwrap()
+            .1,
+        );
+        assert_eq!(p.folders, [web.clone(), ox.clone()]);
+        assert_eq!(
+            edit(
+                &state,
+                update(
+                    &id,
+                    Change {
+                        folders: Some(vec![]),
+                        ..Change::default()
+                    }
+                ),
+            )
+            .unwrap_err()
+            .to_string(),
+            "OX app needs at least one folder. Delete the project to remove it."
+        );
+
+        let (changed, projects) = edit(
+            &state,
+            ProjectEdit::Delete {
+                project: id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!((changed, projects.len()), (None, 0));
+        assert!(ox.is_dir(), "deleting a project leaves its folders");
+        assert_eq!(
+            edit(&state, ProjectEdit::Delete { project: id })
+                .unwrap_err()
+                .to_string(),
+            "That project no longer exists on this host."
+        );
+    }
+
+    #[test]
+    fn the_cli_keeps_add_and_remove_and_addresses_projects_by_name() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let web = mkdir(&root, "web");
+        let run = |args: &[&str]| {
+            cli(
+                &state,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let s = |p: &Path| p.to_str().unwrap().to_owned();
+        run(&["add", &s(&ox)]).unwrap();
+        run(&["add", &s(&ox)]).unwrap();
+        assert_eq!(read(&state).unwrap().len(), 1, "adding again is a no-op");
+        run(&["add-folder", "ox", &s(&web)]).unwrap();
+        run(&["rename", "ox", "OX"]).unwrap();
+        run(&["set-repo", "OX", "oxstack/ox"]).unwrap();
+        run(&["pin", "OX"]).unwrap();
+        let p = read(&state).unwrap().remove(0);
+        assert_eq!(p.name, "OX");
+        assert_eq!(p.folders, [ox.clone(), web.clone()]);
+        assert!(p.pinned_at.is_some());
+        assert_eq!(p.repository.as_deref(), Some("github.com/oxstack/ox"));
+        run(&["set-repo", &p.id, "--clear"]).unwrap();
+        assert_eq!(read(&state).unwrap()[0].repository, None);
+        assert_eq!(
+            summary(&read(&state).unwrap()),
+            format!(
+                "OX  {}  pinned\n  {}\n  {}\n",
+                p.id,
+                ox.display(),
+                web.display()
+            )
+        );
+        run(&["remove", &s(&ox)]).unwrap();
+        assert_eq!(read(&state).unwrap()[0].folders, std::slice::from_ref(&web));
+        run(&["remove", &s(&web)]).unwrap();
+        assert!(
+            read(&state).unwrap().is_empty(),
+            "the last folder deletes it"
+        );
+        run(&["remove", &s(&web)]).unwrap();
+
+        run(&["create", "Both", "--repo", "oxstack/ox", &s(&ox), &s(&web)]).unwrap();
+        assert_eq!(read(&state).unwrap()[0].folders, [ox.clone(), web.clone()]);
+        assert!(run(&["remove-folder", "Both", &s(&ox), &s(&web)]).is_err());
+        assert!(run(&["create", "Empty"]).is_err());
+        assert_eq!(
+            run(&["delete", "nothing"]).unwrap_err().to_string(),
+            "No project is called nothing."
+        );
+        run(&["unpin", "both"]).unwrap();
+        run(&["delete", "Both"]).unwrap();
+        assert!(read(&state).unwrap().is_empty());
+        assert!(run(&["bogus"]).is_err());
+    }
+
+    fn config(root: &Path) -> crate::runtime::RuntimeConfig {
+        crate::runtime::RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root.join("desktop"),
+        }
+    }
 }

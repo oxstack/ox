@@ -777,7 +777,8 @@ mod project_discovery_tests {
 
     #[test]
     fn a_directory_without_projects_keeps_the_earlier_shape() {
-        let old = serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":[]});
+        let old =
+            serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":[]});
         let directory: ProjectDirectory = serde_json::from_value(old.clone()).unwrap();
         assert!(directory.projects.is_empty());
         assert_eq!(serde_json::to_value(&directory).unwrap(), old);
@@ -851,7 +852,9 @@ mod project_discovery_tests {
         );
         let reply = serde_json::json!({"type":"projects","id":"e1","project":"p1","projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]});
         let parsed: Server = serde_json::from_value(reply.clone()).unwrap();
-        assert!(matches!(&parsed, Server::Projects { project: Some(p), projects, .. } if p == "p1" && projects.len() == 1));
+        assert!(
+            matches!(&parsed, Server::Projects { project: Some(p), projects, .. } if p == "p1" && projects.len() == 1)
+        );
         assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
         let deleted = serde_json::json!({"type":"projects","id":"e7","projects":[]});
         let parsed: Server = serde_json::from_value(deleted.clone()).unwrap();
