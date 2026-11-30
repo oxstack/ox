@@ -7,6 +7,7 @@
 //! tests and validates changes. API key values stay on the host.
 use crate::provider_setup::ProviderPreset;
 use crate::{
+    arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::keyboard,
     provider_setup::{
@@ -701,6 +702,18 @@ impl Providers {
                 cx,
             ))
             .child(self.model_input_types(editor, fields_disabled, cx))
+            .when_some(
+                self.message.as_ref().filter(|message| !message.success),
+                |form, message| {
+                    form.child(arcade::banner(
+                        Palette::get(cx),
+                        Tone::Error,
+                        "MODEL SETTINGS",
+                        message.text.clone(),
+                        cx,
+                    ))
+                },
+            )
             .child(
                 button("save-static-model", "Save model settings")
                     .primary()
@@ -898,6 +911,12 @@ impl Render for Providers {
                 .child(catalog.clone());
         }
         let busy = self.busy;
+        let message = self.message.as_ref().filter(|message| {
+            message.success
+                || self.model_editor.is_none()
+                || !self.loaded
+                || !self.registry_readable
+        });
         let mut view = scroll("providers")
             .child(
                 div()
@@ -905,7 +924,7 @@ impl Render for Providers {
                     .text_color(cx.theme().muted_foreground)
                     .child("API keys stay on the host. Connection tests use the provider settings saved there."),
             )
-            .when_some(self.message.as_ref(), |view, message| {
+            .when_some(message, |view, message| {
                 view.child(
                     div()
                         .text_sm()
