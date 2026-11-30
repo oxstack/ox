@@ -587,7 +587,7 @@ fn context_window(text: &str) -> Result<Option<i64>, String> {
         .ok()
         .filter(|value| *value > 0)
         .map(Some)
-        .ok_or_else(|| "Enter a positive whole number for the context window.".into())
+        .ok_or_else(|| "Context needs a whole number above 0.".into())
 }
 
 /// The host's rule for a provider table key.

@@ -26,7 +26,7 @@ use gpui_component::{
 };
 use ox_desk_core::settings_protocol::{
     self as protocol,
-    model::{Legacy, Outcome, Snapshot, looks_like_credential},
+    model::{Legacy, Outcome, Snapshot},
 };
 use ox_host_web::client::{self, PairedClient};
 use std::collections::BTreeMap;
@@ -648,10 +648,6 @@ impl Providers {
         let stale = self.revision != editor.revision;
         let fields_disabled = self.busy || stale;
         let error = self.message.as_ref().filter(|message| !message.success);
-        let alias_may_be_credential = editor
-            .alias
-            .as_ref()
-            .is_some_and(|alias| looks_like_credential(alias.read(cx).value().trim()));
         let removable = match &editor.target {
             ModelTarget::Existing(model) if self.model_removal_request(editor).is_some() => {
                 Some(model.clone())
@@ -685,7 +681,7 @@ impl Providers {
                 Some(alias) => form
                     .child(field("Model alias (optional)", alias, fields_disabled, cx))
                     .child(hint(
-                        "Leave blank for the default provider/model alias.",
+                        "Leave blank for the default alias. Enter keys in Provider API keys.",
                         cx,
                     ))
                     .when(
@@ -713,15 +709,6 @@ impl Providers {
                     Tone::Error,
                     "MODEL SETTINGS",
                     message.text.clone(),
-                    cx,
-                ))
-            })
-            .when(error.is_none() && alias_may_be_credential, |form| {
-                form.child(arcade::banner(
-                    Palette::get(cx),
-                    Tone::Warning,
-                    "CHECK ALIAS",
-                    "Enter API keys in Provider API keys. The host treats aliases with this pattern as private in this editor.",
                     cx,
                 ))
             })

@@ -2,10 +2,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[path = "../credential_shape.rs"]
-mod credential_shape;
-pub use credential_shape::looks_like_credential;
-
 macro_rules! keys {
     ($($key:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone,Copy,Debug,PartialEq,Eq,Ord,PartialOrd,Serialize,Deserialize)]
