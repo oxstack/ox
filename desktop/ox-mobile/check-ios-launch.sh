@@ -5,6 +5,13 @@ app="${1:?Provide the simulator app bundle}"
 artifacts="${2:?Provide an absolute directory for launch logs}"
 mkdir -p "$artifacts"
 bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
+# LC_MAIN must request the 1008 KiB stack used by the device in the Settings
+# crash report. Keep this in force for every screen checked below.
+xcrun otool -l "$app/OXGPUIProbe" > "$artifacts/load-commands.txt"
+if ! awk '$1 == "stacksize" && $2 == 1032192 { found = 1 } END { exit !found }' "$artifacts/load-commands.txt"; then
+  echo 'The simulator executable must use a 1008 KiB main-thread stack.' >&2
+  exit 1
+fi
 # Give each check a fresh, unpaired phone. The runner's default device set
 # can contain stale iPhone/Watch pairs that abort simctl before app launch.
 device_set="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ox-ios-device-set.XXXXXX")"
@@ -81,8 +88,9 @@ check_launch() {
 
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
+check_launch settings 'OX Mobile Settings opened and drew after a tap' --settings-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
 check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
 check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
 check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
-echo 'OX Mobile reached the pairing screen, checked Keychain, laid out the native editor, and verified OX Arcade gallery screens.'
+echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, and verified OX Arcade gallery screens.'
