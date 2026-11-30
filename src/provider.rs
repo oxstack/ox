@@ -24,6 +24,9 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use toml_edit::{Document, Item, TableLike};
 
 use crate::catalog::ModelSpec;
+#[path = "credential_shape.rs"]
+mod credential_shape;
+pub use credential_shape::looks_like_credential;
 
 pub type RelayError = Box<dyn Error + Send + Sync>;
 
@@ -60,16 +63,6 @@ pub fn credential_env_error(name: &str) -> Option<&'static str> {
         }
         _ => None,
     }
-}
-
-pub fn looks_like_credential(value: &str) -> bool {
-    ["sk-", "sk_", "oc_sk_", "xox", "ghp_", "github_pat_", "aiza"]
-        .iter()
-        .any(|prefix| {
-            value
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        })
 }
 
 const MAX_PROVIDER_KEY_BYTES: usize = 64;
