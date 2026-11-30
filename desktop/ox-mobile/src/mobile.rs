@@ -5201,8 +5201,14 @@ impl Mobile {
         bottom: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        // The TalkBack conversation panel is a system dialog with its own
+        // field and keyboard; nothing behind it may compete for focus.
         #[cfg(target_os = "android")]
-        let visible = self.keyboard_px > 0;
+        let visible = self.keyboard_px > 0
+            && !self
+                .native_transcript_entry
+                .as_ref()
+                .is_some_and(native_transcript::Entry::is_open);
         #[cfg(target_os = "ios")]
         let visible = gpui_mobile::keyboard_height() > 0.0;
         if !crate::keyboard_dismiss::done_bar(self.field_focused(window, cx), visible) {
