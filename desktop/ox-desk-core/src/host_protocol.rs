@@ -178,6 +178,12 @@ pub enum Client {
     ListProcesses {
         id: String,
     },
+    /// Change the projects defined on this host. Send only to a host that lists `PROJECTS`.
+    /// Answered by `Server::Projects` or `Server::Error { id: Some(id) }`.
+    EditProject {
+        id: String,
+        edit: ProjectEdit,
+    },
     /// The parent-agent tools of such a gateway.
     WorkerCall {
         id: String,
@@ -327,8 +333,101 @@ pub struct ProjectCheckout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectDirectory {
+    /// Every checkout the host knows: workspace history, project folders and session scopes.
+    /// A client that reads `projects` shows a checkout outside every project folder as an
+    /// unassigned folder (`crate::projects::unassigned`).
     pub checkouts: Vec<ProjectCheckout>,
     pub routes: Vec<Route>,
+    /// The projects defined on this host. Filled for `ProjectQuery::List` by hosts that
+    /// advertise `PROJECTS`; older hosts omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<Project>,
+}
+
+/// Hosts that store defined projects and accept `Client::EditProject`.
+pub const PROJECTS: &str = "projects";
+
+/// A project defined on one host: a name, an optional repository and the folders it covers.
+/// A session belongs to the project with the longest folder that contains its working
+/// directory (`crate::projects::owner`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Project {
+    /// Stable and opaque. Unique on its host only.
+    pub id: String,
+    pub name: String,
+    /// For display, such as `github.com/owner/repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// The `ox-repository-v1` identity of `repository`, equal to `ProjectCheckout::repository`
+    /// for a checkout of it, so clients can match projects across hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
+    /// Absolute paths on the reporting host. Never empty.
+    pub folders: Vec<PathBuf>,
+    /// Unix milliseconds when the project was pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<ProjectWorkers>,
+}
+
+/// Worker rules for a project. Reserved: no field is defined yet, and the fields a newer
+/// host or client writes are kept unchanged through every edit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectWorkers {
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// A change to the projects defined on a host. Answered by `Server::Projects`, or by
+/// `Server::Error` with the request id and a sentence for the user. Deleting a project
+/// removes only its definition, never files or sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectEdit {
+    /// Without a repository the host reads the first folder's `origin` remote.
+    Create {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<String>,
+        folders: Vec<PathBuf>,
+    },
+    /// Changes only the fields that are present. `repository: null` clears it.
+    Update {
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+        repository: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folders: Option<Vec<PathBuf>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workers: Option<ProjectWorkers>,
+    },
+    Pin {
+        project: String,
+        pinned: bool,
+    },
+    Delete {
+        project: String,
+    },
+}
+
+/// Distinguishes a field set to null from a missing one.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -410,6 +509,14 @@ pub enum Server {
     Processes {
         id: String,
         processes: Vec<ProcessView>,
+    },
+    /// Every project defined on the host after an edit. Answers `Client::EditProject`;
+    /// `project` names the project created or changed, and is absent after a delete.
+    Projects {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        projects: Vec<Project>,
     },
     Error {
         id: Option<String>,
@@ -666,5 +773,88 @@ mod project_discovery_tests {
             }
         ));
         assert_eq!(serde_json::to_value(reply).unwrap(), end);
+    }
+
+    #[test]
+    fn a_directory_without_projects_keeps_the_earlier_shape() {
+        let old = serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":[]});
+        let directory: ProjectDirectory = serde_json::from_value(old.clone()).unwrap();
+        assert!(directory.projects.is_empty());
+        assert_eq!(serde_json::to_value(&directory).unwrap(), old);
+    }
+
+    #[test]
+    fn a_directory_lists_defined_projects() {
+        let frame = serde_json::json!({
+            "checkouts": [],
+            "routes": [],
+            "projects": [{
+                "id": "p1",
+                "name": "OX",
+                "repository": "github.com/oxstack/ox",
+                "repository_id": "abc",
+                "folders": ["/w/ox"],
+                "pinned_at": 1700000000000u64,
+                "workers": {"future_rule": [1, 2]}
+            }, {"id": "p2", "name": "Notes", "folders": ["/w/notes", "/w/more"]}]
+        });
+        let directory: ProjectDirectory = serde_json::from_value(frame.clone()).unwrap();
+        let [ox, notes] = directory.projects.as_slice() else {
+            panic!("two projects");
+        };
+        assert_eq!(ox.pinned_at, Some(1_700_000_000_000));
+        assert_eq!(
+            ox.workers.as_ref().unwrap().extra["future_rule"],
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(notes.repository, None);
+        assert_eq!(notes.workers, None);
+        assert_eq!(serde_json::to_value(&directory).unwrap(), frame);
+    }
+
+    #[test]
+    fn project_edits_have_a_stable_wire_format() {
+        let cases = [
+            serde_json::json!({"type":"edit_project","id":"e1","edit":{"type":"create","name":"OX","folders":["/w/ox"]}}),
+            serde_json::json!({"type":"edit_project","id":"e2","edit":{"type":"create","name":"OX","repository":"oxstack/ox","folders":["/w/ox","/w/ox-docs"]}}),
+            serde_json::json!({"type":"edit_project","id":"e3","edit":{"type":"update","project":"p1","name":"Renamed"}}),
+            serde_json::json!({"type":"edit_project","id":"e4","edit":{"type":"update","project":"p1","repository":null}}),
+            serde_json::json!({"type":"edit_project","id":"e5","edit":{"type":"update","project":"p1","repository":"github.com/a/b","folders":["/w/b"],"workers":{"x":true}}}),
+            serde_json::json!({"type":"edit_project","id":"e6","edit":{"type":"pin","project":"p1","pinned":true}}),
+            serde_json::json!({"type":"edit_project","id":"e7","edit":{"type":"delete","project":"p1"}}),
+        ];
+        for frame in cases {
+            let client: Client = serde_json::from_value(frame.clone()).unwrap();
+            assert!(client.supported_by(MIN_VERSION));
+            assert_eq!(serde_json::to_value(&client).unwrap(), frame);
+        }
+        let Client::EditProject {
+            edit: ProjectEdit::Update { repository, .. },
+            ..
+        } = serde_json::from_value(serde_json::json!({"type":"edit_project","id":"e","edit":{"type":"update","project":"p1"}})).unwrap()
+        else {
+            panic!("update");
+        };
+        assert_eq!(repository, None, "a missing repository is left unchanged");
+        let Client::EditProject {
+            edit: ProjectEdit::Update { repository, .. },
+            ..
+        } = serde_json::from_value(serde_json::json!({"type":"edit_project","id":"e","edit":{"type":"update","project":"p1","repository":null}})).unwrap()
+        else {
+            panic!("update");
+        };
+        assert_eq!(repository, Some(None), "null clears the repository");
+        assert!(
+            serde_json::from_value::<Client>(serde_json::json!({"type":"edit_project","id":"e","edit":{"type":"delete","project":"p1","files":true}}))
+                .is_err(),
+            "an edit this host cannot carry out is refused, not half applied"
+        );
+        let reply = serde_json::json!({"type":"projects","id":"e1","project":"p1","projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]});
+        let parsed: Server = serde_json::from_value(reply.clone()).unwrap();
+        assert!(matches!(&parsed, Server::Projects { project: Some(p), projects, .. } if p == "p1" && projects.len() == 1));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+        let deleted = serde_json::json!({"type":"projects","id":"e7","projects":[]});
+        let parsed: Server = serde_json::from_value(deleted.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), deleted);
     }
 }
