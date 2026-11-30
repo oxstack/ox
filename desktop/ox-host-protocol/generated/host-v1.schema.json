@@ -1509,6 +1509,15 @@
             "id": {
               "type": "string"
             },
+            "revision": {
+              "description": "The `revision` the client last saw. When it differs from the host's, the edit\nis refused with \"Projects changed on the host. Refresh and try again.\" and\nnothing changes. Omit it to apply the edit to whatever the host has.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "type": {
               "const": "edit_project",
               "type": "string"
@@ -2598,6 +2607,15 @@
             "null"
           ]
         },
+        "projects_revision": {
+          "description": "The revision of the host's projects file, raised by every saved edit. 0 before the\nfirst save. Filled with `projects` for `ProjectQuery::List`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "routes": {
           "items": {
             "$ref": "#/$defs/Route"
@@ -2809,7 +2827,7 @@
     },
     "ProjectWorkers": {
       "additionalProperties": true,
-      "description": "Worker rules for a project. They govern the OX workers started from a session whose\nworking directory the project owns (`crate::projects::owner`). Every field is optional;\na missing field leaves the host's behaviour as it is without project rules. Fields a\nnewer host or client writes are kept unchanged through every edit.\n\nPrecedence for each setting: an explicit value in the worker request, then this rule,\nthen the repository's `codeox.toml`, then the host's global configuration or\nenvironment, then the built-in default.",
+      "description": "Worker rules for a project. They govern the OX workers started from a session whose\nworking directory is in the project's folders. With nested projects each setting\ncomes from the innermost project that sets it (`crate::projects::owners`), and\n`yolo_grant: true` on any of them grants. Every field is optional;\na missing field leaves the host's behaviour as it is without project rules. Fields a\nnewer host or client writes are kept unchanged through every edit.\n\nPrecedence for each setting: an explicit value in the worker request, then this rule,\nthen the repository's `codeox.toml`, then the host's global configuration or\nenvironment, then the built-in default.",
       "properties": {
         "allowed_routes": {
           "description": "Guardrail, opt-in: the only routes an agent may start workers on. Never empty when\nset. A worker the operator starts from a client is not limited by it.",
@@ -3609,6 +3627,15 @@
                 "$ref": "#/$defs/Project"
               },
               "type": "array"
+            },
+            "revision": {
+              "description": "The projects file's revision after this edit. A reply with a lower revision\nthan one already seen is out of date.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "type": {
               "const": "projects",

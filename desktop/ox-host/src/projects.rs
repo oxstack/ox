@@ -163,9 +163,8 @@ pub(crate) fn load(dir: &Path) -> io::Result<Snapshot> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
     type Key = (u64, u64, u64, i64, i64);
-    static CACHE: OnceLock<
-        Mutex<std::collections::HashMap<PathBuf, (Key, Result<Snapshot, String>)>>,
-    > = OnceLock::new();
+    type Cache = std::collections::HashMap<PathBuf, (Key, Result<Snapshot, String>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let path = dir.join(FILE);
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
