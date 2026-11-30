@@ -10,43 +10,101 @@ use ox_desk_core::{
     runtime::Route,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-/// The rules that govern workers started from one parent session.
+/// The rules that govern workers started from one parent session: for each setting, the
+/// innermost project around the session that sets it.
 #[derive(Clone, Debug)]
 pub(crate) struct Governing {
+    /// The innermost project around the session.
     pub id: String,
     pub name: String,
     pub workers: ProjectWorkers,
+    /// The name of the project each setting came from, by setting name.
+    pub from: BTreeMap<String, String>,
 }
 
-/// The project owning `cwd`, the parent session's working directory, when it has worker
-/// rules. A file OX cannot read is an error: a guardrail the user set is never dropped
-/// silently.
+/// The rules for a session working in `cwd`, the parent session's working directory, or
+/// None when no project around it sets any. A file OX cannot read is an error: a
+/// guardrail the user set is never dropped silently.
 pub(crate) fn governing(state_dir: &Path, cwd: &Path) -> Result<Option<Governing>, String> {
     let projects = crate::projects::read(state_dir).map_err(|e| e.to_string())?;
     Ok(of(&projects, cwd))
 }
 
+/// Resolves each setting through the projects around `cwd`, innermost first: a nested
+/// project's value wins, and a setting it leaves out comes from the next project out.
+/// Placement is resolved key by key. `yolo_grant: true` on any of them grants.
 pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
-    let owner = rules::owner(projects, cwd).or_else(|| {
-        cwd.canonicalize()
-            .ok()
-            .and_then(|c| rules::owner(projects, &c))
-    })?;
-    let workers = owner.workers.clone()?;
-    Some(Governing {
-        id: owner.id.clone(),
-        name: owner.name.clone(),
-        workers,
+    let mut owners = rules::owners(projects, cwd);
+    if owners.is_empty()
+        && let Ok(canonical) = cwd.canonicalize()
+    {
+        owners = rules::owners(projects, &canonical);
+    }
+    let innermost = owners.first()?;
+    let mut merged = ProjectWorkers::default();
+    let mut from = BTreeMap::new();
+    let mut any = false;
+    fn take<T: Clone>(
+        slot: &mut Option<T>,
+        value: &Option<T>,
+        key: &str,
+        name: &str,
+        from: &mut BTreeMap<String, String>,
+    ) {
+        if slot.is_none() && value.is_some() {
+            *slot = value.clone();
+            from.insert(key.to_owned(), name.to_owned());
+        }
+    }
+    for p in &owners {
+        let Some(w) = &p.workers else { continue };
+        any = true;
+        let n = p.name.as_str();
+        if let Some(placement) = &w.placement {
+            let into = merged.placement.get_or_insert_with(Default::default);
+            take(&mut into.default, &placement.default, "placement.default", n, &mut from);
+            take(&mut into.os, &placement.os, "placement.os", n, &mut from);
+            for (rule, host) in &placement.named {
+                if !into.named.contains_key(rule) {
+                    into.named.insert(rule.clone(), host.clone());
+                    from.insert(format!("placement.{rule}"), n.to_owned());
+                }
+            }
+        }
+        take(&mut merged.results, &w.results, "results", n, &mut from);
+        take(&mut merged.result_max_age_days, &w.result_max_age_days, "result_max_age_days", n, &mut from);
+        take(&mut merged.default_route, &w.default_route, "default_route", n, &mut from);
+        take(&mut merged.default_max_minutes, &w.default_max_minutes, "default_max_minutes", n, &mut from);
+        take(&mut merged.allowed_routes, &w.allowed_routes, "allowed_routes", n, &mut from);
+        take(&mut merged.max_permission, &w.max_permission, "max_permission", n, &mut from);
+        take(&mut merged.max_per_parent, &w.max_per_parent, "max_per_parent", n, &mut from);
+        take(&mut merged.approvals, &w.approvals, "approvals", n, &mut from);
+        if w.yolo_grant == Some(true) && merged.yolo_grant != Some(true) {
+            merged.yolo_grant = Some(true);
+            from.insert("yolo_grant".into(), n.to_owned());
+        } else {
+            take(&mut merged.yolo_grant, &w.yolo_grant, "yolo_grant", n, &mut from);
+        }
+    }
+    any.then(|| Governing {
+        id: innermost.id.clone(),
+        name: innermost.name.clone(),
+        workers: merged,
+        from,
     })
 }
 
 impl Governing {
+    /// The project a setting came from, for messages.
+    pub fn source(&self, key: &str) -> &str {
+        self.from.get(key).map_or(self.name.as_str(), String::as_str)
+    }
     fn change(&self, key: &str) -> String {
         format!(
             "Change it in the project's worker rules, or run `ox host project workers {} unset {key}`.",
-            shell_word(&self.name)
+            shell_word(self.source(key))
         )
     }
     /// The project's placement keys, for `worker_placement::rule_with`.
@@ -68,7 +126,7 @@ impl Governing {
         }
         Err(format!(
             "Project {} allows agents to start workers only on {}, not {}. Choose one of those routes. {}",
-            self.name,
+            self.source("allowed_routes"),
             allowed
                 .iter()
                 .map(rules::route_text)
@@ -89,7 +147,7 @@ impl Governing {
         {
             return Err(format!(
                 "Project {} lets agents start workers up to {}, so {} is refused. Request {} or lower, or omit the mode to inherit up to that. {}",
-                self.name,
+                self.source("max_permission"),
                 max.name(),
                 level.name(),
                 max.name(),
@@ -105,7 +163,7 @@ impl Governing {
                 n as usize,
                 format!(
                     "The limit is max_per_parent of project {}. {}",
-                    self.name,
+                    self.source("max_per_parent"),
                     self.change("max_per_parent")
                 ),
             )
@@ -132,6 +190,10 @@ impl Governing {
     pub fn report(&self) -> Value {
         let w = &self.workers;
         let mut out = json!({"project": self.name, "project_id": self.id});
+        if self.from.values().any(|n| *n != self.name) {
+            // Settings an enclosing project supplies name it.
+            out["set_by"] = json!(self.from);
+        }
         if let Some(r) = &w.default_route {
             out["default_route"] = json!(r);
             out["default_route_note"] =
@@ -371,6 +433,7 @@ mod tests {
             id: "p1".into(),
             name: "OX".into(),
             workers: serde_json::from_value(workers).unwrap(),
+            from: BTreeMap::new(),
         }
     }
 

@@ -3,7 +3,7 @@
 //! The unreadable file is copied to `projects.json.broken-<unix ms>` first and never
 //! touched again. Every project with a name or id and at least one absolute folder is
 //! kept; a field that cannot be read is dropped alone, and each drop is reported.
-use super::{Current, FILE, OnDisk, Stored, VERSION, legacy, read};
+use super::{Current, FILE, OnDisk, Saved, Stored, VERSION, legacy, load, parse};
 use ox_desk_core::{
     host_protocol::{Project, ProjectWorkers},
     projects as rules,
@@ -17,9 +17,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Repairs the projects file in `dir`. A readable file is left as it is and no notes
-/// are returned. Otherwise returns the saved projects and a sentence for each change.
-pub(crate) fn repair(dir: &Path) -> io::Result<(Vec<Project>, Vec<String>)> {
+/// Repairs the projects file in `dir`. A file OX can read and use is left as it is and
+/// no notes are returned. Otherwise returns the saved projects and a sentence for each
+/// change.
+pub(crate) fn repair(dir: &Path) -> io::Result<Saved> {
     let path = dir.join(FILE);
     fs::create_dir_all(dir)?;
     // The same lock every edit takes, so no edit runs between the read and the write.
@@ -30,25 +31,46 @@ pub(crate) fn repair(dir: &Path) -> io::Result<(Vec<Project>, Vec<String>)> {
         .truncate(false)
         .open(path.with_extension("lock"))?;
     lock.lock()?;
+    let unchanged = |dir: &Path| {
+        load(dir).map(|s| Saved {
+            changed: None,
+            projects: s.projects,
+            notes: Vec::new(),
+            revision: s.revision,
+        })
+    };
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return unchanged(dir),
         Err(e) => return Err(e),
     };
-    if serde_json::from_slice::<OnDisk>(&bytes).is_ok() {
-        return Ok((read(dir)?, Vec::new()));
+    if parse(&path, &bytes, false).is_ok() {
+        return unchanged(dir);
     }
     let backup = keep(dir, &bytes)?;
     let mut notes = vec![format!(
         "OX kept the unreadable projects file as {}.",
         backup.display()
     )];
-    let current = salvage(&bytes, &mut notes, || {
+    let mut current = salvage(&bytes, &mut notes, || {
         uuid::Uuid::new_v4().simple().to_string()
     });
+    // Later than any revision a client could have seen of the old file.
+    current.revision = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("revision").and_then(Value::as_u64))
+        .unwrap_or(0)
+        + 1;
+    let projects = current.projects.iter().map(|s| s.project.clone()).collect();
+    let revision = current.revision;
     write_json(&path, &OnDisk::Current(current))?;
     drop(lock);
-    Ok((read(dir)?, notes))
+    Ok(Saved {
+        changed: None,
+        projects,
+        notes,
+        revision,
+    })
 }
 
 /// Writes `bytes` to a new `projects.json.broken-<ms>`, never over an existing file.
@@ -82,6 +104,7 @@ pub(super) fn salvage(
 ) -> Current {
     let mut current = Current {
         version: VERSION,
+        revision: 0,
         projects: Vec::new(),
         extra: Map::new(),
     };
@@ -101,7 +124,7 @@ pub(super) fn salvage(
             for path in paths {
                 match path.as_str().map(PathBuf::from) {
                     Some(p) if p.is_absolute() => current.projects.push(Stored {
-                        project: legacy(p),
+                        project: legacy(p, false),
                         extra: Map::new(),
                     }),
                     _ => notes.push(format!(
@@ -114,6 +137,7 @@ pub(super) fn salvage(
         Value::Object(mut top) => {
             let projects = top.remove("projects");
             top.remove("version");
+            top.remove("revision");
             current.extra = top;
             match projects {
                 Some(Value::Array(list)) => list,
@@ -158,7 +182,8 @@ fn project(
         _ => None,
     };
     let id = text(fields.remove("id"));
-    let name = text(fields.remove("name")).and_then(|n| rules::name(&n).ok());
+    let saved_name = text(fields.remove("name"));
+    let name = saved_name.as_deref().and_then(|n| rules::name(n).ok());
     let label = name
         .clone()
         .or_else(|| id.clone())
@@ -183,7 +208,15 @@ fn project(
         ));
         return None;
     }
-    let name = name.unwrap_or_else(|| rules::folder_name(&folders[0]));
+    let name = name.unwrap_or_else(|| {
+        let named = rules::folder_name(&folders[0]);
+        if let Some(saved) = &saved_name {
+            notes.push(format!(
+                "{named}: renamed from {saved:?}, which a project name cannot be."
+            ));
+        }
+        named
+    });
     let id = id.unwrap_or_else(|| {
         notes.push(format!("{name}: had no id and was given a new one."));
         new_id()
@@ -328,16 +361,21 @@ fn finish(
         }
         true
     });
-    debug_assert!(
-        rules::validate(
-            &current
-                .projects
-                .iter()
-                .map(|s| s.project.clone())
-                .collect::<Vec<_>>()
-        )
-        .is_ok()
-    );
+    // Anything the steps above missed: keep a project only when the set stays valid.
+    let mut kept: Vec<Stored> = Vec::new();
+    for stored in std::mem::take(&mut current.projects) {
+        let mut all: Vec<Project> = kept.iter().map(|s| s.project.clone()).collect();
+        all.push(stored.project.clone());
+        match rules::validate(&all) {
+            Ok(()) => kept.push(stored),
+            Err(e) => notes.push(format!(
+                "{}: removed the project, {}",
+                stored.project.name,
+                e.trim_end_matches('.').to_owned() + "."
+            )),
+        }
+    }
+    current.projects = kept;
     current
 }
 

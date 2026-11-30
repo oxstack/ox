@@ -25,13 +25,13 @@ impl Host {
         }
     }
 
-    /// Take the projects the host reported after an edit made anywhere in this window.
-    pub(crate) fn take_defined(&mut self, projects: Vec<Project>, cx: &mut Context<Self>) {
+    /// Take the projects the host reported after an edit made anywhere in this window,
+    /// unless a newer listing is already held.
+    pub(crate) fn take_defined(&mut self, edited: &crate::defined::Edited, cx: &mut Context<Self>) {
         self.discovery.defined_request = self.discovery.defined_request.wrapping_add(1);
         if let Some(defined) = &mut self.discovery.defined
-            && defined.projects != projects
+            && defined.take(edited)
         {
-            defined.projects = projects;
             self.publish_defined(cx);
             self.discovery.revision += 1;
             self.fleet_tree.revision = u64::MAX;
@@ -51,8 +51,13 @@ impl Host {
         cx.spawn(async move |this, cx| {
             if let Ok(Some(defined)) = task.await {
                 let _ = this.update(cx, |s, cx| {
-                    if s.discovery.defined_request == request {
-                        s.take_defined(defined.projects, cx);
+                    if s.discovery.defined_request == request
+                        && crate::defined::take_listing(&mut s.discovery.defined, Some(defined))
+                    {
+                        s.publish_defined(cx);
+                        s.discovery.revision += 1;
+                        s.fleet_tree.revision = u64::MAX;
+                        cx.notify();
                     }
                 });
             }
@@ -64,23 +69,16 @@ impl Host {
     /// a refusal shows the host's sentence in the sidebar message.
     pub(super) fn edit_defined(&mut self, edit: ProjectEdit, cx: &mut Context<Self>) {
         let link = self.link.clone();
-        let host = link.remote().map(|h| h.id.clone());
-        let workspace = self.workspace.clone();
-        let task = cx.background_spawn(async move { link.edit_project(edit) });
+        let revision = self.discovery.defined.as_ref().and_then(|d| d.revision);
+        let task = cx.background_spawn(async move { link.edit_project(edit, revision) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             match result {
-                Ok(projects) => {
-                    let shared = workspace.as_ref().is_some_and(|ws| {
-                        ws.update(cx, |ws, cx| ws.defined_changed(&host, projects.clone(), cx))
-                            .is_ok()
-                    });
-                    if !shared {
-                        let _ = this.update(cx, |s, cx| s.take_defined(projects, cx));
-                    }
-                }
+                Ok(edited) => Self::share_defined(&this, edited, cx),
                 Err(error) => {
                     let _ = this.update(cx, |s, cx| {
+                        // A stale refusal means another client edited first: read again.
+                        s.refresh_defined(cx);
                         s.message = Some(error.to_string());
                         cx.notify();
                     });
@@ -88,6 +86,22 @@ impl Host {
             }
         })
         .detach();
+    }
+
+    /// Show an edit's answer in this window's sidebar, Projects page and fleet tree.
+    fn share_defined(this: &WeakEntity<Self>, edited: crate::defined::Edited, cx: &mut AsyncApp) {
+        let Ok((workspace, host)) = this.read_with(cx, |s, _| {
+            (s.workspace.clone(), s.link.remote().map(|h| h.id.clone()))
+        }) else {
+            return;
+        };
+        let shared = workspace.as_ref().is_some_and(|ws| {
+            ws.update(cx, |ws, cx| ws.defined_changed(&host, &edited, cx))
+                .is_ok()
+        });
+        if !shared {
+            let _ = this.update(cx, |s, cx| s.take_defined(&edited, cx));
+        }
     }
 
     /// Start a thread outside every project: the host makes a folder for it, and it opens
@@ -170,29 +184,19 @@ impl Host {
         }
         cx.notify();
         let link = self.link.clone();
-        let host = link.remote().map(|h| h.id.clone());
-        let workspace = self.workspace.clone();
-        let task =
-            cx.background_spawn(async move { link.edit_project_noted(crate::defined::repair()) });
+        let revision = self.discovery.defined.as_ref().and_then(|d| d.revision);
+        let task = cx
+            .background_spawn(async move { link.edit_project(crate::defined::repair(), revision) });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let projects = match result {
-                Ok((projects, notes)) => {
-                    let _ = this.update(cx, |s, _| s.discovery.repair.finish(Ok(notes)));
-                    Some(projects)
+            match task.await {
+                Ok(edited) => {
+                    let _ = this.update(cx, |s, _| {
+                        s.discovery.repair.finish(Ok(edited.notes.clone()))
+                    });
+                    Self::share_defined(&this, edited, cx);
                 }
                 Err(e) => {
                     let _ = this.update(cx, |s, _| s.discovery.repair.finish(Err(e.to_string())));
-                    None
-                }
-            };
-            if let Some(projects) = projects {
-                let shared = workspace.as_ref().is_some_and(|ws| {
-                    ws.update(cx, |ws, cx| ws.defined_changed(&host, projects.clone(), cx))
-                        .is_ok()
-                });
-                if !shared {
-                    let _ = this.update(cx, |s, cx| s.take_defined(projects, cx));
                 }
             }
             // The listing says whether the file reads now.
@@ -235,16 +239,17 @@ impl Host {
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
             others: defined.projects.clone(),
+            revision: defined.revision,
         };
         let workspace = self.workspace.clone();
         let this = cx.weak_entity();
-        let saved = move |projects: Vec<Project>, cx: &mut App| {
+        let saved = move |edited: &crate::defined::Edited, cx: &mut App| {
             let shared = workspace.as_ref().is_some_and(|ws| {
-                ws.update(cx, |ws, cx| ws.defined_changed(&host, projects.clone(), cx))
+                ws.update(cx, |ws, cx| ws.defined_changed(&host, edited, cx))
                     .is_ok()
             });
             if !shared {
-                let _ = this.update(cx, |s, cx| s.take_defined(projects, cx));
+                let _ = this.update(cx, |s, cx| s.take_defined(edited, cx));
             }
         };
         let mode = match project {

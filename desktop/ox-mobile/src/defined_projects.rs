@@ -8,7 +8,7 @@ use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
         PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit, ProjectPlacement,
-        ProjectResults, ProjectWorkers, SCRATCH, Scope, Server,
+        ProjectResults, ProjectWorkers, SCRATCH, Scope,
     },
     modes::Level,
     projects,
@@ -360,37 +360,14 @@ impl FileHealth {
     }
 }
 
-/// The host's answer to one `EditProject`.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Reply {
-    /// Every project after the edit, and the one created or changed.
-    Saved {
-        project: Option<String>,
-        projects: Vec<Project>,
-        /// What a repair did, for the person to read.
-        notes: Vec<String>,
-    },
-    /// The host's sentence, shown as it is.
-    Refused(String),
-}
-
-/// Reads a host frame as the answer to request `id`. Other frames are ignored.
-pub(crate) fn reply(id: &str, frame: Server) -> Option<Reply> {
-    match frame {
-        Server::Projects {
-            id: got,
-            project,
-            projects,
-            notes,
-        } if got == id => Some(Reply::Saved {
-            project,
-            projects,
-            notes,
-        }),
-        Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-            Some(Reply::Refused(message))
-        }
-        _ => None,
+/// Whether a listing or edit reply at revision `incoming` is at least as new as
+/// the revision the phone holds. An older one is dropped, so a slow reply never
+/// replaces what a later edit saved. A host that reports no revision is taken as
+/// it comes.
+pub(crate) fn is_current(held: Option<u64>, incoming: Option<u64>) -> bool {
+    match (held, incoming) {
+        (Some(held), Some(incoming)) => incoming >= held,
+        _ => true,
     }
 }
 
@@ -739,52 +716,12 @@ mod tests {
     }
 
     #[test]
-    fn replies_are_matched_to_their_request() {
-        let saved = Server::Projects {
-            id: "e1".into(),
-            project: Some("p1".into()),
-            projects: vec![project("p1", &["/a"])],
-            notes: vec![],
-            revision: None,
-        };
-        assert!(
-            matches!(reply("e1", saved.clone()), Some(Reply::Saved { project: Some(p), .. }) if p == "p1")
-        );
-        assert_eq!(reply("e2", saved), None);
-        let repaired = Server::Projects {
-            id: "r1".into(),
-            project: None,
-            projects: vec![],
-            notes: vec!["Kept a backup copy.".into()],
-        };
-        assert_eq!(
-            reply("r1", repaired),
-            Some(Reply::Saved {
-                project: None,
-                projects: vec![],
-                notes: vec!["Kept a backup copy.".into()]
-            })
-        );
-        let refused = Server::Error {
-            id: Some("e1".into()),
-            message: "/a already belongs to ox.".into(),
-        };
-        assert_eq!(
-            reply("e1", refused.clone()),
-            Some(Reply::Refused("/a already belongs to ox.".into()))
-        );
-        assert_eq!(reply("e2", refused), None);
-        assert!(matches!(
-            reply(
-                "e1",
-                Server::Error {
-                    id: None,
-                    message: "x".into()
-                }
-            ),
-            Some(Reply::Refused(_))
-        ));
-        assert_eq!(reply("e1", Server::IdleUpdate { ready: true }), None);
+    fn older_listings_and_replies_are_dropped() {
+        assert!(is_current(None, Some(1)));
+        assert!(is_current(Some(4), None), "an older host reports none");
+        assert!(is_current(Some(4), Some(4)));
+        assert!(is_current(Some(4), Some(5)));
+        assert!(!is_current(Some(5), Some(4)));
     }
 
     #[test]

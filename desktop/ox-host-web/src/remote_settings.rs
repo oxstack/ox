@@ -1253,6 +1253,65 @@ mod lookup_tests {
         assert_eq!(reply.revision, Some(4));
     }
 
+    /// A host that answers one hello listing `route`, for the phone's route check.
+    async fn serve_hello(socket: PathBuf, route: ox_desk_core::runtime::Route) {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            crate::bridge::line(&mut reader, &mut buf).await.unwrap();
+            crate::bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec![],
+                    routes: vec![route],
+                    projects: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    /// "New thread" makes a scratch folder after the phone's sockets said hello.
+    /// Opening it goes through the signed `choose_project`, which makes the scope
+    /// reachable on every bridge connection, including one whose hello predates it.
+    #[tokio::test]
+    async fn a_folder_made_after_the_hello_opens_on_an_existing_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let route = ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION;
+        let existing = crate::bridge::Access::for_phone(
+            Default::default(),
+            [route.clone()].into_iter().collect(),
+        );
+        let scratch = dir.path().join("scratch").join("2026-11-30-0a1b2c3d");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let scope = ox_desk_core::host_protocol::Scope {
+            project: scratch.canonicalize().unwrap(),
+            route: route.clone(),
+        };
+        assert!(!existing.reachable(&app, &scope));
+        serve_hello(socket, route.clone()).await;
+        let request = json!({"action":"choose_project","path":scratch,"route":route}).to_string();
+        let reply = call(app.clone(), &cookie, signed(&app, &id, &key, &request))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reply["project"], json!(scope.project));
+        assert!(existing.reachable(&app, &scope));
+    }
+
     #[tokio::test]
     async fn the_device_is_checked_again_after_the_async_lookup() {
         let dir = tempfile::tempdir().unwrap();

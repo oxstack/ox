@@ -282,6 +282,7 @@ fn locked<R>(
 }
 
 /// Applies an edit and saves it. Returns the project created or changed and every project.
+#[cfg(test)]
 pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
     edit_at(dir, edit, None).map(|s| (s.changed, s.projects))
 }
@@ -455,7 +456,7 @@ fn apply(
             projects.remove(at);
             None
         }
-        // Handled by `edit_with_notes` before the file is read.
+        // Handled by `edit_at` before the file is read.
         ProjectEdit::Repair {} => None,
     };
     let all: Vec<_> = projects.iter().map(|s| s.project.clone()).collect();

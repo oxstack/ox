@@ -2,7 +2,9 @@
 use super::*;
 
 pub(super) enum HostQuery {
-    List(Replier),
+    /// A host list. True when an agent asked: it then sees only the routes its project
+    /// allows. The operator's worker sheet sees every route.
+    List(Replier, bool),
     Place {
         caller: Caller,
         start: Box<WorkerStart>,
@@ -147,7 +149,7 @@ impl Engine {
             }
             Err(error) => return self.answer(reply, Err(error)),
         };
-        self.query_hosts(project, HostQuery::List(reply))
+        self.query_hosts(project, HostQuery::List(reply, true))
     }
     /// What an agent sees of the inventory: only the routes its project allows it to use.
     pub(super) fn agent_view(&self, project: &Path, list: &mut Value) {
@@ -222,9 +224,9 @@ impl Engine {
     ) -> io::Result<()> {
         for query in self.host_queries.remove(&project).unwrap_or_default() {
             match query {
-                HostQuery::List(reply) => {
+                HostQuery::List(reply, agent) => {
                     let mut result = result.clone();
-                    if let Ok(list) = &mut result {
+                    if agent && let Ok(list) = &mut result {
                         self.agent_view(&project, list);
                     }
                     self.answer(reply, result)?

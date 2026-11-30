@@ -586,18 +586,38 @@ impl HostLink {
     }
     /// Change the host's defined projects. Returns every project after the edit; a refusal
     /// is the host's sentence for the user.
+    /// Send a project edit made against `revision`. A paired host takes it only as a signed
+    /// settings request, as its bridge refuses the plain frame from devices; this computer's
+    /// own host takes the frame on its socket. A refusal is the host's sentence.
     pub(crate) fn edit_project(
         &self,
         edit: ox_desk_core::host_protocol::ProjectEdit,
-    ) -> io::Result<Vec<ox_desk_core::host_protocol::Project>> {
-        self.edit_project_noted(edit).map(|(projects, _)| projects)
+        revision: Option<u64>,
+    ) -> io::Result<crate::defined::Edited> {
+        match (self.edit_path(), self) {
+            (EditPath::Signed, Self::Remote(host)) => {
+                let reply = ox_host_web::client::runtime()?
+                    .block_on(host.client()?.edit_project(&edit, revision))?;
+                Ok(crate::defined::Edited {
+                    projects: reply.projects,
+                    notes: reply.notes,
+                    revision: reply.revision,
+                })
+            }
+            _ => self.edit_project_frame(edit, revision),
+        }
     }
-    /// Like `edit_project`, with the host's notes: where a repair kept the old file and
-    /// what it dropped.
-    pub(crate) fn edit_project_noted(
+    pub(crate) fn edit_path(&self) -> EditPath {
+        match self {
+            Self::Remote(_) => EditPath::Signed,
+            Self::Local => EditPath::Frame,
+        }
+    }
+    fn edit_project_frame(
         &self,
         edit: ox_desk_core::host_protocol::ProjectEdit,
-    ) -> io::Result<(Vec<ox_desk_core::host_protocol::Project>, Vec<String>)> {
+        revision: Option<u64>,
+    ) -> io::Result<crate::defined::Edited> {
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
@@ -615,7 +635,7 @@ impl HostLink {
             &Client::EditProject {
                 id: id.clone(),
                 edit,
-                revision: None,
+                revision,
             },
         )?;
         loop {
@@ -699,15 +719,27 @@ fn scratch_reply(id: &str, frame: Server) -> Option<io::Result<PathBuf>> {
     }
 }
 /// The answer to the project edit `id`, or None for any other frame.
-type Edited = (Vec<ox_desk_core::host_protocol::Project>, Vec<String>);
-fn edit_reply(id: &str, frame: Server) -> Option<io::Result<Edited>> {
+/// How a project edit reaches a host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EditPath {
+    /// A signed settings request through the paired host's bridge.
+    Signed,
+    /// A `Client::EditProject` frame on this computer's host socket.
+    Frame,
+}
+fn edit_reply(id: &str, frame: Server) -> Option<io::Result<crate::defined::Edited>> {
     match frame {
         Server::Projects {
             id: reply,
             projects,
             notes,
+            revision,
             ..
-        } if reply == id => Some(Ok((projects, notes))),
+        } if reply == id => Some(Ok(crate::defined::Edited {
+            projects,
+            notes,
+            revision,
+        })),
         Server::Error {
             id: Some(reply),
             message,
@@ -853,14 +885,25 @@ mod process_monitor_tests {
             serde_json::json!({"type":"projects","id":"e1","project":"p1",
             "projects":[{"id":"p1","name":"OX","folders":["/w/ox"]}]}),
         );
-        assert_eq!(edit_reply("e1", ours).unwrap().unwrap().0[0].id, "p1");
+        assert_eq!(
+            edit_reply("e1", ours).unwrap().unwrap().projects[0].id,
+            "p1"
+        );
         let repaired = frame(
             serde_json::json!({"type":"projects","id":"r1","projects":[],
             "notes":["Kept the old file as projects.json.broken."]}),
         );
+        let repaired = edit_reply("r1", repaired).unwrap().unwrap();
         assert_eq!(
-            edit_reply("r1", repaired).unwrap().unwrap().1,
+            repaired.notes,
             ["Kept the old file as projects.json.broken."]
+        );
+        assert_eq!(repaired.revision, None);
+        let counted =
+            frame(serde_json::json!({"type":"projects","id":"e3","projects":[],"revision":9}));
+        assert_eq!(
+            edit_reply("e3", counted).unwrap().unwrap().revision,
+            Some(9)
         );
         let other = frame(serde_json::json!({"type":"projects","id":"e2","projects":[]}));
         assert!(edit_reply("e1", other).is_none());
@@ -889,6 +932,20 @@ mod process_monitor_tests {
         );
         let other = frame(serde_json::json!({"type":"scratch","id":"s2","path":"/x"}));
         assert!(scratch_reply("s1", other).is_none());
+    }
+
+    #[test]
+    fn a_paired_host_gets_signed_project_edits_and_this_computer_the_frame() {
+        assert_eq!(HostLink::Local.edit_path(), EditPath::Frame);
+        let paired: super::super::hosts::SavedHost = serde_json::from_value(serde_json::json!({
+            "id": "0123abcd-0123-4abc-8def-0123456789ab",
+            "name": "Studio",
+            "origin": "https://studio.example.ts.net",
+            "key_id": "fixture",
+            "storage": "Keychain"
+        }))
+        .unwrap();
+        assert_eq!(HostLink::Remote(paired).edit_path(), EditPath::Signed);
     }
 
     #[test]

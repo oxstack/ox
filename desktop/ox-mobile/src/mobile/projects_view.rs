@@ -411,7 +411,8 @@ impl Mobile {
         self.busy = true;
         self.error = None;
         self.notice = None;
-        let task = cx.background_spawn(async move { remote::edit_project(client, edit) });
+        let revision = self.directory.projects_revision;
+        let task = cx.background_spawn(async move { remote::edit_project(client, edit, revision) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -424,23 +425,27 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(defined::Reply::Saved {
-                        project,
-                        projects,
-                        notes,
-                    }) => {
-                        app.directory.defined = Some(projects);
+                    Ok(reply) => {
+                        // A reply older than a listing already read changes nothing.
+                        if defined::is_current(app.directory.projects_revision, reply.revision) {
+                            app.directory.defined = Some(reply.projects);
+                            app.directory.projects_revision =
+                                reply.revision.or(app.directory.projects_revision);
+                        }
                         if matches!(after, After::Repaired) {
-                            app.projects_ui.health.repaired(notes);
+                            app.projects_ui.health.repaired(reply.notes);
                             app.refresh_projects(window, cx);
                         } else {
-                            app.edit_saved(project, after, window, cx);
+                            app.edit_saved(reply.project, after, window, cx);
                         }
                     }
-                    Ok(defined::Reply::Refused(message)) => {
-                        app.failure(io::Error::other(message), cx)
+                    Err(error) => {
+                        // The host refused, most often because the projects changed
+                        // since this phone read them. Read them again; the forms keep
+                        // what was typed so the edit can be sent again.
+                        app.refresh_projects(window, cx);
+                        app.failure(error, cx);
                     }
-                    Err(error) => app.failure(error, cx),
                 }
                 cx.notify();
             });

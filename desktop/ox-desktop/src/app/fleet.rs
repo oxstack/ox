@@ -150,7 +150,7 @@ impl Inventory {
             CatalogEvent::Defined(defined) => {
                 // A reply to an edit or a refresh may be newer than this listing.
                 self.defined_request = self.defined_request.wrapping_add(1);
-                self.defined = defined;
+                crate::defined::take_listing(&mut self.defined, defined);
             }
             CatalogEvent::NoHostStatus => self.info = None,
             CatalogEvent::Host(h) => self.info = Some(h),
@@ -195,8 +195,9 @@ impl Inventory {
         cx.spawn(async move |this, cx| {
             if let Ok(defined) = task.await {
                 let _ = this.update(cx, |s, cx| {
-                    if s.defined_request == request {
-                        s.defined = defined;
+                    if s.defined_request == request
+                        && crate::defined::take_listing(&mut s.defined, defined)
+                    {
                         cx.notify();
                     }
                 });
@@ -204,17 +205,14 @@ impl Inventory {
         })
         .detach();
     }
-    /// Take the projects a host returned after an edit.
-    pub(crate) fn set_defined(
-        &mut self,
-        projects: Vec<ox_desk_core::host_protocol::Project>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Take the projects a host returned after an edit, unless a newer listing is held.
+    pub(crate) fn set_defined(&mut self, edited: &crate::defined::Edited, cx: &mut Context<Self>) {
         self.defined_request = self.defined_request.wrapping_add(1);
-        if let Some(defined) = &mut self.defined {
-            defined.projects = projects;
+        if let Some(defined) = &mut self.defined
+            && defined.take(edited)
+        {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn load_saved(&mut self, cx: &mut Context<Self>) {

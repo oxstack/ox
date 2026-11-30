@@ -305,6 +305,8 @@ pub(crate) struct Directory {
     pub defined: Option<Vec<Project>>,
     /// Why the host could not read its projects file, from the last listing.
     pub projects_error: Option<String>,
+    /// The projects revision of the newest listing or edit reply this phone holds.
+    pub projects_revision: Option<u64>,
 }
 
 /// What the host says about its saved agent accounts and this device's
@@ -439,6 +441,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .projects
                             .then_some(directory.projects),
                         projects_error: directory.projects_error,
+                        projects_revision: directory.projects_revision,
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
@@ -458,35 +461,17 @@ fn request_id(prefix: &str) -> io::Result<String> {
     ))
 }
 
-/// Change the projects defined on the host. The edit travels as the typed
-/// `Client::EditProject` frame over the same signed paired-device link every
-/// other phone request uses, and the host's answer, a refusal included, is
-/// returned as it is.
+/// Change the projects defined on the host. Project definitions are host
+/// configuration, so the edit travels as a settings request signed for its exact
+/// text with this phone's device key, like the host's mode policy, and the host
+/// applies it through its own `EditProject`. `revision` is the newest projects
+/// revision this phone has seen; a refusal carries the host's sentence.
 pub(crate) fn edit_project(
     client: PairedClient,
     edit: ProjectEdit,
-) -> io::Result<defined_projects::Reply> {
-    let mut link = Link::open(&client)?;
-    if !link.directory.support.projects {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This host does not store projects. Update OX on the host, then try again.",
-        ));
-    }
-    let id = request_id("mobile-project")?;
-    write_frame(
-        &mut link.socket,
-        &Client::EditProject {
-            id: id.clone(),
-            edit,
-            revision: None,
-        },
-    )?;
-    loop {
-        if let Some(reply) = defined_projects::reply(&id, read_frame(&mut link.input)?) {
-            return Ok(reply);
-        }
-    }
+    revision: Option<u64>,
+) -> io::Result<client::ProjectEditReply> {
+    client::runtime()?.block_on(client.edit_project(&edit, revision))
 }
 
 /// The host's session history across every folder, from the same host-wide
@@ -826,6 +811,7 @@ impl Link {
                         host_name: host.and_then(|host| host.name),
                         defined: None,
                         projects_error: None,
+                        projects_revision: None,
                     },
                     overview,
                     host_start,

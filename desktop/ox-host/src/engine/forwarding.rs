@@ -318,7 +318,7 @@ impl Engine {
         let resolved =
             crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
         let parent_ref = crate::workers::parent_ref(&caller, parent.clone());
-        self.check_worker_cap(&parent_ref, rules.as_ref())?;
+        self.check_worker_cap(&parent_ref, Self::agent_rules(&caller, rules.as_ref()))?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.take().as_deref(),

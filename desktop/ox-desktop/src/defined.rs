@@ -29,6 +29,89 @@ pub(crate) struct Defined {
     pub error: Option<String>,
     /// The host can repair that file (`host_protocol::PROJECTS_REPAIR`).
     pub repair: bool,
+    /// The projects file's revision this listing or reply reflects; sent back with each
+    /// edit so the host refuses one made against an older state. Older hosts send none.
+    pub revision: Option<u64>,
+}
+
+/// The host's answer to a project edit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Edited {
+    pub projects: Vec<Project>,
+    /// What a repair kept and dropped.
+    pub notes: Vec<String>,
+    pub revision: Option<u64>,
+}
+
+/// The host's refusal of an edit made against an older revision.
+pub(crate) const STALE: &str = "Projects changed on the host. Refresh and try again.";
+
+/// What the project editor holds besides its text fields: the project it diffs against,
+/// the folders as edited, the host's other projects and the revision it edits.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Session {
+    pub project: Option<Project>,
+    pub folders: Vec<PathBuf>,
+    pub others: Vec<Project>,
+    pub revision: Option<u64>,
+}
+impl Session {
+    /// The host took an edit: follow its new state.
+    pub(crate) fn saved(&mut self, edited: &Edited) {
+        if let Some(p) = &mut self.project
+            && let Some(now) = edited.projects.iter().find(|n| n.id == p.id)
+        {
+            *p = now.clone();
+        }
+        self.others.clone_from(&edited.projects);
+        self.revision = edited.revision.or(self.revision);
+    }
+    /// Whether a refusal says another client changed the projects first, so the editor
+    /// should read them again before the person retries.
+    pub(crate) fn stale(message: &str) -> bool {
+        message == STALE
+    }
+    /// A fresh listing after a stale refusal: retrying now edits against it. The project
+    /// it diffs against and everything the person typed stay, so a retry sends only the
+    /// person's own changes.
+    pub(crate) fn reread(&mut self, fresh: &Defined) {
+        self.others.clone_from(&fresh.projects);
+        self.revision = fresh.revision;
+    }
+}
+
+/// Whether something at `incoming` may replace what is held at `held`. Without revisions
+/// (an older host) the newest answer wins.
+pub(crate) fn current(held: Option<u64>, incoming: Option<u64>) -> bool {
+    !matches!((held, incoming), (Some(h), Some(i)) if i < h)
+}
+
+/// Take a listing unless it is older than what is held. Returns whether anything changed.
+pub(crate) fn take_listing(held: &mut Option<Defined>, incoming: Option<Defined>) -> bool {
+    if let (Some(h), Some(i)) = (held.as_ref(), incoming.as_ref())
+        && !current(h.revision, i.revision)
+    {
+        return false;
+    }
+    if *held == incoming {
+        return false;
+    }
+    *held = incoming;
+    true
+}
+
+impl Defined {
+    /// Take the projects an edit returned, unless a newer listing is already held.
+    pub(crate) fn take(&mut self, edited: &Edited) -> bool {
+        if !current(self.revision, edited.revision)
+            || (self.projects == edited.projects && self.revision >= edited.revision)
+        {
+            return false;
+        }
+        self.projects.clone_from(&edited.projects);
+        self.revision = self.revision.max(edited.revision);
+        true
+    }
 }
 impl Defined {
     /// What a host that defines projects reported for a project listing.
@@ -51,6 +134,7 @@ impl Defined {
             scratch: has(ox_desk_core::host_protocol::SCRATCH),
             error: directory.projects_error,
             repair: has(ox_desk_core::host_protocol::PROJECTS_REPAIR),
+            revision: directory.projects_revision,
         }
     }
 }
@@ -140,8 +224,50 @@ pub(crate) fn rules_for<'a>(
     &'a [ox_desk_core::store::Route],
 )> {
     let defined = cx.try_global::<Known>()?.0.get(host)?;
-    let project = owner(&defined.projects, folder)?;
-    Some((project.workers.as_ref()?, &defined.routes))
+    Some((
+        effective_workers(&defined.projects, folder)?,
+        &defined.routes,
+    ))
+}
+
+/// The rules that apply in `folder`: field by field, the innermost project that sets one.
+/// A nested project inherits what an enclosing project sets and it does not.
+pub(crate) fn effective_workers(
+    projects: &[Project],
+    folder: &Path,
+) -> Option<ox_desk_core::host_protocol::ProjectWorkers> {
+    use ox_desk_core::host_protocol::{ProjectPlacement, ProjectWorkers};
+    let owners = ox_desk_core::projects::owners(projects, folder);
+    let layers: Vec<&ProjectWorkers> = owners.iter().filter_map(|p| p.workers.as_ref()).collect();
+    if layers.is_empty() {
+        return None;
+    }
+    macro_rules! first {
+        ($field:ident) => {
+            layers.iter().find_map(|w| w.$field.clone())
+        };
+    }
+    let mut placement = ProjectPlacement::default();
+    for w in layers.iter().rev() {
+        if let Some(p) = &w.placement {
+            placement.default = p.default.clone().or(placement.default);
+            placement.os = p.os.clone().or(placement.os);
+            placement.named.extend(p.named.clone());
+        }
+    }
+    Some(ProjectWorkers {
+        placement: (placement != ProjectPlacement::default()).then_some(placement),
+        results: first!(results),
+        result_max_age_days: first!(result_max_age_days),
+        default_route: first!(default_route),
+        default_max_minutes: first!(default_max_minutes),
+        allowed_routes: first!(allowed_routes),
+        max_permission: first!(max_permission),
+        max_per_parent: first!(max_per_parent),
+        approvals: first!(approvals),
+        yolo_grant: first!(yolo_grant),
+        extra: Default::default(),
+    })
 }
 
 /// The route a worker sheet starts on: the project's default route when its host offers
@@ -635,6 +761,123 @@ mod tests {
         };
         let shown = notice(&old, &Repair::default()).unwrap();
         assert!(shown.sentence.is_some() && !shown.offer_repair);
+    }
+
+    #[test]
+    fn an_answer_older_than_what_is_held_is_ignored() {
+        let listing = |revision, ids: &[&str]| Defined {
+            projects: ids.iter().map(|id| fixture(id, &["/w"])).collect(),
+            revision,
+            ..Default::default()
+        };
+        let mut held = Some(listing(Some(5), &["a", "b"]));
+        // A listing that left the host before an edit arrives after its reply.
+        assert!(!take_listing(&mut held, Some(listing(Some(4), &["a"]))));
+        assert_eq!(held.as_ref().unwrap().projects.len(), 2);
+        assert!(take_listing(&mut held, Some(listing(Some(6), &["a"]))));
+        // An edit's reply older than the listing held is ignored too.
+        let mut defined = held.unwrap();
+        let old = Edited {
+            projects: vec![],
+            notes: vec![],
+            revision: Some(5),
+        };
+        assert!(!defined.take(&old));
+        assert_eq!(defined.projects.len(), 1);
+        let new = Edited {
+            revision: Some(7),
+            ..old
+        };
+        assert!(defined.take(&new));
+        assert_eq!((defined.projects.len(), defined.revision), (0, Some(7)));
+        // An older host sends no revisions: the newest answer wins.
+        let mut legacy = Some(listing(None, &["a"]));
+        assert!(take_listing(&mut legacy, Some(listing(None, &[]))));
+        assert!(current(None, Some(1)) && current(Some(1), None));
+    }
+
+    #[test]
+    fn a_stale_refusal_keeps_what_was_typed_and_moves_to_the_hosts_revision() {
+        let ox = fixture("p1", &["/w/ox"]);
+        let mut session = Session {
+            project: Some(ox.clone()),
+            folders: vec!["/w/ox".into(), "/w/tools".into()],
+            others: vec![ox.clone()],
+            revision: Some(3),
+        };
+        assert!(Session::stale(STALE));
+        assert!(!Session::stale("Give the project a name."));
+        let mut renamed = ox.clone();
+        renamed.name = "OX (phone)".into();
+        session.reread(&Defined {
+            projects: vec![renamed],
+            revision: Some(4),
+            ..Default::default()
+        });
+        assert_eq!(session.revision, Some(4));
+        assert_eq!(session.folders, ["/w/ox", "/w/tools"].map(PathBuf::from));
+        // The retry diffs against what the person started from: only their folder is sent.
+        assert_eq!(session.project.as_ref(), Some(&ox));
+        let retry = changes(&ox, "p1", "", session.folders.clone(), None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            retry,
+            ProjectEdit::Update {
+                name: None,
+                folders: Some(_),
+                ..
+            }
+        ));
+        session.saved(&Edited {
+            projects: vec![fixture("p1", &["/w/ox", "/w/tools"])],
+            notes: vec![],
+            revision: Some(5),
+        });
+        assert_eq!(session.revision, Some(5));
+        assert_eq!(session.project.unwrap().folders.len(), 2);
+    }
+
+    #[test]
+    fn rules_inherit_outward_field_by_field() {
+        use ox_desk_core::host_protocol::{ProjectPlacement, ProjectWorkers};
+        use ox_desk_core::store::Route;
+        let mut outer = fixture("outer", &["/w"]);
+        outer.workers = Some(ProjectWorkers {
+            default_route: Some(Route::CODEX_SUBSCRIPTION),
+            max_per_parent: Some(3),
+            placement: Some(ProjectPlacement {
+                os: Some("linux".into()),
+                named: [("gpu".to_owned(), "studio".to_owned())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut inner = fixture("inner", &["/w/ox"]);
+        inner.workers = Some(ProjectWorkers {
+            max_per_parent: Some(1),
+            placement: Some(ProjectPlacement {
+                default: Some("label:big".into()),
+                named: [("gpu".to_owned(), "mini".to_owned())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let projects = [outer, inner];
+        let rules = effective_workers(&projects, Path::new("/w/ox/src")).unwrap();
+        assert_eq!(rules.max_per_parent, Some(1));
+        assert_eq!(rules.default_route, Some(Route::CODEX_SUBSCRIPTION));
+        let placement = rules.placement.unwrap();
+        assert_eq!(placement.default.as_deref(), Some("label:big"));
+        assert_eq!(placement.os.as_deref(), Some("linux"));
+        assert_eq!(placement.named["gpu"], "mini");
+        assert_eq!(
+            effective_workers(&projects, Path::new("/w/other"))
+                .unwrap()
+                .max_per_parent,
+            Some(3)
+        );
+        assert_eq!(effective_workers(&projects, Path::new("/elsewhere")), None);
     }
 
     #[test]

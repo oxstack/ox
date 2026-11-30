@@ -27,17 +27,19 @@ pub(crate) struct Target {
     pub worker_rules: bool,
     /// Every project the host defines, to name a folder's current owner.
     pub others: Vec<Project>,
+    /// The revision of the host's projects those come from.
+    pub revision: Option<u64>,
 }
 pub(crate) enum Mode {
     New(Vec<PathBuf>),
     Edit(Box<Project>),
 }
-type Saved = Rc<dyn Fn(Vec<Project>, &mut App)>;
+type Saved = Rc<dyn Fn(&crate::defined::Edited, &mut App)>;
 
 pub(crate) fn open(
     target: Target,
     mode: Mode,
-    saved: impl Fn(Vec<Project>, &mut App) + 'static,
+    saved: impl Fn(&crate::defined::Edited, &mut App) + 'static,
     cx: &mut App,
 ) -> Result<(), String> {
     let title = match &mode {
@@ -76,10 +78,9 @@ struct Fields {
 struct Editor {
     title: String,
     target: Target,
-    project: Option<Project>,
+    session: crate::defined::Session,
     name: Entity<InputState>,
     repository: Entity<InputState>,
-    folders: Vec<PathBuf>,
     form: Form,
     fields: Fields,
     busy: bool,
@@ -151,9 +152,13 @@ impl Editor {
                 w,
                 cx,
             ),
+            session: crate::defined::Session {
+                project,
+                folders,
+                others: target.others.clone(),
+                revision: target.revision,
+            },
             target,
-            project,
-            folders,
             form,
             fields,
             busy: false,
@@ -183,26 +188,28 @@ impl Editor {
         self.busy = true;
         self.error = None;
         let link = self.target.link.clone();
-        let task = cx.background_spawn(async move { link.edit_project(edit) });
+        let revision = self.session.revision;
+        let task = cx.background_spawn(async move { link.edit_project(edit, revision) });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = false;
                 match result {
-                    Ok(projects) => {
-                        if let Some(p) = &mut s.project
-                            && let Some(now) = projects.iter().find(|n| n.id == p.id)
-                        {
-                            *p = now.clone();
-                        }
-                        s.target.others = projects.clone();
-                        (s.saved)(projects, cx);
+                    Ok(edited) => {
+                        s.session.saved(&edited);
+                        (s.saved)(&edited, cx);
                         if close {
                             w.remove_window();
                             return;
                         }
                     }
-                    Err(e) => s.error = Some(e.to_string()),
+                    Err(e) => {
+                        let message = e.to_string();
+                        if crate::defined::Session::stale(&message) {
+                            s.reread(cx);
+                        }
+                        s.error = Some(message);
+                    }
                 }
                 cx.notify();
             });
@@ -211,11 +218,27 @@ impl Editor {
         cx.notify();
     }
 
+    /// Read the host's projects again after a stale refusal. What the person typed stays,
+    /// so Save retries against the current revision.
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        let link = self.target.link.clone();
+        let task = cx.background_spawn(async move { link.defined_projects() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(fresh)) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.session.reread(&fresh);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().to_string();
         let repository = self.repository.read(cx).value().to_string();
-        let edit = match &self.project {
-            None => crate::defined::create(&name, &repository, self.folders.clone()),
+        let edit = match &self.session.project {
+            None => crate::defined::create(&name, &repository, self.session.folders.clone()),
             Some(project) => {
                 let workers = if self.target.worker_rules {
                     match self.read_form(cx).workers(project.workers.as_ref()) {
@@ -233,7 +256,7 @@ impl Editor {
                     project,
                     &name,
                     &repository,
-                    self.folders.clone(),
+                    self.session.folders.clone(),
                     workers,
                 ) {
                     Ok(Some(edit)) => Ok(edit),
@@ -287,8 +310,9 @@ impl Editor {
     }
 
     fn take_folders(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.folders.extend(paths);
-        self.folders = ox_desk_core::projects::dedup_folders(std::mem::take(&mut self.folders));
+        self.session.folders.extend(paths);
+        self.session.folders =
+            ox_desk_core::projects::dedup_folders(std::mem::take(&mut self.session.folders));
         cx.notify();
     }
 
@@ -338,7 +362,7 @@ impl Editor {
             .child(div().pt_2().child("Worker rules"))
             .child(small(
                 p,
-                "Blank or Not set keeps the host's own setting for this project.",
+                "Blank or Not set inherits the rule from an enclosing project, if one sets it, else the host's own setting.",
             ))
             .child(labelled("Placement · default host", input(&self.fields.default).into_any_element()))
             .child(labelled("Placement · operating system", input(&self.fields.os).into_any_element()))
@@ -380,7 +404,7 @@ impl Editor {
             .child(div().pt_2().child("Guardrails"))
             .child(small(
                 p,
-                "All off unless set. They limit what an agent may start; a worker you start yourself is not limited.",
+                "All off unless set. They bind workers an agent starts; a worker you start yourself is not limited, and the Start worker sheet lists every host and route.",
             ));
         let limited = self.form.allowed_routes.clone();
         let mut allowed = row().flex_wrap().gap_1().child(button(
@@ -476,7 +500,7 @@ impl Editor {
                     .child(small(p, YOLO_WARNING))
                     .into_any_element(),
             ));
-        if let Some(project) = &self.project
+        if let Some(project) = &self.session.project
             && !project.yolo_grant_folders.is_empty()
         {
             section = section.child(small(
@@ -509,19 +533,19 @@ impl Render for Editor {
             .child(small(p, format!("On {}", self.target.host_name)))
             .child(input(&self.name))
             .child(input(&self.repository));
-        if let Some(project) = &self.project
+        if let Some(project) = &self.session.project
             && let Some(repo) = &project.repository
         {
             panel = panel.child(small(p, format!("Repository · {repo}")));
         }
         panel = panel.child(div().pt_2().child("Folders"));
-        if self.folders.is_empty() {
+        if self.session.folders.is_empty() {
             panel = panel.child(small(p, "Add the folders this project covers."));
         }
-        let sole = self.folders.len() == 1;
-        for (i, folder) in self.folders.iter().enumerate() {
-            let owner = ox_desk_core::projects::owner(&self.target.others, folder)
-                .filter(|o| self.project.as_ref().is_none_or(|p| p.id != o.id))
+        let sole = self.session.folders.len() == 1;
+        for (i, folder) in self.session.folders.iter().enumerate() {
+            let owner = ox_desk_core::projects::owner(&self.session.others, folder)
+                .filter(|o| self.session.project.as_ref().is_none_or(|p| p.id != o.id))
                 .map(|o| format!(" · now in {}", o.name))
                 .unwrap_or_default();
             let path = folder.clone();
@@ -542,7 +566,7 @@ impl Render for Editor {
                         false,
                         !self.busy && !sole,
                         cx.listener(move |s, _, _, cx| {
-                            s.folders.retain(|f| *f != path);
+                            s.session.folders.retain(|f| *f != path);
                             cx.notify();
                         }),
                     )),
@@ -556,7 +580,7 @@ impl Render for Editor {
             !self.busy,
             cx.listener(|s, _, w, cx| s.add_folders(w, cx)),
         ));
-        if self.project.is_some() && self.target.worker_rules {
+        if self.session.project.is_some() && self.target.worker_rules {
             panel = panel.child(self.worker_rules(p, cx));
         }
         if let Some(error) = &self.error {
@@ -565,7 +589,7 @@ impl Render for Editor {
         let mut actions = row().flex_wrap().gap_2().pt_2().child(button(
             p,
             "save-project",
-            if self.project.is_some() {
+            if self.session.project.is_some() {
                 "Save"
             } else {
                 "Create project"
@@ -574,7 +598,7 @@ impl Render for Editor {
             !self.busy,
             cx.listener(|s, _, w, cx| s.save(w, cx)),
         ));
-        if let Some(project) = &self.project {
+        if let Some(project) = &self.session.project {
             let pinned = project.pinned_at.is_some();
             let pin = crate::defined::pin(project, !pinned);
             let delete = crate::defined::delete(project);
@@ -604,7 +628,7 @@ impl Render for Editor {
             cx.listener(|_, _, w, _| w.remove_window()),
         ));
         panel = panel.child(actions);
-        if self.project.is_some() {
+        if self.session.project.is_some() {
             panel = panel.child(small(
                 p,
                 "Deleting removes only the project's definition. Its sessions and files stay.",

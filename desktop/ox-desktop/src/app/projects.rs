@@ -130,18 +130,18 @@ impl Workspace {
     pub(crate) fn defined_changed(
         &mut self,
         host: &Option<String>,
-        projects: Vec<ox_desk_core::host_protocol::Project>,
+        edited: &crate::defined::Edited,
         cx: &mut Context<Self>,
     ) {
         if let Some(entry) = self.inventory.get(host) {
-            entry.update(cx, |inv, cx| inv.set_defined(projects.clone(), cx));
+            entry.update(cx, |inv, cx| inv.set_defined(edited, cx));
         }
         let view = match host {
             None => self.local.clone(),
             Some(id) => self.hosts.get(id).cloned(),
         };
         if let Some(view) = view {
-            view.update(cx, |h, cx| h.take_defined(projects, cx));
+            view.update(cx, |h, cx| h.take_defined(edited, cx));
         }
         cx.notify();
     }
@@ -304,6 +304,7 @@ impl Workspace {
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
             others: defined.projects.clone(),
+            revision: defined.revision,
         };
         let mode = match project {
             Some(p) => crate::views::project_editor::Mode::Edit(Box::new(p)),
@@ -313,8 +314,8 @@ impl Workspace {
         self.error = crate::views::project_editor::open(
             target,
             mode,
-            move |projects, cx| {
-                let _ = ws.update(cx, |ws, cx| ws.defined_changed(&host, projects, cx));
+            move |edited, cx| {
+                let _ = ws.update(cx, |ws, cx| ws.defined_changed(&host, edited, cx));
             },
             cx,
         )
@@ -404,23 +405,20 @@ impl Workspace {
             return;
         }
         let link = entry.read(cx).link.clone();
-        let task =
-            cx.background_spawn(async move { link.edit_project_noted(crate::defined::repair()) });
+        let revision = entry.read(cx).defined.as_ref().and_then(|d| d.revision);
+        let task = cx
+            .background_spawn(async move { link.edit_project(crate::defined::repair(), revision) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
-                let projects = match result {
-                    Ok((projects, notes)) => {
-                        entry.update(cx, |inv, _| inv.repair.finish(Ok(notes)));
-                        Some(projects)
+                match result {
+                    Ok(edited) => {
+                        entry.update(cx, |inv, _| inv.repair.finish(Ok(edited.notes.clone())));
+                        s.defined_changed(&host, &edited, cx);
                     }
                     Err(e) => {
                         entry.update(cx, |inv, _| inv.repair.finish(Err(e.to_string())));
-                        None
                     }
-                };
-                if let Some(projects) = projects {
-                    s.defined_changed(&host, projects, cx);
                 }
                 // The listing says whether the file reads now.
                 entry.update(cx, |inv, cx| inv.refresh_defined(cx));
@@ -467,14 +465,18 @@ impl Workspace {
                 continue;
             };
             let link = entry.read(cx).link.clone();
+            let revision = entry.read(cx).defined.as_ref().and_then(|d| d.revision);
             let edit = crate::defined::pin(project, pinned);
             let host = host.clone();
-            let task = cx.background_spawn(async move { link.edit_project(edit) });
+            let task = cx.background_spawn(async move { link.edit_project(edit, revision) });
+            let entry = entry.clone();
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |s, cx| match result {
-                    Ok(projects) => s.defined_changed(&host, projects, cx),
+                    Ok(edited) => s.defined_changed(&host, &edited, cx),
                     Err(e) => {
+                        // A stale refusal means another client edited first: read again.
+                        entry.update(cx, |inv, cx| inv.refresh_defined(cx));
                         s.error = Some(e.to_string());
                         cx.notify();
                     }

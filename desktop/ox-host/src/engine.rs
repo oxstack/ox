@@ -994,7 +994,7 @@ impl Engine {
                     return self.answer(reply, Err("Invalid worker inventory request.".into()));
                 }
                 match project.canonicalize() {
-                    Ok(project) => self.query_hosts(project, HostQuery::List(reply)),
+                    Ok(project) => self.query_hosts(project, HostQuery::List(reply, false)),
                     Err(e) => self.answer(reply, Err(e.to_string())),
                 }
             }
@@ -1457,14 +1457,15 @@ impl Engine {
                 let config = self.config.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let frame = match crate::projects::edit_with_notes(&state_dir, edit) {
-                        Ok((project, mut projects, notes)) => {
-                            crate::projects::annotate(&config, &mut projects);
+                    let frame = match crate::projects::edit_at(&state_dir, edit, revision) {
+                        Ok(mut saved) => {
+                            crate::projects::annotate(&config, &mut saved.projects);
                             Server::Projects {
                                 id: key,
-                                project,
-                                projects,
-                                notes,
+                                project: saved.changed,
+                                projects: saved.projects,
+                                notes: saved.notes,
+                                revision: Some(saved.revision),
                             }
                         }
                         Err(e) => Server::Error {
@@ -2997,11 +2998,19 @@ impl Engine {
         rules: Option<&crate::project_workers::Governing>,
         start: &WorkerStart,
     ) -> Result<Option<Level>, String> {
-        let Some(rules) = rules.filter(|_| !matches!(caller, Caller::Operator { .. })) else {
+        let Some(rules) = Self::agent_rules(caller, rules) else {
             return Ok(None);
         };
         rules.check_route(&start.route())?;
         rules.check_permission(start.mode_request())
+    }
+    /// The rules when an agent asked; None for the operator's own start, which the
+    /// guardrails (`allowed_routes`, `max_permission`, `max_per_parent`) never bind.
+    pub(super) fn agent_rules<'a>(
+        caller: &Caller,
+        rules: Option<&'a crate::project_workers::Governing>,
+    ) -> Option<&'a crate::project_workers::Governing> {
+        rules.filter(|_| !matches!(caller, Caller::Operator { .. }))
     }
     fn accept_launch(&mut self, caller: &Caller, start: WorkerStart) -> Result<Accepted, String> {
         start.validate()?;
@@ -3018,7 +3027,7 @@ impl Engine {
         let requested = resolved.level;
         let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
         let this_parent = crate::workers::parent_ref(caller, parent.clone());
-        self.check_worker_cap(&this_parent, rules.as_ref())?;
+        self.check_worker_cap(&this_parent, Self::agent_rules(caller, rules.as_ref()))?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.as_deref(),
@@ -3179,20 +3188,19 @@ impl Engine {
             self.workers.get(scope, session).map(|e| &e.origin),
         )
     }
-    /// Who answers this worker's requests: the `approvals` rule of the project that owns
-    /// its parent's working directory, else the Desktop preference.
+    /// Who answers this worker's requests: the `approvals` rule of the projects around
+    /// its parent's working directory, else the Desktop preference. When the rules cannot
+    /// be read, a person answers: an `approvals: operator` rule is never dropped.
     fn worker_approvals(&self, origin: &Origin) -> ox_desk_core::desktop_behavior::WorkerApprovals {
-        origin
-            .parent
-            .scope
-            .as_ref()
-            .and_then(|s| {
-                crate::project_workers::governing(&self.state_dir, &s.project)
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|g| g.approvals())
-            .unwrap_or_else(worker_approvals)
+        let Some(scope) = origin.parent.scope.as_ref() else {
+            return worker_approvals();
+        };
+        match crate::project_workers::governing(&self.state_dir, &scope.project) {
+            Ok(rules) => rules
+                .and_then(|g| g.approvals())
+                .unwrap_or_else(worker_approvals),
+            Err(_) => ox_desk_core::desktop_behavior::WorkerApprovals::Operator,
+        }
     }
     /// The open requests of one worker session, as its parent agent sees them.
     pub(super) fn worker_requests(&self, scope: &Scope, id: &str, origin: &Origin) -> Vec<Value> {
@@ -10355,11 +10363,10 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(refused.contains("ox host project repair"), "{refused}");
-            let (_, projects, notes) =
-                crate::projects::edit_with_notes(root.path(), wire::ProjectEdit::Repair {})
-                    .unwrap();
-            assert!(projects.is_empty());
-            assert!(notes[0].starts_with("OX kept the unreadable projects file as "));
+            let saved =
+                crate::projects::edit_at(root.path(), wire::ProjectEdit::Repair {}, None).unwrap();
+            assert!(saved.projects.is_empty());
+            assert!(saved.notes[0].starts_with("OX kept the unreadable projects file as "));
             launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
         }
     }

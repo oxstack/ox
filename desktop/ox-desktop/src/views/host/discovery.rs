@@ -346,11 +346,7 @@ impl Discovery {
         match event {
             CatalogEvent::Defined(defined) => {
                 self.defined_request = self.defined_request.wrapping_add(1);
-                if self.defined == defined {
-                    return false;
-                }
-                self.defined = defined;
-                true
+                crate::defined::take_listing(&mut self.defined, defined)
             }
             CatalogEvent::Projects(_)
             | CatalogEvent::NoHostStatus

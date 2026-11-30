@@ -86,7 +86,7 @@ impl Engine {
                 scope,
                 format!(
                     "YOLO is on for project {} by its worker rules. Change it in the project's worker rules.",
-                    project.name
+                    project.source("yolo_grant")
                 ),
             );
         }

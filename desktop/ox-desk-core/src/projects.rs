@@ -28,6 +28,25 @@ pub fn owner<'a>(projects: &'a [Project], cwd: &Path) -> Option<&'a Project> {
         .map(|(_, project)| project)
 }
 
+/// Every project with a folder that contains `cwd`, the innermost first: ordered by the
+/// longest such folder. The first is `owner`. Worker rules are read through this list,
+/// so an enclosing project's rule applies where a nested project does not set one.
+pub fn owners<'a>(projects: &'a [Project], cwd: &Path) -> Vec<&'a Project> {
+    let mut found: Vec<(usize, &Project)> = projects
+        .iter()
+        .filter_map(|p| {
+            p.folders
+                .iter()
+                .filter(|f| contains(f, cwd))
+                .map(|f| f.components().count())
+                .max()
+                .map(|depth| (depth, p))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Checkouts outside every project folder, which a client lists as unassigned folders.
 pub fn unassigned<'a>(
     projects: &'a [Project],
@@ -38,13 +57,22 @@ pub fn unassigned<'a>(
         .filter(move |c| owner(projects, &c.path).is_none())
 }
 
-/// The name a project made from one folder gets: the folder's last component.
+/// The name a project made from one folder gets: the folder's last component, with
+/// control characters (such as a newline) shown as spaces, so it is always a valid name.
 pub fn folder_name(folder: &Path) -> String {
+    let clean = |n: String| {
+        n.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    };
     folder
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| clean(n.to_string_lossy().into_owned()))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| folder.display().to_string())
+        .or_else(|| Some(clean(folder.display().to_string())).filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| "Folder".to_owned())
 }
 
 /// The name as stored, or why it cannot be used.
@@ -294,6 +322,15 @@ mod tests {
         assert_eq!(owner("/a"), None);
         assert_eq!(owner("/"), None);
         assert_eq!(owner("relative/a/ox"), None);
+        let all = |cwd: &str| {
+            owners(&projects, Path::new(cwd))
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(all("/a/ox/docs/x"), ["docs", "ox"]);
+        assert_eq!(all("/a/ox/src"), ["ox"]);
+        assert!(all("/elsewhere").is_empty());
     }
 
     #[test]
@@ -367,6 +404,9 @@ mod tests {
     fn names_and_lookup() {
         assert_eq!(folder_name(Path::new("/w/ox/")), "ox");
         assert_eq!(folder_name(Path::new("/")), "/");
+        assert_eq!(folder_name(Path::new("/w/a\nb")), "a b");
+        assert_eq!(folder_name(Path::new("/w/\n")), "/w/");
+        assert!(name(&folder_name(Path::new("/w/\t\r"))).is_ok());
         assert_eq!(name("  OX  "), Ok("OX".into()));
         assert!(name("a\nb").is_err());
         let mut projects = vec![project("p1", &["/a"]), project("p2", &["/b"])];

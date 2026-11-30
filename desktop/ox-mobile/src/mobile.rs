@@ -2321,7 +2321,17 @@ impl Mobile {
             let _ = this.update_in(cx, |app, _window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(directory) => {
+                    Ok(mut directory) => {
+                        // A listing older than an edit this phone already saw
+                        // keeps the newer projects.
+                        if !crate::defined_projects::is_current(
+                            app.directory.projects_revision,
+                            directory.projects_revision,
+                        ) {
+                            directory.defined = app.directory.defined.take();
+                            directory.projects_error = app.directory.projects_error.take();
+                            directory.projects_revision = app.directory.projects_revision;
+                        }
                         app.directory = directory;
                         app.projects_loaded(_window, cx);
                     }
