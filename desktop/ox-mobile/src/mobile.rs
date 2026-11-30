@@ -3960,8 +3960,13 @@ impl Mobile {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => tap::Lookup::Malformed,
             Err(_) => tap::Lookup::Offline,
         };
-        if self.tap.resolve(generation, &pairing, lookup) == TapResolution::Open {
-            self.pump_tap(window, cx);
+        match self.tap.resolve(generation, &pairing, lookup) {
+            TapResolution::Open => self.pump_tap(window, cx),
+            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            TapResolution::Settled(notice @ (tap::Notice::Gone | tap::Notice::Offline)) => {
+                crate::android_fcm::show_approval_notice(notice.text());
+            }
+            _ => {}
         }
         cx.notify();
     }
