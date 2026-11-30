@@ -949,6 +949,11 @@ inside included. The parent session's folder decides, not the worker's
 checkout. The host reads the rules at each launch, so an edit applies to the
 next worker.
 
+`ox host project list`, `add DIR` and `remove DIR` print every project folder,
+one absolute path per line, as they always have. `ox host project show
+[PROJECT]` or `list --long` shows names, ids, repositories and, for one
+project, its worker rules. `list --json` prints the projects as JSON.
+
 ```sh
 ox host project workers OX                        # show the rules
 ox host project workers OX set placement.default label:big

@@ -599,12 +599,15 @@ fn update(project: impl Into<String>, change: Change) -> ProjectEdit {
     }
 }
 
-const USAGE: &str = "Usage: ox host project [list [--json]]
-  list [--json]                     show the projects defined on this host
+const USAGE: &str = "Usage: ox host project [list [--long|--json]]
+  list                              print every project folder, one path per line
+  list --long | show [PROJECT]      show the projects with names, ids and repositories
+  list --json                       the projects as JSON
   create NAME [--repo REPO] PATH... define a project with one or more folders
-  add PATH                          define a project for one folder, named after it
+  add PATH                          define a project for one folder, named after it,
+                                    then print every project folder as list does
   remove PATH                       take a folder out of its project; a project left
-                                    without folders is deleted
+                                    without folders is deleted. Prints as list does
   rename PROJECT NAME
   add-folder PROJECT PATH...
   remove-folder PROJECT PATH...
@@ -645,9 +648,21 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
     };
     // The project whose worker rules are printed after the edit, if any.
     let mut workers_of: Option<String> = None;
+    // `add` and `remove` print the folder list, as they always have.
+    let mut paths_only = false;
     let build: Build = match args.as_slice() {
         [] | ["list"] => {
+            print!("{}", registered(&read(dir)?));
+            return Ok(());
+        }
+        ["list", "--long"] | ["show"] => {
             print!("{}", summary(&read(dir)?));
+            return Ok(());
+        }
+        ["show", project] => {
+            let p = find(&read(dir)?, project)?;
+            print!("{}", summary(std::slice::from_ref(&p)));
+            print!("{}", crate::project_workers::show(p.workers.as_ref()));
             return Ok(());
         }
         ["list", "--json"] => {
@@ -670,6 +685,7 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
             return Ok(());
         }
         ["add", path] => {
+            paths_only = true;
             let path = folder(&absolute(path)?).map_err(io::Error::other)?;
             Box::new(move |projects| {
                 Ok(
@@ -684,6 +700,7 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
             })
         }
         ["remove", path] => {
+            paths_only = true;
             let path = absolute(path)?;
             let path = path.canonicalize().unwrap_or(path);
             Box::new(move |projects| {
@@ -833,9 +850,22 @@ pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
             })?;
             print!("{}", crate::project_workers::show(p.workers.as_ref()));
         }
+        None if paths_only => print!("{}", registered(&saved.projects)),
         None => print!("{}", summary(&saved.projects)),
     }
     Ok(())
+}
+
+/// What `ox host project`, `list`, `add` and `remove` have always printed: every
+/// registered folder, absolute, one per line, sorted, whether or not it still exists.
+fn registered(projects: &[Project]) -> String {
+    projects
+        .iter()
+        .flat_map(|p| p.folders.iter())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|f| format!("{}\n", f.display()))
+        .collect()
 }
 
 fn summary(projects: &[Project]) -> String {
@@ -1556,6 +1586,42 @@ mod tests {
         // And its new display, sent back, keeps that identity.
         let p = set(&expected.display);
         assert_eq!(p.repository_id, Some(expected.id));
+    }
+
+    #[test]
+    fn list_add_and_remove_print_the_registered_folders_as_before() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let zed = mkdir(&root, "zed");
+        let ox = mkdir(&root, "ox");
+        let web = mkdir(&root, "web");
+        let gone = root.join("gone");
+        // A legacy list, including a folder that no longer exists.
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!([zed, gone])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            registered(&read(&state).unwrap()),
+            format!("{}\n{}\n", gone.display(), zed.display())
+        );
+        edit(&state, create("Both", &[&web, &ox])).unwrap();
+        let expected = format!(
+            "{}\n{}\n{}\n{}\n",
+            gone.display(),
+            ox.display(),
+            web.display(),
+            zed.display()
+        );
+        assert_eq!(
+            registered(&read(&state).unwrap()),
+            expected,
+            "sorted, every folder"
+        );
+        assert_eq!(registered(&[]), "");
+        // Only the folder list: no names, ids or repositories.
+        assert!(!expected.contains("Both"));
     }
 
     #[test]
