@@ -46,7 +46,8 @@ pub fn check() -> Result<Update, String> {
         .map_err(|_| "Could not read the update check from ox.".into())
 }
 
-#[derive(Clone, Deserialize)]
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
 pub struct FinderInstall {
     pub bundle: std::path::PathBuf,
     pub store: std::path::PathBuf,

@@ -84,8 +84,12 @@ impl Installation {
                     && parse_version(&candidate.version).is_some_and(|v| {
                         v > installed && Channel::of(v) == Channel::of(installed)
                     })
-                    && verify_package(&candidate.generation(&self.store)?, &candidate.version)
-                        .is_ok()))
+                    && verify_package_with_identity(
+                        &candidate.generation(&self.store)?,
+                        &candidate.version,
+                        true,
+                    )
+                    .is_ok()))
         {
             return Ok(Some(candidate));
         }
@@ -116,6 +120,7 @@ impl Installation {
             &client,
             &channel.download_url(&update),
             &update,
+            true,
         )
         .await?;
         prune_cache(&self.store, Some(&candidate));
@@ -140,6 +145,7 @@ impl Installation {
                 &candidate.generation(&self.store)?,
                 &candidate.version,
                 base,
+                true,
             )?;
         } else if candidate.version != CURRENT {
             return Err("The installed OX version changed. Check for updates again.".into());
@@ -165,6 +171,7 @@ impl Installation {
         generation: &Path,
         version: &str,
         base: BundleIdentity,
+        release_identity: bool,
     ) -> Result<(), RelayError> {
         let staging = tempfile::Builder::new()
             .prefix(".ox-update-")
@@ -176,7 +183,7 @@ impl Installation {
                 .arg(generation.join(BUNDLE_NAME))
                 .arg(&staged),
         )?;
-        verify_package(staging.path(), version)?;
+        verify_package_with_identity(staging.path(), version, release_identity)?;
         replace_bundle(&self.bundle, &staged, base)
     }
 
@@ -298,18 +305,23 @@ mod tests {
         };
         assert!(
             install
-                .install_bundle(unpack.path(), "2.0.1", identity)
+                .install_bundle(unpack.path(), "2.0.1", identity, false)
+                .is_err()
+        );
+        assert!(
+            install
+                .install_bundle(unpack.path(), "2.0.0", identity, true)
                 .is_err()
         );
         assert!(BundleIdentity::read(&installed).unwrap() == identity);
         install
-            .install_bundle(unpack.path(), "2.0.0", identity)
+            .install_bundle(unpack.path(), "2.0.0", identity, false)
             .unwrap();
         let replaced = BundleIdentity::read(&installed).unwrap();
         assert!(replaced != identity);
         assert!(
             install
-                .install_bundle(unpack.path(), "2.0.0", identity)
+                .install_bundle(unpack.path(), "2.0.0", identity, false)
                 .is_err()
         );
         assert!(BundleIdentity::read(&installed).unwrap() == replaced);

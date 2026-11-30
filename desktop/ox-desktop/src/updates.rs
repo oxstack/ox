@@ -25,7 +25,7 @@ enum State {
 #[derive(Default)]
 pub struct Updates {
     store: Option<PathBuf>,
-    finder: Option<versions::FinderInstall>,
+    finder_bundle: Option<PathBuf>,
     state: State,
     dismissed: Option<String>,
     manual: bool,
@@ -55,8 +55,8 @@ pub fn start(smoke: bool, cx: &mut App) {
             };
             cx.update(|cx| {
                 let updates = cx.global_mut::<Updates>();
-                updates.store = Some(install.store.clone());
-                updates.finder = Some(install);
+                updates.store = Some(install.store);
+                updates.finder_bundle = Some(install.bundle);
                 if automatic {
                     poll(cx);
                 }
@@ -86,7 +86,7 @@ pub fn supported(cx: &App) -> bool {
 
 pub fn finder_install(cx: &App) -> bool {
     cx.try_global::<Updates>()
-        .is_some_and(|u| u.finder.is_some())
+        .is_some_and(|u| u.finder_bundle.is_some())
 }
 
 fn background_enabled(cx: &App) -> bool {
@@ -140,6 +140,9 @@ pub fn schedule_idle(cx: &mut App) {
 }
 
 fn wait_for_idle(automatic: bool, cx: &mut App) {
+    if automatic && !background_enabled(cx) {
+        return;
+    }
     let candidate = match &cx.global::<Updates>().state {
         State::Ready(c) | State::IdleCheckFailed(c, _) => c.clone(),
         _ => return,
@@ -177,7 +180,7 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                     if automatic && !background_enabled(cx) {
                         cancel_idle(cx);
                     } else {
-                        apply(candidate, Some(reservation), cx);
+                        apply(candidate, Some(reservation), automatic, cx);
                     }
                 }),
                 Err(e)
@@ -214,7 +217,12 @@ fn cancel_idle(cx: &mut App) {
     }
 }
 
-fn apply(candidate: Candidate, reservation: Option<platform::IdleReservation>, cx: &mut App) {
+fn apply(
+    candidate: Candidate,
+    reservation: Option<platform::IdleReservation>,
+    automatic: bool,
+    cx: &mut App,
+) {
     let u = cx.global_mut::<Updates>();
     if !matches!(
         u.state,
@@ -226,7 +234,7 @@ fn apply(candidate: Candidate, reservation: Option<platform::IdleReservation>, c
         return;
     }
     let Some(store) = u.store.clone() else { return };
-    let finder = u.finder.clone();
+    let finder = u.finder_bundle.is_some();
     u.state = State::Applying {
         version: candidate.version.clone(),
         idle: reservation.is_some(),
@@ -241,7 +249,7 @@ fn apply(candidate: Candidate, reservation: Option<platform::IdleReservation>, c
                     None => versions::apply(&request).map(|_| true),
                 };
                 let swapped = result.is_err()
-                    && finder.is_some()
+                    && finder
                     && versions::companion().is_ok_and(|v| v == request.version);
                 (result, swapped)
             })
@@ -249,7 +257,7 @@ fn apply(candidate: Candidate, reservation: Option<platform::IdleReservation>, c
         cx.update(|cx| match result {
             Ok(false) => {
                 cx.global_mut::<Updates>().state = State::Ready(candidate);
-                schedule_idle(cx);
+                wait_for_idle(automatic, cx);
             }
             Ok(true) if finder_install(cx) && candidate.version == VERSION => {
                 cx.global_mut::<Updates>().state = State::Current;
@@ -258,9 +266,8 @@ fn apply(candidate: Candidate, reservation: Option<platform::IdleReservation>, c
                 #[cfg(target_os = "macos")]
                 let path = cx
                     .global::<Updates>()
-                    .finder
-                    .as_ref()
-                    .map(|install| install.bundle.clone())
+                    .finder_bundle
+                    .clone()
                     .unwrap_or_else(|| store.join("current/OX Desktop.app"));
                 #[cfg(not(target_os = "macos"))]
                 let path = ox_host_service::managed_install::active_binary(&store, "ox-desktop");
@@ -299,7 +306,7 @@ pub fn action_label(cx: &App) -> (&'static str, bool) {
 pub fn perform_action(cx: &mut App) {
     match &cx.global::<Updates>().state {
         State::Ready(c) | State::RestartFailed(c, _) | State::IdleCheckFailed(c, _) => {
-            apply(c.clone(), None, cx)
+            apply(c.clone(), None, false, cx)
         }
         State::WaitingForIdle(..) => cancel_idle(cx),
         _ => check(true, cx),
@@ -370,7 +377,7 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                     "Restart to update",
                     true,
                     true,
-                    move |_, _, cx| apply(c.clone(), None, cx),
+                    move |_, _, cx| apply(c.clone(), None, false, cx),
                 ))
                 .child(kit::button(p, "ox-update-when-idle", "Restart when idle", false, true, |_, _, cx| schedule_idle(cx)))
                 .child(kit::button(

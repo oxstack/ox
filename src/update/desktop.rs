@@ -225,7 +225,17 @@ async fn stage(
     update: &Update,
 ) -> Result<Candidate, RelayError> {
     let base = store.join("current").canonicalize()?;
-    stage_for_installation(store, &base, Some(&base), client, url, update).await
+    let release_identity = cfg!(target_os = "macos") && signing::running_release();
+    stage_for_installation(
+        store,
+        &base,
+        Some(&base),
+        client,
+        url,
+        update,
+        release_identity,
+    )
+    .await
 }
 
 async fn stage_for_installation(
@@ -235,6 +245,7 @@ async fn stage_for_installation(
     client: &Client,
     url: &str,
     update: &Update,
+    release_identity: bool,
 ) -> Result<Candidate, RelayError> {
     let candidate = Candidate {
         version: update.version.clone(),
@@ -245,7 +256,7 @@ async fn stage_for_installation(
         .ok()
         .as_deref()
         != Some(&candidate.version)
-        || verify_package(&generation, &candidate.version).is_err()
+        || verify_package_with_identity(&generation, &candidate.version, release_identity).is_err()
     {
         let mut archive =
             tempfile::NamedTempFile::new_in(store).map_err(|e| write_error(store, e))?;
@@ -270,7 +281,7 @@ async fn stage_for_installation(
                 .arg(unpack.path()),
         )
         .map_err(|e| format!("Could not unpack OX {}. {e}", update.version))?;
-        verify_package(unpack.path(), &update.version)?;
+        verify_package_with_identity(unpack.path(), &update.version, release_identity)?;
         File::create(unpack.path().join(".in-use"))?;
         fs::write(unpack.path().join(".ready"), &update.version)?;
         if generation.exists() {
@@ -304,6 +315,18 @@ async fn stage_for_installation(
 pub(super) mod dmg;
 
 fn verify_package(root: &Path, version: &str) -> Result<(), RelayError> {
+    verify_package_with_identity(
+        root,
+        version,
+        cfg!(target_os = "macos") && signing::running_release(),
+    )
+}
+
+fn verify_package_with_identity(
+    root: &Path,
+    version: &str,
+    release_identity: bool,
+) -> Result<(), RelayError> {
     #[cfg(target_os = "macos")]
     checked(
         Process::new("/usr/bin/codesign")
@@ -314,7 +337,7 @@ fn verify_package(root: &Path, version: &str) -> Result<(), RelayError> {
     let bin = root.join(BIN_DIR);
     if cfg!(target_os = "macos") {
         signing::require(
-            signing::running_release(),
+            release_identity,
             &format!("OX {version}"),
             &[
                 &root.join("OX Desktop.app"),
