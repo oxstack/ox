@@ -967,6 +967,22 @@ impl Mobile {
             Self::check_settings_tap(window, cx);
             return app;
         }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--approval-notice-test") {
+            app.screen = Screen::Projects;
+            // Exercise a fast offline result during a cold launch.
+            let pairing = "simulator-pairing";
+            let generation = app.tap.begin("simulator-approval", pairing);
+            app.tap_looked_up(
+                generation,
+                pairing.to_owned(),
+                None,
+                Err(io::ErrorKind::ConnectionRefused.into()),
+                window,
+                cx,
+            );
+            return app;
+        }
         #[cfg(target_os = "ios")]
         if let Some(config) = arcade::gallery::from_env() {
             app.appearance = if config.light {
@@ -3776,6 +3792,8 @@ impl Mobile {
 
     /// The user moved on by their own action; a tap still in flight loses.
     fn interrupt_tap(&mut self) {
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
             self.recovering_tap_startup = false;
@@ -3835,6 +3853,8 @@ impl Mobile {
         if self.screen == Screen::Pair && !self.recovering_tap_startup {
             return;
         }
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
         let destination = match hint {
             TapHint::Routed(hint) => match remote::ApprovalPairing::open(hint) {
                 Ok(Some(destination)) => Some(destination),
@@ -3968,8 +3988,11 @@ impl Mobile {
         };
         match self.tap.resolve(generation, &pairing, lookup) {
             TapResolution::Open => self.pump_tap(window, cx),
-            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             TapResolution::Settled(notice @ (tap::Notice::Gone | tap::Notice::Offline)) => {
+                #[cfg(target_os = "ios")]
+                crate::push::show_approval_notice(notice.text());
+                #[cfg(all(target_os = "android", feature = "android-fcm"))]
                 crate::android_fcm::show_approval_notice(notice.text());
             }
             _ => {}

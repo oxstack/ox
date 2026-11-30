@@ -157,6 +157,10 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
 @property (strong, nonatomic) UIWindow *window;
 @end
 
+// Scene activation and pending approval notices are serialized on the main thread.
+static NSString *OXPendingApprovalNotice;
+static void OXPresentPendingApprovalNotice(void);
+
 @implementation ProbeAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
     // Set the UserNotifications delegate before the first scene connects so a
@@ -201,6 +205,7 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     gpui_ios_did_become_active(NULL);
     [(ProbeViewController *)self.window.rootViewController startFrames];
     ox_ios_push_bridge_activated();
+    dispatch_async(dispatch_get_main_queue(), ^{ OXPresentPendingApprovalNotice(); });
     fputs("OX Mobile scene active\n", stderr);
 }
 
@@ -215,6 +220,57 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     self.window = nil;
 }
 @end
+
+static void OXPresentPendingApprovalNotice(void) {
+    if (OXPendingApprovalNotice == nil) {
+        return;
+    }
+    ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+    UIViewController *root = app.mobileController;
+    UIWindowScene *scene = root.viewIfLoaded.window.windowScene;
+    if (scene == nil || scene.activationState != UISceneActivationStateForegroundActive) {
+        return;
+    }
+    NSString *message = OXPendingApprovalNotice;
+    OXPendingApprovalNotice = nil;
+    if (root.presentedViewController != nil) {
+        // Leave a native flow such as the camera or key prompt in place.
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Approval alert"
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    void (^completion)(void) = nil;
+#if TARGET_OS_SIMULATOR
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--approval-notice-test"]) {
+        completion = ^{
+            if (root.presentedViewController == alert && alert.viewIfLoaded.window != nil) {
+                fputs("OX Mobile approval notice presented\n", stderr);
+            }
+        };
+    }
+#endif
+    [root presentViewController:alert animated:!UIAccessibilityIsReduceMotionEnabled() completion:completion];
+}
+
+void ox_ios_set_approval_notice(const uint8_t *bytes, size_t length) {
+    NSString *message = bytes == NULL ? nil
+        : [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    dispatch_block_t update = ^{
+        OXPendingApprovalNotice = message;
+        if (message != nil) {
+            // UIKit presentation can lay out views. Wait for the GPUI turn to finish.
+            dispatch_async(dispatch_get_main_queue(), ^{ OXPresentPendingApprovalNotice(); });
+        }
+    };
+    if (NSThread.isMainThread) {
+        update();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), update);
+    }
+}
 
 static NSString *const OXTerminalAuthRequired = @"OXTerminalAuthRequired";
 static NSString *const OXKeyTransferAuthRequired = @"OXKeyTransferAuthRequired";
