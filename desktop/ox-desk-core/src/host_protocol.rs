@@ -370,15 +370,104 @@ pub struct Project {
     pub pinned_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<ProjectWorkers>,
+    /// Reported by the host, never stored: entries of the host's `[workers]
+    /// yolo_grant_projects` (in `codeox.toml`) that lie inside this project's folders.
+    /// They grant YOLO to sessions working in exactly that folder, whatever
+    /// `workers.yolo_grant` says. Read-only; an edit ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yolo_grant_folders: Vec<PathBuf>,
 }
 
-/// Worker rules for a project. Reserved: no field is defined yet, and the fields a newer
-/// host or client writes are kept unchanged through every edit.
+/// Hosts that apply `ProjectWorkers` rules to the OX workers a project's sessions start.
+pub const PROJECT_WORKER_RULES: &str = "project_worker_rules";
+
+/// Worker rules for a project. They govern the OX workers started from a session whose
+/// working directory the project owns (`crate::projects::owner`). Every field is optional;
+/// a missing field leaves the host's behaviour as it is without project rules. Fields a
+/// newer host or client writes are kept unchanged through every edit.
+///
+/// Precedence for each setting: an explicit value in the worker request, then this rule,
+/// then the repository's `codeox.toml`, then the host's global configuration or
+/// environment, then the built-in default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectWorkers {
+    /// Where workers run when the request names no host and no hardware needs. Each key
+    /// replaces the same key of the repository's `[workers.placement]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<ProjectPlacement>,
+    /// Where a remote worker's results are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<ProjectResults>,
+    /// Days a remote worker's result is kept before it may be removed. 1 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_max_age_days: Option<u32>,
+    /// Advice for the agent: the route to use when the task does not call for another.
+    /// Reported with the worker hosts; never enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_route: Option<Route>,
+    /// Wall-clock limit in minutes, 1 to 10080, for a worker whose request sets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_minutes: Option<u32>,
+    /// Guardrail, opt-in: the only routes an agent may start workers on. Never empty when
+    /// set. A worker the operator starts from a client is not limited by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_routes: Option<Vec<Route>>,
+    /// Guardrail, opt-in: the most permissive mode an agent's worker may get. A worker
+    /// that inherits is lowered to it; a request above it is refused. A worker the
+    /// operator starts from a client is not limited by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_permission: Option<crate::modes::Level>,
+    /// Guardrail, opt-in: how many workers one parent session may have running at once.
+    /// Replaces `OX_WORKER_MAX_PER_PARENT` for this project. 1 or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_parent: Option<u32>,
+    /// Who answers worker approvals and questions. Replaces the Desktop preference
+    /// for this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<crate::desktop_behavior::WorkerApprovals>,
+    /// True grants YOLO to the workers and handoffs of every session in the project's
+    /// folders and their subdirectories, like `yolo_grant_projects` does for one exact
+    /// folder. False or missing leaves `yolo_grant_projects` to decide; it never removes
+    /// a grant from that list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yolo_grant: Option<bool>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// A project's placement rules, the same keys as `[workers.placement]` in `codeox.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectPlacement {
+    /// A host selector for workers that name no rule, such as a host name or `label:big`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// The operating system workers need, such as `linux` or `macos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Rules a request names with `placement`. `default` and `os` are not rule names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named: BTreeMap<String, String>,
+}
+
+/// Where a remote worker's results are kept: a branch, a ref, or on the tailnet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectResults {
+    Branch,
+    Ref,
+    Tailnet,
+}
+impl ProjectResults {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Ref => "ref",
+            Self::Tailnet => "tailnet",
+        }
+    }
 }
 
 /// A change to the projects defined on a host. Answered by `Server::Projects`, or by

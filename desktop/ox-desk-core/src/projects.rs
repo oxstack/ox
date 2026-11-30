@@ -1,5 +1,5 @@
 //! Rules for projects defined on a host, shared by the host and its clients.
-use crate::host_protocol::{Project, ProjectCheckout};
+use crate::host_protocol::{Project, ProjectCheckout, ProjectWorkers};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -122,6 +122,132 @@ pub fn validate(projects: &[Project]) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest wall-clock limit a worker can have: one week.
+pub const MAX_WORKER_MINUTES: u32 = 7 * 24 * 60;
+
+/// Checks a project's worker rules. Returns a sentence for the user naming the setting.
+pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
+    fn selector(key: &str, value: &str) -> Result<(), String> {
+        if value.trim().is_empty() || value.len() > 128 {
+            return Err(format!(
+                "The placement {key} needs a host name or selector of 1 to 128 characters."
+            ));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(format!(
+                "The placement {key} cannot contain control characters."
+            ));
+        }
+        Ok(())
+    }
+    if let Some(placement) = &workers.placement {
+        if let Some(host) = &placement.default {
+            selector("default", host)?;
+        }
+        if let Some(os) = &placement.os {
+            selector("os", os)?;
+        }
+        for (name, host) in &placement.named {
+            if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                return Err("A placement rule needs a name of 1 to 128 characters.".into());
+            }
+            if matches!(name.as_str(), "os" | "default") {
+                return Err(format!(
+                    "{name} is not a placement rule name. Set it as the placement {name} instead."
+                ));
+            }
+            selector(&format!("rule {name}"), host)?;
+        }
+    }
+    if workers.result_max_age_days == Some(0) {
+        return Err("Keep results for at least one day.".into());
+    }
+    if workers
+        .default_max_minutes
+        .is_some_and(|m| m == 0 || m > MAX_WORKER_MINUTES)
+    {
+        return Err("The default worker time limit must be between 1 and 10080 minutes.".into());
+    }
+    if workers.max_per_parent == Some(0) {
+        return Err(
+            "Allow at least one worker per session, or remove the limit to allow any number."
+                .into(),
+        );
+    }
+    if let Some(routes) = &workers.allowed_routes {
+        if routes.is_empty() {
+            return Err(
+                "Allow at least one route, or remove the route limit to allow every route."
+                    .into(),
+            );
+        }
+        for route in routes {
+            if !route.runtime.supports_workers() {
+                return Err(format!("{} does not run OX workers.", route.runtime.name()));
+            }
+            if let crate::runtime::Billing::Api(alias) = &route.billing
+                && (alias.trim().is_empty() || alias.len() > 256 || alias.starts_with('-'))
+            {
+                return Err("An API route needs an ox model alias of up to 256 bytes.".into());
+            }
+        }
+    }
+    if let Some(route) = &workers.default_route
+        && !route.runtime.supports_workers()
+    {
+        return Err(format!("{} does not run OX workers.", route.runtime.name()));
+    }
+    Ok(())
+}
+
+/// The setting names `ox host project workers` and clients use for each `ProjectWorkers`
+/// field, in display order. `placement.NAME` sets a named rule.
+pub const WORKER_SETTINGS: [&str; 12] = [
+    "placement.default",
+    "placement.os",
+    "results",
+    "result_max_age_days",
+    "default_route",
+    "default_max_minutes",
+    "allowed_routes",
+    "max_permission",
+    "max_per_parent",
+    "approvals",
+    "yolo_grant",
+    "placement.NAME",
+];
+
+/// Reads a route as typed: `codex`, `claude`, or `codex:ALIAS` for an ox API model.
+pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
+    use crate::runtime::Runtime;
+    let (runtime, alias) = match text.trim().split_once(':') {
+        Some((r, a)) => (r, Some(a.trim().to_owned())),
+        None => (text.trim(), None),
+    };
+    let runtime = match runtime {
+        "codex" => Runtime::Codex,
+        "claude" => Runtime::Claude,
+        _ => {
+            return Err(format!(
+                "{text:?} is not a worker route. Use codex, claude, codex:ALIAS or claude:ALIAS."
+            ));
+        }
+    };
+    if alias.as_deref().is_some_and(str::is_empty) {
+        return Err(format!("{text:?} names no API model alias."));
+    }
+    Ok(runtime.route(alias))
+}
+
+/// A route as `parse_route` reads it.
+pub fn route_text(route: &crate::runtime::Route) -> String {
+    let runtime = route.runtime.executable();
+    match &route.billing {
+        crate::runtime::Billing::Subscription => runtime.to_owned(),
+        crate::runtime::Billing::Api(alias) => format!("{runtime}:{alias}"),
+    }
+}
+
 /// Removes repeated folders while keeping the first occurrence's position.
 pub fn dedup_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::BTreeSet::new();
@@ -144,6 +270,7 @@ mod tests {
             folders: folders.iter().map(PathBuf::from).collect(),
             pinned_at: None,
             workers: None,
+            yolo_grant_folders: Vec::new(),
         }
     }
 

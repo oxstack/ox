@@ -105,6 +105,7 @@ fn legacy(path: PathBuf) -> Project {
         folders: vec![path],
         pinned_at: None,
         workers: None,
+        yolo_grant_folders: Vec::new(),
     }
 }
 
@@ -220,6 +221,7 @@ fn apply(
                     folders,
                     pinned_at: None,
                     workers: None,
+                    yolo_grant_folders: Vec::new(),
                 },
                 extra: Map::new(),
             });
