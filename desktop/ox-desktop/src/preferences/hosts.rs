@@ -9,6 +9,7 @@ use gpui_component::input::{Input, InputState};
 use ox_desk_core::host_policy::HostPolicy;
 use ox_host_web::host_profile::{Edit, HostProfile};
 use ox_host_web::host_updates::{Channel, Command, Mode, Status};
+use ox_host_web::push_service::{self, PushService};
 use std::io;
 
 pub(crate) struct Hosts {
@@ -23,6 +24,7 @@ pub(crate) struct Hosts {
     hosts: Vec<SavedHost>,
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
+    push: Option<PushService>,
     pair_policy: Option<HostPolicy>,
     choosing_pair_policy: bool,
     status: Option<Status>,
@@ -56,6 +58,7 @@ impl Hosts {
             hosts: loaded.unwrap_or_default(),
             selected: None,
             policy: None,
+            push: None,
             pair_policy: None,
             choosing_pair_policy: false,
             status: None,
@@ -93,6 +96,7 @@ impl Hosts {
         self.links = None;
         self.selected = host;
         self.policy = None;
+        self.push = None;
         self.profile_fields = None;
         self.status = None;
         self.review = None;
@@ -141,6 +145,41 @@ impl Hosts {
             cx,
             move || Self::host_policy(host.as_ref(), set),
             |s, policy, _| s.policy = Some(policy),
+        );
+    }
+    /// Whether the host sends push alerts to paired phones, and through
+    /// which service: read it, or change it from what was last read.
+    fn push_service(
+        host: Option<&SavedHost>,
+        edit: Option<push_service::Edit>,
+    ) -> io::Result<PushService> {
+        match host {
+            Some(h) => serde_json::from_value(
+                h.settings(serde_json::json!({"action":"push_service","edit":edit}))?,
+            )
+            .map_err(|_| io::Error::other("Update the host to manage its push alerts.")),
+            None => {
+                let paths = ox_host_service::Paths::discover()?;
+                ox_host_web::access::status(&paths).map_err(io::Error::other)?;
+                ox_host_web::admin::request(
+                    &paths.state_dir,
+                    &ox_host_web::admin::Request::PushService { edit },
+                )?
+                .push_service
+                .ok_or_else(|| io::Error::other("Update this host to manage its push alerts."))
+            }
+        }
+    }
+    fn edit_push(&mut self, after: Option<PushService>, cx: &mut Context<Self>) {
+        let host = self.selected.clone();
+        let edit = match (self.push.clone(), after) {
+            (Some(before), Some(after)) => Some(push_service::Edit { before, after }),
+            _ => None,
+        };
+        self.work(
+            cx,
+            move || Self::push_service(host.as_ref(), edit),
+            |s, push, _| s.push = Some(push),
         );
     }
     fn profile(host: Option<SavedHost>, edit: Option<Edit>) -> io::Result<HostProfile> {
@@ -244,6 +283,7 @@ impl Hosts {
                 s.selected = None;
                 s.links = None;
                 s.policy = None;
+                s.push = None;
                 s.profile_fields = None;
                 s.review = None;
                 s.status = None;
@@ -572,6 +612,66 @@ impl Render for Hosts {
                     false,
                     !self.busy,
                     cx.listener(|s, _, _, cx| s.edit_policy(None, cx)),
+                ));
+            }
+        }
+        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
+            if let Some(current) = self.push.clone() {
+                let mut choices = div().flex().gap_2().flex_wrap();
+                for (index, (label, enabled)) in
+                    [("On", true), ("Off", false)].into_iter().enumerate()
+                {
+                    let after = PushService {
+                        enabled,
+                        ..current.clone()
+                    };
+                    choices = choices.child(button(
+                        p,
+                        ("host-push", index),
+                        label,
+                        current.enabled == enabled,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
+                    ));
+                }
+                let built_in = current.origin == push_service::DEFAULT_ORIGIN;
+                if !built_in {
+                    let after = PushService {
+                        origin: push_service::DEFAULT_ORIGIN.into(),
+                        credential: false,
+                        ..current.clone()
+                    };
+                    choices = choices.child(button(
+                        p,
+                        "host-push-built-in",
+                        "Use the built-in service",
+                        false,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
+                    ));
+                }
+                list = list
+                    .child("Push alerts to paired phones")
+                    .child(choices)
+                    .child(format!(
+                        "Service: {}{}",
+                        current.origin,
+                        if built_in {
+                            " (built in)"
+                        } else if current.credential {
+                            " (relay with a host credential)"
+                        } else {
+                            ""
+                        }
+                    ));
+            } else {
+                list = list.child(button(
+                    p,
+                    "edit-host-push",
+                    "Push alerts…",
+                    false,
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| s.edit_push(None, cx)),
                 ));
             }
         }
