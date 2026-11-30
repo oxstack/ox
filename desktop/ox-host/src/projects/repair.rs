@@ -55,12 +55,18 @@ pub(crate) fn repair(dir: &Path) -> io::Result<Saved> {
     let mut current = salvage(&bytes, &mut notes, || {
         uuid::Uuid::new_v4().simple().to_string()
     });
-    // Later than any revision a client could have seen of the old file.
-    current.revision = serde_json::from_slice::<Value>(&bytes)
+    // Later than any revision a client could have seen of the old file. Clients drop
+    // a listing older than one they hold, so when the old revision cannot be read the
+    // new one is the time in milliseconds, which no count of edits reaches.
+    current.revision = match serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| v.get("revision").and_then(Value::as_u64))
-        .unwrap_or(0)
-        + 1;
+    {
+        Some(old) => old.saturating_add(1),
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_millis() as u64),
+    };
     let projects = current.projects.iter().map(|s| s.project.clone()).collect();
     let revision = current.revision;
     write_json(&path, &OnDisk::Current(current))?;
@@ -412,9 +418,16 @@ mod tests {
         fs::write(dir.join(FILE), b"{\"version\":2,\"projects\":[{").unwrap();
         assert!(read(&dir).is_err());
         let Saved {
-            projects, notes, ..
+            projects,
+            notes,
+            revision,
+            ..
         } = repair(&dir).unwrap();
         assert!(projects.is_empty());
+        // The old revision is lost with the file, so the new one must be later than
+        // any a client could hold: a client drops a listing older than its own.
+        assert!(revision > 1_000_000_000_000, "{revision}");
+        assert_eq!(load(&dir).unwrap().revision, revision);
         let [backup] = backups(&dir).try_into().unwrap();
         assert_eq!(
             fs::read(&backup).unwrap(),
