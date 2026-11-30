@@ -37,6 +37,7 @@ fi
   compatibility_date: "2026-06-01",
   bindings: [
     {type: "kv_namespace", name: "TOKENS", namespace_id: $kv},
+    {type: "ratelimit", name: "RATE_LIMIT", namespace_id: "1001", simple: {limit: 60, period: 60}},
     {type: "plain_text", name: "APNS_TOPIC", text: env.APNS_TOPIC},
     {type: "secret_text", name: "APNS_KEY_P8", text: env.APNS_KEY_P8},
     {type: "secret_text", name: "APNS_KEY_ID", text: env.APNS_KEY_ID},

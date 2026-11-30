@@ -34,7 +34,7 @@ ahead.
 | `400 invalid_request` | The body is not the shape above. |
 | `410 invalid_token` | Apple no longer knows the device token; drop it. |
 | `422 expired` | `expiresAt` has passed. |
-| `429 rate_limited` | Too many requests from this address. |
+| `429 rate_limited` | More than 60 requests in a minute from this address. |
 | `502 provider_rejected` | Apple refused the request for another reason. |
 | `503 provider_auth`, `transient`, `not_configured` | Nothing was delivered; a later alert may be. |
 
