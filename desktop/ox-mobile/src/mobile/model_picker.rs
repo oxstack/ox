@@ -1,10 +1,14 @@
 use super::{Mobile, Screen, button, scroll};
-use crate::arcade::{self, Palette, Tone};
-use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, rgb,
+use crate::{
+    arcade::{self, Palette, Tone},
+    keyboard_on_tap, route_picker,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, button::Button};
+use gpui::{
+    Context, ElementId, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px, rgb,
+};
+use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
 use ox_desk_core::{
     slash::Capabilities,
     store::{
@@ -39,9 +43,10 @@ fn current_model<'a>(options: &'a Options, schema: &'a Capabilities) -> &'a str 
 pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
     let thread = app.owner()?;
     let client = app.client.as_ref()?;
+    let scope = app.scope.clone()?;
     let binding = Binding::new(
         client.local_pairing_id().to_owned(),
-        app.scope.clone()?,
+        scope.clone(),
         thread.to_owned(),
     );
     let store = store_for(app, &binding)?;
@@ -55,13 +60,20 @@ pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
     {
         return None;
     }
+    let schema = store.command_caps(Some(thread));
+    let options = store.options(Some(thread));
+    let current = current_model(&options, &schema);
+    let display = (!current.is_empty()).then(|| schema.model_display(current));
+    let label = route_picker::conversation_model_label(&scope.route, display.as_deref());
     Some(
-        button("conversation-model", "Model").on_click(cx.listener(move |app, _, window, cx| {
-            if app.screen == Screen::Conversation && store_for(app, &binding).is_some() {
-                app.model_open = Some(binding.clone());
-                app.navigate(Screen::Model, window, cx);
-            }
-        })),
+        button("conversation-model", label)
+            .accessibility_label("Choose conversation model")
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if app.screen == Screen::Conversation && store_for(app, &binding).is_some() {
+                    app.model_open = Some(binding.clone());
+                    app.navigate(Screen::Model, window, cx);
+                }
+            })),
     )
 }
 
@@ -86,6 +98,11 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
     let options = store.options(Some(thread));
     let current = current_model(&options, &schema);
     let changing = store.changing_options(thread);
+    let route = store.profile().route.clone();
+    let cartridge = arcade::cartridge_for_route(&route);
+    let (route_title, route_subtitle) = route_picker::compact_route_parts(&route);
+    let project_for_switch = app.scope.as_ref().map(|scope| scope.project.clone());
+
     let mut rows: Vec<_> = schema
         .models
         .iter()
@@ -97,40 +114,91 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .cmp(&right.rank.unwrap_or(u32::MAX))
             .then_with(|| left_id.cmp(right_id))
     });
+
+    let total_rows = rows.len();
+    let query = app.model_search.read(cx).value().to_string();
+    let show_search = total_rows > 6 || !query.trim().is_empty();
+    let filtered: Vec<_> = rows
+        .into_iter()
+        .filter(|(id, _)| {
+            let display = schema.model_display(id);
+            route_picker::matches_model_choice(id, &display, &query)
+        })
+        .collect();
+
     let view = view
-        .when(!current.is_empty() || changing, |view| {
-            view.child(
-                arcade::card(p)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(arcade::eyebrow(p, Tone::Accent, "CURRENT MODEL", cx))
-                            .when(changing, |row| {
-                                row.child(arcade::status_pill(p, Tone::Accent, "SYNCING", cx))
-                            }),
-                    )
-                    .when(!current.is_empty(), |card| {
-                        card.child(
+        .child(
+            arcade::card(p)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(
+                            p,
+                            Tone::Accent,
+                            "CURRENT ROUTE & MODEL",
+                            cx,
+                        ))
+                        .when(changing, |row| {
+                            row.child(arcade::status_pill(p, Tone::Accent, "SYNCING", cx))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(arcade::cartridge(p, cartridge, true))
+                        .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.fg))
-                                .child(schema.model_display(current)),
-                        )
-                    })
-                    .when(changing, |card| {
-                        card.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(p.muted))
-                                .child("Waiting for the host…"),
-                        )
-                    }),
-            )
-        })
+                                .child(if current.is_empty() {
+                                    route_title
+                                } else {
+                                    schema.model_display(current)
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(route_subtitle),
+                )
+                .when(changing, |card| {
+                    card.child(
+                        div()
+                            .pl(px(22.))
+                            .text_sm()
+                            .text_color(rgb(p.muted))
+                            .child("Waiting for the host…"),
+                    )
+                })
+                .when_some(project_for_switch, |card, project| {
+                    card.child(
+                        button("switch-conversation-route", "Switch harness or route")
+                            .w_full()
+                            .disabled(app.busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.interrupt_tap();
+                                app.project = Some(project.clone());
+                                app.navigate(Screen::Routes, window, cx);
+                            })),
+                    )
+                }),
+        )
         .when_some(store.command_notice(), |view, notice| {
             view.child(arcade::banner(
                 p,
@@ -140,7 +208,8 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 cx,
             ))
         });
-    if rows.is_empty() {
+
+    if total_rows == 0 {
         return view.child(arcade::banner(
             p,
             Tone::Muted,
@@ -149,44 +218,125 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             cx,
         ));
     }
+
     let can_choose = editable(store, thread);
-    view.child(arcade::section_rule(p, "AVAILABLE MODELS", cx))
-        .child(
-            arcade::card(p).children(rows.into_iter().enumerate().map(|(index, (id, _))| {
-                let label = schema.model_display(id);
-                let selected = schema.is_current_model(current, id);
-                let model = id.clone();
-                let binding = binding.clone();
-                button(("choose-conversation-model", index), label)
-                    .w_full()
-                    .selected(selected)
-                    .disabled(selected || !can_choose)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.screen != Screen::Model || app.model_open.as_ref() != Some(&binding)
-                        {
-                            return;
-                        }
-                        let Some(store) = store_for(app, &binding) else {
-                            return;
-                        };
-                        let thread = binding.thread();
-                        let schema = store.command_caps(Some(thread));
-                        let options = store.options(Some(thread));
-                        if editable(store, thread)
-                            && store.same_model_route(&model)
-                            && schema.models.contains_key(&model)
-                            && !schema.is_current_model(current_model(&options, &schema), &model)
-                        {
-                            app.action(
-                                ox_desk_core::actions::Action::ModelOptions(
-                                    Some(thread.to_owned()),
-                                    Choice::Model(model.clone()),
-                                ),
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-            })),
+    view.child(arcade::section_rule(
+        p,
+        format!("AVAILABLE MODELS · {}", filtered.len()),
+        cx,
+    ))
+    .when(show_search, |view| {
+        view.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                    Input::new(&app.model_search),
+                    app.model_search.read(cx).focus_handle(cx),
+                )))
+                .when(!query.trim().is_empty(), |row| {
+                    row.child(button("clear-model-search", "Clear").on_click(cx.listener(
+                        |app, _, window, cx| {
+                            app.model_search
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.notify();
+                        },
+                    )))
+                }),
         )
+    })
+    .when(filtered.is_empty(), |view| {
+        view.child(arcade::banner(
+            p,
+            Tone::Muted,
+            "NO MATCHES",
+            format!("No models on this route match \"{}\".", query.trim()),
+            cx,
+        ))
+    })
+    .children(filtered.into_iter().enumerate().map(|(index, (id, _))| {
+        let label = schema.model_display(id);
+        let show_raw = label != *id;
+        let raw_id = id.clone();
+        let selected = schema.is_current_model(current, id);
+        let model = id.clone();
+        let binding = binding.clone();
+        arcade::selectable_card(p, selected)
+            .id(ElementId::from(format!(
+                "choose-conversation-model-{index}"
+            )))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if selected
+                    || !can_choose
+                    || app.screen != Screen::Model
+                    || app.model_open.as_ref() != Some(&binding)
+                {
+                    return;
+                }
+                let Some(store) = store_for(app, &binding) else {
+                    return;
+                };
+                let thread = binding.thread();
+                let schema = store.command_caps(Some(thread));
+                let options = store.options(Some(thread));
+                if editable(store, thread)
+                    && store.same_model_route(&model)
+                    && schema.models.contains_key(&model)
+                    && !schema.is_current_model(current_model(&options, &schema), &model)
+                {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.action(
+                        ox_desk_core::actions::Action::ModelOptions(
+                            Some(thread.to_owned()),
+                            Choice::Model(model.clone()),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(p, cartridge, selected))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.fg))
+                            .child(label),
+                    )
+                    .when(selected, |row| {
+                        row.child(arcade::status_pill(p, Tone::Accent, "CURRENT", cx))
+                    })
+                    .when(!selected && can_choose, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(rgb(p.muted))
+                                .child(SharedString::from("›")),
+                        )
+                    }),
+            )
+            .when(show_raw, |card| {
+                card.child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(raw_id),
+                )
+            })
+    }))
 }

@@ -1,4 +1,8 @@
-use super::{Mobile, Screen, button, column, scroll};
+use super::{
+    Mobile, Screen, button, column,
+    route_selector::{ActionMode, RouteCallback},
+    scroll,
+};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
@@ -20,6 +24,7 @@ use ox_desk_core::{
     runtime::{Route, Runtime},
     store::Connection,
 };
+use std::rc::Rc;
 use uuid::Uuid;
 
 mod linked;
@@ -133,6 +138,11 @@ impl Mobile {
             }
         }
         self.interrupt_tap();
+        let initial_route = self
+            .worker_form
+            .as_ref()
+            .and_then(|form| form.local_route.clone());
+        self.route_picker.seed(initial_route.as_ref(), window, cx);
         self.navigate(Screen::WorkerLaunch, window, cx);
     }
 
@@ -355,34 +365,27 @@ impl Mobile {
                 cx,
             ));
         };
-        let local_route_offered =
-            worker_launch::routes(&self.directory.routes).any(|offered| offered == route);
-        let routes = arcade::card(p).children(
-            worker_launch::routes(&self.directory.routes)
-                .enumerate()
-                .map(|(index, route)| {
-                    let selected = form.local_route.as_ref() == Some(route);
-                    let label = route.label();
-                    let cartridge = arcade::cartridge_for_route(route);
-                    let route = route.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(arcade::cartridge(p, cartridge, selected))
-                        .child(
-                            button(("worker-model-route", index), label)
-                                .flex_1()
-                                .selected(selected)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(form) = app.editable_worker_form() {
-                                        form.local_route = Some(route.clone());
-                                        form.mode = WorkerMode::Session;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                }),
+        let offered: Vec<Route> = worker_launch::routes(&self.directory.routes)
+            .cloned()
+            .collect();
+        let local_route_offered = offered.iter().any(|candidate| candidate == route);
+        let on_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
+            if let Some(form) = app.editable_worker_form() {
+                form.local_route = Some(picked);
+                form.mode = WorkerMode::Session;
+                cx.notify();
+            }
+        });
+        let routes = self.route_selector(
+            "worker-local",
+            &offered,
+            Some(route),
+            std::slice::from_ref(route),
+            ActionMode::SelectSingle,
+            false,
+            "No worker route is available on this host.",
+            on_pick,
+            cx,
         );
         let permissions = [
             ModeRequest::Inherit,
@@ -421,7 +424,6 @@ impl Mobile {
             Textarea::new(&form.task),
             form.task.read(cx).focus_handle(cx),
         )))
-        .child(arcade::section_rule(p, "MODEL ROUTE", cx))
         .child(routes)
         .child(arcade::section_rule(p, "RUN AS", cx))
         .child(

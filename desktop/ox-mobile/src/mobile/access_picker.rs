@@ -482,8 +482,8 @@ impl Mobile {
                 p.line
             };
             super::column()
-                .gap_1()
-                .p(px(8.))
+                .gap(px(6.))
+                .p(px(12.))
                 .rounded(px(arcade::CONTROL_RADIUS))
                 .bg(rgb(p.nav))
                 .border_1()
