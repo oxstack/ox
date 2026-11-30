@@ -58,6 +58,10 @@ export async function handle(request, env, deps = {}) {
     const { success } = await env.RATE_LIMIT.limit({ key });
     if (!success) return reply(429, 'rate_limited');
   }
+  // TEMPORARY DIAGNOSTIC, removed in the next commit.
+  if (url.searchParams.has('probe')) {
+    return reply(200, `binding=${typeof env.RATE_LIMIT} keys=${Object.keys(env).filter((k) => !k.startsWith('APNS_KEY') && k !== 'APNS_TEAM_ID').join(',')}`);
+  }
 
   const alert = readAlert(await readBody(request));
   if (!alert) return reply(400, 'invalid_request');
