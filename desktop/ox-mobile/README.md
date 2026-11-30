@@ -47,6 +47,55 @@ off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
 again** after reconnecting if an update could not reach the host.
 
+## Home and projects
+
+The bottom bar has three tabs: **Home**, **Activity** and **Settings**.
+
+On a host that stores projects, Home lists the projects defined on that host,
+not every folder it has seen. A project is a name, an optional GitHub
+repository (`owner/repo` or a URL; the host saves its normalised form) and
+one or more host folders. Pinned projects come first, newest pin first, then
+the rest by name. Each row shows the most urgent state of every session in
+the project's folders (**NEEDS YOU**, **LIVE**). Tapping a project with one
+folder opens its routes; a project with several folders lists them first.
+
+- **New thread** asks the host for a new scratch folder and opens a new
+  conversation there, on the route this phone used last. Without one, the
+  route screen asks once. The host must offer `scratch_threads`.
+- **New project** takes a name, an optional repository and folders picked
+  in the host's folder browser. **Browse** on that screen opens any folder
+  for a one-off session without making a project, and the browser's **Make
+  project here** creates one from the folder it shows.
+- **RECENT · UNASSIGNED** lists recent threads in folders no project owns,
+  newest first, from the live list and the host's session history. Tap one
+  to open it, **Make project from this folder** to create a project named
+  after its folder, or **Add folder to project…** to add its folder to an
+  existing project.
+- **Project settings** (on a project's route screen, or its folder list)
+  renames it, sets or clears the repository, adds and removes folders (not
+  the last one), pins it and deletes it. Deleting removes only the
+  definition; folders, files and sessions stay on the host. On a host that
+  offers `project_worker_rules` it also edits the project's worker rules:
+  placement, where results are kept and for how long, the default route and
+  time limit, the opt-in guardrails (allowed routes, most permissive mode,
+  workers per session, who answers approvals) and the project YOLO grant.
+  Every field can be left not set, and fields the phone does not know are
+  saved back unchanged.
+
+If the host cannot read its projects file, Home shows the host's sentence in
+a red banner. Worker launches and project edits are refused until it is fixed,
+and the host's refusal shows in the error banner. On a host that offers
+`projects_repair`, **Repair projects file** asks the host to keep a backup copy
+of the current file and recover every project and rule it can. Home then lists
+every note the host returns, including where the copy is and what was
+dropped, until you tap **Dismiss**.
+
+**Activity** shows active sessions across projects, with pinned projects at
+the top. A session in a project's folder is labelled with the project's name.
+
+On a host without `projects`, Home lists the host's folders as before, with
+**Browse** to open any other folder.
+
 ## Try a live conversation
 
 1. On your desktop or host, enable Remote access and connect both devices
@@ -55,8 +104,10 @@ again** after reconnecting if an update could not reach the host.
 2. On the phone, enter the host address for a pairing window, paste the
    invitation link, or enter the host address and pairing code. Accept a
    pending request on the host if you used a window.
-3. Pick a project and runtime route. Open a conversation or start a new
-   one, and verify that the streamed transcript is also visible on desktop.
+3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
+   folder the host makes, on the route you last used, or tap a project and
+   pick a runtime route. Open a conversation or start a new one, and verify
+   that the streamed transcript is also visible on desktop.
 4. Steer a running turn, stop it, and answer a host approval or question.
    Try reconnecting after the phone goes offline. The same Rust store
    carries unconfirmed drafts over a reconnect without resending them.

@@ -89,6 +89,7 @@ check_launch() {
 
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
+check_launch sessions-scroll 'OX Mobile virtual Sessions and transcript rendered and scrolled' --sessions-scroll-test
 check_launch settings 'OX Mobile Settings opened and drew after a tap' --settings-test
 check_launch approval-notice 'OX Mobile approval notice presented' --approval-notice-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects

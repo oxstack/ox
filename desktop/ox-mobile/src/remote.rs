@@ -1,9 +1,9 @@
-use crate::{host_status::ConnectionOverview, linked_worker_open, move_open};
+use crate::{defined_projects, host_status::ConnectionOverview, linked_worker_open, move_open};
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
-        Change, Client, ProcessView, ProjectQuery, Scope, ScopeState, Server, VERSION, read_frame,
-        write_frame,
+        Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
+        SessionView, VERSION, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -290,13 +290,23 @@ pub(crate) fn operator(client: PairedClient, request: OpenTerminal) -> io::Resul
     client::runtime()?.block_on(client.operator(request))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
     pub routes: Vec<Route>,
     /// The host's own signed name, when it sent one. The phone shows this
     /// instead of an address.
     pub host_name: Option<String>,
+    /// What the host offers for defined projects, from its Hello.
+    pub support: defined_projects::Support,
+    /// The projects defined on the host, once a project listing has been read
+    /// from a host that stores them. `None` until then, and always on a host
+    /// without `projects`, where the phone lists folders as before.
+    pub defined: Option<Vec<Project>>,
+    /// Why the host could not read its projects file, from the last listing.
+    pub projects_error: Option<String>,
+    /// The projects revision of the newest listing or edit reply this phone holds.
+    pub projects_revision: Option<u64>,
 }
 
 /// What the host says about its saved agent accounts and this device's
@@ -424,12 +434,103 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                             .collect(),
                         routes: directory.routes,
                         host_name: link.directory.host_name.clone(),
+                        support: link.directory.support,
+                        defined: link
+                            .directory
+                            .support
+                            .projects
+                            .then_some(directory.projects),
+                        projects_error: directory.projects_error,
+                        projects_revision: directory.projects_revision,
                     }),
                     None if errors.is_empty() => Ok(link.directory),
                     None => Err(io::Error::other(errors.join("\n"))),
                 };
             }
             Server::Error { message, .. } => return Err(io::Error::other(message)),
+            _ => {}
+        }
+    }
+}
+
+/// A fresh request id for one reply-only request on its own link.
+fn request_id(prefix: &str) -> io::Result<String> {
+    Ok(format!(
+        "{prefix}-{:016x}",
+        getrandom::u64().map_err(io::Error::other)?
+    ))
+}
+
+/// Change the projects defined on the host. Project definitions are host
+/// configuration, so the edit travels as a settings request signed for its exact
+/// text with this phone's device key, like the host's mode policy, and the host
+/// applies it through its own `EditProject`. `revision` is the newest projects
+/// revision this phone has seen; a refusal carries the host's sentence.
+pub(crate) fn edit_project(
+    client: PairedClient,
+    edit: ProjectEdit,
+    revision: Option<u64>,
+) -> io::Result<client::ProjectEditReply> {
+    client::runtime()?.block_on(client.edit_project(&edit, revision))
+}
+
+/// The host's session history across every folder, from the same host-wide
+/// `Discover` scan the desktop's catalog reads. The bridge records each scope
+/// it reports, so any of these sessions can then be subscribed to.
+pub(crate) fn session_history(client: PairedClient) -> io::Result<Vec<(Scope, SessionView)>> {
+    let mut link = Link::open(&client)?;
+    let id = request_id("mobile-history")?;
+    write_frame(
+        &mut link.socket,
+        &Client::Discover {
+            id: id.clone(),
+            projects: None,
+        },
+    )?;
+    let mut rows = Vec::new();
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Discovered {
+                id: got,
+                scope,
+                rows: page,
+            } if got == id => rows.extend(page.into_iter().map(|row| (scope.clone(), row))),
+            Server::DiscoveredEnd {
+                id: got, errors, ..
+            } if got == id => {
+                return if rows.is_empty() && !errors.is_empty() {
+                    Err(io::Error::other(errors.join("\n")))
+                } else {
+                    Ok(rows)
+                };
+            }
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A new empty scratch folder on the host for a thread that belongs to no
+/// project. The host chooses where; the phone then opens the folder like any
+/// other.
+pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
+    let mut link = Link::open(&client)?;
+    if !link.directory.support.scratch {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This host cannot start a thread outside a project. Update OX on the host, then try again.",
+        ));
+    }
+    let id = request_id("mobile-scratch")?;
+    write_frame(&mut link.socket, &Client::NewScratch { id: id.clone() })?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::Scratch { id: got, path } if got == id => return Ok(path),
+            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
+                return Err(io::Error::other(message));
+            }
             _ => {}
         }
     }
@@ -697,15 +798,20 @@ impl Link {
                         .map(|resources| resources.running_workers),
                 );
                 let host_id = host.as_ref().and_then(|host| host.id.clone());
+                let support = defined_projects::support(&capabilities);
                 Ok(Self {
                     socket,
                     input,
                     caps: capabilities,
                     version,
                     directory: Directory {
+                        support,
                         projects,
                         routes,
                         host_name: host.and_then(|host| host.name),
+                        defined: None,
+                        projects_error: None,
+                        projects_revision: None,
                     },
                     overview,
                     host_start,
@@ -728,6 +834,19 @@ pub(crate) struct Session {
     /// reads it from its own Hello.
     pub caps: Vec<String>,
     socket: UnixStream,
+}
+
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+impl Session {
+    pub(crate) fn scroll_fixture(store: Store) -> Self {
+        let (socket, _) = UnixStream::pair().expect("create socket for Sessions fixture");
+        Self {
+            store,
+            host_id: None,
+            caps: Vec::new(),
+            socket,
+        }
+    }
 }
 
 impl Drop for Session {

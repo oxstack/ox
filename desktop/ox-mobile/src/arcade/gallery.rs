@@ -25,7 +25,7 @@ impl GalleryScene {
 
     pub(crate) const fn title(self) -> &'static str {
         match self {
-            Self::Projects => "Projects",
+            Self::Projects => "Home",
             Self::Conversation => "Conversation",
             Self::Permissions => "Session permissions",
         }
