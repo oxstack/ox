@@ -34,7 +34,8 @@ pub struct Updates {
 impl Global for Updates {}
 
 pub fn start(smoke: bool, cx: &mut App) {
-    let store = std::env::current_exe().ok().and_then(|p| package_store(&p));
+    let executable = std::env::current_exe().ok();
+    let store = executable.as_deref().and_then(package_store);
     let automatic = !smoke && std::env::var_os("OX_NO_BACKGROUND_UPDATE").is_none();
     let managed = store.is_some();
     cx.set_global(Updates {
@@ -45,7 +46,14 @@ pub fn start(smoke: bool, cx: &mut App) {
         poll(cx);
     }
     #[cfg(target_os = "macos")]
-    if !managed && !smoke {
+    if !managed
+        && !smoke
+        && executable
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| {
+                ox_host_service::managed_install::containing_bundle(&p, "ox-desktop").is_some()
+            })
+    {
         cx.spawn(async move |cx| {
             let Some(install) = cx
                 .background_spawn(async { versions::finder_install() })

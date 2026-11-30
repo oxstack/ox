@@ -1,5 +1,6 @@
 //! Update a signed Finder install at its existing path, without editing its bundle.
 use super::*;
+use crate::managed_install::containing_bundle;
 use std::ffi::CString;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
@@ -30,21 +31,10 @@ impl BundleIdentity {
     }
 }
 
-fn containing_bundle(executable: &Path) -> Option<&Path> {
-    let macos = executable.parent()?;
-    let contents = macos.parent()?;
-    let bundle = contents.parent()?;
-    (executable.file_name()? == "ox"
-        && macos.file_name()? == "MacOS"
-        && contents.file_name()? == "Contents"
-        && bundle.extension()? == "app")
-        .then_some(bundle)
-}
-
 impl Installation {
     pub(crate) fn discover(executable: &Path) -> Option<Self> {
         let executable = executable.canonicalize().ok()?;
-        let bundle = containing_bundle(&executable)?;
+        let bundle = containing_bundle(&executable, "ox")?;
         if bundle
             .components()
             .any(|part| part.as_os_str() == "AppTranslocation")
@@ -274,11 +264,12 @@ mod tests {
     fn recognizes_the_companion_in_a_renamed_app() {
         let path = Path::new("/Applications/OX for Work.app/Contents/MacOS/ox");
         assert_eq!(
-            containing_bundle(path),
+            containing_bundle(path, "ox"),
             Some(Path::new("/Applications/OX for Work.app"))
         );
-        assert!(containing_bundle(&path.with_file_name("ox-host")).is_none());
-        assert!(containing_bundle(Path::new("/usr/local/bin/ox")).is_none());
+        assert!(containing_bundle(&path.with_file_name("ox-host"), "ox").is_none());
+        assert!(containing_bundle(Path::new("/usr/local/bin/ox"), "ox").is_none());
+        assert!(containing_bundle(Path::new("/tmp/probe/ox-desktop"), "ox-desktop").is_none());
     }
 
     #[test]
