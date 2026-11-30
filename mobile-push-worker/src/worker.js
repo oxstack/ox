@@ -76,6 +76,10 @@ export async function handle(request, env, deps = {}) {
   } catch {
     return reply(503, 'provider_auth', {}, 'signing_failed');
   }
+  // Reading or signing the token takes time. The alert is not sent once it
+  // has expired, and the request may not outlive it either.
+  const sendWithinMs = alert.expiresAt - now();
+  if (sendWithinMs <= 0) return reply(422, 'expired');
 
   let response;
   try {
@@ -95,7 +99,7 @@ export async function handle(request, env, deps = {}) {
       // Workers accept only 'follow' and 'manual'. A redirect is returned as it
       // is and refused below like any other unexpected answer.
       redirect: 'manual',
-      signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, remainingMs)),
+      signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, sendWithinMs)),
     });
   } catch {
     return reply(503, 'transient', {}, 'provider_unreachable');
