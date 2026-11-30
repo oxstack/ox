@@ -1474,6 +1474,21 @@ mod tests {
             body,
             ..Req::default()
         };
+        // A new link accepts moves. The destination opts out first.
+        {
+            let mut state = live.app.state.lock().unwrap();
+            let before = state.worker_grant(&device).unwrap().clone();
+            state
+                .edit_worker(
+                    &device,
+                    &before,
+                    before.may_launch,
+                    before.ceiling,
+                    None,
+                    Some(false),
+                )
+                .unwrap();
+        }
         let denied = signed_move(&live, &device, &reserve);
         assert_eq!(
             send(live.addr, post("/api/move-reserve", &denied), true)

@@ -251,6 +251,8 @@ Checks and next steps
   ox host labels set big  Set placement labels used to identify this host.
   ox host update dev      Follow development builds. Use stable for releases.
   ox host devices         List device IDs for ox host revoke <device-id>.
+  ox host moves DEV off   Stop a worker link moving sessions here. New links allow it.
+  ox host memory-sync DEV off  Stop memory sync on a worker link. New links allow it.
   ox host doctor          Check the host, Tailscale Serve and paired devices.
   ox help share           Serve one gateway to another device.
   ox help subscriptions   Sign in with a ChatGPT or Claude plan.
