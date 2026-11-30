@@ -74,6 +74,10 @@ void ox_mobile_edge_back(void);
 // Copy exactly this UTF-8 slice to the system clipboard on the main thread.
 bool ox_ios_copy_patch(const uint8_t *text, size_t length);
 
+// Presents a settled approval lookup result when the scene is active. The
+// UTF-8 bytes are copied before this returns. NULL clears a pending notice.
+void ox_ios_set_approval_notice(const uint8_t *text, size_t length);
+
 // Native QR scanner results. Rust keeps matching values in src/ios_qr.rs.
 enum {
     OXQRCodeScanResultCode = 0,
