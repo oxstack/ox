@@ -1,6 +1,7 @@
 //! A bounded reader for message text already loaded in the selected transcript.
 
 use ox_desk_core::transcript::{Row, Transcript, item::Item};
+use std::collections::VecDeque;
 
 const MAX_MESSAGES: usize = 24;
 const MAX_SCANNED_ROWS: usize = MAX_MESSAGES * 8;
@@ -66,30 +67,144 @@ fn excerpt<'a>(role: &str, parts: impl IntoIterator<Item = &'a str>) -> Option<(
     (!text.is_empty()).then(|| (format!("{role}\n{text}"), false))
 }
 
+#[derive(Default)]
+struct PanelClock {
+    request: i64,
+    revision: i64,
+    open: bool,
+}
+
+impl PanelClock {
+    fn begin(&mut self, request: i64) -> bool {
+        if self.open || request <= self.request {
+            return false;
+        }
+        *self = Self {
+            request,
+            revision: 0,
+            open: true,
+        };
+        true
+    }
+
+    fn accept(&mut self, request: i64, revision: i64) -> bool {
+        if !self.open || request != self.request || revision <= self.revision {
+            return false;
+        }
+        self.revision = revision;
+        true
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+pub(crate) struct Event {
+    pub(crate) ticket: i64,
+    pub(crate) request: i64,
+    pub(crate) revision: i64,
+    pub(crate) kind: EventKind,
+}
+
+pub(crate) enum EventKind {
+    Open,
+    Edit(String),
+    Send(String),
+    Close,
+}
+
+/// Preserve text typed before the active entry was cleared. A queued Send
+/// preserves its text as a draft, so leaving never dispatches a host action.
+fn pending_draft(
+    events: &mut VecDeque<Event>,
+    ticket: i64,
+    clock: &mut PanelClock,
+) -> Option<String> {
+    let mut remaining = VecDeque::new();
+    let mut last_edit = None;
+    for event in events.drain(..) {
+        if event.ticket != ticket {
+            remaining.push_back(event);
+        } else if clock.accept(event.request, event.revision) {
+            match event.kind {
+                EventKind::Edit(text) | EventKind::Send(text) => last_edit = Some(text),
+                EventKind::Close => clock.close(),
+                EventKind::Open => {}
+            }
+        }
+    }
+    *events = remaining;
+    last_edit
+}
+
 #[cfg(target_os = "android")]
-pub(crate) use android::{Binding, Entry, OpenRequest, openings, set_entry, show};
+pub(crate) use android::{
+    Binding, Entry, Presentation, discard, events, next_event, set_entry, show,
+};
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::Snapshot;
+    use super::{Event, EventKind, PanelClock, Snapshot, pending_draft};
     use gpui_mobile::android::jni as bridge;
     use jni::objects::{JObjectArray, JString, JValue};
     use ox_desk_core::host_protocol::Scope;
+    use std::collections::VecDeque;
     use std::sync::{
-        LazyLock,
+        LazyLock, Mutex, PoisonError,
         atomic::{AtomicI64, Ordering},
     };
 
     const CLASS: &str = "dev.ox.mobile.NativeTranscript";
     static NEXT_TICKET: AtomicI64 = AtomicI64::new(1);
 
-    pub(crate) struct OpenRequest {
-        pub(crate) ticket: i64,
-        sequence: i64,
+    static WAKE: LazyLock<(flume::Sender<()>, flume::Receiver<()>)> =
+        LazyLock::new(|| flume::bounded(1));
+    static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
+    fn enqueue(event: Event) {
+        let mut events = EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(event.kind, EventKind::Edit(_))
+            && let Some(previous) = events.back_mut()
+            && matches!(previous.kind, EventKind::Edit(_))
+            && previous.ticket == event.ticket
+            && previous.request == event.request
+            && previous.revision < event.revision
+        {
+            *previous = event;
+        } else {
+            events.push_back(event);
+        }
+        let _ = WAKE.0.try_send(());
     }
 
-    static OPEN: LazyLock<(flume::Sender<OpenRequest>, flume::Receiver<OpenRequest>)> =
-        LazyLock::new(|| flume::bounded(1));
+    pub(crate) fn events() -> flume::Receiver<()> {
+        WAKE.1.clone()
+    }
+
+    pub(crate) fn next_event() -> Option<Event> {
+        EVENTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// Remove work that no longer owns a panel. Apply the latest typed text
+    /// before parking the current conversation, without sending as it leaves.
+    pub(crate) fn discard(entry: &mut Entry) -> Option<String> {
+        let mut events = EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        pending_draft(&mut events, entry.ticket, &mut entry.clock)
+    }
+
+    #[derive(PartialEq, Eq)]
+    pub(crate) struct Presentation {
+        pub(crate) draft: String,
+        pub(crate) notice: String,
+        pub(crate) attachments: i32,
+        pub(crate) can_send: bool,
+        pub(crate) waiting: bool,
+        pub(crate) running: bool,
+    }
 
     #[derive(Eq, PartialEq)]
     pub(crate) struct Binding<'a> {
@@ -103,6 +218,8 @@ mod android {
         pairing_epoch: u64,
         scope: Scope,
         thread: String,
+        clock: PanelClock,
+        presented: Option<(i64, Presentation)>,
     }
 
     impl Entry {
@@ -112,6 +229,8 @@ mod android {
                 pairing_epoch: binding.pairing_epoch,
                 scope: binding.scope.clone(),
                 thread: binding.thread.to_owned(),
+                clock: PanelClock::default(),
+                presented: None,
             }
         }
 
@@ -122,10 +241,40 @@ mod android {
                 thread: &self.thread,
             }
         }
-    }
 
-    pub(crate) fn openings() -> flume::Receiver<OpenRequest> {
-        OPEN.1.clone()
+        pub(crate) fn open(&mut self, request: i64) -> bool {
+            if !self.clock.begin(request) {
+                return false;
+            }
+            self.presented = None;
+            true
+        }
+
+        pub(crate) fn is_open(&self) -> bool {
+            self.clock.open
+        }
+
+        pub(crate) fn accept(&mut self, event: &Event) -> bool {
+            event.ticket == self.ticket && self.clock.accept(event.request, event.revision)
+        }
+
+        pub(crate) fn close(&mut self) {
+            self.clock.close();
+            self.presented = None;
+        }
+
+        pub(crate) fn present(&mut self, view: Presentation) {
+            let revision = self.clock.revision;
+            if self
+                .presented
+                .as_ref()
+                .is_some_and(|(seen, previous)| *seen == revision && *previous == view)
+            {
+                return;
+            }
+            present(self.ticket, self.clock.request, revision, &view);
+            self.presented = Some((revision, view));
+        }
     }
 
     pub(crate) fn set_entry(ticket: i64) {
@@ -146,7 +295,7 @@ mod android {
         });
     }
 
-    pub(crate) fn show(request: OpenRequest, snapshot: Snapshot) {
+    pub(crate) fn show(ticket: i64, request: i64, snapshot: Snapshot) {
         let _ = bridge::with_env(|env| {
             let activity = bridge::activity(env)?;
             let class = bridge::find_app_class(env, CLASS)?;
@@ -165,8 +314,8 @@ mod android {
                 jni::jni_sig!("(Landroid/app/Activity;JJ[Ljava/lang/String;Z)V"),
                 &[
                     JValue::Object(&activity),
-                    JValue::Long(request.ticket),
-                    JValue::Long(request.sequence),
+                    JValue::Long(ticket),
+                    JValue::Long(request),
                     JValue::Object(messages.as_ref()),
                     JValue::Bool(snapshot.limited),
                 ],
@@ -184,12 +333,87 @@ mod android {
         _env: *mut jni::sys::JNIEnv,
         _class: jni::sys::jclass,
         ticket: i64,
-        sequence: i64,
-    ) -> jni::sys::jboolean {
-        OPEN.0
-            .try_send(OpenRequest { ticket, sequence })
-            .is_ok()
-            .into()
+        request: i64,
+    ) {
+        enqueue(Event {
+            ticket,
+            request,
+            revision: 0,
+            kind: EventKind::Open,
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "system" fn Java_dev_ox_mobile_NativeTranscript_nativeEvent(
+        _env: *mut jni::sys::JNIEnv,
+        _class: jni::sys::jclass,
+        ticket: i64,
+        request: i64,
+        revision: i64,
+        kind: i32,
+        text: jni::sys::jstring,
+    ) {
+        let kind = match kind {
+            0 | 1 if !text.is_null() => {
+                let Ok(value) = bridge::with_env(|env| {
+                    // Java owns the non-null string for this callback.
+                    let value = unsafe { JString::from_raw(env, text) };
+                    value.try_to_string(env).map_err(|error| error.to_string())
+                }) else {
+                    return;
+                };
+                if kind == 0 {
+                    EventKind::Edit(value)
+                } else {
+                    EventKind::Send(value)
+                }
+            }
+            2 => EventKind::Close,
+            _ => return,
+        };
+        enqueue(Event {
+            ticket,
+            request,
+            revision,
+            kind,
+        });
+    }
+
+    fn present(ticket: i64, request: i64, revision: i64, view: &Presentation) {
+        let _ = bridge::with_env(|env| {
+            let activity = bridge::activity(env)?;
+            let class = bridge::find_app_class(env, CLASS)?;
+            let draft = env
+                .new_string(&view.draft)
+                .map_err(|error| error.to_string())?;
+            let notice = env
+                .new_string(&view.notice)
+                .map_err(|error| error.to_string())?;
+            env.call_static_method(
+                &class,
+                jni::jni_str!("present"),
+                jni::jni_sig!(
+                    "(Landroid/app/Activity;JJJLjava/lang/String;Ljava/lang/String;IZZZ)V"
+                ),
+                &[
+                    JValue::Object(&activity),
+                    JValue::Long(ticket),
+                    JValue::Long(request),
+                    JValue::Long(revision),
+                    JValue::Object(&draft),
+                    JValue::Object(&notice),
+                    JValue::Int(view.attachments),
+                    JValue::Bool(view.can_send),
+                    JValue::Bool(view.waiting),
+                    JValue::Bool(view.running),
+                ],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                error.to_string()
+            })?;
+            Ok(())
+        });
     }
 }
 
@@ -314,5 +538,50 @@ mod tests {
         );
         assert!(clipped);
         assert!(excerpt("You", ["", "  "]).is_none());
+    }
+
+    #[test]
+    fn panel_events_are_accepted_once_and_only_by_the_request_that_opened() {
+        let mut panel = PanelClock::default();
+        assert!(!panel.accept(1, 1));
+        assert!(panel.begin(1));
+        assert!(panel.accept(1, 2));
+        assert!(!panel.accept(1, 1));
+        assert!(!panel.accept(1, 2));
+        assert!(!panel.accept(2, 3));
+        assert!(!panel.begin(2));
+        assert!(panel.accept(1, 3));
+        panel.close();
+        assert!(!panel.accept(1, 4));
+        assert!(!panel.begin(1));
+        assert!(panel.begin(2));
+        assert!(!panel.accept(1, 5));
+        assert!(panel.accept(2, 1));
+    }
+
+    #[test]
+    fn leaving_keeps_the_latest_queued_draft_for_that_open_panel() {
+        let mut panel = PanelClock::default();
+        assert!(panel.begin(3));
+        let event = |ticket, request, revision, kind| Event {
+            ticket,
+            request,
+            revision,
+            kind,
+        };
+        let mut queued = VecDeque::from([
+            event(7, 2, 2, EventKind::Edit("stale panel".into())),
+            event(7, 3, 1, EventKind::Edit("previous draft".into())),
+            event(8, 4, 0, EventKind::Open),
+            event(7, 3, 2, EventKind::Send("last typed draft".into())),
+            event(7, 3, 3, EventKind::Close),
+            event(7, 3, 4, EventKind::Edit("late callback".into())),
+        ]);
+        assert_eq!(
+            pending_draft(&mut queued, 7, &mut panel).as_deref(),
+            Some("last typed draft")
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].ticket, 8);
     }
 }
