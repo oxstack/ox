@@ -20,30 +20,38 @@ pub(crate) fn matches<'a>(
     transcript: &'a Transcript,
     needle: &'a str,
 ) -> impl Iterator<Item = Match<'a>> + 'a {
-    (0..transcript.len()).rev().filter_map(move |index| {
-        if needle.is_empty() {
-            return None;
-        }
-        let Row::Message(key) = transcript.row(index)? else {
-            return None;
-        };
-        let (label, preview) = match &transcript.entry(key)?.item {
-            Item::UserMessage { content } => (
-                "You",
-                content
-                    .iter()
-                    .find_map(|part| preview(part.text.as_deref()?, needle))?,
-            ),
-            Item::AgentMessage { text, .. } => ("Agent", preview(text, needle)?),
-            Item::Plan { text } => ("Plan", preview(text, needle)?),
-            _ => return None,
-        };
-        Some(Match {
-            key,
-            index,
-            label,
-            preview,
-        })
+    (0..transcript.len())
+        .rev()
+        .filter_map(move |index| match_row(transcript, index, needle))
+}
+
+pub(crate) fn match_row<'a>(
+    transcript: &'a Transcript,
+    index: usize,
+    needle: &str,
+) -> Option<Match<'a>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let Row::Message(key) = transcript.row(index)? else {
+        return None;
+    };
+    let (label, preview) = match &transcript.entry(key)?.item {
+        Item::UserMessage { content } => (
+            "You",
+            content
+                .iter()
+                .find_map(|part| preview(part.text.as_deref()?, needle))?,
+        ),
+        Item::AgentMessage { text, .. } => ("Agent", preview(text, needle)?),
+        Item::Plan { text } => ("Plan", preview(text, needle)?),
+        _ => return None,
+    };
+    Some(Match {
+        key,
+        index,
+        label,
+        preview,
     })
 }
 
