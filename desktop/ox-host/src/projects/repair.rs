@@ -7,6 +7,7 @@ use super::{Current, FILE, OnDisk, Saved, Stored, VERSION, legacy, load, parse};
 use ox_desk_core::{
     host_protocol::{Project, ProjectWorkers},
     projects as rules,
+    runtime::Route,
     state_file::write_json,
 };
 use serde_json::{Map, Value};
@@ -37,6 +38,7 @@ pub(crate) fn repair(dir: &Path) -> io::Result<Saved> {
             projects: s.projects,
             notes: Vec::new(),
             revision: s.revision,
+            new_thread_route: s.new_thread_route,
         })
     };
     let bytes = match fs::read(&path) {
@@ -69,6 +71,7 @@ pub(crate) fn repair(dir: &Path) -> io::Result<Saved> {
     };
     let projects = current.projects.iter().map(|s| s.project.clone()).collect();
     let revision = current.revision;
+    let new_thread_route = current.new_thread_route.clone();
     write_json(&path, &OnDisk::Current(current))?;
     drop(lock);
     Ok(Saved {
@@ -76,6 +79,7 @@ pub(crate) fn repair(dir: &Path) -> io::Result<Saved> {
         projects,
         notes,
         revision,
+        new_thread_route,
     })
 }
 
@@ -112,6 +116,7 @@ pub(super) fn salvage(
         version: VERSION,
         revision: 0,
         projects: Vec::new(),
+        new_thread_route: None,
         extra: Map::new(),
     };
     let value: Value = match serde_json::from_slice(bytes) {
@@ -144,6 +149,9 @@ pub(super) fn salvage(
             let projects = top.remove("projects");
             top.remove("version");
             top.remove("revision");
+            current.new_thread_route = top
+                .remove("new_thread_route")
+                .and_then(|route| thread_route(route, notes));
             current.extra = top;
             match projects {
                 Some(Value::Array(list)) => list,
@@ -265,6 +273,22 @@ fn project(
         },
         extra: fields,
     })
+}
+
+/// The saved default route for new threads, when it is one a session can open.
+fn thread_route(value: Value, notes: &mut Vec<String>) -> Option<Route> {
+    if value.is_null() {
+        return None;
+    }
+    let route = serde_json::from_value::<Route>(value.clone())
+        .ok()
+        .filter(|r| rules::validate_thread_route(r).is_ok());
+    if route.is_none() {
+        notes.push(format!(
+            "Removed the default route for new threads, the saved value {value} is not a route OX can open."
+        ));
+    }
+    route
 }
 
 /// What each typed worker rule must be, for the sentence that reports a dropped one.
@@ -596,6 +620,53 @@ mod tests {
             saved.notes
         );
         assert_eq!(read(&dir).unwrap(), saved.projects);
+    }
+
+    #[test]
+    fn repair_keeps_a_usable_new_thread_route_and_drops_another_with_a_note() {
+        let (_t, dir) = tmp();
+        let route = json!({"runtime": "claude", "billing": {"api": "fixture/demo"}});
+        // A broken project elsewhere in the file: the route survives the repair.
+        fs::write(
+            dir.join(FILE),
+            serde_json::to_vec(&json!({"version": 2, "revision": 2, "new_thread_route": route,
+                "projects": [{"id": "a", "name": "A", "folders": "nope"}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let saved = repair(&dir).unwrap();
+        let expected: Route = serde_json::from_value(route).unwrap();
+        assert_eq!(saved.new_thread_route.as_ref(), Some(&expected));
+        assert_eq!(load(&dir).unwrap().new_thread_route, Some(expected));
+        assert!(
+            !saved.notes.iter().any(|n| n.contains("new threads")),
+            "{:?}",
+            saved.notes
+        );
+
+        for bad in [
+            json!({"runtime": "antigravity", "billing": {"api": "x"}}),
+            json!("codex"),
+        ] {
+            fs::write(
+                dir.join(FILE),
+                serde_json::to_vec(&json!({"version": 2, "projects": [], "new_thread_route": bad}))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(read(&dir).is_err(), "{bad}");
+            let saved = repair(&dir).unwrap();
+            assert_eq!(saved.new_thread_route, None);
+            assert_eq!(
+                saved.notes[1..],
+                [format!(
+                    "Removed the default route for new threads, the saved value {bad} is not a route OX can open."
+                )]
+            );
+            let raw: Value = serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap();
+            assert!(raw.get("new_thread_route").is_none(), "not kept as an unknown field");
+            assert_eq!(load(&dir).unwrap().new_thread_route, None);
+        }
     }
 
     #[test]

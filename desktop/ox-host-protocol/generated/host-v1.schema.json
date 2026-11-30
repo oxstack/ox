@@ -2593,6 +2593,17 @@
           },
           "type": "array"
         },
+        "new_thread_route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The route a new thread starts on: the harness and its billing. Stored by the host\nwith its projects and filled with `projects` for `ProjectQuery::List` by hosts that\nadvertise `NEW_THREAD_ROUTE`. Absent when none is set; clients then start a new\nthread on the route they used last, or ask. It can name a route `routes` no longer\noffers (the runtime was uninstalled, the alias removed): clients then show it as\nunavailable and ask, and the host keeps it until it is changed."
+        },
         "projects": {
           "description": "The projects defined on this host. Filled for `ProjectQuery::List` by hosts that\nadvertise `PROJECTS`; older hosts omit it.",
           "items": {
@@ -2756,6 +2767,31 @@
           "properties": {
             "type": {
               "const": "repair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Set the route a new thread starts on, or clear it with `route: null`. Send only to\na host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run.\nLike every edit it raises the projects revision.",
+          "properties": {
+            "route": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Route"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "type": {
+              "const": "new_thread_route",
               "type": "string"
             }
           },
@@ -3608,6 +3644,17 @@
           "properties": {
             "id": {
               "type": "string"
+            },
+            "new_thread_route": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Route"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The default route for new threads after this edit, from a host that lists\n`NEW_THREAD_ROUTE`; absent when none is set."
             },
             "notes": {
               "description": "Sentences for the user after `ProjectEdit::Repair`: where the old file was kept\nand what was dropped from each project. Empty for every other edit.",

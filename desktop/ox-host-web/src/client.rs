@@ -40,6 +40,10 @@ pub struct ProjectEditReply {
     /// The projects file's revision after this edit.
     #[serde(default)]
     pub revision: Option<u64>,
+    /// The host's default route for new threads after this edit. Read it only from a
+    /// host that lists `NEW_THREAD_ROUTE`: there, absent means none is set.
+    #[serde(default)]
+    pub new_thread_route: Option<ox_desk_core::runtime::Route>,
 }
 
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {

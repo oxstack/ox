@@ -968,6 +968,7 @@ mod tests {
             projects: vec![],
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         })));
         host.receive(CatalogEvent::Disconnected(io::ErrorKind::UnexpectedEof));
         host.receive(CatalogEvent::Reset);

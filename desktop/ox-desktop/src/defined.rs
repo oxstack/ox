@@ -176,6 +176,7 @@ impl Defined {
             projects: Vec::new(),
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         });
         Self {
             projects: directory.projects,

@@ -362,7 +362,19 @@ pub struct ProjectDirectory {
     /// first save. Filled with `projects` for `ProjectQuery::List`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_revision: Option<u64>,
+    /// The route a new thread starts on: the harness and its billing. Stored by the host
+    /// with its projects and filled with `projects` for `ProjectQuery::List` by hosts that
+    /// advertise `NEW_THREAD_ROUTE`. Absent when none is set; clients then start a new
+    /// thread on the route they used last, or ask. It can name a route `routes` no longer
+    /// offers (the runtime was uninstalled, the alias removed): clients then show it as
+    /// unavailable and ask, and the host keeps it until it is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_thread_route: Option<Route>,
 }
+
+/// Hosts that store a default route for new threads (`ProjectDirectory::new_thread_route`,
+/// `Server::Projects::new_thread_route`) and accept `ProjectEdit::NewThreadRoute`.
+pub const NEW_THREAD_ROUTE: &str = "new_thread_route";
 
 /// Hosts that report `ProjectDirectory::projects_error` and accept `ProjectEdit::Repair`.
 pub const PROJECTS_REPAIR: &str = "projects_repair";
@@ -543,6 +555,13 @@ pub enum ProjectEdit {
     /// `projects.json.broken-<unix ms>`, saves every project and rule it can recover, and
     /// says in `Server::Projects::notes` what it dropped. A readable file is left as it is.
     Repair {},
+    /// Set the route a new thread starts on, or clear it with `route: null`. Send only to
+    /// a host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run.
+    /// Like every edit it raises the projects revision.
+    NewThreadRoute {
+        #[serde(default)]
+        route: Option<Route>,
+    },
 }
 
 /// Distinguishes a field set to null from a missing one.
@@ -649,6 +668,10 @@ pub enum Server {
         /// than one already seen is out of date.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
+        /// The default route for new threads after this edit, from a host that lists
+        /// `NEW_THREAD_ROUTE`; absent when none is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_thread_route: Option<Route>,
     },
     /// A new empty scratch folder on the host, listed as an unassigned checkout from now
     /// on. Answers `Client::NewScratch`.
@@ -1060,5 +1083,68 @@ mod project_discovery_tests {
         let deleted = serde_json::json!({"type":"projects","id":"e7","projects":[]});
         let parsed: Server = serde_json::from_value(deleted.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), deleted);
+    }
+
+    #[test]
+    fn the_new_thread_route_is_an_edit_a_listing_field_and_a_reply_field() {
+        let set = serde_json::json!({"type":"edit_project","id":"n1","revision":3,"edit":{"type":"new_thread_route","route":{"runtime":"claude","billing":{"api":"fixture/demo"}}}});
+        let client: Client = serde_json::from_value(set.clone()).unwrap();
+        let Client::EditProject {
+            edit: ProjectEdit::NewThreadRoute { route: Some(route) },
+            revision: Some(3),
+            ..
+        } = &client
+        else {
+            panic!("{client:?}");
+        };
+        assert_eq!(
+            route,
+            &crate::runtime::Runtime::Claude.route(Some("fixture/demo".into()))
+        );
+        assert!(client.supported_by(MIN_VERSION));
+        assert_eq!(serde_json::to_value(&client).unwrap(), set);
+        // Clearing says so: the frame carries `route: null`, and a missing route reads
+        // the same way.
+        let unset = serde_json::json!({"type":"edit_project","id":"n2","edit":{"type":"new_thread_route","route":null}});
+        let client: Client = serde_json::from_value(unset.clone()).unwrap();
+        assert!(matches!(
+            client,
+            Client::EditProject {
+                edit: ProjectEdit::NewThreadRoute { route: None },
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&client).unwrap(), unset);
+        let bare: Client = serde_json::from_value(serde_json::json!({"type":"edit_project","id":"n3","edit":{"type":"new_thread_route"}})).unwrap();
+        assert!(matches!(
+            bare,
+            Client::EditProject {
+                edit: ProjectEdit::NewThreadRoute { route: None },
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_value::<Client>(serde_json::json!({"type":"edit_project","id":"n4","edit":{"type":"new_thread_route","route":null,"project":"p1"}})).is_err(),
+            "an unknown field is refused"
+        );
+
+        let listing = serde_json::json!({"checkouts":[],"routes":[{"runtime":"codex","billing":"subscription"}],"projects_revision":3,"new_thread_route":{"runtime":"codex","billing":"subscription"}});
+        let directory: ProjectDirectory = serde_json::from_value(listing.clone()).unwrap();
+        assert_eq!(
+            directory.new_thread_route,
+            Some(crate::runtime::Route::CODEX_SUBSCRIPTION)
+        );
+        assert_eq!(serde_json::to_value(&directory).unwrap(), listing);
+        let none: ProjectDirectory =
+            serde_json::from_value(serde_json::json!({"checkouts":[],"routes":[]})).unwrap();
+        assert_eq!(none.new_thread_route, None, "absent on older hosts and when unset");
+
+        let reply = serde_json::json!({"type":"projects","id":"n1","projects":[],"revision":4,"new_thread_route":{"runtime":"antigravity","billing":"subscription"}});
+        let parsed: Server = serde_json::from_value(reply.clone()).unwrap();
+        assert!(matches!(
+            &parsed,
+            Server::Projects { new_thread_route: Some(r), .. } if r.runtime == crate::runtime::Runtime::Antigravity
+        ));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
     }
 }

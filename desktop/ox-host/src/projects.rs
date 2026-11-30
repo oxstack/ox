@@ -4,9 +4,12 @@
 //! `projects.json` in the state directory holds `{"version":2,"projects":[...]}`.
 //! Earlier hosts wrote an array of paths; it reads as one project per path until
 //! the first edit rewrites it. Fields a newer OX writes are kept through every edit.
+//! The same file holds the host's default route for new threads (`new_thread_route`),
+//! so it shares the projects' revision, lock and repair.
 use ox_desk_core::{
     host_protocol::{Project, ProjectEdit},
     projects as rules,
+    runtime::{Route, Runtime},
     state_file::write_json,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,9 @@ struct Current {
     #[serde(default)]
     revision: u64,
     projects: Vec<Stored>,
+    /// The route a new thread starts on; none leaves the choice to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_thread_route: Option<Route>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -87,6 +93,7 @@ impl OnDisk {
                         extra: Map::new(),
                     })
                     .collect(),
+                new_thread_route: None,
                 extra: Map::new(),
             },
         }
@@ -142,6 +149,13 @@ fn parse(path: &Path, bytes: &[u8], resolve: bool) -> io::Result<Current> {
                 None => Ok(()),
             })
         })
+        .and_then(|()| {
+            current
+                .new_thread_route
+                .as_ref()
+                .map_or(Ok(()), rules::validate_thread_route)
+                .map_err(|e| format!("the default route for new threads: {e}"))
+        })
         .map_err(|e| io::Error::other(format!("OX cannot use {}: {e} {REPAIR}", path.display())))?;
     Ok(current)
 }
@@ -151,12 +165,14 @@ fn parse(path: &Path, bytes: &[u8], resolve: bool) -> io::Result<Current> {
 pub(crate) struct Snapshot {
     pub projects: Vec<Project>,
     pub revision: u64,
+    pub new_thread_route: Option<Route>,
 }
 
 fn snapshot(current: &Current) -> Snapshot {
     Snapshot {
         projects: current.projects.iter().map(|s| s.project.clone()).collect(),
         revision: current.revision,
+        new_thread_route: current.new_thread_route.clone(),
     }
 }
 
@@ -249,6 +265,7 @@ pub(crate) struct Saved {
     /// Sentences a repair reports. Empty for every other edit.
     pub notes: Vec<String>,
     pub revision: u64,
+    pub new_thread_route: Option<Route>,
 }
 
 /// The refusal for an edit made against an older view of the projects.
@@ -275,6 +292,7 @@ fn locked<R>(
             version: VERSION,
             revision: 0,
             projects: Vec::new(),
+            new_thread_route: None,
             extra: Map::new(),
         },
         Err(e) => return Err(e),
@@ -288,6 +306,7 @@ fn locked<R>(
                 version: current.version,
                 revision: current.revision,
                 projects: current.projects.clone(),
+                new_thread_route: current.new_thread_route.clone(),
                 extra: current.extra.clone(),
             }),
         )?;
@@ -298,13 +317,38 @@ fn locked<R>(
 /// Applies an edit and saves it. Returns the project created or changed and every project.
 #[cfg(test)]
 pub(crate) fn edit(dir: &Path, edit: ProjectEdit) -> io::Result<(Option<String>, Vec<Project>)> {
-    edit_at(dir, edit, None).map(|s| (s.changed, s.projects))
+    edit_at(dir, edit, None, &|_| Ok(true)).map(|s| (s.changed, s.projects))
+}
+
+/// Whether this host can run a runtime, asked before a new-thread route is saved.
+pub(crate) type Runnable<'a> = &'a dyn Fn(Runtime) -> io::Result<bool>;
+
+/// Refuses a new-thread route of a shape no session opens, or on a runtime this host
+/// cannot run.
+fn check_thread_route(route: &Route, runnable: Runnable) -> io::Result<()> {
+    rules::validate_thread_route(route).map_err(io::Error::other)?;
+    if !runnable(route.runtime)? {
+        return Err(io::Error::other(format!(
+            "{} is not installed on this host, so a new thread cannot start on it.",
+            route.runtime.name()
+        )));
+    }
+    Ok(())
 }
 
 /// Applies an edit made against `revision`, when given, and saves it.
-pub(crate) fn edit_at(dir: &Path, edit: ProjectEdit, revision: Option<u64>) -> io::Result<Saved> {
-    if matches!(edit, ProjectEdit::Repair {}) {
-        return repair::repair(dir);
+pub(crate) fn edit_at(
+    dir: &Path,
+    edit: ProjectEdit,
+    revision: Option<u64>,
+    runnable: Runnable,
+) -> io::Result<Saved> {
+    match &edit {
+        ProjectEdit::Repair {} => return repair::repair(dir),
+        ProjectEdit::NewThreadRoute { route: Some(route) } => {
+            check_thread_route(route, runnable)?
+        }
+        _ => {}
     }
     edit_from(dir, revision, move |_| Ok(Some(edit)))
 }
@@ -327,7 +371,7 @@ pub(crate) fn edit_from(
         let Some(edit) = build(&projects)? else {
             return Ok((false, None));
         };
-        let changed = apply(&mut current.projects, edit, now, || {
+        let changed = apply(current, edit, now, || {
             uuid::Uuid::new_v4().simple().to_string()
         })
         .map_err(io::Error::other)?;
@@ -338,6 +382,7 @@ pub(crate) fn edit_from(
         projects: snapshot.projects,
         notes: Vec::new(),
         revision: snapshot.revision,
+        new_thread_route: snapshot.new_thread_route,
     })
 }
 
@@ -361,11 +406,16 @@ fn repository(typed: &str) -> Result<ox_host_service::checkout::Repository, Stri
 }
 
 fn apply(
-    projects: &mut Vec<Stored>,
+    current: &mut Current,
     edit: ProjectEdit,
     now: u64,
     new_id: impl FnOnce() -> String,
 ) -> Result<Option<String>, String> {
+    let Current {
+        projects,
+        new_thread_route,
+        ..
+    } = current;
     let position = |projects: &[Stored], id: &str| {
         projects
             .iter()
@@ -478,6 +528,15 @@ fn apply(
         }
         // Handled by `edit_at` before the file is read.
         ProjectEdit::Repair {} => None,
+        // `edit_at` checked that this host runs it; the shape is checked again here
+        // for edits built under the lock.
+        ProjectEdit::NewThreadRoute { route } => {
+            if let Some(route) = &route {
+                rules::validate_thread_route(route)?;
+            }
+            *new_thread_route = route;
+            None
+        }
     };
     let all: Vec<_> = projects.iter().map(|s| s.project.clone()).collect();
     rules::validate(&all)?;
@@ -532,12 +591,14 @@ pub(crate) fn listing(
         Err(e) => (None, vec![e.to_string()]),
     };
     let revision = snapshot.as_ref().map(|s| s.revision);
+    let new_thread_route = snapshot.as_ref().and_then(|s| s.new_thread_route.clone());
     let mut projects = snapshot.map(|s| s.projects).unwrap_or_default();
     let mut directory = build(config, &projects, scopes, None);
     annotate(config, &mut projects);
     directory.projects = projects;
     directory.projects_error = errors.first().cloned();
     directory.projects_revision = revision;
+    directory.new_thread_route = new_thread_route;
     (directory, errors)
 }
 
@@ -572,6 +633,7 @@ fn build(
         projects: Vec::new(),
         projects_error: None,
         projects_revision: None,
+        new_thread_route: None,
     }
 }
 
@@ -620,6 +682,12 @@ const USAGE: &str = "Usage: ox host project [list [--long|--json]]
   workers PROJECT set KEY VALUE     set one worker rule
   workers PROJECT unset KEY         remove one; unset placement removes every
                                     placement rule
+  new-thread-route [show]           the route a new thread starts on, from any phone
+                                    or desktop paired with this host
+  new-thread-route set ROUTE        set it: codex, claude, antigravity, codex:ALIAS,
+                                    claude:ALIAS or opencode:ALIAS
+  new-thread-route unset            no default: a new thread uses the route last
+                                    used on that device, or asks
 Worker rule keys: placement.default HOST, placement.os OS, placement.NAME HOST,
 results branch|ref|tailnet, result_max_age_days DAYS, default_route ROUTE,
 default_max_minutes 1-10080, and the guardrails, which bind workers an agent
@@ -640,7 +708,38 @@ fn absolute(path: &str) -> io::Result<PathBuf> {
 type Build<'a> = Box<dyn FnOnce(&[Project]) -> io::Result<Option<ProjectEdit>> + 'a>;
 
 pub(crate) fn cli(dir: &Path, args: &[String]) -> io::Result<()> {
+    cli_with(dir, args, &|runtime| {
+        Ok(crate::runtime::RuntimeConfig::discover()?.installed(runtime))
+    })
+}
+
+/// The default route for new threads, as `new-thread-route show` prints it.
+fn thread_route_line(route: Option<&Route>) -> String {
+    match route {
+        Some(route) => format!("{}  {}\n", rules::route_text(route), route.label()),
+        None => "Not set. A new thread uses the route last used on that device, or asks.\n"
+            .to_owned(),
+    }
+}
+
+fn cli_with(dir: &Path, args: &[String], runnable: Runnable) -> io::Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["new-thread-route", rest @ ..] = args.as_slice() {
+        let edit = match rest {
+            [] | ["show"] => {
+                print!("{}", thread_route_line(load(dir)?.new_thread_route.as_ref()));
+                return Ok(());
+            }
+            ["set", route] => ProjectEdit::NewThreadRoute {
+                route: Some(rules::parse_thread_route(route).map_err(io::Error::other)?),
+            },
+            ["unset"] => ProjectEdit::NewThreadRoute { route: None },
+            _ => return Err(io::Error::other(USAGE)),
+        };
+        let saved = edit_at(dir, edit, None, runnable)?;
+        print!("{}", thread_route_line(saved.new_thread_route.as_ref()));
+        return Ok(());
+    }
     let find = |projects: &[Project], key: &str| -> io::Result<Project> {
         rules::find(projects, key)
             .cloned()
@@ -1629,7 +1728,7 @@ mod tests {
         let (_root, root) = dir();
         let state = mkdir(&root, "state");
         let ox = mkdir(&root, "ox");
-        let saved = edit_at(&state, create("OX", &[&ox]), Some(0)).unwrap();
+        let saved = edit_at(&state, create("OX", &[&ox]), Some(0), &|_| Ok(true)).unwrap();
         assert_eq!(saved.revision, 1);
         let id = saved.changed.unwrap();
         let pin = |revision| {
@@ -1640,6 +1739,7 @@ mod tests {
                     pinned: true,
                 },
                 revision,
+                &|_| Ok(true),
             )
         };
         assert_eq!(pin(Some(0)).unwrap_err().to_string(), STALE);
@@ -1717,6 +1817,136 @@ mod tests {
         ];
         annotate_with(&[sub.clone(), other, ox.clone()], &mut projects);
         assert_eq!(projects[0].yolo_grant_folders, [sub, ox]);
+    }
+
+    #[test]
+    fn the_new_thread_route_is_stored_with_the_projects_and_checked() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let ox = mkdir(&root, "ox");
+        let only_claude = |r: Runtime| Ok(r == Runtime::Claude);
+        let set = |route: Option<Route>, revision| {
+            edit_at(
+                &state,
+                ProjectEdit::NewThreadRoute { route },
+                revision,
+                &only_claude,
+            )
+        };
+        assert_eq!(load(&state).unwrap().new_thread_route, None, "none by default");
+        let claude = Runtime::Claude.route(Some("fixture/demo".into()));
+        let saved = set(Some(claude.clone()), Some(0)).unwrap();
+        assert_eq!(
+            (saved.changed, saved.revision, saved.new_thread_route.clone()),
+            (None, 1, Some(claude.clone()))
+        );
+        assert_eq!(
+            raw(&state)["new_thread_route"],
+            json!({"runtime": "claude", "billing": {"api": "fixture/demo"}})
+        );
+        // A project edit keeps it, and reports it.
+        let saved = edit_at(&state, create("OX", &[&ox]), Some(1), &only_claude).unwrap();
+        assert_eq!(saved.new_thread_route, Some(claude.clone()));
+        assert_eq!(saved.revision, 2);
+        // Stale, uninstalled and malformed routes change nothing.
+        assert_eq!(
+            set(None, Some(1)).unwrap_err().to_string(),
+            STALE,
+            "an edit against an old revision"
+        );
+        assert_eq!(
+            set(Some(Route::CODEX_SUBSCRIPTION), None)
+                .unwrap_err()
+                .to_string(),
+            "Codex is not installed on this host, so a new thread cannot start on it."
+        );
+        assert!(
+            set(Some(Runtime::Antigravity.route(Some("x".into()))), None)
+                .unwrap_err()
+                .to_string()
+                .starts_with("Antigravity uses its own Google account")
+        );
+        let snapshot = load(&state).unwrap();
+        assert_eq!(
+            (snapshot.revision, snapshot.new_thread_route),
+            (2, Some(claude.clone()))
+        );
+        // Kept when the runtime is gone later: the host reports what it stored.
+        let (directory, errors) = listing(&config(&root), &state, BTreeSet::new());
+        assert!(errors.is_empty());
+        assert_eq!(directory.new_thread_route, Some(claude));
+        assert!(directory.routes.is_empty(), "and offers no route for it");
+        let saved = set(None, Some(2)).unwrap();
+        assert_eq!((saved.new_thread_route, saved.revision), (None, 3));
+        assert!(raw(&state).get("new_thread_route").is_none(), "unset is absent");
+        assert_eq!(read(&state).unwrap().len(), 1, "the projects are untouched");
+    }
+
+    #[test]
+    fn a_saved_new_thread_route_of_an_impossible_shape_makes_the_file_unusable() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        fs::write(
+            state.join(FILE),
+            serde_json::to_vec(&json!({"version": 2, "projects": [],
+                "new_thread_route": {"runtime": "opencode", "billing": "subscription"}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let message = load(&state).unwrap_err().to_string();
+        assert!(
+            message.contains("the default route for new threads: OpenCode runs OX API models only."),
+            "{message}"
+        );
+        assert!(message.ends_with(REPAIR), "{message}");
+    }
+
+    #[test]
+    fn the_cli_shows_sets_and_unsets_the_new_thread_route() {
+        let (_root, root) = dir();
+        let state = mkdir(&root, "state");
+        let run = |args: &[&str]| {
+            cli_with(
+                &state,
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                &|r| Ok(matches!(r, Runtime::Codex | Runtime::Antigravity)),
+            )
+        };
+        run(&["new-thread-route"]).unwrap();
+        run(&["new-thread-route", "show"]).unwrap();
+        run(&["new-thread-route", "set", "codex:fixture/demo"]).unwrap();
+        assert_eq!(
+            load(&state).unwrap().new_thread_route,
+            Some(Route::codex_api("fixture/demo".into()))
+        );
+        run(&["new-thread-route", "set", "agy"]).unwrap();
+        assert_eq!(
+            load(&state).unwrap().new_thread_route,
+            Some(Runtime::Antigravity.route(None))
+        );
+        let fail = |args: &[&str]| run(args).unwrap_err().to_string();
+        assert_eq!(
+            fail(&["new-thread-route", "set", "claude"]),
+            "Claude Code is not installed on this host, so a new thread cannot start on it."
+        );
+        assert!(fail(&["new-thread-route", "set", "gpt"]).contains("is not a route"));
+        assert_eq!(fail(&["new-thread-route", "frob"]), USAGE);
+        assert_eq!(
+            load(&state).unwrap().new_thread_route,
+            Some(Runtime::Antigravity.route(None)),
+            "a refused route changes nothing"
+        );
+        run(&["new-thread-route", "unset"]).unwrap();
+        assert_eq!(load(&state).unwrap().new_thread_route, None);
+        assert_eq!(load(&state).unwrap().revision, 3);
+        assert_eq!(
+            thread_route_line(Some(&Route::codex_api("fixture/demo".into()))),
+            "codex:fixture/demo  OX API · fixture/demo\n"
+        );
+        assert_eq!(
+            thread_route_line(None),
+            "Not set. A new thread uses the route last used on that device, or asks.\n"
+        );
     }
 
     fn config(root: &Path) -> crate::runtime::RuntimeConfig {

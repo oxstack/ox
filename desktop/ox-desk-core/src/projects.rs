@@ -266,6 +266,53 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
     Ok(runtime.route(alias))
 }
 
+/// Reads the route a new thread starts on, as typed: any runtime a session can use,
+/// `codex`, `claude`, `antigravity` (or `agy`), each with `:ALIAS` for an OX API model
+/// where that runtime takes one, and `opencode:ALIAS`. `route_text` writes it back.
+pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
+    use crate::runtime::Runtime;
+    let (runtime, alias) = match text.trim().split_once(':') {
+        Some((r, a)) => (r.trim(), Some(a.trim())),
+        None => (text.trim(), None),
+    };
+    let runtime = match runtime {
+        "codex" | "claude" => return parse_route(text),
+        "antigravity" | "agy" => Runtime::Antigravity,
+        "opencode" => Runtime::OpenCode,
+        _ => {
+            return Err(format!(
+                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS."
+            ));
+        }
+    };
+    let route = runtime.route(alias.map(str::to_owned));
+    validate_thread_route(&route)?;
+    Ok(route)
+}
+
+/// The shapes of route a session can open: Antigravity uses its Google account and
+/// takes no API model, OpenCode runs only OX API models, and an alias is a short line.
+pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String> {
+    use crate::runtime::{Billing, Runtime};
+    match (&route.billing, route.runtime) {
+        (Billing::Api(_), Runtime::Antigravity) => {
+            Err("Antigravity uses its own Google account and takes no API model.".into())
+        }
+        (Billing::Subscription, Runtime::OpenCode) => {
+            Err("OpenCode runs OX API models only. Use opencode:ALIAS.".into())
+        }
+        (Billing::Api(alias), _)
+            if alias.trim().is_empty()
+                || alias.len() > 256
+                || alias.trim() != alias
+                || alias.chars().any(char::is_control) =>
+        {
+            Err(format!("{alias:?} is not an API model alias."))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A route as `parse_route` reads it.
 pub fn route_text(route: &crate::runtime::Route) -> String {
     let runtime = route.runtime.executable();
@@ -287,6 +334,29 @@ pub fn dedup_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_thread_route_reads_every_session_runtime_and_writes_back() {
+        use crate::runtime::Runtime;
+        for (text, route) in [
+            ("codex", Runtime::Codex.route(None)),
+            ("claude:fixture/demo", Runtime::Claude.route(Some("fixture/demo".into()))),
+            (" antigravity ", Runtime::Antigravity.route(None)),
+            ("agy", Runtime::Antigravity.route(None)),
+            ("opencode:sonnet", Runtime::OpenCode.route(Some("sonnet".into()))),
+        ] {
+            let parsed = parse_thread_route(text).unwrap();
+            assert_eq!(parsed, route, "{text}");
+            assert_eq!(parse_thread_route(&route_text(&parsed)).unwrap(), route);
+        }
+        for bad in ["", "gpt", "antigravity:x", "opencode", "codex:", "opencode: "] {
+            assert!(parse_thread_route(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_thread_route(&Runtime::Codex.route(Some("a\nb".into()))).is_err());
+        assert!(validate_thread_route(&Runtime::Codex.route(Some(" a".into()))).is_err());
+        // Workers keep their own, narrower list.
+        assert!(parse_route("antigravity").is_err());
+    }
 
     fn project(id: &str, folders: &[&str]) -> Project {
         Project {

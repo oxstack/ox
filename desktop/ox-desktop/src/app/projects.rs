@@ -1150,6 +1150,7 @@ mod tests {
             projects: vec![],
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         };
         let start = |repository: Option<&str>, defined: Option<&str>| TreeStart {
             checkout: checkout.clone(),
@@ -1206,6 +1207,7 @@ mod tests {
             projects: vec![],
             projects_error: None,
             projects_revision: None,
+            new_thread_route: None,
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];
