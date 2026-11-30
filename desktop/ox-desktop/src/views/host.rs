@@ -3402,8 +3402,8 @@ impl Host {
                 &meta_key,
                 owner.as_ref().map(|(id, f)| (id.as_str(), f.as_slice())),
             );
-            // A session outside every defined project sits in one flat group: its row names
-            // the folder it ran in, and its menu can make that folder a project.
+            // A session outside every defined project sits in one flat group; its menu can
+            // make the folder it ran in a project.
             let unassigned = (owner.is_none() && depth == 0)
                 .then_some(self.discovery.defined.as_ref())
                 .flatten()
@@ -3457,8 +3457,9 @@ impl Host {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let show_project_tag =
-                pinned || thread_section.is_some() || !folders || unassigned.is_some();
+            // Rows in the flat unassigned group name their folder in the secondary line and
+            // tooltip, as a folder group's rows do. A tag would cut the title short.
+            let show_project_tag = pinned || thread_section.is_some() || !folders;
             let model = crate::kit::ListRow {
                 cartridge,
                 title: display_title,

@@ -13,6 +13,8 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::key_transfer;
+#[cfg(target_os = "android")]
+use crate::native_transcript;
 use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
@@ -332,6 +334,8 @@ struct PreviewKey {
 
 pub(crate) struct Mobile {
     screen: Screen,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    settings_test: bool,
     /// This phone's choice, applied to the GPUI theme and the native surfaces.
     appearance: Appearance,
     appearance_back: Screen,
@@ -508,6 +512,10 @@ pub(crate) struct Mobile {
     native_pairing_entry: i64,
     #[cfg(target_os = "android")]
     _native_pairing_events: Task<()>,
+    #[cfg(target_os = "android")]
+    native_transcript_entry: Option<native_transcript::Entry>,
+    #[cfg(target_os = "android")]
+    _native_transcript_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
@@ -776,8 +784,24 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(target_os = "android")]
+        let native_transcript_events = {
+            let openings = native_transcript::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(request) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, _| app.open_native_transcript(request))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            settings_test: false,
             appearance,
             appearance_back: Screen::Pair,
             text_size,
@@ -909,6 +933,10 @@ impl Mobile {
             native_pairing_entry: 0,
             #[cfg(target_os = "android")]
             _native_pairing_events: native_pairing_events,
+            #[cfg(target_os = "android")]
+            native_transcript_entry: None,
+            #[cfg(target_os = "android")]
+            _native_transcript_events: native_transcript_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
@@ -975,6 +1003,9 @@ impl Mobile {
                 #[cfg(target_os = "android")]
                 {
                     app.sync_android_text_size(cx);
+                    if let Some(entry) = &app.native_transcript_entry {
+                        native_transcript::set_entry(entry.ticket);
+                    }
                     if arcade::refresh_android_motion(cx) {
                         app.arcade_runner.update(cx, Runner::motion_changed);
                     }
@@ -992,7 +1023,23 @@ impl Mobile {
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         if std::env::args_os().any(|arg| arg == "--settings-test") {
             app.screen = Screen::Projects;
-            Self::check_settings_tap(window, cx);
+            app.settings_test = true;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if std::env::args_os().any(|arg| arg == "--approval-notice-test") {
+            app.screen = Screen::Projects;
+            // Exercise a fast offline result during a cold launch.
+            let pairing = "simulator-pairing";
+            let generation = app.tap.begin("simulator-approval", pairing);
+            app.tap_looked_up(
+                generation,
+                pairing.to_owned(),
+                None,
+                Err(io::ErrorKind::ConnectionRefused.into()),
+                window,
+                cx,
+            );
             return app;
         }
         #[cfg(target_os = "ios")]
@@ -1142,6 +1189,62 @@ impl Mobile {
             None
         } else {
             self.store().and_then(Store::selected)
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn native_transcript_binding(&self) -> Option<native_transcript::Binding<'_>> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let thread = self.owner()?;
+        self.store()?.transcript(thread)?;
+        Some(native_transcript::Binding {
+            pairing_epoch: self.pairing_epoch,
+            scope: self.scope.as_ref()?,
+            thread,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_native_transcript_entry(&mut self) {
+        let binding = self.native_transcript_binding();
+        if binding
+            == self
+                .native_transcript_entry
+                .as_ref()
+                .map(|entry| entry.binding())
+        {
+            return;
+        }
+        self.native_transcript_entry = binding.map(native_transcript::Entry::new);
+        native_transcript::set_entry(
+            self.native_transcript_entry
+                .as_ref()
+                .map_or(0, |entry| entry.ticket),
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    fn clear_native_transcript_entry(&mut self) {
+        if self.native_transcript_entry.take().is_some() {
+            native_transcript::set_entry(0);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_native_transcript(&self, request: native_transcript::OpenRequest) {
+        let Some(entry) = self.native_transcript_entry.as_ref() else {
+            return;
+        };
+        let binding = entry.binding();
+        if entry.ticket == request.ticket
+            && self.native_transcript_binding() == Some(binding)
+            && let Some(transcript) = self
+                .owner()
+                .and_then(|thread| self.store()?.transcript(thread))
+        {
+            native_transcript::show(request, native_transcript::snapshot(transcript));
         }
     }
 
@@ -1749,6 +1852,8 @@ impl Mobile {
             self.interrupt_tap();
         }
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            #[cfg(target_os = "android")]
+            self.clear_native_transcript_entry();
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             {
                 self.opened_ask = None;
@@ -2151,6 +2256,8 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.temporary_host = false;
@@ -3884,6 +3991,8 @@ impl Mobile {
 
     /// The user moved on by their own action; a tap still in flight loses.
     fn interrupt_tap(&mut self) {
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
             self.recovering_tap_startup = false;
@@ -3943,6 +4052,8 @@ impl Mobile {
         if self.screen == Screen::Pair && !self.recovering_tap_startup {
             return;
         }
+        #[cfg(target_os = "ios")]
+        push::clear_approval_notice();
         let destination = match hint {
             TapHint::Routed(hint) => match remote::ApprovalPairing::open(hint) {
                 Ok(Some(destination)) => Some(destination),
@@ -4076,8 +4187,11 @@ impl Mobile {
         };
         match self.tap.resolve(generation, &pairing, lookup) {
             TapResolution::Open => self.pump_tap(window, cx),
-            #[cfg(all(target_os = "android", feature = "android-fcm"))]
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             TapResolution::Settled(notice @ (tap::Notice::Gone | tap::Notice::Offline)) => {
+                #[cfg(target_os = "ios")]
+                crate::push::show_approval_notice(notice.text());
+                #[cfg(all(target_os = "android", feature = "android-fcm"))]
                 crate::android_fcm::show_approval_notice(notice.text());
             }
             _ => {}
@@ -4448,6 +4562,8 @@ impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
+        #[cfg(target_os = "android")]
+        self.sync_native_transcript_entry();
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
@@ -4590,12 +4706,16 @@ impl Render for Mobile {
             })
             .children(inline_title)
             .when(self.screen == Screen::Projects, |header| {
-                header.child(button("settings", "Settings").on_click(cx.listener(
-                    |app, _, window, cx| {
+                let settings =
+                    button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
                         app.navigate(Screen::Settings, window, cx);
                         app.refresh_sign_in_status(window, cx);
-                    },
-                )))
+                    }));
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                if self.settings_test {
+                    return header.child(Self::settings_test_button(settings, cx));
+                }
+                header.child(settings)
             });
         let body: AnyElement = match self.screen {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
@@ -4803,37 +4923,53 @@ impl Render for Mobile {
 
 impl Mobile {
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    fn check_settings_tap(window: &Window, cx: &Context<Self>) {
-        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase, point};
+    fn settings_test_button(button: Button, cx: &Context<Self>) -> impl IntoElement {
+        use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase};
 
         let view = cx.weak_entity();
-        // Frame callbacks run before layout. Wait until Projects has drawn so
-        // the tap hits the actual header button in GPUI's rendered frame.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| {
-                let position = point(window.viewport_size().width - px(32.), px(30.));
-                for phase in [TouchPhase::Started, TouchPhase::Ended] {
-                    window.dispatch_event(
-                        PlatformInput::Touch(TouchEvent {
-                            id: TouchId(1),
-                            position,
-                            phase,
-                            ..TouchEvent::default()
-                        }),
-                        cx,
-                    );
-                }
-                if view
-                    .upgrade()
-                    .is_some_and(|view| view.read(cx).screen == Screen::Settings)
+        // Use the hitbox from the frame that just laid out the button. The
+        // embedded window size and insets vary with the simulator model.
+        div()
+            .child(button)
+            .on_children_prepainted(move |children, window, _| {
+                let Some(bounds) = children.first().copied() else {
+                    return;
+                };
+                if !window.is_window_active()
+                    || bounds.size.width <= px(0.)
+                    || bounds.size.height <= px(0.)
                 {
-                    window.refresh();
-                    window.on_next_frame(|_, _| {
-                        eprintln!("OX Mobile Settings opened and drew after a tap");
-                    });
+                    return;
                 }
-            });
-        });
+                let position = bounds.center();
+                let view = view.clone();
+                window.on_next_frame(move |window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    if view.read(cx).screen != Screen::Projects {
+                        return;
+                    }
+                    eprintln!("OX Mobile Settings test tapped rendered button at {position:?}");
+                    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                        window.dispatch_event(
+                            PlatformInput::Touch(TouchEvent {
+                                id: TouchId(1),
+                                position,
+                                phase,
+                                ..TouchEvent::default()
+                            }),
+                            cx,
+                        );
+                    }
+                    if view.read(cx).screen == Screen::Settings {
+                        window.refresh();
+                        window.on_next_frame(|_, _| {
+                            eprintln!("OX Mobile Settings opened and drew after a tap");
+                        });
+                    }
+                });
+            })
     }
 
     /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.

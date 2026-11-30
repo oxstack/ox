@@ -190,6 +190,7 @@ you call it done.
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
+| Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
 | Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | Both triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first labelled pull request. |
 
 ## Traps we have already paid for
@@ -247,10 +248,18 @@ you call it done.
   sibling's child holds the script's write descriptor until its exec. Write
   it with `executable::write` from `tests/common/executable.rs`.
 
+- **The Workers runtime is not Node.** `fetch` with `redirect: 'error'`
+  throws there and passed every Node test; only the deployed worker showed
+  it. The Workers rate limit binding accepted 200 requests a minute against a
+  limit of 60, so it is not a limit to rely on.
+
 ## Secrets
 
 - The certificates and the App Store Connect key live only in the
   `apple-release` environment. The CLI, desktop, and mobile signing jobs enter it.
+- The APNs key and the Cloudflare token live only in the `push-relay`
+  environment. Only the push worker's deploy job enters it, and it installs
+  nothing.
 - Never reference a secret in a job that compiles third-party crates or
   installs third-party packages. That is why signing is a separate job.
 - Which refs may enter the environment is a repository setting (`main` and

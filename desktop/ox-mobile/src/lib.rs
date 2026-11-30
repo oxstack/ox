@@ -57,6 +57,8 @@ mod move_open;
 mod move_status;
 #[cfg(target_os = "android")]
 mod native_pairing;
+#[cfg(any(target_os = "android", test))]
+mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]

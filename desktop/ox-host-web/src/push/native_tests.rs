@@ -533,8 +533,9 @@ async fn a_rotation_keeps_the_installation_id_and_moves_the_generation() {
     // A fresh service reads the rotated file; the installation id is unchanged
     // and only the generation distinguishes the binding.
     let rotated = Service::new(dir.path().to_path_buf());
-    let (id, generation) = rotated.current_delivery(phone).await.unwrap();
-    assert_eq!(id, installation);
+    let delivery = rotated.current_delivery(phone).await.unwrap();
+    let (id, generation) = (delivery.installation_id(), delivery.generation());
+    assert_eq!(id, &installation);
     assert_eq!(generation, 2);
     assert_ne!(generation, candidates[0].generation);
 }

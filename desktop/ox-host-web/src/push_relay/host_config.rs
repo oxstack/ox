@@ -55,7 +55,7 @@ impl fmt::Display for LoadError {
             Self::Unreadable => "the approval relay configuration could not be read",
             Self::TooLarge => "the approval relay configuration is larger than 4 KiB",
             Self::Shape => {
-                "the approval relay configuration must contain only origin and credential"
+                "the approval relay configuration must contain origin and, for a relay with a host credential, credential"
             }
             Self::Origin => "the approval relay origin is not a canonical HTTPS origin",
             Self::Credential => "the approval relay credential is not 32 base64url bytes",
@@ -69,7 +69,8 @@ impl std::error::Error for LoadError {}
 #[serde(deny_unknown_fields)]
 struct File {
     origin: String,
-    credential: String,
+    /// Absent for a stateless push worker.
+    credential: Option<String>,
 }
 
 /// Read [`FILE_NAME`] from `state_dir`.
@@ -92,13 +93,16 @@ pub(crate) fn load(state_dir: &Path) -> Result<Option<Config>, LoadError> {
         return Err(LoadError::Shape);
     }
     let file: File = serde_json::from_slice(&bytes).map_err(|_| LoadError::Shape)?;
-    Config::new(&file.origin, &file.credential)
-        .map(Some)
-        .map_err(|error| match error {
-            ConfigError::Origin => LoadError::Origin,
-            ConfigError::Credential => LoadError::Credential,
-            ConfigError::NotificationLifetime => LoadError::Shape,
-        })
+    match &file.credential {
+        Some(credential) => Config::new(&file.origin, credential),
+        None => Config::stateless(&file.origin),
+    }
+    .map(Some)
+    .map_err(|error| match error {
+        ConfigError::Origin => LoadError::Origin,
+        ConfigError::Credential => LoadError::Credential,
+        ConfigError::NotificationLifetime => LoadError::Shape,
+    })
 }
 
 fn read(path: std::path::PathBuf) -> Result<Option<Vec<u8>>, LoadError> {

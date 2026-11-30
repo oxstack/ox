@@ -424,6 +424,7 @@ mod ios {
         fn ox_ios_push_read_authorization(sequence: u64);
         fn ox_ios_push_register_for_remote_notifications();
         fn ox_ios_push_open_settings();
+        fn ox_ios_set_approval_notice(text: *const u8, length: usize);
     }
 
     /// Ask UserNotifications to prompt, but only because a Rust caller asked.
@@ -461,6 +462,16 @@ mod ios {
 
     pub(crate) fn open_settings() {
         unsafe { ox_ios_push_open_settings() };
+    }
+
+    pub(crate) fn show_approval_notice(text: &'static str) {
+        // SAFETY: UIKit copies this valid UTF-8 slice synchronously.
+        unsafe { ox_ios_set_approval_notice(text.as_ptr(), text.len()) };
+    }
+
+    pub(crate) fn clear_approval_notice() {
+        // SAFETY: The bridge accepts NULL to clear a notice awaiting activation.
+        unsafe { ox_ios_set_approval_notice(std::ptr::null(), 0) };
     }
 
     /// A coalesced wakeup for the app's single push event consumer. The queue
@@ -560,7 +571,7 @@ mod ios {
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) use ios::{drain_controls, open_settings};
+pub(crate) use ios::{clear_approval_notice, drain_controls, open_settings, show_approval_notice};
 #[cfg(target_os = "ios")]
 pub use ios::{
     drain_events, drain_taps, event_wakeups, read_authorization_status,
