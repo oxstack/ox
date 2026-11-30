@@ -22,6 +22,16 @@ pub fn update_preference_at<T: serde::de::DeserializeOwned + Serialize>(
     initial: impl FnOnce() -> T,
     edit: impl FnOnce(T) -> T,
 ) -> io::Result<()> {
+    try_update_preference_at(path, initial, |current| Ok((edit(current), ())))
+}
+
+/// Like `update_preference_at`, but an edit that fails leaves the file as it was.
+/// An unreadable file is an error, never replaced.
+pub fn try_update_preference_at<T: serde::de::DeserializeOwned + Serialize, R>(
+    path: &Path,
+    initial: impl FnOnce() -> T,
+    edit: impl FnOnce(T) -> io::Result<(T, R)>,
+) -> io::Result<R> {
     fs::create_dir_all(path.parent().unwrap())?;
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -31,9 +41,11 @@ pub fn update_preference_at<T: serde::de::DeserializeOwned + Serialize>(
         .open(path.with_extension("lock"))?;
     lock.lock()?;
     let current = match fs::File::open(path) {
-        Ok(file) => serde_json::from_reader(file)?,
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => initial(),
         Err(err) => return Err(err),
     };
-    write_json(path, &edit(current))
+    let (next, result) = edit(current)?;
+    write_json(path, &next)?;
+    Ok(result)
 }

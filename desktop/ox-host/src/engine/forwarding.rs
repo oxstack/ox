@@ -312,10 +312,13 @@ impl Engine {
     ) -> JobResult {
         start.validate()?;
         let (project, parent, source, external) = self.worker_source(&caller)?;
+        let rules = self.launch_rules(&caller, &project)?;
+        let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
+        let source = source.map(|s| max.map_or(s, |m| s.min(m)));
         let resolved =
             crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
         let parent_ref = crate::workers::parent_ref(&caller, parent.clone());
-        self.check_worker_cap(&parent_ref)?;
+        self.check_worker_cap(&parent_ref, Self::agent_rules(&caller, rules.as_ref()))?;
         let project = ox_desk_core::worker_checkout::resolve(
             &project,
             start.checkout.take().as_deref(),
@@ -330,6 +333,7 @@ impl Engine {
                 format!("Worker host {selector:?} is no longer paired. See list_ox_hosts.")
             })?;
         let level = source.unwrap_or(crate::workers::TERMINAL_CEILING);
+        let level = max.map_or(level, |m| level.min(m));
         if external && start.mode_request() == ModeRequest::Inherit {
             start.permission = Some(ModeRequest::Level(resolved.level));
         }
@@ -378,6 +382,10 @@ impl Engine {
         let doc = document(&project)?;
         let (dest, max_age_days) =
             result_settings(doc.as_ref().and_then(|d| d.get("workers")), defaults)?;
+        let (dest, max_age_days) = match &rules {
+            Some(rules) => rules.results((dest, max_age_days)),
+            None => (dest, max_age_days),
+        };
         let destination = serde_json::from_value(json!(dest)).map_err(|e| e.to_string())?;
         Pending {
             policy: Some(ox_host_web::worker_result::Policy {
@@ -1016,6 +1024,69 @@ mod tests {
             "request": uuid::Uuid::new_v4(), "status": "starting", "message": "Starting"
         }))
         .unwrap()
+    }
+
+    /// A worker forwarded to another host keeps its requests there: the parent agent on
+    /// this host is refused before anything crosses the link, so no `approvals` setting
+    /// of either host can be bypassed through it, and the receiving host's own operators
+    /// answer.
+    #[test]
+    fn a_parent_cannot_answer_a_forwarded_workers_request_through_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: project.clone(),
+        };
+        // Even a project rule that lets the parent answer does not open the link.
+        std::fs::write(
+            dir.path().join("projects.json"),
+            serde_json::to_vec(&json!({"version": 2, "projects": [
+                {"id": "p", "name": "OX", "folders": [project], "workers": {"approvals": "parent"}}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, dir.path(), tx).unwrap();
+        let mut job = saved_job(21, &scope, "lead");
+        job.origin.parent.scope = None;
+        job.origin.parent.session = None;
+        job.origin.launch = crate::workers::launch_digest("terminal", "terminal-1");
+        job.status = "running".into();
+        engine
+            .ledger
+            .change(|d| {
+                d.forwarded.insert(21, job);
+            })
+            .unwrap();
+        let caller = Caller::External(ox_desk_core::origin::ExternalCaller {
+            project,
+            runtime: Runtime::Codex,
+            session: None,
+            launch: "terminal-1".into(),
+        });
+        let (reply, answered) = std::sync::mpsc::sync_channel(1);
+        engine
+            .dispatch_parent_call(
+                &caller,
+                ParentCall::Answer {
+                    job_id: 21,
+                    request: ox_desk_core::runtime::RequestId::Number(1),
+                    choice: Some(0),
+                    answers: None,
+                },
+                Replier::Channel(reply),
+            )
+            .unwrap();
+        let refused = answered.try_recv().unwrap().unwrap_err();
+        assert_eq!(refused, "Answer this worker’s requests on Studio.");
+        assert!(engine.forward.queue.get(&21).is_none_or(|q| q.is_empty()));
     }
 
     #[test]

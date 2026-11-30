@@ -155,11 +155,11 @@ impl Mobile {
         };
         form.submission = match reply {
             worker_launch::Reply::Accepted => Some(Submission::Complete(
-                "The host accepted the worker. Find it in Live sessions.",
+                "The host accepted the worker. Find it in Activity.",
             )),
             worker_launch::Reply::PreparingLinked => Some(Submission::PreparingLinked),
             worker_launch::Reply::NeedsApproval => Some(Submission::Complete(
-                "The worker needs a person. Check the conversation and Live sessions for the request.",
+                "The worker needs a person. Check the conversation and Activity for the request.",
             )),
             worker_launch::Reply::Unknown => Some(Submission::Unknown),
             worker_launch::Reply::Refused(error) => {
@@ -294,7 +294,7 @@ impl Mobile {
                 Submission::Unknown => (
                     Tone::Warning,
                     "UNCONFIRMED",
-                    "The host did not confirm the request. Check Live sessions before starting another worker.",
+                    "The host did not confirm the request. Check Activity before starting another worker.",
                 ),
             };
             return view

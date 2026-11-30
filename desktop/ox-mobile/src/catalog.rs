@@ -7,19 +7,20 @@ use crate::{
     arcade::{self, Palette, Tone},
     catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
-    mobile::{Mobile, button, column, keyboard, scroll},
+    mobile::{Mobile, button, column, keyboard, scroll_rows::ScrollRows},
     remote::{self, CatalogEvent},
 };
 use gpui::{
-    AppContext, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder, px, rgb,
+    App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, list, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     input::{Input, InputState},
 };
 use ox_desk_core::{
-    host_protocol::{Scope, SessionView},
+    host_protocol::{Project, Scope, SessionView},
     live_catalog::LiveCatalogEvent,
 };
 use ox_host_web::client::PairedClient;
@@ -28,26 +29,26 @@ use std::{
     io,
 };
 
+pub(crate) use crate::defined_projects::Status as ProjectStatus;
+
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectStatus {
-    NeedsApproval,
-    Live,
-    Idle,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PendingOpen {
     pub(crate) scope: Scope,
     pub(crate) thread: String,
     pub(crate) origin: String,
     pub(crate) token: u64,
+    /// Opened from Home's recent unassigned threads rather than this screen.
+    pub(crate) from_home: bool,
+    /// The live list had the row when it was opened, so it must still have it.
+    pub(crate) live: bool,
 }
 
 pub(crate) struct Catalog {
     token: u64,
+    data_revision: u64,
     state: State,
     sessions: HashMap<Scope, HashMap<String, SessionView>>,
     archived: HashMap<Scope, HashSet<String>>,
@@ -57,6 +58,12 @@ pub(crate) struct Catalog {
     filter: Filter,
     sort: Sort,
     search: Entity<InputState>,
+    scrolling: ScrollRows<(Scope, String)>,
+    display_rows: Vec<Row>,
+    rows_dirty: bool,
+    has_sessions: bool,
+    approval_count: usize,
+    pinned_projects: Vec<(Project, ProjectStatus)>,
     watch: Option<remote::CatalogWatch>,
     startup: Option<Task<()>>,
     pending: Option<PendingOpen>,
@@ -74,18 +81,28 @@ impl Catalog {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Mobile>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search by title or project"));
-        let subscription = cx.subscribe_in(&search, window, |_, _, event, _, cx| {
+        let subscription = cx.subscribe_in(&search, window, |app, _, event, _, cx| {
             keyboard(event);
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                app.catalog.reset_query();
+            }
             cx.notify();
         });
         Self {
             token: 0,
+            data_revision: 0,
             state: State::Loading,
             sessions: HashMap::new(),
             archived: HashMap::new(),
             waiting: HashMap::new(),
             filter: Filter::All,
             sort: Sort::Recent,
+            scrolling: ScrollRows::new(Some(search.read(cx).focus_handle(cx))),
+            display_rows: Vec::new(),
+            rows_dirty: true,
+            has_sessions: false,
+            approval_count: 0,
+            pinned_projects: Vec::new(),
             search,
             watch: None,
             startup: None,
@@ -98,12 +115,21 @@ impl Catalog {
         self.pending.as_ref()
     }
 
-    pub(crate) fn begin_open(&mut self, scope: Scope, thread: String, origin: String) {
+    pub(crate) fn begin_open(
+        &mut self,
+        scope: Scope,
+        thread: String,
+        origin: String,
+        from_home: bool,
+        live: bool,
+    ) {
         self.pending = Some(PendingOpen {
             scope,
             thread,
             origin,
             token: self.token,
+            from_home,
+            live,
         });
     }
 
@@ -122,6 +148,10 @@ impl Catalog {
 
     /// Number of non-archived live sessions currently waiting for operator approval.
     pub(crate) fn approval_count(&self) -> usize {
+        self.approval_count
+    }
+
+    fn count_approvals(&self) -> usize {
         self.waiting
             .iter()
             .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
@@ -133,28 +163,52 @@ impl Catalog {
         self.watch.is_some() || self.startup.is_some()
     }
 
-    /// Live status summary for a project directory across all its routes.
-    pub(crate) fn project_status(&self, project: &std::path::Path) -> ProjectStatus {
-        let mut live = false;
+    /// The live status of every scope the catalog lists, for a defined project
+    /// to aggregate over the folders it owns.
+    pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
+        let mut out = Vec::new();
         for (scope, ids) in &self.waiting {
-            if scope.project == project && ids.iter().any(|id| !self.archived_id(scope, id)) {
-                return ProjectStatus::NeedsApproval;
+            if ids.iter().any(|id| !self.archived_id(scope, id)) {
+                out.push((scope.project.as_path(), ProjectStatus::NeedsApproval));
             }
         }
         for (scope, sessions) in &self.sessions {
-            if scope.project == project
-                && sessions.iter().any(|(id, row)| {
-                    !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
-                })
-            {
-                live = true;
+            if sessions.iter().any(|(id, row)| {
+                !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
+            }) {
+                out.push((scope.project.as_path(), ProjectStatus::Live));
             }
         }
-        if live {
-            ProjectStatus::Live
-        } else {
-            ProjectStatus::Idle
+        out
+    }
+
+    /// Every non-archived live session, for Home's recent unassigned threads.
+    pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
+        let mut out = Vec::new();
+        for (scope, sessions) in &self.sessions {
+            for (id, row) in sessions {
+                if self.archived_id(scope, id) {
+                    continue;
+                }
+                let waiting = self
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|waiting| waiting.contains(id));
+                out.push(crate::defined_projects::Recent {
+                    scope: scope.clone(),
+                    id: id.clone(),
+                    title: if row.title.is_empty() {
+                        id.clone()
+                    } else {
+                        row.title.clone()
+                    },
+                    updated_at: row.updated_at,
+                    status: crate::defined_projects::session_status(&row.status, waiting),
+                    live: true,
+                });
+            }
         }
+        out
     }
 
     fn archived_id(&self, scope: &Scope, id: &str) -> bool {
@@ -192,22 +246,46 @@ impl Catalog {
         let _ = self.watch.take();
         self.pending = None;
         self.state = State::Loading;
+        self.data_revision = self.data_revision.wrapping_add(1);
         self.sessions.clear();
         self.archived.clear();
         self.waiting.clear();
+        self.approval_count = 0;
         self.filter = Filter::All;
         self.sort = Sort::Recent;
+        self.display_rows.clear();
+        self.scrolling.replace(Vec::new());
+        self.reset_query();
+    }
+
+    pub(crate) fn data_revision(&self) -> u64 {
+        self.data_revision
+    }
+
+    pub(crate) fn invalidate_rows(&mut self) {
+        self.rows_dirty = true;
+    }
+
+    fn reset_query(&mut self) {
+        self.invalidate_rows();
+        self.scrolling.scroll_to_start();
     }
 
     /// Choose a filter chip. The rows are derived on the next frame, so the
     /// signing and waiting facts behind them stay exactly as the host sent.
     fn set_filter(&mut self, filter: Filter) {
-        self.filter = filter;
+        if self.filter != filter {
+            self.filter = filter;
+            self.reset_query();
+        }
     }
 
     /// Choose the sort chip. `Recent` is the list's default order.
     fn set_sort(&mut self, sort: Sort) {
-        self.sort = sort;
+        if self.sort != sort {
+            self.sort = sort;
+            self.reset_query();
+        }
     }
 
     fn started(
@@ -258,6 +336,8 @@ impl Catalog {
         if token != self.token {
             return;
         }
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.invalidate_rows();
         for event in batch {
             match event {
                 CatalogEvent::Disconnected(message) => {
@@ -267,6 +347,7 @@ impl Catalog {
                 CatalogEvent::Live(event) => self.apply(*event),
             }
         }
+        self.approval_count = self.count_approvals();
         if matches!(self.state, State::Loading) {
             self.state = State::Ready;
         }
@@ -276,7 +357,8 @@ impl Catalog {
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
         if token == self.token && matches!(self.state, State::Loading | State::Ready) {
             let _ = self.watch.take();
-            self.state = State::Disconnected("The host stopped sending live sessions.".into());
+            self.state = State::Disconnected("The host stopped sending active sessions.".into());
+            self.invalidate_rows();
         }
         cx.notify();
     }
@@ -312,9 +394,103 @@ impl Catalog {
         }
     }
 
-    pub(crate) fn screen(&self, cx: &mut Context<Mobile>) -> impl IntoElement {
+    pub(crate) fn screen(
+        &mut self,
+        projects: Option<&[Project]>,
+        cx: &Context<Mobile>,
+    ) -> impl IntoElement {
+        if self.rows_dirty {
+            let projects = projects.unwrap_or_default();
+            let statuses = self.scope_statuses();
+            self.pinned_projects = crate::defined_projects::sections(projects)
+                .pinned
+                .into_iter()
+                .map(|project| {
+                    (
+                        project.clone(),
+                        crate::defined_projects::status(
+                            projects,
+                            &project.id,
+                            statuses.iter().copied(),
+                        ),
+                    )
+                })
+                .collect();
+            self.display_rows = if matches!(self.state, State::Ready) {
+                self.rows(projects, cx)
+            } else {
+                Vec::new()
+            };
+            self.has_sessions = self.has_sessions();
+            self.scrolling.replace(
+                self.display_rows
+                    .iter()
+                    .map(|row| (row.scope.clone(), row.id.clone()))
+                    .collect(),
+            );
+            self.rows_dirty = false;
+        }
+        let view = cx.weak_entity();
+        list(self.scrolling.list.clone(), move |index, window, cx| {
+            let Some(entity) = view.upgrade() else {
+                return div().into_any_element();
+            };
+            let app = entity.read(cx);
+            let catalog = &app.catalog;
+            if index == 0 {
+                catalog.header(&entity, window, cx)
+            } else if let Some(row) = catalog.display_rows.get(index - 1) {
+                catalog
+                    .session_row(index, row, &entity, window, cx)
+                    .into_any_element()
+            } else {
+                catalog.footer(&entity, window, cx)
+            }
+        })
+        .min_h_0()
+        .flex_1()
+    }
+
+    fn header(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
         let palette = Palette::get(cx);
-        let mut view = scroll("live-sessions").child(keyboard_on_tap(
+        let mut view = column().pb_2();
+        if !self.pinned_projects.is_empty() {
+            let mut strip = div().flex().flex_wrap().gap_2();
+            for (index, (project, status)) in self.pinned_projects.iter().enumerate() {
+                let status = *status;
+                let id = project.id.clone();
+                strip = strip.child(
+                    arcade::card(palette)
+                        .id(("pinned-project", index))
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .min_w(px(120.))
+                        .flex_1()
+                        .py(px(8.))
+                        .px(px(12.))
+                        .gap(px(4.))
+                        .border_color(rgb(status_border(palette, status)))
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_defined_project(id.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(project.name.clone()),
+                        )
+                        .when_some(status_badge(status), |card, (tone, text)| {
+                            card.child(arcade::status_pill(palette, tone, text, cx))
+                        }),
+                );
+            }
+            view = view
+                .child(arcade::section_rule(palette, "PINNED", cx))
+                .child(strip);
+        }
+        view = view.child(keyboard_on_tap(
             Input::new(&self.search),
             self.search.read(cx).focus_handle(cx),
         ));
@@ -326,7 +502,7 @@ impl Catalog {
                             div()
                                 .text_sm()
                                 .text_color(rgb(palette.muted))
-                                .child("Loading live sessions…"),
+                                .child("Loading active sessions…"),
                         ),
                     )
                     .into_any_element();
@@ -336,7 +512,7 @@ impl Catalog {
                     palette,
                     Tone::Warning,
                     "HOST UPDATE",
-                    "Update OX on the host to list sessions across projects.",
+                    "Update OX on the host to list active sessions across projects.",
                     cx,
                 ));
             }
@@ -345,16 +521,17 @@ impl Catalog {
                     palette,
                     Tone::Error,
                     "DISCONNECTED",
-                    format!("Live sessions are not updating. {message}"),
+                    format!("Active sessions are not updating. {message}"),
                     cx,
                 ));
             }
             State::Ready => {
-                let rows = self.rows(cx);
+                let rows = &self.display_rows;
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
-                if self.has_sessions() {
-                    view = view.child(arcade::card(palette).child(self.controls(cx)));
+                if self.has_sessions {
+                    view =
+                        view.child(arcade::card(palette).child(self.controls(entity, window, cx)));
                 }
                 if rows.is_empty() {
                     let searching = !self.search.read(cx).value().trim().is_empty();
@@ -369,63 +546,75 @@ impl Catalog {
                 } else {
                     view = view.child(arcade::section_rule(
                         palette,
-                        format!("LIVE SESSIONS · {}", rows.len()),
+                        format!("ACTIVE SESSIONS · {}", rows.len()),
                         cx,
                     ));
-                    view = view.children(rows.into_iter().enumerate().map(|(index, row)| {
-                        let scope = row.scope.clone();
-                        let id = row.id.clone();
-                        let kind = arcade::cartridge_for_route(&scope.route);
-                        arcade::card(palette)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .min_w_0()
-                                            .gap(px(8.))
-                                            .child(arcade::cartridge(palette, kind, true))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
-                                                    )
-                                                    .text_xs()
-                                                    .truncate()
-                                                    .text_color(rgb(palette.muted))
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        row.project, row.route
-                                                    )),
-                                            ),
-                                    )
-                                    .when(row.waiting, |item| {
-                                        item.child(arcade::status_pill(
-                                            palette,
-                                            Tone::Warning,
-                                            "NEEDS APPROVAL",
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                button(("catalog-session", index), row.title.clone())
-                                    .disabled(self.pending.is_some())
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.open_catalog_row(scope.clone(), id.clone(), window, cx);
-                                    })),
-                            )
-                    }));
                 }
             }
         }
+        view.into_any_element()
+    }
+
+    fn session_row(
+        &self,
+        index: usize,
+        row: &Row,
+        entity: &Entity<Mobile>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let scope = row.scope.clone();
+        let id = row.id.clone();
+        let kind = arcade::cartridge_for_route(&scope.route);
+        column().pb_2().child(
+            arcade::card(palette)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .child(arcade::cartridge(palette, kind, true))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(rgb(palette.muted))
+                                        .child(format!("{} · {}", row.project, row.route)),
+                                ),
+                        )
+                        .when(row.waiting, |item| {
+                            item.child(arcade::status_pill(
+                                palette,
+                                Tone::Warning,
+                                "NEEDS APPROVAL",
+                                cx,
+                            ))
+                        }),
+                )
+                .child(
+                    button(("catalog-session", index), row.title.clone())
+                        .disabled(self.pending.is_some())
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            app.open_catalog_row(scope.clone(), id.clone(), window, cx);
+                        })),
+                ),
+        )
+    }
+
+    fn footer(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let mut view = column();
         if self.pending.is_some() {
             view = view.child(arcade::banner(
                 palette,
@@ -436,11 +625,14 @@ impl Catalog {
             ));
         }
         if matches!(self.state, State::UpdateHost | State::Disconnected(_)) {
-            view = view.child(
-                arcade::primary_keycap(button("catalog-retry", "Retry"), palette)
-                    .disabled(self.pending.is_some())
-                    .on_click(cx.listener(|app, _, window, cx| app.retry_catalog(window, cx))),
-            );
+            view =
+                view.child(
+                    arcade::primary_keycap(button("catalog-retry", "Retry"), palette)
+                        .disabled(self.pending.is_some())
+                        .on_click(window.listener_for(entity, |app, _, window, cx| {
+                            app.retry_catalog(window, cx)
+                        })),
+                );
         }
         view.into_any_element()
     }
@@ -455,7 +647,7 @@ impl Catalog {
 
     /// The filter and sort chips. Both rows wrap, so a 320 px screen at the
     /// largest text size keeps every choice reachable instead of clipping one.
-    fn controls(&self, cx: &mut Context<Mobile>) -> impl IntoElement {
+    fn controls(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let pending = self.pending.is_some();
         let mut filters = div().flex().flex_wrap().gap_2();
@@ -467,7 +659,7 @@ impl Catalog {
                     .toggled(selected)
                     .accessibility_label(filter.accessibility_label())
                     .disabled(pending)
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(window.listener_for(entity, move |app, _, _, cx| {
                         app.catalog.set_filter(filter);
                         cx.notify();
                     })),
@@ -487,7 +679,7 @@ impl Catalog {
                     .toggled(selected)
                     .accessibility_label(sort.accessibility_label())
                     .disabled(pending)
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(window.listener_for(entity, move |app, _, _, cx| {
                         app.catalog.set_sort(sort);
                         cx.notify();
                     })),
@@ -496,7 +688,7 @@ impl Catalog {
         column().child(filters).child(sorts)
     }
 
-    fn rows(&self, cx: &mut Context<Mobile>) -> Vec<Row> {
+    fn rows(&self, projects: &[Project], cx: &App) -> Vec<Row> {
         let needle = self.search.read(cx).value().trim().to_lowercase();
         let mut rows = Vec::new();
         for (scope, sessions) in &self.sessions {
@@ -516,10 +708,15 @@ impl Catalog {
                 {
                     continue;
                 }
-                let project = scope
-                    .project
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
+                // A defined project's name says more than its folder's.
+                let project = crate::defined_projects::owner_name(projects, &scope.project)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        scope
+                            .project
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
                     .unwrap_or(project_path);
                 let waiting = self
                     .waiting
@@ -542,5 +739,23 @@ impl Catalog {
         rows.retain(|row| self.filter.keeps(&row.status, row.waiting));
         catalog_rows::order(&mut rows, self.sort);
         rows
+    }
+}
+
+/// The border a project card or row takes for its live state.
+pub(crate) fn status_border(palette: Palette, status: ProjectStatus) -> u32 {
+    match status {
+        ProjectStatus::NeedsApproval => palette.warning,
+        ProjectStatus::Live => palette.success,
+        ProjectStatus::Idle => palette.line,
+    }
+}
+
+/// The pill a project card or row shows for its live state, if any.
+pub(crate) fn status_badge(status: ProjectStatus) -> Option<(Tone, &'static str)> {
+    match status {
+        ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
+        ProjectStatus::Live => Some((Tone::Success, "LIVE")),
+        ProjectStatus::Idle => None,
     }
 }

@@ -18,6 +18,9 @@ pub(crate) struct UsedProject(pub PathBuf);
 enum ProjectKey {
     Repository(String),
     Directory(Checkout),
+    /// A Projects page row of defined projects. Its folders were chosen by a person, so a
+    /// checkout only has to still be listed by its host.
+    Defined(crate::defined::RowKey<Option<String>>),
 }
 impl ProjectKey {
     fn new(location: &Checkout, repo: Option<&String>) -> Self {
@@ -40,7 +43,21 @@ pub(crate) struct TreeStart {
     pub registration: EntityId,
     pub host_name: String,
     pub repository: Option<String>,
+    /// The defined project whose folder this is. Its folders open whatever repository
+    /// the project records, as on the Projects page.
+    pub defined: Option<String>,
     pub route: Route,
+}
+impl TreeStart {
+    fn key(&self) -> ProjectKey {
+        match &self.defined {
+            Some(id) => ProjectKey::Defined(crate::defined::RowKey::Host(
+                self.checkout.host.clone(),
+                id.clone(),
+            )),
+            None => ProjectKey::new(&self.checkout, self.repository.as_ref()),
+        }
+    }
 }
 
 pub(super) fn available_route(
@@ -123,6 +140,25 @@ impl Workspace {
             crate::workspace_state::remember_checkout(repo, loc);
         }
     }
+    /// A host answered an edit of its defined projects: show the result everywhere.
+    pub(crate) fn defined_changed(
+        &mut self,
+        host: &Option<String>,
+        edited: &crate::defined::Edited,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.inventory.get(host) {
+            entry.update(cx, |inv, cx| inv.set_defined(edited, cx));
+        }
+        let view = match host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        if let Some(view) = view {
+            view.update(cx, |h, cx| h.take_defined(edited, cx));
+        }
+        cx.notify();
+    }
     pub(crate) fn host_name(&self, id: &Option<String>, cx: &App) -> String {
         let entry = self.inventory[id].read(cx);
         let name = entry.display_name();
@@ -171,6 +207,35 @@ impl Workspace {
         names.sort();
         (names.len() > 1).then(|| names.join(", "))
     }
+    fn choice(
+        &self,
+        host: &Option<String>,
+        path: &Path,
+        preferred_route: Option<&Route>,
+        cx: &App,
+    ) -> Option<Choice> {
+        let entry = self.inventory.get(host)?;
+        let inv = entry.read(cx);
+        let dir = inv.directory.as_ref()?;
+        let loc = Checkout {
+            host: host.clone(),
+            path: path.to_path_buf(),
+        };
+        let opened = match host {
+            None => self.local.as_ref(),
+            Some(id) => self.hosts.get(id),
+        };
+        let remembered = opened
+            .and_then(|view| view.read(cx).project_route(&loc.path))
+            .or_else(|| inv.recent.saved_route(&loc.path));
+        let route = available_route(&dir.routes, preferred_route, remembered.as_ref());
+        Some(Choice {
+            checkout: loc,
+            registration: entry.entity_id(),
+            host_name: self.host_name(host, cx),
+            route,
+        })
+    }
     fn project_groups(
         &self,
         preferred_route: Option<&Route>,
@@ -178,43 +243,273 @@ impl Workspace {
     ) -> BTreeMap<ProjectKey, Vec<Choice>> {
         let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (host, entry) in &self.inventory {
-            let inv = entry.read(cx);
-            let Some(dir) = &inv.directory else {
+            let Some(dir) = &entry.read(cx).directory else {
                 continue;
             };
-            let name = self.host_name(host, cx);
             for project in &dir.checkouts {
-                let loc = Checkout {
-                    host: host.clone(),
-                    path: project.path.clone(),
+                let Some(choice) = self.choice(host, &project.path, preferred_route, cx) else {
+                    continue;
                 };
-                let key = ProjectKey::new(&loc, project.repository.as_ref());
-                let opened = match host {
-                    None => self.local.as_ref(),
-                    Some(id) => self.hosts.get(id),
-                };
-                let remembered = opened
-                    .and_then(|view| view.read(cx).project_route(&loc.path))
-                    .or_else(|| inv.recent.saved_route(&loc.path));
-                let route = available_route(&dir.routes, preferred_route, remembered.as_ref());
-                groups.entry(key).or_default().push(Choice {
-                    checkout: loc,
-                    registration: entry.entity_id(),
-                    host_name: name.clone(),
-                    route,
-                });
+                let key = ProjectKey::new(&choice.checkout, project.repository.as_ref());
+                groups.entry(key).or_default().push(choice);
             }
         }
         for group in groups.values_mut() {
-            group.sort_by(|a, b| {
-                (&a.checkout.host.is_some(), &a.host_name, &a.checkout).cmp(&(
-                    &b.checkout.host.is_some(),
-                    &b.host_name,
-                    &b.checkout,
-                ))
-            });
+            sort_choices(group);
         }
         groups
+    }
+    /// The Projects page rows of defined projects, each with the checkouts a new session
+    /// can start in: every folder of the row's projects, and the checkouts of the same
+    /// repository on hosts that do not define projects.
+    fn defined_rows(&self, cx: &App) -> Vec<(crate::defined::Row<Option<String>>, Vec<Choice>)> {
+        let mut hosts: Vec<_> = self
+            .inventory
+            .iter()
+            .filter_map(|(id, e)| Some((id.clone(), e.read(cx).defined.as_ref()?.projects.clone())))
+            .collect();
+        hosts.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::defined::rows(hosts)
+            .into_iter()
+            .map(|row| {
+                let mut choices: Vec<_> = row
+                    .members
+                    .iter()
+                    .flat_map(|(host, p)| p.folders.iter().map(move |f| (host, f)))
+                    .filter_map(|(host, folder)| self.choice(host, folder, None, cx))
+                    .collect();
+                if let crate::defined::RowKey::Repository(repo) = &row.key {
+                    for (host, entry) in &self.inventory {
+                        let inv = entry.read(cx);
+                        if inv.defined.is_some() {
+                            continue;
+                        }
+                        for checkout in inv.directory.iter().flat_map(|d| &d.checkouts) {
+                            if checkout.repository.as_ref() == Some(repo)
+                                && let Some(c) = self.choice(host, &checkout.path, None, cx)
+                            {
+                                choices.push(c);
+                            }
+                        }
+                    }
+                }
+                sort_choices(&mut choices);
+                (row, choices)
+            })
+            .collect()
+    }
+    /// Open the project editor for a host's project, or for a new project there.
+    fn edit_defined(
+        &mut self,
+        host: Option<String>,
+        project: Option<ox_desk_core::host_protocol::Project>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inventory.get(&host) else {
+            return;
+        };
+        let inv = entry.read(cx);
+        let Some(defined) = &inv.defined else {
+            return;
+        };
+        let target = crate::views::project_editor::Target {
+            link: inv.link.clone(),
+            host_name: self.host_name(&host, cx),
+            routes: defined.routes.clone(),
+            worker_rules: defined.worker_rules,
+            others: defined.projects.clone(),
+            revision: defined.revision,
+        };
+        let mode = match project {
+            Some(p) => crate::views::project_editor::Mode::Edit(Box::new(p)),
+            None => crate::views::project_editor::Mode::New(Vec::new()),
+        };
+        let ws = cx.weak_entity();
+        self.error = crate::views::project_editor::open(
+            target,
+            mode,
+            move |edited, cx| {
+                let _ = ws.update(cx, |ws, cx| ws.defined_changed(&host, edited, cx));
+            },
+            cx,
+        )
+        .err();
+        cx.notify();
+    }
+    /// Start a thread outside every project on `host`: the host makes its folder, which
+    /// then opens as a chosen checkout does, on the route last used there.
+    fn new_thread(&mut self, host: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.inventory.get(&host) else {
+            return;
+        };
+        let link = entry.read(cx).link.clone();
+        let task = cx.background_spawn(async move { link.new_scratch() });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                match result {
+                    Ok(path) => s.open_scratch(host, path, w, cx),
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn open_scratch(
+        &mut self,
+        host: Option<String>,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inventory.get(&host).cloned() else {
+            return;
+        };
+        let inv = entry.read(cx);
+        let view = match &host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        let last = view
+            .as_ref()
+            .map(|v| v.read(cx).active_route(cx))
+            .or_else(|| inv.recent.saved_route(&inv.recent.project));
+        let Some(route) = inv
+            .directory
+            .as_ref()
+            .and_then(|d| available_route(&d.routes, None, last.as_ref()))
+            .or(last)
+        else {
+            self.error = Some("This host offers no route to start a thread on.".into());
+            return;
+        };
+        let remote = inv.link.remote().and_then(|previous| {
+            cx.global::<crate::preferences::HostDirectory>()
+                .0
+                .iter()
+                .find(|h| h.same_pairing(previous) && h.origin == previous.origin)
+                .cloned()
+        });
+        if let Some(remote) = remote
+            && !self.hosts.contains_key(&remote.id)
+        {
+            self.show_project(remote, path.clone(), route.clone(), w, cx);
+        }
+        let view = match &host {
+            None => self.local.clone(),
+            Some(id) => self.hosts.get(id).cloned(),
+        };
+        if let Some(view) = view {
+            self.set_active(host);
+            self.page = None;
+            self.settings = None;
+            view.update(cx, |h, cx| h.new_project_draft(path, route, w, cx));
+        }
+    }
+    /// Ask a host to repair its unreadable projects file, then read its projects again.
+    fn repair_projects(&mut self, host: Option<String>, cx: &mut Context<Self>) {
+        let Some(entry) = self.inventory.get(&host).cloned() else {
+            return;
+        };
+        if !entry.update(cx, |inv, cx| {
+            cx.notify();
+            inv.repair.start()
+        }) {
+            return;
+        }
+        let link = entry.read(cx).link.clone();
+        let revision = entry.read(cx).defined.as_ref().and_then(|d| d.revision);
+        let task = cx
+            .background_spawn(async move { link.edit_project(crate::defined::repair(), revision) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(edited) => {
+                        entry.update(cx, |inv, _| inv.repair.finish(Ok(edited.notes.clone())));
+                        s.defined_changed(&host, &edited, cx);
+                    }
+                    Err(e) => {
+                        entry.update(cx, |inv, _| inv.repair.finish(Err(e.to_string())));
+                    }
+                }
+                // The listing says whether the file reads now.
+                entry.update(cx, |inv, cx| inv.refresh_defined(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// The Projects page notice for a host whose projects file cannot be read.
+    fn projects_file_notice(
+        &self,
+        host: &Option<String>,
+        index: usize,
+        p: crate::appearance::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let entry = self.inventory.get(host)?.clone();
+        let inv = entry.read(cx);
+        let notice = crate::defined::notice(inv.defined.as_ref()?, &inv.repair)?;
+        let name = self.host_name(host, cx);
+        let target = host.clone();
+        Some(crate::views::project_editor::repair_notice(
+            p,
+            &index.to_string(),
+            &notice,
+            Some(&name),
+            cx.listener(move |s, _, _, cx| s.repair_projects(target.clone(), cx)),
+            move |_, _, cx| {
+                entry.update(cx, |inv, cx| {
+                    inv.repair.dismiss();
+                    cx.notify();
+                })
+            },
+        ))
+    }
+    /// Pin or unpin a row: every project in it, on each host.
+    fn pin_row(&mut self, row: &crate::defined::Row<Option<String>>, cx: &mut Context<Self>) {
+        let pinned = row.pinned_at().is_none();
+        // Several projects of one repository can live on one host. Their edits go to that
+        // host in order, each against the revision the previous one returned; different
+        // hosts are asked side by side.
+        let mut by_host: BTreeMap<Option<String>, Vec<_>> = BTreeMap::new();
+        for (host, project) in &row.members {
+            if (project.pinned_at.is_some()) != pinned {
+                by_host
+                    .entry(host.clone())
+                    .or_default()
+                    .push(crate::defined::pin(project, pinned));
+            }
+        }
+        for (host, edits) in by_host {
+            let Some(entry) = self.inventory.get(&host).cloned() else {
+                continue;
+            };
+            let link = entry.read(cx).link.clone();
+            let revision = entry.read(cx).defined.as_ref().and_then(|d| d.revision);
+            let task = cx.background_spawn(async move {
+                crate::defined::in_order(edits, revision, |edit, revision| {
+                    link.edit_project(edit, revision)
+                })
+            });
+            cx.spawn(async move |this, cx| {
+                let (last, refused) = task.await;
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(edited) = last {
+                        s.defined_changed(&host, &edited, cx);
+                    }
+                    if let Some(e) = refused {
+                        // A stale refusal means another client edited first: read again.
+                        entry.update(cx, |inv, cx| inv.refresh_defined(cx));
+                        s.error = Some(e.to_string());
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
     pub(super) fn start_tree_project(
         &mut self,
@@ -222,7 +517,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = ProjectKey::new(&start.checkout, start.repository.as_ref());
+        let key = start.key();
         let choice = Choice {
             checkout: start.checkout.clone(),
             registration: start.registration,
@@ -273,7 +568,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let last = match &key {
-            ProjectKey::Repository(repo) => cx.global::<Recent>().0.get(repo),
+            ProjectKey::Repository(repo)
+            | ProjectKey::Defined(crate::defined::RowKey::Repository(repo)) => {
+                cx.global::<Recent>().0.get(repo)
+            }
             _ => None,
         };
         let index = preferred(&choices, last, current, |c| self.known(c, &key, cx));
@@ -519,10 +817,175 @@ impl Workspace {
             .overflow_y_scroll()
             .gap_2()
             .p_3();
-        let mut rows: Vec<_> = self.project_groups(None, cx).into_iter().collect();
+        // Hosts that define projects list those; their other folders are not listed, and
+        // their sessions outside every project stay in the sidebar's recent threads.
+        let mut capable: Vec<_> = self
+            .inventory
+            .iter()
+            .filter(|(_, e)| e.read(cx).defined.is_some() && e.read(cx).online())
+            .map(|(id, _)| (self.host_name(id, cx), id.clone()))
+            .collect();
+        capable.sort();
+        let sole_host = capable.len() == 1;
+        let any_capable = !capable.is_empty();
+        let mut actions = kit::row().flex_wrap().gap_2();
+        for (index, (name, id)) in capable.into_iter().enumerate() {
+            if self.inventory[&id]
+                .read(cx)
+                .defined
+                .as_ref()
+                .is_some_and(|d| d.scratch)
+            {
+                let host = id.clone();
+                actions = actions.child(kit::button(
+                    p,
+                    ("new-thread", index),
+                    if sole_host {
+                        "New thread".to_owned()
+                    } else {
+                        format!("New thread on {name}")
+                    },
+                    false,
+                    true,
+                    cx.listener(move |s, _, w, cx| s.new_thread(host.clone(), w, cx)),
+                ));
+            }
+            let label = if sole_host {
+                "New project".to_owned()
+            } else {
+                format!("New project on {name}")
+            };
+            actions = actions.child(kit::button(
+                p,
+                ("new-defined-project", index),
+                label,
+                false,
+                true,
+                cx.listener(move |s, _, _, cx| s.edit_defined(id.clone(), None, cx)),
+            ));
+        }
+        page = page.child(actions);
+        let mut hosts: Vec<_> = self.inventory.keys().cloned().collect();
+        hosts.sort();
+        for (index, host) in hosts.iter().enumerate() {
+            if let Some(notice) = self.projects_file_notice(host, index, p, cx) {
+                page = page.child(notice);
+            }
+        }
+        let defined = self.defined_rows(cx);
+        let any_defined = !defined.is_empty();
+        let covered: BTreeSet<_> = defined
+            .iter()
+            .filter_map(|(row, _)| match &row.key {
+                crate::defined::RowKey::Repository(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        for (index, (row, choices)) in defined.into_iter().enumerate() {
+            let mut title = kit::col()
+                .flex_1()
+                .min_w_0()
+                .child(if row.pinned_at().is_some() {
+                    format!("★ {}", row.name())
+                } else {
+                    row.name().to_owned()
+                });
+            if let Some(repo) = row.repository() {
+                title = title.child(kit::small(p, repo.to_owned()));
+            }
+            for (host, project) in &row.members {
+                title = title.child(kit::small(
+                    p,
+                    format!(
+                        "{} · {}",
+                        self.host_name(host, cx),
+                        crate::defined::folders_label(project)
+                    ),
+                ));
+            }
+            let key = ProjectKey::Defined(row.key.clone());
+            let start_choices = choices.clone();
+            let name = row.name().to_owned();
+            let mut line = kit::row()
+                .items_center()
+                .gap_2()
+                .child(title)
+                .child(kit::button(
+                    p,
+                    ("start-defined", index),
+                    "New session",
+                    false,
+                    choices.iter().any(|c| self.known(c, &key, cx)),
+                    cx.listener(move |s, _, w, cx| {
+                        let sole = start_choices.len() == 1;
+                        s.choose_project(key.clone(), start_choices.clone(), None, w, cx);
+                        if let Some(chooser) = &mut s.chooser {
+                            chooser.title.clone_from(&name);
+                        }
+                        if sole {
+                            s.submit_project(0, w, cx);
+                        }
+                    }),
+                ));
+            let pin_row = row.clone();
+            line = line.child(kit::button(
+                p,
+                ("pin-defined", index),
+                if row.pinned_at().is_some() {
+                    "Unpin"
+                } else {
+                    "Pin"
+                },
+                false,
+                true,
+                cx.listener(move |s, _, _, cx| s.pin_row(&pin_row, cx)),
+            ));
+            let several = row.members.len() > 1;
+            for (member, (host, project)) in row.members.iter().enumerate() {
+                let label = if several {
+                    format!("Edit on {}", self.host_name(host, cx))
+                } else {
+                    "Edit".to_owned()
+                };
+                let (host, project) = (host.clone(), project.clone());
+                line = line.child(kit::button(
+                    p,
+                    SharedString::from(format!("edit-defined-{index}-{member}")),
+                    label,
+                    false,
+                    true,
+                    cx.listener(move |s, _, _, cx| {
+                        s.edit_defined(host.clone(), Some(project.clone()), cx)
+                    }),
+                ));
+            }
+            page = page.child(line);
+        }
+        let legacy_hosts: BTreeSet<_> = self
+            .inventory
+            .iter()
+            .filter(|(_, e)| e.read(cx).defined.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut rows: Vec<_> = self
+            .project_groups(None, cx)
+            .into_iter()
+            .filter(|(key, _)| !matches!(key, ProjectKey::Repository(r) if covered.contains(r)))
+            .filter_map(|(key, mut group)| {
+                group.retain(|c| legacy_hosts.contains(&c.checkout.host));
+                (!group.is_empty()).then_some((key, group))
+            })
+            .collect();
         rows.sort_by_cached_key(|(_, group)| project_name(&group[0].checkout.path).to_lowercase());
-        if rows.is_empty() {
-            page=page.child(kit::small(p,"No projects reported yet. Open a folder on a host or register it with ox host project add."));
+        if rows.is_empty() && !any_defined {
+            page = page.child(kit::small(
+                p,
+                if any_capable {
+                    "No projects yet. Choose New project, or run ox host project create on a host."
+                } else {
+                    "No projects reported yet. Open a folder on a host or register it with ox host project add."
+                },
+            ));
         }
         for (index, (key, group)) in rows.into_iter().enumerate() {
             let name = project_name(&group[0].checkout.path);
@@ -577,6 +1040,15 @@ impl Workspace {
         page
     }
 }
+fn sort_choices(group: &mut [Choice]) {
+    group.sort_by(|a, b| {
+        (&a.checkout.host.is_some(), &a.host_name, &a.checkout).cmp(&(
+            &b.checkout.host.is_some(),
+            &b.host_name,
+            &b.checkout,
+        ))
+    });
+}
 fn matches_directory(dir: &ProjectDirectory, choice: &Choice, key: &ProjectKey) -> bool {
     choice
         .route
@@ -584,7 +1056,8 @@ fn matches_directory(dir: &ProjectDirectory, choice: &Choice, key: &ProjectKey) 
         .is_some_and(|r| dir.routes.contains(r))
         && dir.checkouts.iter().any(|p| {
             p.path == choice.checkout.path
-                && ProjectKey::new(&choice.checkout, p.repository.as_ref()) == *key
+                && (matches!(key, ProjectKey::Defined(_))
+                    || ProjectKey::new(&choice.checkout, p.repository.as_ref()) == *key)
         })
 }
 
@@ -666,6 +1139,60 @@ mod tests {
         );
     }
     #[::core::prelude::v1::test]
+    fn a_defined_projects_folder_starts_whatever_repository_the_project_records() {
+        let checkout = location(Some("studio"), "/work/ox");
+        let dir = ProjectDirectory {
+            routes: vec![Route::CODEX_SUBSCRIPTION],
+            checkouts: vec![ProjectCheckout {
+                path: checkout.path.clone(),
+                repository: Some("actual-origin".into()),
+            }],
+            projects: vec![],
+            projects_error: None,
+            projects_revision: None,
+        };
+        let start = |repository: Option<&str>, defined: Option<&str>| TreeStart {
+            checkout: checkout.clone(),
+            registration: 1u64.into(),
+            host_name: "Studio".into(),
+            repository: repository.map(str::to_owned),
+            defined: defined.map(str::to_owned),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let chosen = choice(checkout.clone());
+        // The project's repository was cleared, or set by hand to another one.
+        for recorded in [None, Some("set-by-hand")] {
+            assert!(matches_directory(
+                &dir,
+                &chosen,
+                &start(recorded, Some("p1")).key()
+            ));
+            // Checked as a plain checkout, the same start would be refused.
+            if recorded.is_some() {
+                assert!(!matches_directory(
+                    &dir,
+                    &chosen,
+                    &start(recorded, None).key()
+                ));
+            }
+        }
+        // A folder the host no longer lists, or a route it no longer offers, still is.
+        let mut gone = dir.clone();
+        gone.checkouts.clear();
+        assert!(!matches_directory(
+            &gone,
+            &chosen,
+            &start(None, Some("p1")).key()
+        ));
+        let mut moved = chosen.clone();
+        moved.route = Some(Route::codex_api("fixture/model".into()));
+        assert!(!matches_directory(
+            &dir,
+            &moved,
+            &start(None, Some("p1")).key()
+        ));
+    }
+    #[::core::prelude::v1::test]
     fn validate_both_the_origin_and_the_requested_billing_route() {
         let location = location(Some("studio"), "/work/ox");
         let chosen = choice(location.clone());
@@ -676,6 +1203,9 @@ mod tests {
                 path: location.path,
                 repository: Some("repo".into()),
             }],
+            projects: vec![],
+            projects_error: None,
+            projects_revision: None,
         };
         assert!(matches_directory(&dir, &chosen, &key));
         dir.routes = vec![Route::codex_api("fixture/model".into())];

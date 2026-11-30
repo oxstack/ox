@@ -46,6 +46,11 @@ pub(super) struct Inventory {
     pub(super) legacy_projects: bool,
     pub(super) recent: crate::workspace_state::LastWorkspace,
     pub(super) directory: Option<ox_desk_core::host_protocol::ProjectDirectory>,
+    /// The projects the host defines; None for a host without them.
+    pub(crate) defined: Option<crate::defined::Defined>,
+    defined_request: u64,
+    /// A repair of the host's projects file from the Projects page, and its notes.
+    pub(crate) repair: crate::defined::Repair,
     projects: HashMap<Scope, Project>,
     saved: Library,
     previous: Vec<(Scope, Option<String>, String)>,
@@ -142,6 +147,11 @@ impl Inventory {
                 self.legacy_projects = dir.is_none();
                 self.directory = dir;
             }
+            CatalogEvent::Defined(defined) => {
+                // A reply to an edit or a refresh may be newer than this listing.
+                self.defined_request = self.defined_request.wrapping_add(1);
+                crate::defined::take_listing(&mut self.defined, defined);
+            }
             CatalogEvent::NoHostStatus => self.info = None,
             CatalogEvent::Host(h) => self.info = Some(h),
             CatalogEvent::Reset => {
@@ -170,6 +180,38 @@ impl Inventory {
                     .insert(id, row);
             }
             CatalogEvent::Disconnected(_) => unreachable!(),
+        }
+    }
+
+    /// Read the defined projects again, as other clients may have changed them.
+    pub(crate) fn refresh_defined(&mut self, cx: &mut Context<Self>) {
+        if !self.online || self.defined.is_none() {
+            return;
+        }
+        self.defined_request = self.defined_request.wrapping_add(1);
+        let request = self.defined_request;
+        let link = self.link.clone();
+        let task = cx.background_spawn(async move { link.defined_projects() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(defined) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    if s.defined_request == request
+                        && crate::defined::take_listing(&mut s.defined, defined)
+                    {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    /// Take the projects a host returned after an edit, unless a newer listing is held.
+    pub(crate) fn set_defined(&mut self, edited: &crate::defined::Edited, cx: &mut Context<Self>) {
+        self.defined_request = self.defined_request.wrapping_add(1);
+        if let Some(defined) = &mut self.defined
+            && defined.take(edited)
+        {
+            cx.notify();
         }
     }
 
@@ -923,6 +965,9 @@ mod tests {
                 repository: None,
             }],
             routes: vec![scope.route.clone()],
+            projects: vec![],
+            projects_error: None,
+            projects_revision: None,
         })));
         host.receive(CatalogEvent::Disconnected(io::ErrorKind::UnexpectedEof));
         host.receive(CatalogEvent::Reset);

@@ -26,6 +26,22 @@ pub use operator::Operator;
 /// stored origin the same way.
 pub use crate::pairing::origin as canonical_origin;
 
+/// The host's answer to `PairedClient::edit_project`: the same data as
+/// `Server::Projects`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ProjectEditReply {
+    /// The project created or changed; absent after a delete or a repair.
+    #[serde(default)]
+    pub project: Option<String>,
+    pub projects: Vec<ox_desk_core::host_protocol::Project>,
+    /// What a repair kept and dropped. Empty for other edits.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// The projects file's revision after this edit.
+    #[serde(default)]
+    pub revision: Option<u64>,
+}
+
 pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -717,6 +733,24 @@ impl PairedClient {
             .settings(json!({"action": "choose_project", "path": path, "route": route}))
             .await?;
         serde_json::from_value(reply["project"].clone()).map_err(io::Error::other)
+    }
+
+    /// Change the projects defined on the paired host: create, update (worker
+    /// rules included), pin, delete or repair. The edit is signed for its exact
+    /// text with this device's key, like every settings request, and the host
+    /// applies it through the same `EditProject` path as a local client.
+    /// `revision` is the `projects_revision` or reply `revision` last seen; the
+    /// host refuses the edit with its sentence when the projects changed since.
+    /// A refusal is an error carrying the host's sentence.
+    pub async fn edit_project(
+        &self,
+        edit: &ox_desk_core::host_protocol::ProjectEdit,
+        revision: Option<u64>,
+    ) -> io::Result<ProjectEditReply> {
+        let reply = self
+            .settings(json!({"action": "edit_project", "edit": edit, "revision": revision}))
+            .await?;
+        serde_json::from_value(reply).map_err(io::Error::other)
     }
 
     pub async fn settings(&self, action: Value) -> io::Result<Value> {

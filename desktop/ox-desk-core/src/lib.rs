@@ -26,6 +26,7 @@ pub mod live_catalog;
 pub mod memory;
 pub mod perf;
 pub mod ports;
+pub mod projects;
 pub mod slash;
 pub mod store;
 pub mod surface;

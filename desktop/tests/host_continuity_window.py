@@ -62,15 +62,10 @@ def capture(window, name):
 
 
 def open_transcript_find(window):
-    """Open transcript find and wait for its bar before typing a query.
-
-    Wait for the bar's Previous button: OCR on ubuntu-24.04-arm does not read
-    the grey "Find in transcript" placeholder even while the field is open
-    and focused, which a screenshot from that runner showed.
-    """
+    """Open transcript find and wait for its rendered Previous control."""
     window.key("ctrl+f")
     try:
-        window.word("Previous")
+        window.control("find-prev")
     except AssertionError:
         capture(window, "find")
         raise
