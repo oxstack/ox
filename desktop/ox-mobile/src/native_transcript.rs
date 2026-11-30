@@ -32,7 +32,13 @@ pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
                 "You",
                 content.iter().filter_map(|part| part.text.as_deref()),
             ),
-            Item::AgentMessage { text, .. } => excerpt("Agent", [text.as_str()]),
+            Item::AgentMessage { text, is_update } => excerpt(
+                if *is_update { "Progress" } else { "Agent" },
+                [text.as_str()],
+            ),
+            Item::Reasoning { summary } => {
+                excerpt("Reasoning summary", summary.iter().map(String::as_str))
+            }
             _ => None,
         };
         if let Some((message, clipped)) = message {

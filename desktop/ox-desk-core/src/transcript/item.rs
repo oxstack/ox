@@ -70,6 +70,10 @@ pub enum Item {
 }
 
 impl Item {
+    pub(crate) fn is_blank_reasoning(&self) -> bool {
+        matches!(self, Self::Reasoning { summary } if reasoning_parts(summary).next().is_none())
+    }
+
     pub(crate) fn user_prompt_line(&self) -> Option<&str> {
         let Self::UserMessage { content } = self else {
             return None;
@@ -79,6 +83,10 @@ impl Item {
             .filter_map(|part| part.text.as_deref())
             .find_map(first_line)
     }
+}
+
+pub fn reasoning_parts(summary: &[String]) -> impl Iterator<Item = &str> {
+    summary.iter().filter_map(|part| nonblank(part))
 }
 
 pub(crate) fn first_line(text: &str) -> Option<&str> {

@@ -38,9 +38,15 @@ fn plain_status(message: &str) -> String {
     }
 }
 
-fn current_activity(store: &Store) -> Option<(activity::Scene, u64, Option<String>)> {
+fn current_activity(
+    store: &Store,
+    show_reasoning: bool,
+) -> Option<(activity::Scene, u64, Option<String>)> {
     use activity::Scene;
-    use ox_desk_core::transcript::{Row, item::Item};
+    use ox_desk_core::transcript::{
+        Row,
+        item::{Item, reasoning_parts},
+    };
     let id = store.selected()?;
     if store
         .asks()
@@ -66,16 +72,20 @@ fn current_activity(store: &Store) -> Option<(activity::Scene, u64, Option<Strin
     let item = key
         .filter(|key| key.turn == active)
         .and_then(|key| transcript.entry(key));
-    let detail = item
-        .and_then(|entry| match &entry.item {
-            Item::Reasoning { summary } => summary
-                .last()
-                .and_then(|s| s.lines().next())
-                .map(|s| s.trim().to_owned()),
-            Item::UserMessage { .. } | Item::AgentMessage { .. } | Item::Plan { .. } => None,
-            other => Some(super::transcript::cards::summary(other)),
-        })
-        .filter(|s| !s.is_empty());
+    let detail = item.and_then(|entry| {
+        let text = match &entry.item {
+            Item::Reasoning { summary } if show_reasoning => reasoning_parts(summary).last()?,
+            Item::AgentMessage {
+                text,
+                is_update: true,
+            } => text,
+            _ => return None,
+        };
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    });
     Some((
         Scene::for_item(item.map(|entry| &entry.item)),
         activity::seed(id, active),
@@ -1014,7 +1024,11 @@ impl Workbench {
         {
             self.finale = None;
         }
-        current_activity(store).or(self.finale.as_ref().map(|(_, scene)| (*scene, 0, None)))
+        let show_reasoning = id
+            .and_then(|id| self.transcript_views.get(id))
+            .is_none_or(|view| !view.hide_thinking);
+        current_activity(store, show_reasoning)
+            .or(self.finale.as_ref().map(|(_, scene)| (*scene, 0, None)))
     }
     pub(super) fn set_front(&mut self, front: bool, cx: &mut Context<Self>) {
         if !front {

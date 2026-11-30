@@ -55,7 +55,7 @@ use ox_desk_core::{
     store::{Connection, Store, ThreadRow, replica::ReplicaDrafts},
     transcript::{
         Entry, ItemKey, Row, Transcript,
-        item::{FileChange, Item},
+        item::{FileChange, Item, reasoning_parts},
     },
 };
 use ox_host_web::client::{self, PairedClient};
@@ -469,6 +469,7 @@ pub(crate) struct Mobile {
     /// File patches the person opened, by transcript turn, item and file index.
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
+    open_command: Option<ItemKey>,
     /// The turn-level review the person opened, bound to the exact host,
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
@@ -924,6 +925,7 @@ impl Mobile {
             linked_worker_request: None,
             drafts: HashMap::new(),
             file_patch: None,
+            open_command: None,
             turn_review: None,
             host_terminal: None,
             host_terminal_back: Screen::Sessions,
@@ -2484,6 +2486,7 @@ impl Mobile {
         self.providers = None;
         self.handoff = None;
         self.file_patch = None;
+        self.open_command = None;
         self.project = None;
         self.folders = None;
         self.browsing_unavailable = false;
@@ -3365,6 +3368,7 @@ impl Mobile {
             });
         if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
             self.file_patch = None;
+            self.open_command = None;
             self.list.reset(len);
             self.list.scroll_to_end();
         } else if len > self.list_len {
@@ -8187,6 +8191,8 @@ impl Mobile {
                         },
                     )
                 })
+                .w_full()
+                .min_w_0()
                 .min_h_0()
                 .flex_1(),
             )
@@ -8635,7 +8641,7 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        match transcript.row(index) {
+        let message = match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
                 .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
@@ -8648,7 +8654,8 @@ impl Mobile {
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
-        }
+        };
+        div().w_full().min_w_0().child(message).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8700,83 +8707,106 @@ impl Mobile {
                         )
                         .into_any_element()
                 }
-                Item::AgentMessage { text, .. } => column()
+                Item::AgentMessage { text, is_update } => column()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.))
                     .py(px(8.))
                     .gap(px(4.))
-                    .child(arcade::eyebrow(palette, Tone::Accent, "AGENT", cx))
-                    .child(TextView::markdown(
-                        SharedString::from(key.item.clone()),
-                        text.clone(),
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Accent,
+                        if *is_update { "PROGRESS" } else { "AGENT" },
+                        cx,
                     ))
+                    .child(conversation_markdown(key, text.clone()))
                     .into_any_element(),
                 Item::Plan { text } => div()
                     .py(px(6.))
                     .child(
                         arcade::card(palette)
                             .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
-                            .child(TextView::markdown(
-                                SharedString::from(key.item.clone()),
-                                text.clone(),
-                            )),
+                            .child(conversation_markdown(key, text.clone())),
                     )
                     .into_any_element(),
-                Item::Reasoning { summary } => div()
-                    .py(px(4.))
-                    .child(
-                        arcade::card(palette)
-                            .child(arcade::eyebrow(palette, Tone::Muted, "THINKING", cx))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child(summary.join("\n")),
-                            ),
-                    )
+                Item::Reasoning { summary } => column()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(4.))
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Muted,
+                        "REASONING SUMMARY",
+                        cx,
+                    ))
+                    .child(conversation_markdown(
+                        key,
+                        reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
+                    ))
                     .into_any_element(),
                 Item::CommandExecution {
                     command,
                     status,
                     aggregated_output,
+                    exit_code,
                     ..
                 } => {
-                    let output = excerpt(if entry.output.is_empty() {
-                        aggregated_output.as_deref().unwrap_or_default()
+                    let open = self.open_command.as_ref() == Some(key);
+                    let (state, tone) = if let Some(code) = exit_code.filter(|code| *code != 0) {
+                        (format!("Exit {code}"), Tone::Error)
+                    } else if patch_pending(status) {
+                        ("Running".into(), Tone::Muted)
                     } else {
-                        entry.output.as_str()
-                    });
-                    div()
-                        .py(px(4.))
+                        match status.as_str() {
+                            "completed" => ("Done".into(), Tone::Muted),
+                            "failed" => ("Failed".into(), Tone::Error),
+                            "declined" => ("Declined".into(), Tone::Warning),
+                            status => (status.to_owned(), Tone::Muted),
+                        }
+                    };
+                    let key = key.clone();
+                    column()
+                        .gap_0()
                         .child(
-                            arcade::mono_well(palette, cx)
+                            button(SharedString::from(format!("command-{}", key.item)), "")
+                                .ghost()
+                                .w_full()
+                                .accessibility_label(format!(
+                                    "{} command details. {state}",
+                                    if open { "Hide" } else { "Show" }
+                                ))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
                                         .gap_2()
-                                        .child(arcade::eyebrow(
-                                            palette,
-                                            Tone::Accent,
-                                            "COMMAND",
-                                            cx,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(palette.muted))
-                                                .child(status.clone()),
-                                        ),
+                                        .child(div().child(if open { "▾" } else { "▸" }))
+                                        .child(arcade::eyebrow(palette, Tone::Muted, "COMMAND", cx))
+                                        .when(!state.is_empty(), |row| {
+                                            row.child(arcade::status_pill(palette, tone, state, cx))
+                                        }),
                                 )
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(command.clone()),
-                                )
-                                .when(!output.is_empty(), |well| {
-                                    well.child(div().text_color(rgb(palette.muted)).child(output))
-                                }),
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                                    app.toggle_command(&key, cx);
+                                })),
                         )
+                        .when(open, |row| {
+                            let output = excerpt(if entry.output.is_empty() {
+                                aggregated_output.as_deref().unwrap_or_default()
+                            } else {
+                                entry.output.as_str()
+                            });
+                            row.child(arcade::mono_well(palette, cx).child(command.clone()).when(
+                                !output.is_empty(),
+                                |well| {
+                                    well.child(div().text_color(rgb(palette.muted)).child(output))
+                                },
+                            ))
+                        })
                         .into_any_element()
                 }
                 Item::AgentOperation { tool, status, .. } | Item::ToolCall { tool, status } => {
@@ -8843,6 +8873,27 @@ impl Mobile {
             };
         };
         self.file_change_message(index, key, status, changes, transcript, entity, window, cx)
+    }
+
+    fn toggle_command(&mut self, key: &ItemKey, cx: &mut Context<Self>) {
+        let previous = self.open_command.take();
+        let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
+            return;
+        };
+        let Some(index) = transcript.row_index(key) else {
+            return;
+        };
+        if previous.as_ref() != Some(key) {
+            let old_index = previous.and_then(|previous| transcript.row_index(&previous));
+            self.open_command = Some(key.clone());
+            if let Some(old_index) = old_index
+                && old_index != index
+            {
+                self.list.remeasure_items(old_index..old_index + 1);
+            }
+        }
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
     }
 
     /// A file edit already projected into the signed transcript. Opening a row
@@ -9554,6 +9605,16 @@ fn patch_pending(status: &str) -> bool {
         status,
         "inProgress" | "in_progress" | "running" | "pending" | "started"
     )
+}
+
+fn conversation_markdown(key: &ItemKey, text: String) -> TextView {
+    TextView::markdown(
+        SharedString::from(format!("reply-{}-{}", key.turn, key.item)),
+        text,
+    )
+    .w_full()
+    .min_w_0()
+    .whitespace_normal()
 }
 
 fn excerpt(text: &str) -> String {

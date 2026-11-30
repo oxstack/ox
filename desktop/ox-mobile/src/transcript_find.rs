@@ -1,6 +1,9 @@
 //! Search message text already present in the phone's transcript.
 
-use ox_desk_core::transcript::{ItemKey, Row, Transcript, item::Item};
+use ox_desk_core::transcript::{
+    ItemKey, Row, Transcript,
+    item::{Item, reasoning_parts},
+};
 
 pub(crate) const RESULTS_PER_PAGE: usize = 100;
 const PREVIEW_CHARS: usize = 120;
@@ -43,7 +46,14 @@ pub(crate) fn match_row<'a>(
                 .iter()
                 .find_map(|part| preview(part.text.as_deref()?, needle))?,
         ),
-        Item::AgentMessage { text, .. } => ("Agent", preview(text, needle)?),
+        Item::AgentMessage { text, is_update } => (
+            if *is_update { "Progress" } else { "Agent" },
+            preview(text, needle)?,
+        ),
+        Item::Reasoning { summary } => (
+            "Reasoning summary",
+            reasoning_parts(summary).find_map(|part| preview(part, needle))?,
+        ),
         Item::Plan { text } => ("Plan", preview(text, needle)?),
         _ => return None,
     };
