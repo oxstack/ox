@@ -4422,6 +4422,8 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
         if let Some(thread) = thread {
             self.creating = false;
             let selected = self
