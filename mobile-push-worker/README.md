@@ -34,7 +34,7 @@ ahead.
 | `400 invalid_request` | The body is not the shape above. |
 | `410 invalid_token` | Apple no longer knows the device token; drop it. |
 | `422 expired` | `expiresAt` has passed. |
-| `429 rate_limited` | More than 60 requests in a minute from this address. |
+| `429 rate_limited` | Too many requests from this address. |
 | `502 provider_rejected` | Apple refused the request for another reason. |
 | `503 provider_auth`, `transient`, `not_configured` | Nothing was delivered; a later alert may be. |
 
@@ -64,4 +64,14 @@ push to `main` that changes this directory.
 | `CLOUDFLARE_API_TOKEN` | secret | Workers Scripts Write, Workers KV Storage Write, and Workers Routes Write on the zone |
 | `CLOUDFLARE_ACCOUNT_ID` | variable | The Cloudflare account id |
 | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID` | secrets | An APNs key for the app's bundle id, production environment |
-| `OX_PUSH_HOSTNAME`, `CLOUDFLARE_ZONE_ID` | variables, optional | Serve on this hostname in this zone. Without both, the worker is served on its `workers.dev` address. |
+| `OX_PUSH_HOSTNAME`, `CLOUDFLARE_ZONE_ID` | variables, optional | Serve on this hostname in this zone and turn the `workers.dev` address off. Without both, the worker is served on its `workers.dev` address. |
+
+## Rate limit
+
+The worker asks a Workers rate limit binding (60 a minute per address) before
+it reads a request. Cloudflare counts that per location and loosely: 200
+requests in a minute from one address were all accepted in a test, so it is
+not the limit to rely on. The firm limit is a rate limiting rule on the
+hostname in the zone's security settings, which Cloudflare applies before the
+worker runs. That is why the `workers.dev` address is off once a hostname is
+set.

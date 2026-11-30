@@ -53,14 +53,12 @@ export async function handle(request, env, deps = {}) {
   if (url.pathname !== '/v2/push') return reply(404, 'not_found');
   if (request.method !== 'POST') return reply(405, 'method_not_allowed', { allow: 'POST' });
 
+  // Best effort: Cloudflare counts per location and loosely. The hostname's
+  // rate limiting rule is the firm limit.
   if (env.RATE_LIMIT) {
     const key = request.headers.get('cf-connecting-ip') ?? 'unknown';
     const { success } = await env.RATE_LIMIT.limit({ key });
     if (!success) return reply(429, 'rate_limited');
-  }
-  // TEMPORARY DIAGNOSTIC, removed in the next commit.
-  if (url.searchParams.has('probe')) {
-    return reply(200, `binding=${typeof env.RATE_LIMIT} keys=${Object.keys(env).filter((k) => !k.startsWith('APNS_KEY') && k !== 'APNS_TEAM_ID').join(',')}`);
   }
 
   const alert = readAlert(await readBody(request));
