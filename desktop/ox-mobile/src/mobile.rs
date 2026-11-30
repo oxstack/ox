@@ -13,6 +13,8 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::key_transfer;
+#[cfg(target_os = "android")]
+use crate::native_transcript;
 use crate::preferences::{self, Appearance, TextSize};
 use crate::{
     catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
@@ -489,6 +491,10 @@ pub(crate) struct Mobile {
     native_pairing_entry: i64,
     #[cfg(target_os = "android")]
     _native_pairing_events: Task<()>,
+    #[cfg(target_os = "android")]
+    native_transcript_entry: Option<native_transcript::Entry>,
+    #[cfg(target_os = "android")]
+    _native_transcript_events: Task<()>,
     #[cfg(target_os = "ios")]
     notifications: notifications::Notifications,
     #[cfg(target_os = "ios")]
@@ -754,6 +760,20 @@ impl Mobile {
                 }
             })
         };
+        #[cfg(target_os = "android")]
+        let native_transcript_events = {
+            let openings = native_transcript::openings();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(request) = openings.recv_async().await {
+                    if this
+                        .update_in(cx, |app, _, _| app.open_native_transcript(request))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
         let mut app = Self {
             screen: Screen::Pair,
             #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -886,6 +906,10 @@ impl Mobile {
             native_pairing_entry: 0,
             #[cfg(target_os = "android")]
             _native_pairing_events: native_pairing_events,
+            #[cfg(target_os = "android")]
+            native_transcript_entry: None,
+            #[cfg(target_os = "android")]
+            _native_transcript_events: native_transcript_events,
             #[cfg(target_os = "ios")]
             notifications: notifications::Notifications::default(),
             #[cfg(target_os = "ios")]
@@ -951,6 +975,9 @@ impl Mobile {
                 #[cfg(target_os = "android")]
                 {
                     app.sync_android_text_size(cx);
+                    if let Some(entry) = &app.native_transcript_entry {
+                        native_transcript::set_entry(entry.ticket);
+                    }
                     if arcade::refresh_android_motion(cx) {
                         app.arcade_runner.update(cx, Runner::motion_changed);
                     }
@@ -1129,6 +1156,62 @@ impl Mobile {
             None
         } else {
             self.store().and_then(Store::selected)
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn native_transcript_binding(&self) -> Option<native_transcript::Binding<'_>> {
+        if self.screen != Screen::Conversation {
+            return None;
+        }
+        let thread = self.owner()?;
+        self.store()?.transcript(thread)?;
+        Some(native_transcript::Binding {
+            pairing_epoch: self.pairing_epoch,
+            scope: self.scope.as_ref()?,
+            thread,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_native_transcript_entry(&mut self) {
+        let binding = self.native_transcript_binding();
+        if binding
+            == self
+                .native_transcript_entry
+                .as_ref()
+                .map(|entry| entry.binding())
+        {
+            return;
+        }
+        self.native_transcript_entry = binding.map(native_transcript::Entry::new);
+        native_transcript::set_entry(
+            self.native_transcript_entry
+                .as_ref()
+                .map_or(0, |entry| entry.ticket),
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    fn clear_native_transcript_entry(&mut self) {
+        if self.native_transcript_entry.take().is_some() {
+            native_transcript::set_entry(0);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_native_transcript(&self, request: native_transcript::OpenRequest) {
+        let Some(entry) = self.native_transcript_entry.as_ref() else {
+            return;
+        };
+        let binding = entry.binding();
+        if entry.ticket == request.ticket
+            && self.native_transcript_binding() == Some(binding)
+            && let Some(transcript) = self
+                .owner()
+                .and_then(|thread| self.store()?.transcript(thread))
+        {
+            native_transcript::show(request, native_transcript::snapshot(transcript));
         }
     }
 
@@ -1736,6 +1819,8 @@ impl Mobile {
             self.interrupt_tap();
         }
         if self.screen == Screen::Conversation && screen != Screen::Conversation {
+            #[cfg(target_os = "android")]
+            self.clear_native_transcript_entry();
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             {
                 self.opened_ask = None;
@@ -2118,6 +2203,8 @@ impl Mobile {
     /// into the new host's file.
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     fn abandon_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.temporary_host = false;
@@ -4367,6 +4454,8 @@ impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
+        #[cfg(target_os = "android")]
+        self.sync_native_transcript_entry();
 
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
