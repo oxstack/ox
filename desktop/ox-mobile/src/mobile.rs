@@ -478,9 +478,9 @@ pub(crate) struct Mobile {
     start_thread_in: Option<PathBuf>,
     /// What the Routes screen is choosing a route for.
     route_pick: RoutePick,
-    /// The text of a draft moving to another route, put in the new draft once
-    /// its conversation opens.
-    carry_draft: Option<String>,
+    /// A draft moving to another route, applied once the new route's
+    /// conversation opens (`new_thread_route::draft_plan`).
+    carry_draft: Option<crate::new_thread_route::DraftMove>,
     folders: Option<Folders>,
     pub(crate) details: host_details::Details,
     /// The exact conversation the Usage screen was opened for. The screen
@@ -3030,6 +3030,9 @@ impl Mobile {
                 #[cfg(target_os = "android")]
                 app.clear_native_transcript_entry();
                 let reconnecting = app.scope.as_ref() == Some(&resolved);
+                // This open is the new conversation a route switch is waiting for.
+                let start_thread_in_here =
+                    !from_tap && app.start_thread_in.as_ref() == Some(&resolved.project);
                 if reconnecting {
                     if let Some(previous) = app.store_mut() {
                         session.store.recover_from(previous);
@@ -3041,6 +3044,16 @@ impl Mobile {
                     ))]
                     {
                         app.opened_ask = None;
+                    }
+                    // A draft moving to this route leaves its old route empty, so
+                    // switching back cannot bring back text that has moved on.
+                    if let Some(moving) = &app.carry_draft
+                        && app.scope.as_ref() == Some(&moving.from)
+                        && start_thread_in_here
+                        && crate::new_thread_route::draft_plan(&moving.text).clear_source
+                        && let Some(store) = app.store_mut()
+                    {
+                        store.edit(None, String::new());
                     }
                     app.flush_drafts();
                     if let Some(key) = app.scope.clone().and_then(|scope| app.draft_key(scope))
@@ -3100,9 +3113,10 @@ impl Mobile {
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
                     app.creating = true;
-                    if let Some(text) = app.carry_draft.take()
-                        && let Some(store) = app.store_mut()
-                        && store.draft(None).is_empty()
+                    // The text on screen wins over a draft this route cached.
+                    if let Some(text) = app.carry_draft.take().and_then(|moving| {
+                        crate::new_thread_route::draft_plan(&moving.text).destination
+                    }) && let Some(store) = app.store_mut()
                     {
                         store.edit(None, text);
                         app.schedule_draft_save(window, cx);

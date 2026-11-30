@@ -1076,8 +1076,10 @@ ox host project new-thread-route set antigravity
 ox host project new-thread-route unset
 ```
 
-A route is `codex`, `claude`, `antigravity`, `codex:ALIAS`, `claude:ALIAS` or
-`opencode:ALIAS`. The host refuses a runtime it does not have installed. The
+A route is `codex`, `claude`, `antigravity`, `codex:ALIAS` or `claude:ALIAS`.
+The host refuses a runtime it does not have installed. OpenCode cannot be the
+default: OpenCode threads are started from OX Desktop on the computer that runs
+them, and the host offers them to no other client. The
 default is saved in the host's projects file, so it shares the projects'
 revision check and **Repair**, which keeps it when it is a route OX can open
 and otherwise drops it with a note.

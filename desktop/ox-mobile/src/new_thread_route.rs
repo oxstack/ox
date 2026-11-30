@@ -117,6 +117,45 @@ pub(crate) fn picker_routes(routes: &[Route], default: Option<&Route>) -> Vec<(R
     rows
 }
 
+/// A draft moving to another route before its first message. One draft moves
+/// between routes in the same folder; the phone does not keep one per route.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraftMove {
+    /// The conversation scope the draft leaves.
+    pub from: ox_desk_core::host_protocol::Scope,
+    /// The text the person was looking at when they switched.
+    pub text: String,
+}
+
+/// What a route switch does with the draft text, once the destination opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraftPlan {
+    /// Empty the source route's copy, so switching back later cannot bring back
+    /// text that has since moved on.
+    pub clear_source: bool,
+    /// Text that replaces whatever the destination route had cached.
+    pub destination: Option<String>,
+}
+
+/// The text on screen moves with a route switch and wins over a draft the
+/// destination route cached earlier. A blank draft moves nothing: the
+/// destination keeps what it had and the source is left alone. Nothing here
+/// sends; the plan only edits drafts.
+pub(crate) fn draft_plan(moving: &str) -> DraftPlan {
+    if moving.trim().is_empty() {
+        DraftPlan {
+            clear_source: false,
+            destination: None,
+        }
+    } else {
+        DraftPlan {
+            clear_source: true,
+            destination: Some(moving.to_owned()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +168,78 @@ mod tests {
     }
     fn claude_api() -> Route {
         Runtime::Claude.route(Some("fixture/demo".into()))
+    }
+
+    /// The phone's per-route drafts for one folder, and what was sent, switched the
+    /// way `Mobile` applies a `DraftPlan`: the source is cleared before it is put
+    /// aside, the destination's cached draft is restored, then the plan applies.
+    #[derive(Default)]
+    struct Phone {
+        drafts: std::collections::HashMap<&'static str, String>,
+        on: &'static str,
+        sent: Vec<String>,
+    }
+
+    impl Phone {
+        fn shown(&self) -> &str {
+            self.drafts.get(self.on).map_or("", String::as_str)
+        }
+        fn type_text(&mut self, text: &str) {
+            self.drafts.insert(self.on, text.to_owned());
+        }
+        fn switch(&mut self, to: &'static str) {
+            let plan = draft_plan(self.shown());
+            if plan.clear_source {
+                self.drafts.insert(self.on, String::new());
+            }
+            self.on = to;
+            if let Some(text) = plan.destination {
+                self.drafts.insert(to, text);
+            }
+        }
+    }
+
+    #[test]
+    fn the_draft_on_screen_moves_with_every_route_switch() {
+        let mut phone = Phone {
+            on: "codex",
+            ..Phone::default()
+        };
+        phone.type_text("fix the flaky test");
+        phone.switch("claude");
+        assert_eq!(phone.shown(), "fix the flaky test");
+        assert_eq!(phone.drafts["codex"], "", "the source copy is cleared");
+        phone.type_text("fix the flaky test on macOS");
+        phone.switch("codex");
+        assert_eq!(
+            phone.shown(),
+            "fix the flaky test on macOS",
+            "the edited text wins over the older text cached for Codex"
+        );
+        assert_eq!(phone.drafts["claude"], "");
+        assert!(phone.sent.is_empty(), "switching never sends");
+    }
+
+    #[test]
+    fn a_blank_draft_leaves_the_destination_as_it_is() {
+        let mut phone = Phone {
+            on: "claude",
+            ..Phone::default()
+        };
+        phone.type_text("kept for Claude");
+        phone.on = "codex";
+        phone.type_text("   ");
+        phone.switch("claude");
+        assert_eq!(phone.shown(), "kept for Claude");
+        assert_eq!(phone.drafts["codex"], "   ", "a blank source is left alone");
+        assert_eq!(
+            draft_plan(""),
+            DraftPlan {
+                clear_source: false,
+                destination: None
+            }
+        );
+        assert!(phone.sent.is_empty());
     }
 
     #[test]

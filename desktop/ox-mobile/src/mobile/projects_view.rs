@@ -629,9 +629,10 @@ impl Mobile {
         if self.route_pick == RoutePick::Draft {
             // What was typed moves with the draft to the new route.
             self.carry_draft = self
-                .store()
-                .map(|store| store.draft(None).to_owned())
-                .filter(|text| !text.trim().is_empty());
+                .scope
+                .clone()
+                .zip(self.store().map(|store| store.draft(None).to_owned()))
+                .map(|(from, text)| new_thread::DraftMove { from, text });
         }
         self.start_thread_in = Some(project.clone());
         let scope = Scope { project, route };

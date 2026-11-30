@@ -556,7 +556,8 @@ pub enum ProjectEdit {
     /// says in `Server::Projects::notes` what it dropped. A readable file is left as it is.
     Repair {},
     /// Set the route a new thread starts on, or clear it with `route: null`. Send only to
-    /// a host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run.
+    /// a host that lists `NEW_THREAD_ROUTE`. The host refuses a runtime it cannot run,
+    /// and OpenCode, which it offers only to OX Desktop on the same computer.
     /// Like every edit it raises the projects revision.
     NewThreadRoute {
         #[serde(default)]

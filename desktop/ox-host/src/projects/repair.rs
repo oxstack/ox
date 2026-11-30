@@ -646,8 +646,11 @@ mod tests {
             saved.notes
         );
 
+        // A route no client could ever open, such as an OpenCode default an earlier
+        // build accepted, is dropped with a note like any other unusable value.
         for bad in [
             json!({"runtime": "antigravity", "billing": {"api": "x"}}),
+            json!({"runtime": "opencode", "billing": {"api": "sonnet"}}),
             json!("codex"),
         ] {
             fs::write(
