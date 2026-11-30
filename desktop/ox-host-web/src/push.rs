@@ -19,7 +19,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -540,6 +540,11 @@ trait QueueRelay: Send + Sync {
     fn session_events(&self) -> bool {
         false
     }
+    /// Follow a setting that changed since the last send, so the two answers
+    /// above describe the service the next alert goes to.
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
     fn queue<'a>(
         &'a self,
         notification: &'a Notification,
@@ -548,16 +553,37 @@ trait QueueRelay: Send + Sync {
 
 struct ConfiguredQueueRelay {
     service: Arc<push_relay::service::Service>,
-    client: push_relay::Client,
+    /// The client for the setting last seen. The setting can change while
+    /// the feed is open; each send follows the current one.
+    client: Mutex<push_relay::Client>,
+}
+
+impl ConfiguredQueueRelay {
+    /// The client for the current setting, or `None` while push is off.
+    async fn current(&self) -> Option<push_relay::Client> {
+        let client = self.client.lock().unwrap().clone();
+        if self.service.still_configured_for(&client).await {
+            return Some(client);
+        }
+        let client = self.service.relay().await?;
+        *self.client.lock().unwrap() = client.clone();
+        Some(client)
+    }
 }
 
 impl QueueRelay for ConfiguredQueueRelay {
     fn lifetime(&self) -> Duration {
-        self.client.max_notification_lifetime()
+        self.client.lock().unwrap().max_notification_lifetime()
     }
 
     fn session_events(&self) -> bool {
-        self.client.is_stateless()
+        self.client.lock().unwrap().is_stateless()
+    }
+
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.current().await;
+        })
     }
 
     fn queue<'a>(
@@ -565,10 +591,10 @@ impl QueueRelay for ConfiguredQueueRelay {
         notification: &'a Notification,
     ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
         Box::pin(async move {
-            if !self.service.still_configured_for(&self.client).await {
+            let Some(client) = self.current().await else {
                 return Err(push_relay::Error::Transport);
-            }
-            self.client.queue(notification).await
+            };
+            client.queue(notification).await
         })
     }
 }
@@ -589,6 +615,22 @@ fn epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// How often an open or idle feed looks for a change it is not told about.
+const NATIVE_RECHECK: Duration = Duration::from_secs(30);
+
+/// A relay client when native delivery has something to do: push is on and
+/// at least one phone has an enrollment record. Push is on by default, so
+/// without the second condition every host would hold a feed open.
+async fn native_relay(
+    service: Option<&push_relay::service::Service>,
+) -> Option<push_relay::Client> {
+    let service = service?;
+    if service.devices().await.is_empty() {
+        return None;
+    }
+    service.relay().await
 }
 
 /// Whether the notification feed has anything to do: a browser subscription
@@ -629,6 +671,7 @@ async fn native_notifications<F>(
     F: Future<Output = bool>,
 {
     while let Some(ask) = rx.recv().await {
+        relay.refresh().await;
         if !ask.live() || (ask.done.is_none() && !relay.session_events()) {
             continue;
         }
@@ -712,15 +755,17 @@ pub(crate) async fn watch(app: App) {
         // configuration is still current before using that client.
         // Hosts with neither kind of push keep their idle behaviour.
         let service = app.push_relay.clone();
-        let relay = match &service {
-            Some(service) => service.relay().await,
-            None => None,
-        };
+        let relay = native_relay(service.as_deref()).await;
         let subscribed = !app.state.lock().unwrap().subscriptions().is_empty();
         if !watch_needed(subscribed, relay.is_some()) {
             cursor = None;
             asks.0.clear();
-            let _ = wake.changed().await;
+            // A phone enrolling, or the setting changing from the command
+            // line, moves no state this task is told about.
+            tokio::select! {
+                _ = wake.changed() => {}
+                _ = tokio::time::sleep(NATIVE_RECHECK) => {}
+            }
             continue;
         }
         let has_native = relay.is_some();
@@ -729,7 +774,7 @@ pub(crate) async fn watch(app: App) {
         if let (Some(relay), Some(service)) = (relay, service) {
             let relay = ConfiguredQueueRelay {
                 service: service.clone(),
-                client: relay,
+                client: Mutex::new(relay),
             };
             tokio::spawn(native_notifications(
                 app.clone(),
@@ -748,6 +793,14 @@ pub(crate) async fn watch(app: App) {
                     _ = &mut feed => break,
                     _ = wake.changed() => {
                         if app.state.lock().unwrap().subscriptions().is_empty() && !has_native {
+                            break;
+                        }
+                    }
+                    // Reopen the feed when native delivery starts or stops
+                    // being wanted: the first phone enrolled, the last one
+                    // left, or push was turned on or off.
+                    _ = tokio::time::sleep(NATIVE_RECHECK) => {
+                        if native_relay(app.push_relay.as_deref()).await.is_some() != has_native {
                             break;
                         }
                     }

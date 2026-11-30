@@ -24,6 +24,7 @@ pub mod phone_link;
 mod push;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod push_relay;
+pub mod push_service;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod serve;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]

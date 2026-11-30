@@ -398,6 +398,22 @@ impl State {
             None => crate::host_profile::HostProfile::read(&self.dir),
         }
     }
+    /// Read or change whether and where this host sends native push alerts.
+    /// A change wakes the notification feed, which follows it without a
+    /// restart.
+    pub fn push_service(
+        &self,
+        edit: Option<crate::push_service::Edit>,
+    ) -> io::Result<crate::push_service::PushService> {
+        match edit {
+            Some(edit) => {
+                let saved = edit.save(&self.dir)?;
+                self.changed.send_modify(|_| {});
+                Ok(saved)
+            }
+            None => crate::push_service::PushService::read(&self.dir),
+        }
+    }
     pub fn reply(&self, pairing: Option<Pairing>) -> Reply {
         let mut devices: Vec<_> = self
             .disk
@@ -415,6 +431,7 @@ impl State {
             worker_hosts,
             update: None,
             profile: None,
+            push_service: None,
             enabled: self.disk.origin.is_some(),
             origin: self.disk.origin.clone(),
             port: self.disk.port,

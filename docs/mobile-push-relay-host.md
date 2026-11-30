@@ -1,8 +1,34 @@
 # Approval relay host configuration
 
-Native enrollment uses an optional file, `mobile-push-relay.json`, in the
-existing OX host state directory. This document describes the file format.
-The enrollment and delivery paths are introduced separately. `ox host status` prints the state
+## The push service setting
+
+A host sends native push alerts through the built-in service,
+`https://push.0scar.no`, unless you choose otherwise. That service is the
+stateless push worker ([`mobile-push-worker`](../mobile-push-worker/README.md)):
+it keeps no registration and no record of a host or a phone. A host contacts
+it only for a phone that turned alerts on, and then sends that phone's routing
+token, an opaque reference and the kind of alert, never a title or a prompt.
+
+Change it from the host:
+
+```sh
+ox host push                      # show the setting
+ox host push off                  # send no native alerts
+ox host push on
+ox host push service https://push.example   # another stateless worker
+ox host push service default      # the built-in service again
+```
+
+A paired device can read and change the same setting with the signed settings
+request `{"action":"push_service"}`, adding `"edit": {"before": …, "after": …}`
+to change it. The reply is `{"enabled": bool, "origin": "https://…"}`, with
+`"credential": true` when the file gives that origin a host credential. A
+credential itself is never returned, and an edit that names another origin
+drops it. A change takes effect without a restart.
+
+The setting is stored in an optional file, `mobile-push-relay.json`, in the
+existing OX host state directory. With no file the setting is the default: on,
+with the built-in service. The rest of this document describes the file. `ox host status` prints the state
 directory, usually `$XDG_STATE_HOME/ox/host` on Linux, falling back to
 `~/.local/state/ox/host` when `XDG_STATE_HOME` is unset. On macOS the fallback
 is `~/Library/Application Support/ox/host`.
@@ -41,6 +67,10 @@ hint with each alert to `POST /v2/push`, in place of the installation id. The
 rest of this document applies to both forms unless it names the relay's
 registration.
 
+Either form may add `"enabled": false`, which turns native push off and keeps
+the origin and credential for turning it on again. A file with only
+`{"enabled": false}` turns off the built-in service.
+
 Create the file with mode `0600`, for example:
 
 ```sh
@@ -49,7 +79,7 @@ chmod 600 "$STATE_DIR/mobile-push-relay.json"
 
 The host does not read either value from the environment. It does not follow a
 symlink, refuses a FIFO without blocking, and reads no more than 4096 bytes. A
-missing file produces no configuration. The loader returns a fixed diagnostic
+missing file is the default setting above. The loader returns a fixed diagnostic
 for a malformed or unsafe file and keeps the file contents private.
 
 ## Native push enrollment state
@@ -80,8 +110,10 @@ backups as credentials. Diagnostics never include a token or the file path.
 
 ## Approval and question alerts
 
-While `mobile-push-relay.json` is present, the host's notification watcher runs
-even when the browser has no push subscription. Each new live approval or
+While push is on and at least one phone has an enrollment record, the host's
+notification watcher runs even when the browser has no push subscription. It
+looks for the first enrollment, and for a change to the setting made outside
+the host process, every 30 seconds. Each new live approval or
 question ask is turned into one alert per durable, active enrollment whose
 device is still a live paired phone. The alert carries only the relay
 installation id, an opaque reference derived from the exact ask token and a
@@ -109,11 +141,12 @@ relay's existing delivery rather than a second alert. There are no retries: an
 error, a full bounded queue or an answered ask drops that alert. A reconnect
 cancels the asks it can no longer trust and does not replay a snapshot.
 
-When the relay file is removed or its origin or credential changes, an open
-notification feed stops enqueueing with its previous configuration. Restart
-the host after changing the relay file. When moving to a different relay,
-disable enrollment while the old relay is available, then opt in again after
-the restart so the new relay can register the phone.
+When the setting changes, an open notification feed stops enqueueing with its
+previous configuration and sends the next alert with the current one; no
+restart is needed. A stateless worker keeps no registration, so nothing else
+has to move. When moving to or from a relay with a credential, which does keep
+registrations, disable enrollment on the phone while the old relay is
+available and opt in again afterwards so the new one can register it.
 
 The host sends the optional `registrationVersion` with the durable generation
 it read immediately before the enqueue. A relay that understands it checks the

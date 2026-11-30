@@ -291,6 +291,7 @@ fn entry() -> io::Result<()> {
         }
         (Some("restart"), rest) => control::restart(&paths, control::timeout(rest)?),
         (Some(kind @ ("name" | "labels")), rest) => pairing::profile(&paths, kind, rest),
+        (Some("push"), rest) => pairing::push(&paths, rest),
         (Some("project"), rest) => projects::cli(&paths.state_dir, rest),
         (Some("policy"), rest) => pairing::mode_policy(&paths, rest),
         (Some("update"), rest) => updates::cli(&paths, rest),

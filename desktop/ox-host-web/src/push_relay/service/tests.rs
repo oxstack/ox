@@ -150,9 +150,17 @@ impl Relay for Fake {
 }
 
 #[tokio::test]
-async fn status_is_not_configured_without_a_usable_relay_file_and_enable_writes_nothing() {
+async fn status_is_not_configured_while_push_is_off_or_the_file_is_unusable() {
+    // With no file the host uses the built-in service: a phone is simply not
+    // enrolled yet.
     let dir = state_dir();
     let service = Service::new(dir.path().to_path_buf());
+    assert_eq!(service.status("phone-1").await, Status::Disabled);
+
+    // Turned off by the operator: nothing is offered and nothing is written.
+    let path = dir.path().join(host_config::FILE_NAME);
+    fs::write(&path, r#"{"enabled":false}"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(service.status("phone-1").await, Status::NotConfigured);
     assert_eq!(
         service
@@ -161,6 +169,7 @@ async fn status_is_not_configured_without_a_usable_relay_file_and_enable_writes_
         Ok(Status::NotConfigured)
     );
     assert!(!dir.path().join(enrollment::FILE_NAME).exists());
+    fs::remove_file(&path).unwrap();
 
     // A present but unsafe file is the same refusal, and never an error the
     // rest of the settings service has to handle.
