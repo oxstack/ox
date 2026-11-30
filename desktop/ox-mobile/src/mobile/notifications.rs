@@ -280,7 +280,9 @@ impl Mobile {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            arcade::primary_keycap(button("offer-turn-on-alerts", "Turn on"), p)
+                            // Home's primary actions are its two start buttons
+                            // (DESIGN.md), so this optional offer is secondary.
+                            button("offer-turn-on-alerts", "Turn on")
                                 .disabled(alerts.busy)
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.set_alerts(Intent::On, window, cx)
