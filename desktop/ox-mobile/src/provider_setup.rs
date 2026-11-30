@@ -10,10 +10,7 @@
 
 use ox_desk_core::settings_protocol::{
     self as protocol,
-    model::{
-        Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values,
-        looks_like_credential,
-    },
+    model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
 };
 use std::net::IpAddr;
 use url::Url;
@@ -468,9 +465,6 @@ pub(crate) fn edit_static_model(
         && alias.trim() != before
     {
         let alias = alias.trim();
-        if looks_like_credential(alias) {
-            return Err("Enter a model alias. API keys belong in Provider API keys.".into());
-        }
         fields.insert(
             Key::Alias,
             (!alias.is_empty()).then(|| Cell::Text(alias.into())),
@@ -1004,6 +998,7 @@ mod tests {
                 json!({"type":"text","value":"new-name"}),
             ),
             (Some("old-name"), " ", Value::Null),
+            (None, "sk-local", json!({"type":"text","value":"sk-local"})),
         ] {
             let original = ModelView {
                 id: Some("provider-model".into()),
@@ -1056,18 +1051,6 @@ mod tests {
                 .is_err()
         );
         assert!(edit_static_model("r1", "fixture", &models[3], "", "", None, Some("")).is_err());
-        assert_eq!(
-            refused(edit_static_model(
-                "r1",
-                "fixture",
-                &models[3],
-                "",
-                "",
-                None,
-                Some(" SK-fixture-not-a-key "),
-            )),
-            "Enter a model alias. API keys belong in Provider API keys."
-        );
     }
 
     #[test]
