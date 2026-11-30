@@ -130,8 +130,6 @@ mod gpui_gallery {
         scroll("gallery-projects")
             .child(
                 arcade::card(p)
-                    .p(px(10.))
-                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
@@ -155,9 +153,9 @@ mod gpui_gallery {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(button("gal-hosts", "Hosts"))
-                            .child(button("gal-browse", "Browse"))
-                            .child(button("gal-refresh", "Refresh")),
+                            .child(button("gal-hosts", "Hosts").flex_1())
+                            .child(button("gal-browse", "Browse").flex_1())
+                            .child(button("gal-refresh", "Refresh").flex_1()),
                     ),
             )
             .child(arcade::section_rule(p, "PROJECTS · 12", cx))
@@ -229,12 +227,12 @@ mod gpui_gallery {
         scroll("gallery-conversation")
             .child(
                 arcade::card(p)
-                    .p(px(10.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .min_w_0()
                             .child(arcade::cartridge(p, Cartridge::Codex, true))
                             .child(
                                 div()
@@ -248,12 +246,22 @@ mod gpui_gallery {
                     )
                     .child(
                         div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("ChatGPT subscription · Codex"),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(button("gal-perms", "Permissions"))
-                            .child(button("gal-model", "Model"))
+                            .child(button("gal-model", "Codex · gpt-5.4"))
                             .child(button("gal-workers", "Workers (2)"))
                             .child(button("gal-find", "Find")),
                     ),
@@ -273,7 +281,9 @@ mod gpui_gallery {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .p(px(12.))
+                            .pl(px(9.))
+                            .pr(px(12.))
+                            .py(px(10.))
                             .child(arcade::eyebrow(p, Tone::Accent, "YOU", cx))
                             .child(
                                 div()
@@ -308,7 +318,9 @@ mod gpui_gallery {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .p(px(12.))
+                            .pl(px(9.))
+                            .pr(px(12.))
+                            .py(px(12.))
                             .child(div().flex().items_center().child(arcade::status_pill(
                                 p,
                                 Tone::Warning,
@@ -422,8 +434,8 @@ mod gpui_gallery {
             p.line
         };
         let mut row = column()
-            .gap_1()
-            .p(px(8.))
+            .gap(px(6.))
+            .p(px(12.))
             .rounded(px(arcade::CONTROL_RADIUS))
             .bg(rgb(p.nav))
             .border_1()

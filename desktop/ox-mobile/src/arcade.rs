@@ -658,22 +658,24 @@ mod gpui_impl {
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
         div()
             .flex()
+            .w_full()
             .flex_shrink_0()
             .items_center()
             .gap(px(8.))
-            .pt(px(8.))
+            .pt(px(6.))
             .pb(px(2.))
             .child(div().w(px(12.)).h(px(2.)).flex_shrink_0().bg(rgb(p.accent)))
             .child(
                 div()
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .truncate()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.muted))
                     .child(title.into()),
             )
-            .child(div().flex_1().h(px(1.)).bg(rgb(p.line)))
+            .child(div().flex_1().min_w(px(12.)).h(px(1.)).bg(rgb(p.line)))
     }
 
     /// Crisp semantic status chip for live states (`RUNNING`, `NEEDS YOU`, `READY`).
@@ -691,15 +693,25 @@ mod gpui_impl {
             .items_center()
             .gap(px(6.))
             .flex_shrink_0()
+            .max_w_full()
             .px(px(8.))
             .py(px(3.))
             .rounded(px(4.))
             .bg(rgb(fill_color))
             .border_1()
             .border_color(rgb(mix(p.line, color, 45)))
-            .child(div().w(px(6.)).h(px(6.)).rounded(px(1.)).bg(rgb(color)))
             .child(
                 div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_shrink_0()
+                    .rounded(px(1.))
+                    .bg(rgb(color)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -722,7 +734,7 @@ mod gpui_impl {
             .flex_row()
             .flex_shrink_0()
             .overflow_hidden()
-            .rounded(px(CONTROL_RADIUS))
+            .rounded(px(CARD_RADIUS))
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
@@ -733,9 +745,10 @@ mod gpui_impl {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
-                    .px(px(12.))
-                    .py(px(9.))
+                    .gap(px(4.))
+                    .pl(px(9.))
+                    .pr(px(12.))
+                    .py(px(10.))
                     .child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
@@ -763,6 +776,23 @@ mod gpui_impl {
             .border_color(rgb(p.line))
     }
 
+    /// Tappable list-row card on the 12pt horizontal grid, highlighted when selected.
+    #[allow(dead_code)]
+    pub(crate) fn selectable_card(p: Palette, selected: bool) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_h(px(TOUCH_TARGET))
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(CARD_RADIUS))
+            .bg(rgb(if selected { p.raised } else { p.panel }))
+            .border_1()
+            .border_color(rgb(if selected { p.accent } else { p.line }))
+    }
+
     /// Signature OX Arcade primary key-cap CTA: 48pt height, accent fill, and a
     /// crisp 3pt bottom bevel in `accent_dim`.
     pub(crate) fn primary_keycap(button: Button, p: Palette) -> Button {
@@ -780,7 +810,7 @@ mod gpui_impl {
             .flex_col()
             .flex_shrink_0()
             .gap(px(4.))
-            .px(px(10.))
+            .px(px(12.))
             .py(px(8.))
             .rounded(px(CONTROL_RADIUS))
             .bg(rgb(p.nav))
@@ -808,7 +838,7 @@ pub(crate) use gpui_impl::refresh_android_motion;
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, card, cartridge, eyebrow, flame, marquee, mono_well, ox,
-    primary_keycap, section_rule, status_pill,
+    primary_keycap, section_rule, selectable_card, status_pill,
 };
 
 #[cfg(test)]

@@ -567,31 +567,37 @@ impl Catalog {
         let scope = row.scope.clone();
         let id = row.id.clone();
         let kind = arcade::cartridge_for_route(&scope.route);
+        let disabled = self.pending.is_some();
+        let border = if row.waiting {
+            palette.warning
+        } else {
+            palette.line
+        };
         column().pb_2().child(
-            arcade::card(palette)
+            arcade::selectable_card(palette, false)
+                .id(("catalog-session", index))
+                .border_color(rgb(border))
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    if !disabled {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_catalog_row(scope.clone(), id.clone(), window, cx);
+                    }
+                }))
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
                         .gap(px(8.))
+                        .min_w_0()
+                        .child(arcade::cartridge(palette, kind, true))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
+                                .flex_1()
                                 .min_w_0()
-                                .gap(px(8.))
-                                .child(arcade::cartridge(palette, kind, true))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(rgb(palette.muted))
-                                        .child(format!("{} · {}", row.project, row.route)),
-                                ),
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(row.title.clone()),
                         )
                         .when(row.waiting, |item| {
                             item.child(arcade::status_pill(
@@ -600,14 +606,25 @@ impl Catalog {
                                 "NEEDS APPROVAL",
                                 cx,
                             ))
-                        }),
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("›"),
+                        ),
                 )
                 .child(
-                    button(("catalog-session", index), row.title.clone())
-                        .disabled(self.pending.is_some())
-                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                            app.open_catalog_row(scope.clone(), id.clone(), window, cx);
-                        })),
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .truncate()
+                        .text_color(rgb(palette.muted))
+                        .child(format!("{} · {}", row.project, row.route)),
                 ),
         )
     }
