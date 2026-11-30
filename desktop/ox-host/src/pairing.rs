@@ -209,6 +209,9 @@ pub fn pair_with_ports(
     }
     if worker {
         println!(
+            "The new link starts with every grant on: worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off."
+        );
+        println!(
             "Paste this invitation in Settings → Remote access → Worker host links on the sending host. It expires in five minutes.\n{}",
             pairing.url
         );
@@ -312,13 +315,14 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
         };
         if let Some(worker) = &device.worker {
             println!(
-                "{}  {}  {class}  {}  launches {}  ceiling {}  memory sync {}",
+                "{}  {}  {class}  {}  launches {}  ceiling {}  memory sync {}  session moves {}",
                 device.id,
                 device.label,
                 device.login,
                 if worker.may_launch { "on" } else { "off" },
                 worker.ceiling.name(),
-                if worker.may_sync_memory { "on" } else { "off" }
+                if worker.may_sync_memory { "on" } else { "off" },
+                if worker.may_accept_moves { "on" } else { "off" }
             );
             continue;
         }
@@ -401,6 +405,34 @@ pub fn memory_sync(paths: &Paths, id: &str, enabled: bool) -> Result<(), String>
     .map_err(|e| e.to_string())?;
     println!(
         "Memory sync {} for {}.",
+        if enabled { "enabled" } else { "disabled" },
+        device.label
+    );
+    Ok(())
+}
+
+/// Let a paired worker host move sessions to this host, or stop it.
+pub fn session_moves(paths: &Paths, id: &str, enabled: bool) -> Result<(), String> {
+    let devices = access::status(paths)?.devices;
+    let device = match_device(&devices, id)?;
+    let grant = device
+        .worker
+        .clone()
+        .ok_or("That device is not a worker host link.")?;
+    admin::request(
+        &paths.state_dir,
+        &Request::WorkerAccess {
+            id: device.id.clone(),
+            may_launch: grant.may_launch,
+            ceiling: grant.ceiling,
+            before: grant,
+            may_sync_memory: None,
+            may_accept_moves: Some(enabled),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "Session moves {} for {}.",
         if enabled { "enabled" } else { "disabled" },
         device.label
     );

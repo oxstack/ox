@@ -413,6 +413,8 @@ pub(super) mod tests {
         let (_dir, mut state, binding) = fixture();
         let (device, key) = pair(&mut state, SOURCE);
         let plan = serde_json::to_string(&binding).unwrap();
+        // The destination opted out of moves and kept worker launches.
+        accept_moves(&mut state, &device, false);
         assert!(state.worker_grant(&device).unwrap().may_launch);
         let nonce = state.challenge(&device, Purpose::Worker).unwrap();
         let signature = sign(&key, &format!("{nonce}.{}", digest(&plan)));
@@ -494,8 +496,10 @@ pub(super) mod tests {
         state.issue_move_admission(&device, &binding).unwrap();
         accept_moves(&mut state, &device, false);
         assert!(state.check_move_admission(&device, &binding).is_err());
+        // A replacement key keeps the receiver's opt-out until it is lifted.
         let (replacement, _key) = pair(&mut state, SOURCE);
         assert!(!state.worker_grant(&replacement).unwrap().may_accept_moves);
+        assert!(state.issue_move_admission(&replacement, &binding).is_err());
         accept_moves(&mut state, &replacement, true);
         assert!(state.check_move_admission(&replacement, &binding).is_err());
         state.revoke(&device).unwrap();

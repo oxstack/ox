@@ -1360,7 +1360,7 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
       body.append(card);
     }
     const receive = node("div", undefined, "phone-settings-card");
-    receive.append(node("h2", "Accept workers on this host"), node("p", "A new link allows launches up to YOLO, subject to this host’s mode policy. Paste the invitation in Worker host links on the sending host."));
+    receive.append(node("h2", "Accept workers on this host"), node("p", "A new link starts with every grant on: worker launches up to YOLO (subject to this host’s mode policy), memory sync and session moves. Turn any of them off on the link below after it pairs. Paste the invitation in Worker host links on the sending host."));
     const invitation = node("div");
     receive.append(action("Create worker invitation", async () => {
       const pair = await readPage(id, {action: "invite_worker_host"});
