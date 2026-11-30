@@ -396,6 +396,18 @@ struct Route {
     provider: Provider,
     routing_token: RoutingToken,
     pairing_hint: Option<String>,
+    kind: Kind,
+}
+
+/// Which fixed alert a stateless worker shows. The worker owns the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Approval,
+    Question,
+    Finished,
+    GoalReached,
+    Failed,
 }
 
 impl Notification {
@@ -437,11 +449,13 @@ impl Notification {
         provider: Provider,
         routing_token: RoutingToken,
         pairing_hint: Option<String>,
+        kind: Kind,
     ) -> Self {
         self.route = Some(Route {
             provider,
             routing_token,
             pairing_hint,
+            kind,
         });
         self
     }
@@ -460,6 +474,11 @@ impl Notification {
     /// The relay-clock epoch milliseconds after which this alert is stale.
     pub fn expires_at(&self) -> i64 {
         self.expires_at
+    }
+
+    /// The kind of alert a stateless worker is asked to show.
+    pub fn kind(&self) -> Option<Kind> {
+        self.route.as_ref().map(|route| route.kind)
     }
 
     /// The confirmed host generation, when the caller supplied one.
@@ -750,6 +769,10 @@ impl Client {
             expires_at: i64,
             #[serde(skip_serializing_if = "Option::is_none")]
             pairing_hint: Option<&'a str>,
+            // Left out for an approval, which is what a worker without the
+            // field sends.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            kind: Option<Kind>,
         }
         let body = serde_json::to_vec(&Body {
             provider: route.provider,
@@ -757,6 +780,7 @@ impl Client {
             event_ref: &notification.event_ref.0,
             expires_at: notification.expires_at,
             pairing_hint: route.pairing_hint.as_deref(),
+            kind: (route.kind != Kind::Approval).then_some(route.kind),
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         let response = self.send(Method::POST, PUSH, body).await?;

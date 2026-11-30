@@ -9,8 +9,19 @@
 //
 // One file, no dependencies: it is uploaded as a single module.
 
-export const NOTIFICATION_TITLE = 'OX needs your approval';
-export const NOTIFICATION_BODY = 'Open OX to review this request.';
+// The lock-screen copy is fixed here per kind, never supplied by the caller.
+// It names no command, session, prompt or file.
+export const COPY = Object.freeze({
+  approval: { title: 'OX needs your approval', body: 'Open OX to review this request.' },
+  question: { title: 'OX has a question', body: 'Open OX to answer it.' },
+  finished: { title: 'OX finished a session', body: 'Open OX to see the result.' },
+  goal_reached: { title: 'OX reached its goal', body: 'Open OX to see the result.' },
+  failed: { title: 'An OX session failed', body: 'Open OX to see what happened.' },
+});
+export const NOTIFICATION_TITLE = COPY.approval.title;
+export const NOTIFICATION_BODY = COPY.approval.body;
+/** These wait for an answer in the paired app; a tap looks the request up. */
+const ASKS = new Set(['approval', 'question']);
 
 const APNS_ORIGIN = 'https://api.push.apple.com';
 const MAX_BODY_BYTES = 4096;
@@ -21,7 +32,7 @@ const MAX_LIFETIME_MS = 10 * 60_000;
 const JWT_REUSE_MS = 45 * 60_000;
 const JWT_KV_TTL_SECONDS = 3600;
 
-const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint']);
+const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint', 'kind']);
 const APNS_TOKEN = /^[0-9a-f]{64,200}$/;
 const EVENT_REF = /^[A-Za-z0-9_-]{16,128}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
@@ -95,7 +106,7 @@ export async function handle(request, env, deps = {}) {
         ...(alert.eventRef.length <= 64 ? { 'apns-collapse-id': alert.eventRef } : {}),
         'content-type': 'application/json',
       },
-      body: JSON.stringify(buildApnsPayload(alert.eventRef, alert.pairingHint)),
+      body: JSON.stringify(buildApnsPayload(alert.eventRef, alert.pairingHint, alert.kind)),
       // Workers accept only 'follow' and 'manual'. A redirect is returned as it
       // is and refused below like any other unexpected answer.
       redirect: 'manual',
@@ -121,12 +132,17 @@ export async function handle(request, env, deps = {}) {
   return reply(502, 'provider_rejected', {}, 'bad_request');
 }
 
-/** The alert copy is fixed. Its data carries the opaque reference and hint. */
-export function buildApnsPayload(eventRef, pairingHint) {
+/**
+ * The alert copy is fixed. An ask carries its opaque reference, which the
+ * phone uses to look the request up; the other kinds only open the app.
+ */
+export function buildApnsPayload(eventRef, pairingHint, kind = 'approval') {
+  const { title, body } = COPY[kind];
   return {
-    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    aps: { alert: { title, body } },
     ox: {
-      approval_ref: eventRef,
+      ...(ASKS.has(kind) ? { approval_ref: eventRef } : {}),
+      ...(kind === 'approval' ? {} : { kind }),
       ...(pairingHint === undefined ? {} : { pairing_hint: pairingHint }),
     },
   };
@@ -166,7 +182,7 @@ async function readBody(request) {
 function readAlert(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
   for (const field of Object.keys(input)) if (!FIELDS.has(field)) return undefined;
-  const { provider, routingToken, eventRef, expiresAt, pairingHint } = input;
+  const { provider, routingToken, eventRef, expiresAt, pairingHint, kind = 'approval' } = input;
   if (provider !== 'apns') return undefined;
   if (typeof routingToken !== 'string' || !APNS_TOKEN.test(routingToken)) return undefined;
   if (typeof eventRef !== 'string' || !EVENT_REF.test(eventRef)) return undefined;
@@ -174,7 +190,8 @@ function readAlert(input) {
   if (pairingHint !== undefined && (typeof pairingHint !== 'string' || !BASE64URL_32.test(pairingHint))) {
     return undefined;
   }
-  return { routingToken, eventRef, expiresAt, pairingHint };
+  if (typeof kind !== 'string' || !Object.hasOwn(COPY, kind)) return undefined;
+  return { routingToken, eventRef, expiresAt, pairingHint, kind };
 }
 
 function readConfig(env) {

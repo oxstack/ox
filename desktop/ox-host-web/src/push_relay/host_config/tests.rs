@@ -37,10 +37,58 @@ fn fifo(path: &Path) {
 }
 
 #[test]
-fn an_absent_file_means_disabled() {
+fn an_absent_file_means_the_built_in_service() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(load(dir.path()).unwrap().is_none());
-    assert!(load(&dir.path().join("missing")).unwrap().is_none());
+    for dir in [dir.path().to_path_buf(), dir.path().join("missing")] {
+        let client = crate::push_relay::Client::new(load(&dir).unwrap().unwrap()).unwrap();
+        assert!(client.is_stateless());
+        let built_in = Config::stateless(crate::push_service::DEFAULT_ORIGIN).unwrap();
+        assert!(client.matches_config(&built_in));
+    }
+}
+
+#[test]
+fn enabled_false_turns_push_off_and_keeps_the_rest() {
+    for content in [
+        r#"{"enabled":false}"#.to_owned(),
+        r#"{"origin":"https://push.example","enabled":false}"#.to_owned(),
+        format!(
+            r#"{{"origin":"https://relay.example","credential":"{}","enabled":false}}"#,
+            credential()
+        ),
+    ] {
+        let (dir, _) = file_with(&content, 0o600);
+        assert!(load(dir.path()).unwrap().is_none(), "{content}");
+        assert!(!read_setting(dir.path()).unwrap().enabled);
+    }
+    // What is kept is still checked, so turning push on cannot fail later.
+    let (dir, _) = file_with(r#"{"origin":"http://push.example","enabled":false}"#, 0o600);
+    assert_eq!(load(dir.path()).unwrap_err(), LoadError::Origin);
+    // A credential is one relay's, so it cannot stand without an origin.
+    let (dir, _) = file_with(&format!(r#"{{"credential":"{}"}}"#, credential()), 0o600);
+    assert_eq!(load(dir.path()).unwrap_err(), LoadError::Shape);
+}
+
+#[test]
+fn a_written_setting_reads_back_and_the_default_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let off = Setting {
+        enabled: false,
+        origin: Some("https://push.example".into()),
+        credential: None,
+    };
+    write_setting(dir.path(), &off).unwrap();
+    assert!(read_setting(dir.path()).unwrap() == off);
+    let mode = fs::metadata(dir.path().join(FILE_NAME))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    write_setting(dir.path(), &Setting::default()).unwrap();
+    assert!(!dir.path().join(FILE_NAME).exists());
+    // Removing what is already absent is not an error.
+    write_setting(dir.path(), &Setting::default()).unwrap();
 }
 
 #[test]

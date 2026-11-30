@@ -55,7 +55,7 @@ impl fmt::Display for LoadError {
             Self::Unreadable => "the approval relay configuration could not be read",
             Self::TooLarge => "the approval relay configuration is larger than 4 KiB",
             Self::Shape => {
-                "the approval relay configuration must contain origin and, for a relay with a host credential, credential"
+                "the approval relay configuration may contain only enabled, origin and, for a relay with a host credential, credential"
             }
             Self::Origin => "the approval relay origin is not a canonical HTTPS origin",
             Self::Credential => "the approval relay credential is not 32 base64url bytes",
@@ -65,26 +65,43 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    origin: String,
+    /// Absent for the built-in service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     /// Absent for a stateless push worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     credential: Option<String>,
+    /// `false` turns native push off and keeps the rest for turning it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
 }
 
-/// Read [`FILE_NAME`] from `state_dir`.
-///
-/// `Ok(None)` means the file is absent and approval relay push is disabled.
-/// `Err` is a deliberately non-specific diagnostic for a file that exists but
-/// was refused; the caller should keep serving everything else.
-pub(crate) fn load(state_dir: &Path) -> Result<Option<Config>, LoadError> {
+/// The file's content. A missing file is the default: enabled, with the
+/// built-in service.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Setting {
+    pub(crate) enabled: bool,
+    pub(crate) origin: Option<String>,
+    pub(crate) credential: Option<String>,
+}
+
+impl Default for Setting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            origin: None,
+            credential: None,
+        }
+    }
+}
+
+pub(crate) fn read_setting(state_dir: &Path) -> Result<Setting, LoadError> {
     let Some(bytes) = read(state_dir.join(FILE_NAME))? else {
-        return Ok(None);
+        return Ok(Setting::default());
     };
-    // The derived struct visitor also accepts a JSON sequence positionally.
-    // Requiring the first value to be an object keeps `deny_unknown_fields`
-    // meaningful and leaves the field parsing to serde.
     if bytes
         .iter()
         .find(|byte| !byte.is_ascii_whitespace())
@@ -93,16 +110,70 @@ pub(crate) fn load(state_dir: &Path) -> Result<Option<Config>, LoadError> {
         return Err(LoadError::Shape);
     }
     let file: File = serde_json::from_slice(&bytes).map_err(|_| LoadError::Shape)?;
-    match &file.credential {
-        Some(credential) => Config::new(&file.origin, credential),
-        None => Config::stateless(&file.origin),
+    // A credential is issued by one relay, so it needs that relay's origin.
+    if file.credential.is_some() && file.origin.is_none() {
+        return Err(LoadError::Shape);
     }
-    .map(Some)
+    let setting = Setting {
+        enabled: file.enabled.unwrap_or(true),
+        origin: file.origin,
+        credential: file.credential,
+    };
+    // Validate even while disabled, so turning it on cannot surface an error.
+    config(&setting)?;
+    Ok(setting)
+}
+
+fn config(setting: &Setting) -> Result<Config, LoadError> {
+    let origin = setting
+        .origin
+        .as_deref()
+        .unwrap_or(crate::push_service::DEFAULT_ORIGIN);
+    match &setting.credential {
+        Some(credential) => Config::new(origin, credential),
+        None => Config::stateless(origin),
+    }
     .map_err(|error| match error {
         ConfigError::Origin => LoadError::Origin,
         ConfigError::Credential => LoadError::Credential,
         ConfigError::NotificationLifetime => LoadError::Shape,
     })
+}
+
+/// The relay this host sends to, or `None` when native push is turned off.
+pub(crate) fn load(state_dir: &Path) -> Result<Option<Config>, LoadError> {
+    let setting = read_setting(state_dir)?;
+    if !setting.enabled {
+        return Ok(None);
+    }
+    config(&setting).map(Some)
+}
+
+/// Replace the file, owner-only, or remove it for the default setting.
+#[cfg(feature = "server")]
+pub(crate) fn write_setting(state_dir: &Path, setting: &Setting) -> io::Result<()> {
+    let path = state_dir.join(FILE_NAME);
+    if *setting == Setting::default() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        // A temporary file is created owner-only.
+        let mut file = tempfile::NamedTempFile::new_in(state_dir)?;
+        serde_json::to_writer(
+            file.as_file_mut(),
+            &File {
+                origin: setting.origin.clone(),
+                credential: setting.credential.clone(),
+                enabled: (!setting.enabled).then_some(false),
+            },
+        )?;
+        file.as_file().sync_all()?;
+        file.persist(&path)?;
+    }
+    std::fs::File::open(state_dir)?.sync_all()
 }
 
 fn read(path: std::path::PathBuf) -> Result<Option<Vec<u8>>, LoadError> {

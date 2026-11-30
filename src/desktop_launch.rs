@@ -96,6 +96,7 @@ const HOST_COMMANDS: &[&str] = &[
     "policy",
     "name",
     "labels",
+    "push",
     "project",
     "update",
     "revoke",
@@ -121,6 +122,7 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   name [NAME]               show or change this host’s display name
   project [list | add DIR | remove DIR]  manage registered checkouts
   labels [set LABEL…]       show or replace placement labels
+  push [on | off | service ORIGIN]  show or change push alerts to paired phones
   policy [set POLICY]       show or change the host mode policy
   devices                   list paired devices and their IDs
   terminal <device> on|off  change a paired device’s terminal grant

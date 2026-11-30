@@ -843,6 +843,19 @@ pub(crate) struct Session {
     socket: UnixStream,
 }
 
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+impl Session {
+    pub(crate) fn scroll_fixture(store: Store) -> Self {
+        let (socket, _) = UnixStream::pair().expect("create socket for Sessions fixture");
+        Self {
+            store,
+            host_id: None,
+            caps: Vec::new(),
+            socket,
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Both);

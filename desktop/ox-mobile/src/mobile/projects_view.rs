@@ -3,7 +3,7 @@
 //! The host owns every definition. These screens list what the host last
 //! reported, send one `ProjectEdit` at a time over the paired link, and show
 //! the host's answer: the saved projects, or its sentence when it refuses.
-use super::{Mobile, RoutePick, Screen, SessionOpen, button, keyboard, scroll};
+use super::{Mobile, RoutePick, Screen, SessionOpen, button, column, keyboard, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     catalog,
@@ -143,6 +143,8 @@ pub(super) struct ProjectsUi {
     /// The folder "Add folder to project…" adds.
     joining: Option<PathBuf>,
     history: Vec<(Scope, SessionView)>,
+    home_list: super::scroll_rows::ScrollRows<HomeKey>,
+    home_rows: Option<HomeRows>,
     history_state: History,
     history_task: Option<Task<()>>,
     history_epoch: u64,
@@ -152,7 +154,43 @@ pub(super) struct ProjectsUi {
     health: defined::FileHealth,
 }
 
+#[derive(PartialEq, Eq)]
+enum HomeKey {
+    Section(&'static str),
+    Project(String),
+    Folder(PathBuf),
+    Recent(Scope, String),
+}
+
+struct HomeRows {
+    revision: u64,
+    rows: Vec<HomeRow>,
+    first_recent: usize,
+}
+
+enum HomeRow {
+    Section(&'static str, Option<usize>),
+    Project(Project, catalog::ProjectStatus),
+    Folder(PathBuf, catalog::ProjectStatus),
+    Recent(Recent),
+}
+
+impl HomeRow {
+    fn key(&self) -> HomeKey {
+        match self {
+            Self::Section(label, _) => HomeKey::Section(label),
+            Self::Project(project, _) => HomeKey::Project(project.id.clone()),
+            Self::Folder(path, _) => HomeKey::Folder(path.clone()),
+            Self::Recent(recent) => HomeKey::Recent(recent.scope.clone(), recent.id.clone()),
+        }
+    }
+}
+
 impl ProjectsUi {
+    pub(super) fn invalidate_home(&mut self) {
+        self.home_rows = None;
+    }
+
     pub(super) fn reset(&mut self) {
         let epoch = self.history_epoch.wrapping_add(1);
         *self = Self::default();
@@ -227,6 +265,8 @@ impl Mobile {
 
     /// The host's projects were read again: refresh the recent threads too.
     pub(super) fn projects_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.catalog.invalidate_rows();
+        self.projects_ui.invalidate_home();
         let error = self.directory.projects_error.clone();
         self.projects_ui.health.listed(error);
         if self.directory.support.projects {
@@ -260,6 +300,7 @@ impl Mobile {
                 match result {
                     Ok(rows) => {
                         app.projects_ui.history = rows;
+                        app.projects_ui.invalidate_home();
                         app.projects_ui.history_state = History::Ready;
                     }
                     Err(error) => {
@@ -441,6 +482,8 @@ impl Mobile {
                         // A reply older than a listing already read changes nothing.
                         if defined::is_current(app.directory.projects_revision, reply.revision) {
                             app.directory.defined = Some(reply.projects);
+                            app.catalog.invalidate_rows();
+                            app.projects_ui.invalidate_home();
                             app.directory.projects_revision =
                                 reply.revision.or(app.directory.projects_revision);
                             // Every reply from such a host carries the default as saved.
@@ -747,7 +790,7 @@ impl Mobile {
         self.navigate(Screen::NewProject, window, cx);
     }
 
-    fn host_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window, cx: &App) -> gpui::Div {
         let palette = Palette::get(cx);
         let host_label = self
             .directory
@@ -791,7 +834,9 @@ impl Mobile {
                     .child(
                         button("paired-hosts", "Hosts")
                             .disabled(self.busy)
-                            .on_click(cx.listener(|app, _, window, cx| app.open_hosts(window, cx))),
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_hosts(window, cx)
+                            })),
                     )
                     .child(
                         button(
@@ -800,7 +845,9 @@ impl Mobile {
                         )
                         .disabled(self.busy)
                         .on_click(
-                            cx.listener(|app, _, window, cx| app.refresh_projects(window, cx)),
+                            window.listener_for(entity, |app, _, window, cx| {
+                                app.refresh_projects(window, cx)
+                            }),
                         ),
                     ),
             )
@@ -808,22 +855,25 @@ impl Mobile {
 
     fn project_card(
         &self,
-        id: (&'static str, usize),
         project: &Project,
-        statuses: &[(&std::path::Path, catalog::ProjectStatus)],
-        cx: &mut Context<Self>,
+        status: catalog::ProjectStatus,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let status = defined::status(self.defined(), &project.id, statuses.iter().copied());
         let open = project.id.clone();
         arcade::card(palette)
-            .id(id)
+            .id((
+                gpui::ElementId::from("project"),
+                gpui::SharedString::from(open.clone()),
+            ))
             .min_h(px(58.))
             .py(px(10.))
             .px(px(12.))
             .gap(px(4.))
             .border_color(rgb(catalog::status_border(palette, status)))
-            .on_click(cx.listener(move |app, _, window, cx| {
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.open_defined_project(open.clone(), window, cx);
             }))
@@ -871,7 +921,151 @@ impl Mobile {
     }
 
     /// Home on a host that stores projects.
-    pub(super) fn home_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn home_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
+        let revision = self.catalog.data_revision();
+        if self
+            .projects_ui
+            .home_rows
+            .as_ref()
+            .is_none_or(|current| current.revision != revision)
+        {
+            let rows = if self.directory.support.projects {
+                let projects = self.defined();
+                let sections = defined::sections(projects);
+                let statuses = self.catalog.scope_statuses();
+                let mut rows = Vec::new();
+                for (label, section) in [("PINNED", sections.pinned), ("PROJECTS", sections.others)]
+                {
+                    if !section.is_empty() {
+                        rows.push(HomeRow::Section(label, Some(section.len())));
+                        rows.extend(section.into_iter().map(|project| {
+                            HomeRow::Project(
+                                project.clone(),
+                                defined::status(projects, &project.id, statuses.iter().copied()),
+                            )
+                        }));
+                    }
+                }
+                let recent = self.recent_unassigned();
+                let mut first_recent = rows.len();
+                if !recent.is_empty() {
+                    first_recent += 1;
+                    rows.push(HomeRow::Section("RECENT · UNASSIGNED", None));
+                    rows.extend(recent.into_iter().map(HomeRow::Recent));
+                }
+                HomeRows {
+                    revision,
+                    rows,
+                    first_recent,
+                }
+            } else {
+                let mut statuses = std::collections::HashMap::new();
+                for (folder, status) in self.catalog.scope_statuses() {
+                    statuses
+                        .entry(folder)
+                        .and_modify(|old: &mut catalog::ProjectStatus| {
+                            *old = (*old).max(status);
+                        })
+                        .or_insert(status);
+                }
+                let rows: Vec<_> = self
+                    .directory
+                    .projects
+                    .iter()
+                    .map(|path| {
+                        HomeRow::Folder(
+                            path.clone(),
+                            statuses
+                                .get(path.as_path())
+                                .copied()
+                                .unwrap_or(catalog::ProjectStatus::Idle),
+                        )
+                    })
+                    .collect();
+                HomeRows {
+                    revision,
+                    first_recent: rows.len(),
+                    rows,
+                }
+            };
+            self.projects_ui.home_rows = Some(rows);
+            self.sync_home_list();
+        }
+        let view = cx.weak_entity();
+        gpui::list(
+            self.projects_ui.home_list.list.clone(),
+            move |index, window, cx| {
+                let Some(entity) = view.upgrade() else {
+                    return div().into_any_element();
+                };
+                entity.read(cx).home_row(index, &entity, window, cx)
+            },
+        )
+        .min_h_0()
+        .flex_1()
+    }
+
+    fn shown_home_rows(&self) -> (&[HomeRow], usize) {
+        let Some(HomeRows {
+            rows, first_recent, ..
+        }) = &self.projects_ui.home_rows
+        else {
+            return (&[], 0);
+        };
+        let recent = rows.len() - first_recent;
+        let shown = defined::recent_shown(recent, self.projects_ui.shown);
+        (&rows[..first_recent + shown], recent - shown)
+    }
+
+    fn sync_home_list(&mut self) {
+        let keys = self.shown_home_rows().0.iter().map(HomeRow::key).collect();
+        self.projects_ui.home_list.replace(keys);
+    }
+
+    fn home_row(
+        &self,
+        index: usize,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        if index == 0 {
+            return if self.directory.support.projects {
+                self.home_header(entity, window, cx).into_any_element()
+            } else {
+                self.folder_list_header(entity, window, cx)
+                    .into_any_element()
+            };
+        }
+        // Index into the cached rows directly. The list only asks for rows in
+        // the shown prefix, plus one footer.
+        if let Some(home_row) = self.shown_home_rows().0.get(index - 1) {
+            return column()
+                .pb_2()
+                .child(match home_row {
+                    HomeRow::Section(label, count) => {
+                        let text = count.map_or_else(
+                            || (*label).to_string(),
+                            |count| format!("{label} · {count}"),
+                        );
+                        arcade::section_rule(Palette::get(cx), text, cx).into_any_element()
+                    }
+                    HomeRow::Project(project, status) => self
+                        .project_card(project, *status, entity, window, cx)
+                        .into_any_element(),
+                    HomeRow::Folder(path, status) => self
+                        .project_folder_row(path, *status, entity, window, cx)
+                        .into_any_element(),
+                    HomeRow::Recent(recent) => self
+                        .recent_row(index, recent, entity, window, cx)
+                        .into_any_element(),
+                })
+                .into_any_element();
+        }
+        self.home_footer(entity, window, cx).into_any_element()
+    }
+
+    fn home_header(&self, entity: &gpui::Entity<Self>, window: &Window, cx: &App) -> gpui::Div {
         let palette = Palette::get(cx);
         let busy = self.busy;
         let support = self.directory.support;
@@ -882,7 +1076,7 @@ impl Mobile {
                         .flex_1()
                         .disabled(busy)
                         .accessibility_label("Start a new thread outside any project")
-                        .on_click(cx.listener(|app, _, window, cx| {
+                        .on_click(window.listener_for(entity, |app, _, window, cx| {
                             app.start_new_thread(false, window, cx)
                         })),
                 )
@@ -891,7 +1085,9 @@ impl Mobile {
                 arcade::primary_keycap(button("new-project", "New project"), palette)
                     .flex_1()
                     .disabled(busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.open_new_project(window, cx))),
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.open_new_project(window, cx)
+                    })),
             );
         // Choosing the harness and provider first never depends on a long press.
         let choose = support.scratch.then(|| {
@@ -899,22 +1095,21 @@ impl Mobile {
                 button("new-thread-with", "New thread with…")
                     .disabled(busy)
                     .accessibility_label("Choose the harness and provider, then start a new thread")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.start_new_thread(true, window, cx)),
-                    ),
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.start_new_thread(true, window, cx)
+                    })),
             )
         });
-        let mut view = scroll("projects")
-            .child(self.host_bar(cx))
+        let mut view = column()
+            .pb_2()
+            .child(self.host_bar(entity, window, cx))
             .child(start)
             .children(choose)
-            .child(self.file_health(cx));
-        let Some(projects) = self.directory.defined.as_deref() else {
+            .child(self.file_health(entity, window, cx));
+        if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
-        };
-        let statuses = self.catalog.scope_statuses();
-        let sections = defined::sections(projects);
-        if projects.is_empty() {
+        }
+        if self.defined().is_empty() {
             view = view.child(
                 arcade::card(palette)
                     .items_center()
@@ -927,34 +1122,13 @@ impl Mobile {
                     )),
             );
         }
-        if !sections.pinned.is_empty() {
-            view = view.child(arcade::section_rule(
-                palette,
-                format!("PINNED · {}", sections.pinned.len()),
-                cx,
-            ));
-            for (index, project) in sections.pinned.iter().enumerate() {
-                view = view.child(self.project_card(("pinned-row", index), project, &statuses, cx));
-            }
-        }
-        if !sections.others.is_empty() {
-            view = view.child(arcade::section_rule(
-                palette,
-                format!("PROJECTS · {}", sections.others.len()),
-                cx,
-            ));
-            for (index, project) in sections.others.iter().enumerate() {
-                view =
-                    view.child(self.project_card(("project-row", index), project, &statuses, cx));
-            }
-        }
-        view.child(self.recent_section(cx))
+        view
     }
 
     /// The host's projects file: why it cannot be read and how to repair it, or
     /// what the last repair did. Edits stay visible while it is unreadable; the
     /// host refuses them and its sentence shows in the error banner.
-    fn file_health(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn file_health(&self, entity: &gpui::Entity<Self>, window: &Window, cx: &App) -> gpui::Div {
         let palette = Palette::get(cx);
         let health = &self.projects_ui.health;
         let mut view = div().flex().flex_col().flex_shrink_0().gap_2();
@@ -979,7 +1153,7 @@ impl Mobile {
                                     .h(px(arcade::PRIMARY_HEIGHT))
                                     .min_h(px(arcade::PRIMARY_HEIGHT))
                                     .disabled(self.busy)
-                                    .on_click(cx.listener(|app, _, window, cx| {
+                                    .on_click(window.listener_for(entity, |app, _, window, cx| {
                                         app.send_edit(
                                             Ok(defined::repair()),
                                             After::Repaired,
@@ -1004,7 +1178,7 @@ impl Mobile {
                     }))
                     .child(
                         row().child(button("repair-notes-dismiss", "Dismiss").on_click(
-                            cx.listener(|app, _, _, cx| {
+                            window.listener_for(entity, |app, _, _, cx| {
                                 app.projects_ui.health.dismiss();
                                 cx.notify();
                             }),
@@ -1015,114 +1189,126 @@ impl Mobile {
         view
     }
 
-    fn recent_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn recent_row(
+        &self,
+        index: usize,
+        recent: &Recent,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let rows = self.recent_unassigned();
-        let section = div().flex().flex_col().flex_shrink_0().gap_2();
-        let state = &self.projects_ui.history_state;
-        if rows.is_empty() {
-            return match state {
-                History::Loading => section.child(note("Loading recent threads…", palette)),
-                History::Failed(message) => section.child(arcade::banner(
-                    palette,
-                    Tone::Warning,
-                    "RECENT",
-                    format!("Recent threads did not load. {message}"),
-                    cx,
-                )),
-                History::Idle | History::Ready => section,
-            };
-        }
-        let total = rows.len();
-        let shown = defined::recent_shown(total, self.projects_ui.shown);
         let pending = self.catalog.pending().is_some();
         let has_projects = !self.defined().is_empty();
-        let mut section = section.child(arcade::section_rule(palette, "RECENT · UNASSIGNED", cx));
-        for (index, recent) in rows.into_iter().take(shown).enumerate() {
-            let folder = recent.scope.project.clone();
-            let join = folder.clone();
-            let kind = arcade::cartridge_for_route(&recent.scope.route);
-            let title = recent.title.clone();
-            let opened = recent.clone();
-            section = section.child(
-                arcade::card(palette)
-                    .gap(px(6.))
-                    .border_color(rgb(catalog::status_border(palette, recent.status)))
+        let folder = recent.scope.project.clone();
+        let join = folder.clone();
+        let kind = arcade::cartridge_for_route(&recent.scope.route);
+        let title = recent.title.clone();
+        let opened = recent.clone();
+        arcade::card(palette)
+            .gap(px(6.))
+            .border_color(rgb(catalog::status_border(palette, recent.status)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, kind, true))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+                            .flex_1()
                             .min_w_0()
-                            .child(arcade::cartridge(palette, kind, true))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(rgb(palette.muted))
-                                    .child(defined::compact_path(&folder)),
-                            )
-                            .when_some(
-                                catalog::status_badge(recent.status),
-                                |row, (tone, text)| {
-                                    row.child(arcade::status_pill(palette, tone, text, cx))
-                                },
-                            ),
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(defined::compact_path(&folder)),
                     )
+                    .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
+                        row.child(arcade::status_pill(palette, tone, text, cx))
+                    }),
+            )
+            .child(
+                button(("recent-open", index), title)
+                    .disabled(self.busy || pending)
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        app.open_recent(opened.clone(), window, cx);
+                    })),
+            )
+            .child(
+                row()
                     .child(
-                        button(("recent-open", index), title)
-                            .disabled(self.busy || pending)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.open_recent(opened.clone(), window, cx);
-                            })),
+                        button(
+                            ("recent-make-project", index),
+                            "Make project from this folder",
+                        )
+                        .disabled(self.busy)
+                        .on_click(window.listener_for(
+                            entity,
+                            move |app, _, window, cx| {
+                                let name = projects::folder_name(&folder);
+                                app.send_edit(
+                                    Ok(defined::create_from_folder(&folder)),
+                                    After::Home(format!("Made project {name}.")),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
                     )
-                    .child(
-                        row()
-                            .child(
-                                button(
-                                    ("recent-make-project", index),
-                                    "Make project from this folder",
-                                )
+                    .when(has_projects, |row| {
+                        row.child(
+                            button(("recent-join", index), "Add folder to project…")
                                 .disabled(self.busy)
-                                .on_click(cx.listener(
+                                .on_click(window.listener_for(
+                                    entity,
                                     move |app, _, window, cx| {
-                                        let name = projects::folder_name(&folder);
-                                        app.send_edit(
-                                            Ok(defined::create_from_folder(&folder)),
-                                            After::Home(format!("Made project {name}.")),
-                                            window,
-                                            cx,
-                                        );
+                                        app.projects_ui.joining = Some(join.clone());
+                                        app.navigate(Screen::AddToProject, window, cx);
                                     },
                                 )),
-                            )
-                            .when(has_projects, |row| {
-                                row.child(
-                                    button(("recent-join", index), "Add folder to project…")
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |app, _, window, cx| {
-                                            app.projects_ui.joining = Some(join.clone());
-                                            app.navigate(Screen::AddToProject, window, cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            );
-        }
-        if total > shown {
-            section = section.child(
-                button("recent-more", format!("Show more · {}", total - shown)).on_click(
-                    cx.listener(move |app, _, _, cx| {
-                        app.projects_ui.shown = shown + defined::RECENT_PAGE;
-                        cx.notify();
+                        )
                     }),
-                ),
-            );
+            )
+    }
+
+    fn home_footer(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let (rows, remaining) = self.shown_home_rows();
+        if remaining > 0 {
+            return button("recent-more", format!("Show more · {remaining}"))
+                .on_click(window.listener_for(entity, |app, _, _, cx| {
+                    app.projects_ui.shown = app
+                        .projects_ui
+                        .shown
+                        .max(defined::RECENT_PAGE)
+                        .saturating_add(defined::RECENT_PAGE);
+                    app.sync_home_list();
+                    cx.notify();
+                }))
+                .into_any_element();
         }
-        section
+        if matches!(rows.last(), Some(HomeRow::Recent(_))) {
+            return div().into_any_element();
+        }
+        let palette = Palette::get(cx);
+        match &self.projects_ui.history_state {
+            History::Loading => note("Loading recent threads…", palette).into_any_element(),
+            History::Failed(message) => arcade::banner(
+                palette,
+                Tone::Warning,
+                "RECENT",
+                format!("Recent threads did not load. {message}"),
+                cx,
+            )
+            .into_any_element(),
+            History::Idle | History::Ready => div().into_any_element(),
+        }
     }
 
     pub(super) fn new_project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {

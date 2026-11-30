@@ -195,8 +195,10 @@ headers and bodies as untrusted.
   alerts if compromised. The phone and host still authenticate each other
   for approval access and decisions.
 
-A host configured with an origin and no credential uses the stateless push
-worker instead of a relay with a datastore.
+A host uses the stateless push worker, by default the built-in one, unless its
+configuration names a relay with a credential or turns native push off
+(`ox host push off`). It contacts the worker only for a phone that turned
+alerts on.
 
 - The worker keeps no registration, host identity or delivery record. It
   holds the APNs key and, in a key-value store, the current APNs provider

@@ -285,6 +285,12 @@ async fn administer(
             reply.profile = Some(state.host_profile(edit)?);
             return Ok(reply);
         }
+        Request::PushService { edit } => {
+            let state = app.state.lock().unwrap();
+            let mut reply = state.reply(None);
+            reply.push_service = Some(state.push_service(edit)?);
+            return Ok(reply);
+        }
         Request::Status => {}
         Request::WorkerInvitation { login } => {
             if listener.is_none() || staged.is_some() {
@@ -1757,6 +1763,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_paired_phone_reads_and_changes_the_push_service_and_its_status_follows() {
+        use live::{Req, send, settings_body, start};
+
+        const STATUS: &str = r#"{"action":"native_push_status"}"#;
+        let live = start().await;
+        async fn settings(live: &live::Live, request: &str) -> (u16, serde_json::Value) {
+            let body = settings_body(live, &live.id, request);
+            let (status, mut stream) = send(
+                live.addr,
+                Req {
+                    method: "POST",
+                    path: "/api/settings",
+                    cookie: Some(&live.cookie),
+                    body: &body,
+                    ..Req::default()
+                },
+                true,
+            )
+            .await;
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.unwrap();
+            (status, serde_json::from_str(&text).unwrap_or_default())
+        }
+
+        // A fresh host uses the built-in service, so the phone may enroll.
+        let built_in = json!({"enabled": true, "origin": crate::push_service::DEFAULT_ORIGIN});
+        assert_eq!(
+            settings(&live, r#"{"action":"push_service"}"#).await,
+            (200, built_in.clone())
+        );
+        assert_eq!(
+            settings(&live, STATUS).await,
+            (200, json!({"status": "disabled"}))
+        );
+
+        // Turned off from the phone: the host stops offering enrollment.
+        let off = json!({"enabled": false, "origin": crate::push_service::DEFAULT_ORIGIN});
+        let edit = json!({"action": "push_service", "edit": {"before": built_in, "after": off}});
+        assert_eq!(settings(&live, &edit.to_string()).await, (200, off.clone()));
+        assert_eq!(
+            settings(&live, STATUS).await,
+            (200, json!({"status": "not_configured"}))
+        );
+
+        // The same edit again is stale, and a malformed origin is refused.
+        assert_eq!(settings(&live, &edit.to_string()).await.0, 409);
+        let bad = json!({"action": "push_service", "edit": {
+            "before": off,
+            "after": {"enabled": true, "origin": "http://push.example"},
+        }});
+        assert_eq!(settings(&live, &bad.to_string()).await.0, 400);
+
+        // And on again, which leaves no file behind.
+        let on = json!({"action": "push_service", "edit": {"before": off, "after": built_in}});
+        assert_eq!(settings(&live, &on.to_string()).await, (200, built_in));
+        assert!(!live.state_dir().join("mobile-push-relay.json").exists());
+        assert_eq!(
+            settings(&live, STATUS).await,
+            (200, json!({"status": "disabled"}))
+        );
+    }
+
+    #[tokio::test]
     async fn native_push_settings_are_signed_bound_and_carry_only_a_status() {
         use live::{Req, pair_device, send, settings_body, start, write_relay_config};
 
@@ -1802,11 +1871,15 @@ mod tests {
             403
         );
 
-        // Without relay configuration the answer is fixed and harmless.
+        // While push is turned off the answer is fixed and harmless.
+        let off = live.state_dir().join("mobile-push-relay.json");
+        fs::write(&off, r#"{"enabled":false}"#).unwrap();
+        fs::set_permissions(&off, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let body = settings_body(&live, &live.id, STATUS);
         let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
         assert_eq!(status, 200);
         assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
+        fs::remove_file(&off).unwrap();
 
         write_relay_config(&live);
         let body = settings_body(&live, &live.id, STATUS);

@@ -94,6 +94,11 @@ struct Queue {
     results: Mutex<VecDeque<Result<QueueStatus, push_relay::Error>>>,
     on_call: Mutex<Option<Callback>>,
     lifetime: Duration,
+    /// A stateless worker, which has copy for session events.
+    sessions: bool,
+    /// The setting moved to a stateless worker since the feed opened.
+    sessions_after_refresh: bool,
+    refreshed: AtomicUsize,
 }
 
 impl Queue {
@@ -103,6 +108,16 @@ impl Queue {
             results: Mutex::new(VecDeque::new()),
             on_call: Mutex::new(None),
             lifetime: Duration::from_secs(600),
+            sessions: false,
+            sessions_after_refresh: false,
+            refreshed: AtomicUsize::new(0),
+        }
+    }
+
+    fn stateless() -> Self {
+        Self {
+            sessions: true,
+            ..Self::new()
         }
     }
 
@@ -124,6 +139,15 @@ impl Queue {
 impl QueueRelay for Queue {
     fn lifetime(&self) -> Duration {
         self.lifetime
+    }
+
+    fn session_events(&self) -> bool {
+        self.sessions || self.refreshed.load(Ordering::SeqCst) > 0 && self.sessions_after_refresh
+    }
+
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.refreshed.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
     }
 
     fn queue<'a>(
@@ -334,7 +358,7 @@ async fn a_project_added_after_the_notification_feed_opens_remains_reachable() {
         .expect("the old Hello must not drop a fresh approval")
         .unwrap();
     assert_eq!(ask.scope, added);
-    assert!(ask_is_live(&ask.done));
+    assert!(ask.live());
     assert!(native_scope_reachable(app, ask.scope).await);
     host.await.unwrap();
     feed.abort();
@@ -368,7 +392,7 @@ fn native_alerts_are_derived_only_from_exact_live_engine_tokens() {
         native[0].reference,
         crate::approval_ref::ask_ref(&token).unwrap()
     );
-    assert!(ask_is_live(&native[0].done));
+    assert!(native[0].live());
 
     // A question is the other native kind, with the same exact derivation.
     let question = json!({
@@ -483,7 +507,9 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference.clone(),
-        done,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
     })
     .await
     .unwrap();
@@ -584,7 +610,9 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
-        done,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
     })
     .await
     .unwrap();
@@ -623,7 +651,9 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
-        done,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
     })
     .await
     .unwrap();
@@ -646,7 +676,9 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
-        done,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
     })
     .await
     .unwrap();
@@ -703,7 +735,9 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
-        done,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
     })
     .await
     .unwrap();
@@ -739,10 +773,239 @@ fn native_expiry_is_short_and_inside_the_client_lifetime() {
         (Duration::from_secs(5), Duration::from_secs(5)),
     ] {
         let before = epoch_ms();
-        let expiry = native_expiry(lifetime).unwrap();
+        let expiry = native_expiry(NATIVE_TTL, lifetime).unwrap();
         let after = epoch_ms();
         let ttl_ms = expected.as_millis() as i64;
         // The wall clock can advance before native_expiry reads it.
         assert!((before + ttl_ms..=after + ttl_ms).contains(&expiry));
     }
+}
+
+#[test]
+fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
+    let frame = |seq: u64, event: &str, goal: bool| {
+        serde_json::to_vec(&json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": seq},
+            "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+            "changes": [
+                {"kind": "notification", "thread": "t", "title": "Fix login", "event": event, "goal_reached": goal}
+            ]
+        }))
+        .unwrap()
+    };
+    let mut asks = ActiveAsks::default();
+    let mut native = Vec::new();
+    for (seq, event, goal) in [
+        (1, "finished", true),
+        (2, "failed", true),
+        (3, "finished", false),
+    ] {
+        let (Notices::Delta(_, payloads), mut added) =
+            notices_native(&frame(seq, event, goal), None, &mut asks, |_| true).unwrap()
+        else {
+            panic!("expected a delta")
+        };
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(added.len(), 1);
+        native.append(&mut added);
+    }
+    assert_eq!(native[0].event, Event::Session(NotificationKind::Finished));
+    assert!(native[0].goal);
+    assert_eq!(native[1].event, Event::Session(NotificationKind::Failed));
+    // Only a finished session can have reached its goal.
+    assert!(!native[1].goal);
+    assert!(!native[2].goal);
+    for event in &native {
+        assert!(event.done.is_none());
+        assert!(event.live());
+        assert!(EventRef::new(&event.reference).is_ok());
+        // The reference is a digest, never the thread or the title.
+        assert!(!event.reference.contains("Fix"));
+    }
+    // The same thread at another feed position is another event.
+    assert_ne!(native[0].reference, native[2].reference);
+
+    // An unreachable scope produces no native event.
+    let (_, native) =
+        notices_native(&frame(4, "finished", false), None, &mut asks, |_| false).unwrap();
+    assert!(native.is_empty());
+}
+
+async fn kinds_sent(
+    edits: &[(Preference, bool)],
+    queue: Queue,
+    events: Vec<(Event, bool)>,
+) -> Vec<Option<push_relay::Kind>> {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    for (event, value) in edits {
+        state
+            .push_preferences(
+                &phone,
+                Some(PreferenceEdit {
+                    event: *event,
+                    value: *value,
+                }),
+            )
+            .unwrap();
+    }
+    enroll_active(dir.path(), &phone, "routing-token-phone");
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service.clone());
+    let queue = Arc::new(queue);
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    let mut keep = Vec::new();
+    for (index, (event, goal)) in events.into_iter().enumerate() {
+        let ask = matches!(
+            event,
+            Event::Session(NotificationKind::Approval | NotificationKind::Question)
+        );
+        let done = ask.then(|| {
+            let (tx, rx) = watch::channel(());
+            keep.push(tx);
+            rx
+        });
+        tx.send(NativeAsk {
+            scope: fixture_scope(),
+            reference: format!("session-event-reference-{index}"),
+            event,
+            goal,
+            done,
+        })
+        .await
+        .unwrap();
+    }
+    // Closing the queue ends the sender once it has handled every event.
+    drop(tx);
+    task.await.unwrap();
+    queue.calls().iter().map(Notification::kind).collect()
+}
+
+#[tokio::test]
+async fn native_alerts_follow_the_phones_notification_preferences() {
+    use push_relay::Kind;
+    let finished = Event::Session(NotificationKind::Finished);
+    let failed = Event::Session(NotificationKind::Failed);
+    let approval = Event::Session(NotificationKind::Approval);
+    let question = Event::Session(NotificationKind::Question);
+    let all = || {
+        vec![
+            (approval, false),
+            (question, false),
+            (finished, true),
+            (finished, false),
+            (failed, false),
+        ]
+    };
+
+    // The defaults: everything but the goal alert, so a finished session that
+    // reached its goal is a finished alert.
+    assert_eq!(
+        kinds_sent(&[], Queue::stateless(), all()).await,
+        [
+            Kind::Approval,
+            Kind::Question,
+            Kind::Finished,
+            Kind::Finished,
+            Kind::Failed
+        ]
+        .map(Some)
+    );
+    // A phone that asked for goal alerts gets that one in place of finished.
+    assert_eq!(
+        kinds_sent(
+            &[(Preference::GoalReached, true)],
+            Queue::stateless(),
+            all()
+        )
+        .await,
+        [
+            Kind::Approval,
+            Kind::Question,
+            Kind::GoalReached,
+            Kind::Finished,
+            Kind::Failed
+        ]
+        .map(Some)
+    );
+    // Goal alerts alone: a finished session that did not reach it is silent.
+    assert_eq!(
+        kinds_sent(
+            &[
+                (Preference::GoalReached, true),
+                (Preference::Finished, false)
+            ],
+            Queue::stateless(),
+            all()
+        )
+        .await,
+        [
+            Kind::Approval,
+            Kind::Question,
+            Kind::GoalReached,
+            Kind::Failed
+        ]
+        .map(Some)
+    );
+    // Each kind can be turned off, approvals included.
+    assert_eq!(
+        kinds_sent(
+            &[(Preference::Approval, false), (Preference::Failed, false)],
+            Queue::stateless(),
+            all()
+        )
+        .await,
+        [Kind::Question, Kind::Finished, Kind::Finished].map(Some)
+    );
+    // The master switch silences all of them.
+    assert_eq!(
+        kinds_sent(&[(Preference::Enabled, false)], Queue::stateless(), all()).await,
+        []
+    );
+}
+
+#[tokio::test]
+async fn a_relay_with_a_credential_is_sent_asks_only() {
+    use push_relay::Kind;
+    let kinds = kinds_sent(
+        &[(Preference::GoalReached, true)],
+        Queue::new(),
+        vec![
+            (Event::Session(NotificationKind::Finished), true),
+            (Event::Session(NotificationKind::Failed), false),
+            (Event::Session(NotificationKind::Approval), false),
+        ],
+    )
+    .await;
+    assert_eq!(kinds, [Some(Kind::Approval)]);
+}
+
+#[tokio::test]
+async fn a_service_changed_while_the_feed_is_open_decides_the_next_session_event() {
+    use push_relay::Kind;
+    // The feed opened on a relay with a credential; the operator then chose
+    // a stateless worker. The first finished session is already sent.
+    let queue = Queue {
+        sessions_after_refresh: true,
+        ..Queue::new()
+    };
+    let kinds = kinds_sent(
+        &[],
+        queue,
+        vec![(Event::Session(NotificationKind::Finished), false)],
+    )
+    .await;
+    assert_eq!(kinds, [Some(Kind::Finished)]);
 }

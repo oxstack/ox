@@ -19,7 +19,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -477,13 +477,57 @@ async fn deliveries(
 struct NativeAsk {
     scope: Scope,
     reference: String,
+    /// What happened. A phone is sent it only if its preferences allow it.
+    event: Event,
+    /// A finished session that also reached its goal. A phone that asked for
+    /// goal alerts gets that one in place of the finished alert.
+    goal: bool,
     /// Closed when the ask is answered, replaced, or the feed reconnects.
-    done: watch::Receiver<()>,
+    /// `None` for a session event, which nothing can answer.
+    done: Option<watch::Receiver<()>>,
+}
+
+impl NativeAsk {
+    fn live(&self) -> bool {
+        self.done.as_ref().is_none_or(ask_is_live)
+    }
+
+    /// The event this phone is sent, if its preferences allow one.
+    fn event_for(&self, app: &App, device: &str) -> Option<Event> {
+        let state = app.state.lock().unwrap();
+        if self.goal && state.allows_push(device, Event::GoalReached) {
+            Some(Event::GoalReached)
+        } else {
+            state.allows_push(device, self.event).then_some(self.event)
+        }
+    }
+}
+
+fn native_kind(event: Event) -> push_relay::Kind {
+    match event {
+        Event::Session(NotificationKind::Approval) => push_relay::Kind::Approval,
+        Event::Session(NotificationKind::Question) => push_relay::Kind::Question,
+        Event::Session(NotificationKind::Finished) => push_relay::Kind::Finished,
+        Event::Session(NotificationKind::Failed) => push_relay::Kind::Failed,
+        Event::GoalReached => push_relay::Kind::GoalReached,
+    }
+}
+
+/// Resolves when the ask is answered. A session event is never answered.
+async fn answered(done: Option<watch::Receiver<()>>) {
+    match done {
+        Some(mut done) => {
+            let _ = done.changed().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// A short lifetime keeps a queued alert from outliving the approval it points
 /// at. The relay client may enforce a shorter bound; this is the cap.
 const NATIVE_TTL: Duration = Duration::from_secs(120);
+/// A finished or failed session stays worth knowing about for longer.
+const NATIVE_SESSION_TTL: Duration = Duration::from_secs(600);
 /// Bounded per-connection native queue. A full queue drops the alert.
 const NATIVE_QUEUE: usize = 32;
 
@@ -491,6 +535,16 @@ const NATIVE_QUEUE: usize = 32;
 /// [`push_relay::Client`]; tests use a local fake with no network.
 trait QueueRelay: Send + Sync {
     fn lifetime(&self) -> Duration;
+    /// Whether the far end has copy for session events. A relay with a host
+    /// credential only knows the approval alert.
+    fn session_events(&self) -> bool {
+        false
+    }
+    /// Follow a setting that changed since the last send, so the two answers
+    /// above describe the service the next alert goes to.
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
     fn queue<'a>(
         &'a self,
         notification: &'a Notification,
@@ -499,12 +553,37 @@ trait QueueRelay: Send + Sync {
 
 struct ConfiguredQueueRelay {
     service: Arc<push_relay::service::Service>,
-    client: push_relay::Client,
+    /// The client for the setting last seen. The setting can change while
+    /// the feed is open; each send follows the current one.
+    client: Mutex<push_relay::Client>,
+}
+
+impl ConfiguredQueueRelay {
+    /// The client for the current setting, or `None` while push is off.
+    async fn current(&self) -> Option<push_relay::Client> {
+        let client = self.client.lock().unwrap().clone();
+        if self.service.still_configured_for(&client).await {
+            return Some(client);
+        }
+        let client = self.service.relay().await?;
+        *self.client.lock().unwrap() = client.clone();
+        Some(client)
+    }
 }
 
 impl QueueRelay for ConfiguredQueueRelay {
     fn lifetime(&self) -> Duration {
-        self.client.max_notification_lifetime()
+        self.client.lock().unwrap().max_notification_lifetime()
+    }
+
+    fn session_events(&self) -> bool {
+        self.client.lock().unwrap().is_stateless()
+    }
+
+    fn refresh<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.current().await;
+        })
     }
 
     fn queue<'a>(
@@ -512,10 +591,10 @@ impl QueueRelay for ConfiguredQueueRelay {
         notification: &'a Notification,
     ) -> Pin<Box<dyn Future<Output = Result<QueueStatus, push_relay::Error>> + Send + 'a>> {
         Box::pin(async move {
-            if !self.service.still_configured_for(&self.client).await {
+            let Some(client) = self.current().await else {
                 return Err(push_relay::Error::Transport);
-            }
-            self.client.queue(notification).await
+            };
+            client.queue(notification).await
         })
     }
 }
@@ -538,6 +617,22 @@ fn epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// How often an open or idle feed looks for a change it is not told about.
+const NATIVE_RECHECK: Duration = Duration::from_secs(30);
+
+/// A relay client when native delivery has something to do: push is on and
+/// at least one phone has an enrollment record. Push is on by default, so
+/// without the second condition every host would hold a feed open.
+async fn native_relay(
+    service: Option<&push_relay::service::Service>,
+) -> Option<push_relay::Client> {
+    let service = service?;
+    if service.devices().await.is_empty() {
+        return None;
+    }
+    service.relay().await
+}
+
 /// Whether the notification feed has anything to do: a browser subscription
 /// delivers Web Push, and a configured relay delivers native alerts even when
 /// there is no browser subscription at all.
@@ -547,8 +642,8 @@ fn watch_needed(browser: bool, native: bool) -> bool {
 
 /// The absolute expiry for one alert, never further ahead than the relay
 /// client accepts and never shorter than one second.
-fn native_expiry(lifetime: Duration) -> Option<i64> {
-    let ttl = NATIVE_TTL.min(lifetime).max(Duration::from_secs(1));
+fn native_expiry(ttl: Duration, lifetime: Duration) -> Option<i64> {
+    let ttl = ttl.min(lifetime).max(Duration::from_secs(1));
     let millis = i64::try_from(ttl.as_millis()).ok()?;
     epoch_ms().checked_add(millis).filter(|at| *at > 0)
 }
@@ -561,7 +656,9 @@ fn native_expiry(lifetime: Duration) -> Option<i64> {
 /// credentials and provider routing tokens never reach it. A stateless worker
 /// has no registration to look the phone up in, so its body carries the
 /// provider, the routing token and the pairing hint in place of the
-/// installation id. Each phone gets at
+/// installation id, and the kind of event. Such a worker is also sent
+/// finished and failed sessions. Every alert follows the phone's own
+/// notification preferences. Each phone gets at
 /// most one attempt per ask: the client does not retry, and a repeated
 /// `(installation, reference)` is a relay-side duplicate.
 async fn native_notifications<F>(
@@ -574,7 +671,8 @@ async fn native_notifications<F>(
     F: Future<Output = bool>,
 {
     while let Some(ask) = rx.recv().await {
-        if !ask_is_live(&ask.done) {
+        relay.refresh().await;
+        if !ask.live() || (ask.done.is_none() && !relay.session_events()) {
             continue;
         }
         let Ok(event_ref) = EventRef::new(&ask.reference) else {
@@ -582,10 +680,9 @@ async fn native_notifications<F>(
         };
         // A project can appear after the cursor feed connects. Check a fresh
         // host hello here so waiting on reachability does not stall that feed.
-        let mut done = ask.done.clone();
         let reachable = tokio::select! { biased;
-            _ = done.changed() => false,
-            reachable = reachable(app.clone(), ask.scope) => reachable,
+            _ = answered(ask.done.clone()) => false,
+            reachable = reachable(app.clone(), ask.scope.clone()) => reachable,
         };
         if !reachable {
             continue;
@@ -609,10 +706,19 @@ async fn native_notifications<F>(
             }
             // Recheck the pairing right before the network request, and drop
             // it if the ask was answered meanwhile.
-            if !live_phone(&app, &target.device) || !ask_is_live(&ask.done) {
+            if !live_phone(&app, &target.device) || !ask.live() {
                 continue;
             }
-            let Some(expires_at) = native_expiry(relay.lifetime()) else {
+            // The same per-device choices as Web Push.
+            let Some(event) = ask.event_for(&app, &target.device) else {
+                continue;
+            };
+            let ttl = if ask.done.is_some() {
+                NATIVE_TTL
+            } else {
+                NATIVE_SESSION_TTL
+            };
+            let Some(expires_at) = native_expiry(ttl, relay.lifetime()) else {
                 continue;
             };
             let hint = current.routing_hint_v1();
@@ -627,10 +733,10 @@ async fn native_notifications<F>(
                 delivery.provider(),
                 delivery.routing_token().clone(),
                 Some(hint),
+                native_kind(event),
             );
-            let mut done = ask.done.clone();
             tokio::select! {biased;
-                _ = done.changed() => break,
+                _ = answered(ask.done.clone()) => break,
                 // One attempt. Any error is final for this ask and phone.
                 _ = relay.queue(&notification) => {}
             }
@@ -649,15 +755,17 @@ pub(crate) async fn watch(app: App) {
         // configuration is still current before using that client.
         // Hosts with neither kind of push keep their idle behaviour.
         let service = app.push_relay.clone();
-        let relay = match &service {
-            Some(service) => service.relay().await,
-            None => None,
-        };
+        let relay = native_relay(service.as_deref()).await;
         let subscribed = !app.state.lock().unwrap().subscriptions().is_empty();
         if !watch_needed(subscribed, relay.is_some()) {
             cursor = None;
             asks.0.clear();
-            let _ = wake.changed().await;
+            // A phone enrolling, or the setting changing from the command
+            // line, moves no state this task is told about.
+            tokio::select! {
+                _ = wake.changed() => {}
+                _ = tokio::time::sleep(NATIVE_RECHECK) => {}
+            }
             continue;
         }
         let has_native = relay.is_some();
@@ -666,7 +774,7 @@ pub(crate) async fn watch(app: App) {
         if let (Some(relay), Some(service)) = (relay, service) {
             let relay = ConfiguredQueueRelay {
                 service: service.clone(),
-                client: relay,
+                client: Mutex::new(relay),
             };
             tokio::spawn(native_notifications(
                 app.clone(),
@@ -685,6 +793,14 @@ pub(crate) async fn watch(app: App) {
                     _ = &mut feed => break,
                     _ = wake.changed() => {
                         if app.state.lock().unwrap().subscriptions().is_empty() && !has_native {
+                            break;
+                        }
+                    }
+                    // Reopen the feed when native delivery starts or stops
+                    // being wanted: the first phone enrolled, the last one
+                    // left, or push was turned on or off.
+                    _ = tokio::time::sleep(NATIVE_RECHECK) => {
+                        if native_relay(app.push_relay.as_deref()).await.is_some() != has_native {
                             break;
                         }
                     }
@@ -906,13 +1022,37 @@ where
                 Some(NativeAsk {
                     scope: scope.clone(),
                     reference: ask.reference.clone()?,
-                    done: ask.done.clone(),
+                    event: Event::Session(ask.kind),
+                    goal: false,
+                    done: Some(ask.done.clone()),
                 })
             })
             .collect()
     } else {
         Vec::new()
     };
+    let mut native: Vec<NativeAsk> = native;
+    if reachable_scope {
+        // A finished or failed session. Its reference only tells two alerts
+        // apart: nothing is looked up by it.
+        for change in &changes {
+            let (Some(thread), Some(kind)) = (&change.thread, change.event) else {
+                continue;
+            };
+            if change.kind != "notification"
+                || !matches!(kind, NotificationKind::Finished | NotificationKind::Failed)
+            {
+                continue;
+            }
+            native.push(NativeAsk {
+                scope: scope.clone(),
+                reference: session_event_ref(thread, &c),
+                event: Event::Session(kind),
+                goal: change.goal_reached && kind == NotificationKind::Finished,
+                done: None,
+            });
+        }
+    }
     let mut notifications: Vec<_> = changes
         .into_iter()
         .filter(|change| change.kind == "notification")
@@ -972,6 +1112,17 @@ where
         });
     }
     Ok((Notices::Delta(c, payloads), native))
+}
+
+/// An opaque reference for a session event: a digest of the thread and the
+/// feed position that reported it.
+fn session_event_ref(thread: &str, cursor: &Cursor) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"ox.push_session_event.v1\0");
+    context.update(thread.as_bytes());
+    context.update(b"\0");
+    context.update(format!("{}:{}", cursor.epoch, cursor.seq).as_bytes());
+    B64.encode(context.finish())
 }
 
 // Push never materializes transcript bodies or tool output from a global subscription.
