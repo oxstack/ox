@@ -184,13 +184,13 @@ fi
 fcm_java="$pilot/java/dev/ox/mobile"
 for source in OXCloudMessaging.java OXCloudMessagingService.java \
     OXNotificationPermission.java OXNotificationPermissionActivity.java \
-    OXApprovalIntents.java; do
+    OXApprovalIntents.java OXApprovalNotice.java; do
     [[ -f "$fcm_java/$source" ]] || die "the pilot bridge is missing $source"
 done
 for source in "$fcm_java"/*.java; do
     case "$(basename "$source")" in
         OXCloudMessaging.java|OXCloudMessagingService.java|OXNotificationPermission.java|\
-        OXNotificationPermissionActivity.java|OXApprovalIntents.java) ;;
+        OXNotificationPermissionActivity.java|OXApprovalIntents.java|OXApprovalNotice.java) ;;
         *) die "unexpected pilot Java source: $(basename "$source")" ;;
     esac
 done
