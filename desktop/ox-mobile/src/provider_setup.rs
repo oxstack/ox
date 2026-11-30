@@ -40,8 +40,34 @@ pub(crate) struct ProviderView {
 pub(crate) struct ModelView {
     pub id: Option<String>,
     pub name: Option<String>,
+    pub alias: ModelAlias,
     pub context_window: Option<i64>,
     pub input_types: ModelInputTypes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelAlias {
+    Unset,
+    Text(String),
+    Retained,
+}
+
+impl ModelAlias {
+    fn read(value: Option<&Cell>) -> Self {
+        match value {
+            None => Self::Unset,
+            Some(Cell::Text(alias)) => Self::Text(alias.clone()),
+            Some(_) => Self::Retained,
+        }
+    }
+
+    pub(crate) fn editable_value(&self) -> Option<&str> {
+        match self {
+            Self::Unset => Some(""),
+            Self::Text(alias) => Some(alias),
+            Self::Retained => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +271,7 @@ fn view(provider: &ProviderRow, lossless_input_modalities: bool) -> ProviderView
             ModelView {
                 id: text(fields, Key::Id),
                 name: text(fields, Key::Name),
+                alias: ModelAlias::read(fields.get(&Key::Alias)),
                 context_window: match fields.get(&Key::ContextWindow) {
                     Some(Cell::Integer(value)) => Some(*value),
                     _ => None,
@@ -418,6 +445,7 @@ pub(crate) fn edit_static_model(
     name: &str,
     context: &str,
     input_types: Option<InputTypes>,
+    alias: Option<&str>,
 ) -> Result<protocol::Request, String> {
     let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
         return Err("Select a model with a visible ID.".into());
@@ -431,6 +459,16 @@ pub(crate) fn edit_static_model(
     }
     if context != original.context_window {
         fields.insert(Key::ContextWindow, context.map(Cell::Integer));
+    }
+    if let (Some(alias), Some(before)) = (alias, original.alias.editable_value())
+        && alias != before
+        && alias.trim() != before
+    {
+        let alias = alias.trim();
+        fields.insert(
+            Key::Alias,
+            (!alias.is_empty()).then(|| Cell::Text(alias.into())),
+        );
     }
     if let Some(input_types) = input_types
         && original
@@ -905,6 +943,7 @@ mod tests {
         let original = ModelView {
             id: Some("provider-model".into()),
             name: Some("Before".into()),
+            alias: ModelAlias::Unset,
             context_window: Some(42000),
             input_types: ModelInputTypes::Editable(InputTypes::TextAndImages),
         };
@@ -915,6 +954,7 @@ mod tests {
             "After",
             "42000",
             Some(InputTypes::TextAndImages),
+            None,
         )
         .unwrap();
         let protocol::Request::Edit {
@@ -938,8 +978,78 @@ mod tests {
         assert_eq!(model.id, model.original);
         assert_eq!(model.fields.len(), 1);
         assert!(matches!(&model.fields[&Key::Name], Some(Cell::Text(name)) if name == "After"));
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "42000", None).is_err());
-        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None).is_err());
+        assert!(
+            edit_static_model("r1", "fixture", &original, "Before", "42000", None, None).is_err()
+        );
+        assert!(edit_static_model("r1", "fixture", &original, "Before", "-3", None, None).is_err());
+    }
+
+    #[test]
+    fn an_alias_can_be_set_replaced_or_cleared_without_editing_other_fields() {
+        for (before, input, expected) in [
+            (
+                None,
+                " short-name ",
+                json!({"type":"text","value":"short-name"}),
+            ),
+            (
+                Some("old-name"),
+                "new-name",
+                json!({"type":"text","value":"new-name"}),
+            ),
+            (Some("old-name"), " ", Value::Null),
+        ] {
+            let original = ModelView {
+                id: Some("provider-model".into()),
+                name: None,
+                alias: before.map_or(ModelAlias::Unset, |alias| ModelAlias::Text(alias.into())),
+                context_window: None,
+                input_types: ModelInputTypes::OlderHost,
+            };
+            let request =
+                edit_static_model("r1", "fixture", &original, "", "", None, Some(input)).unwrap();
+            assert_eq!(model_fields(request), json!({"alias": expected}));
+        }
+    }
+
+    #[test]
+    fn private_and_unsupported_model_aliases_are_never_sent_back() {
+        let snapshot = registry(json!([{
+            "id": "fixture",
+            "fields": {},
+            "models": [
+                {"id": {"type": "text", "value": "private"}, "alias": {"type": "private"}},
+                {"id": {"type": "text", "value": "unsupported"}, "alias": {"type": "integer", "value": 7}},
+                {"id": {"type": "text", "value": "visible"}, "alias": {"type": "text", "value": "current"}},
+                {"id": {"type": "text", "value": "default"}}
+            ]
+        }]));
+        let rows = providers(&snapshot);
+        let models = &rows[0].models;
+        assert_eq!(models[2].alias.editable_value(), Some("current"));
+        assert_eq!(models[3].alias.editable_value(), Some(""));
+        for model in &models[..2] {
+            assert_eq!(model.alias.editable_value(), None);
+            let request = edit_static_model(
+                "r1",
+                "fixture",
+                model,
+                "New label",
+                "",
+                None,
+                Some("new-alias"),
+            )
+            .unwrap();
+            assert_eq!(
+                model_fields(request),
+                json!({"name":{"type":"text","value":"New label"}})
+            );
+        }
+        assert!(
+            edit_static_model("r1", "fixture", &models[2], "", "", None, Some(" current "))
+                .is_err()
+        );
+        assert!(edit_static_model("r1", "fixture", &models[3], "", "", None, Some("")).is_err());
     }
 
     #[test]
@@ -1077,6 +1187,7 @@ mod tests {
                     "New name",
                     "",
                     Some(choice),
+                    None,
                 )
                 .unwrap();
                 assert_eq!(
@@ -1117,6 +1228,7 @@ mod tests {
                 "",
                 "",
                 Some(after),
+                None,
             )
             .unwrap();
             assert_eq!(model_fields(request), json!({"input_modalities":expected}));

@@ -76,6 +76,7 @@ struct ModelEditor {
     target: ModelTarget,
     revision: String,
     name: Entity<InputState>,
+    alias: Option<Entity<InputState>>,
     context: Entity<InputState>,
     input_types: Option<InputTypes>,
     _subscriptions: Vec<Subscription>,
@@ -341,9 +342,14 @@ impl Providers {
                 .unwrap_or_default();
             context.update(cx, |input, cx| input.set_value(tokens, window, cx));
         }
-        let id_input = match &target {
-            ModelTarget::Existing(_) => None,
-            ModelTarget::New(input) => Some(input),
+        let (id_input, alias) = match &target {
+            ModelTarget::Existing(model) => (
+                None,
+                model.alias.editable_value().map(|alias| {
+                    cx.new(|cx| InputState::new(window, cx).default_value(alias.to_owned()))
+                }),
+            ),
+            ModelTarget::New(input) => (Some(input), None),
         };
         let input_types = match &target {
             ModelTarget::Existing(model) => model.input_types.choice(),
@@ -354,6 +360,7 @@ impl Providers {
         let subscriptions = [&name, &context]
             .into_iter()
             .chain(id_input)
+            .chain(alias.as_ref())
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
                     keyboard(event);
@@ -366,6 +373,7 @@ impl Providers {
             target,
             revision: revision.to_owned(),
             name,
+            alias,
             context,
             input_types,
             _subscriptions: subscriptions,
@@ -388,6 +396,7 @@ impl Providers {
         }
         let name = editor.name.read(cx).value();
         let context = editor.context.read(cx).value();
+        let alias = editor.alias.as_ref().map(|input| input.read(cx).value());
         let (request, notice) = match &editor.target {
             ModelTarget::Existing(original) => (
                 provider_setup::edit_static_model(
@@ -397,6 +406,7 @@ impl Providers {
                     name.as_ref(),
                     context.as_ref(),
                     editor.input_types,
+                    alias.as_deref(),
                 ),
                 format!(
                     "Updated {} on the host.",
@@ -665,6 +675,25 @@ impl Providers {
                 ))
             })
             .child(field("Display name", &editor.name, fields_disabled, cx))
+            .when(id_input.is_none(), |form| match &editor.alias {
+                Some(alias) => form
+                    .child(field("Model alias (optional)", alias, fields_disabled, cx))
+                    .child(hint(
+                        "Leave blank for the default provider/model alias.",
+                        cx,
+                    ))
+                    .when(
+                        matches!(&editor.target, ModelTarget::Existing(model)
+                            if model.alias.editable_value().is_some_and(|alias| !alias.is_empty())),
+                        |form| {
+                            form.child(hint(
+                                "Favorites and existing sessions keep the alias they saved.",
+                                cx,
+                            ))
+                        },
+                    ),
+                None => form.child(hint("The model alias is managed on the host.", cx)),
+            })
             .child(field(
                 "Context window (optional)",
                 &editor.context,
