@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, rgb,
+    Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{Disableable as _, button::ButtonVariants as _};
 use ox_host_web::client::{self, PairedClient};
@@ -500,6 +500,7 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                     .child(
                         button(("approve-pending", index), "Approve")
                             .flex_1()
+                            .h(px(arcade::PRIMARY_HEIGHT))
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Success);
@@ -517,6 +518,7 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                     .child(
                         button(("deny-pending", index), "Decline")
                             .danger()
+                            .h(px(arcade::PRIMARY_HEIGHT))
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Warning);

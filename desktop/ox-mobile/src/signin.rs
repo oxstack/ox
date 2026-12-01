@@ -3,11 +3,14 @@ use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap, remote,
     signin_policy::SignInRuntime,
+    turn_review,
 };
+#[cfg(target_os = "android")]
+use gpui::ClipboardItem;
 use gpui::{
-    AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px, rgb,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
@@ -589,14 +592,13 @@ impl Mobile {
                                 .child(
                                     button("copy-terminal-grant", "Copy command").on_click(
                                         cx.listener(move |app, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
+                                            copy_sign_in_text(
+                                                app,
+                                                &copy,
+                                                "Copied command.",
+                                                "Could not copy command.",
+                                                cx,
                                             );
-                                            app.notice = Some("Copied command.".into());
-                                            cx.notify();
                                         }),
                                     ),
                                 )
@@ -768,10 +770,13 @@ impl Mobile {
                     )
                     .child(button("copy-chatgpt-code", "Copy code").w_full().on_click(
                         cx.listener(move |app, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.notice = Some("Copied one-time code.".into());
-                            cx.notify();
+                            copy_sign_in_text(
+                                app,
+                                &copy,
+                                "Copied one-time code.",
+                                "Could not copy one-time code.",
+                                cx,
+                            );
                         }),
                     ));
         }
@@ -908,4 +913,26 @@ fn terminal_output(
         .overflow_y_scroll()
         .text_xs()
         .child(screen)
+}
+
+fn copy_sign_in_text(
+    app: &mut Mobile,
+    text: &str,
+    copied_notice: &'static str,
+    failed_notice: &'static str,
+    cx: &mut Context<Mobile>,
+) {
+    let ok = turn_review::write_clipboard(text);
+    #[cfg(target_os = "android")]
+    if ok {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    }
+    if ok {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        app.notice = Some(copied_notice.into());
+    } else {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        app.notice = Some(failed_notice.into());
+    }
+    cx.notify();
 }
