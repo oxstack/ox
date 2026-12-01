@@ -301,11 +301,19 @@ pub(crate) fn grant(
 /// The tool result a read worker receives when it asks to leave Plan mode.
 pub(crate) const PLAN_REPORT: &str = "OX: This worker has read access only and stays in Plan mode, so nothing will be implemented and no approval is coming. Do not call ExitPlanMode again. Reply now with your complete findings or plan as your final message: OX delivers that reply to the agent that started you.";
 
-/// Whether a request to leave Plan mode from this session is answered by the
-/// host instead of a person: the session is a worker whose ceiling is read, so
-/// leaving Plan mode could never be granted and its plan is its report.
-pub(crate) fn declines_plan_exit(origin: &Origin) -> bool {
-    origin.runtime == Runtime::Claude && origin.limits_children() == Some(Level::Read)
+/// Automatically return a read worker's plan only while the session and its
+/// last operator-selected mode are still bounded to read.
+pub(crate) fn declines_plan_exit(
+    origin: &Origin,
+    current: Option<Access>,
+    selected: Option<Access>,
+) -> bool {
+    origin.runtime == Runtime::Claude
+        && origin.limits_children() == Some(Level::Read)
+        && [current, selected]
+            .into_iter()
+            .flatten()
+            .all(|mode| Level::of(Runtime::Claude, mode) == Some(Level::Read))
 }
 
 /// Whether the parent agent may answer this worker request in place of the
@@ -766,6 +774,22 @@ mod tests {
 
     fn level(r: Result<modes::Resolved, String>) -> Result<(Level, Access), String> {
         r.map(|r| (r.level, r.access))
+    }
+
+    #[test]
+    fn read_plan_exits_follow_the_operators_confirmed_worker_mode() {
+        let origin = worker(Level::Read, Runtime::Claude);
+        assert!(declines_plan_exit(&origin, Some(Access::Plan), None));
+        assert!(!declines_plan_exit(
+            &origin,
+            Some(Access::AcceptEdits),
+            None
+        ));
+        assert!(!declines_plan_exit(
+            &origin,
+            Some(Access::Plan),
+            Some(Access::AcceptEdits)
+        ));
     }
 
     #[test]

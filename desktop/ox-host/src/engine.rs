@@ -2198,9 +2198,8 @@ impl Engine {
                     .retain(|id, _| live.store.asks().iter().any(|a| &a.id == id));
             }
         }
-        // A read worker asking to leave Plan mode has finished its plan, and no
-        // person could grant the exit within its ceiling. Answer it here so the
-        // worker reports instead of waiting for an operator.
+        // A worker still delegated only to read reports its plan. After the
+        // operator raises the worker, native plan exits return to normal approvals.
         let plan_exits: Vec<_> = live
             .store
             .asks()
@@ -2210,10 +2209,13 @@ impl Engine {
                     .claude_ask_tool(&ask.id)
                     .is_some_and(|(owner, tool)| {
                         tool == "ExitPlanMode"
-                            && self
-                                .workers
-                                .get(scope, owner)
-                                .is_some_and(|e| crate::workers::declines_plan_exit(&e.origin))
+                            && self.workers.get(scope, owner).is_some_and(|e| {
+                                crate::workers::declines_plan_exit(
+                                    &e.origin,
+                                    live.store.applied_access(Some(owner)),
+                                    live.store.claude_resume_access(owner),
+                                )
+                            })
                     })
             })
             .map(|ask| ask.id.clone())

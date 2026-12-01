@@ -134,9 +134,6 @@ def worker_cases(root, stack, binary, env, log):
         operator=Client(env["OX_HOST_SOCKET"])
         operator.open(worker_scope)
         operator.until(lambda f:f["type"]=="snapshot")
-        # The operator cannot raise a worker above its recorded read ceiling.
-        operator.act(worker_scope,"child-mode",{"set_access":[worker["id"],"bypass_permissions"]})
-        operator.until(lambda f:f["type"]=="error" and f["id"]=="child-mode" and "ceiling" in f["message"])
         def finished(frame):
             if pending:=ask(frame):
                 operator.act(worker_scope,uuid.uuid4().hex,{"answer_ask":[pending["id"],0]},pending["token"])
@@ -150,6 +147,13 @@ def worker_cases(root, stack, binary, env, log):
             return False
         operator.open(worker_scope)
         operator.until(finished)
+        # A person can raise an idle read worker. The earlier agent request for
+        # write from its read parent was refused by this same running host.
+        operator.act(worker_scope,"child-mode",{"set_access":[worker["id"],"accept_edits"]})
+        operator.until(lambda frame: any(c["kind"] == "session"
+                       and c["session"]["id"] == worker["id"]
+                       and c["session"]["detail"].get("access") == "accept_edits"
+                       for c in frame.get("changes", [])))
         operator.close()
         # The read worker's completion starts a second parent turn. A permission
         # change is valid once that turn finishes, including on a fast worker.
@@ -202,7 +206,7 @@ def worker_cases(root, stack, binary, env, log):
         assert report["actual_model"] == report["pinned_model"] == report["requested_model"] == expected, report
         assert report["billing"] == "subscription" and report["model_state"] == "confirmed", report
         client.close()
-    print("Stock Claude worker: launch above the parent's mode refused, host-owned read worker started in Plan and stamped with its parent, operator escalation above the ceiling refused.")
+    print("Stock Claude worker: launch above the parent's mode refused, host-owned read worker started in Plan and stamped with its parent, operator raised the idle worker above its starting mode.")
 
 
 def live_descendants(pid):
