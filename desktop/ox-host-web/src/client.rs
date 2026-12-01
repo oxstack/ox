@@ -12,7 +12,7 @@ use std::{io, os::unix::net::UnixStream, sync::OnceLock, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
 };
 
 const COOKIE: &str = "__Host-ox-device";
@@ -164,6 +164,14 @@ async fn checked(response: Result<Response, reqwest::Error>, denied: &str) -> io
     })?;
     status_result(response.status(), denied)?;
     Ok(response)
+}
+
+fn websocket_error(error: WebSocketError) -> io::Error {
+    match error {
+        WebSocketError::Io(error) => error,
+        WebSocketError::ConnectionClosed => io::Error::new(io::ErrorKind::UnexpectedEof, error),
+        _ => io::Error::other(error),
+    }
 }
 
 /// Preserve the kind of HTTP conflicts for callers that can recover from them.
@@ -834,13 +842,12 @@ impl PairedClient {
             tokio_tungstenite::connect_async(req).await
         };
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(12), connect)
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            .await?
+            .map_err(websocket_error)?;
         socket
             .send(Message::text(first.to_string()))
             .await
-            .map_err(io::Error::other)?;
+            .map_err(websocket_error)?;
         Ok(socket)
     }
 
@@ -953,6 +960,22 @@ impl PairedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_preserves_transport_errors_for_reconnecting_readers() {
+        let reset = WebSocketError::Io(io::ErrorKind::ConnectionReset.into());
+        assert_eq!(
+            websocket_error(reset).kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        let refused = WebSocketError::Http(Box::new(
+            tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .body(None)
+                .unwrap(),
+        ));
+        assert_eq!(websocket_error(refused).kind(), io::ErrorKind::Other);
+    }
 
     fn credential(key: &str, token: &str) -> Credential {
         serde_json::from_value(json!({

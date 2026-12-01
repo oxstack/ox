@@ -79,6 +79,7 @@ mod provider_setup;
 mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
+mod reconnect;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod remote;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
