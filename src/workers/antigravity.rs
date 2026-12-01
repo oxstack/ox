@@ -149,19 +149,23 @@ impl Service {
         let task = crate::upstream::redact(task, &secrets);
         let task = crate::upstream::redact(&task, std::slice::from_ref(&self.token));
         let message = json!({"event":"user","message":{"content":task}});
+        let mut args = vec![
+            "--model",
+            model,
+            "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ];
+        // A review of supplied excerpts cannot undo file edits or data sent by a tool.
+        // Let the host owner opt into their saved tool grants for consultations.
+        if std::env::var("OX_ANTIGRAVITY_REVIEW_PERMISSIONS").as_deref() != Ok("host") {
+            args.extend(["--settings", r#"{"toolPermission":"strict"}"#]);
+        }
         let (ok, bytes) = run(
             &program,
-            &[
-                "--model",
-                model,
-                "--disable-slash-commands",
-                "--settings",
-                r#"{"toolPermission":"strict"}"#,
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ],
+            &args,
             Some(format!("{message}\n")),
             WORKER_TIMEOUT,
         )

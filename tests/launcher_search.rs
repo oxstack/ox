@@ -758,7 +758,10 @@ if args == ["models"]:
     sys.exit()
 model = args[args.index("--model") + 1]
 assert "--disable-slash-commands" in args
-assert json.loads(args[args.index("--settings") + 1])["toolPermission"] == "strict"
+if os.path.exists(os.path.join(os.environ["HOME"], "expect-host-policy")):
+    assert "--settings" not in args
+else:
+    assert json.loads(args[args.index("--settings") + 1])["toolPermission"] == "strict"
 message, = sys.stdin.readlines()
 assert json.loads(message)["message"]["content"] == "Review this design.\nUse two bullets."
 if model == "missing":
@@ -770,10 +773,15 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"Cons
 "#,
     );
     for args in [["claude", "--native"], ["codex", "--chatgpt"]] {
-        let output = Command::new(binary())
+        let mut command = Command::new(binary());
+        command.env_clear();
+        if args[0] == "codex" {
+            fs::write(home.0.join("expect-host-policy"), "").unwrap();
+            command.env("OX_ANTIGRAVITY_REVIEW_PERMISSIONS", "host");
+        }
+        let output = command
             .args(args)
             .current_dir(&home.0)
-            .env_clear()
             .env("HOME", &home.0)
             .env("CODEX_HOME", &home.0)
             .env("GOOGLE_API_KEY", "fixture-must-not-leak")
