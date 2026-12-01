@@ -7,6 +7,7 @@ use super::{
     Mobile, RoutePick, Screen, SessionOpen, button, column, keyboard,
     route_selector::{ActionMode, RouteCallback},
     scroll,
+    scroll_rows::mobile_list,
 };
 use crate::{
     arcade::{self, Palette, Tone},
@@ -1047,7 +1048,7 @@ impl Mobile {
             self.sync_home_list();
         }
         let view = cx.weak_entity();
-        gpui::list(
+        mobile_list(
             self.projects_ui.home_list.list.clone(),
             move |index, window, cx| {
                 let Some(entity) = view.upgrade() else {
@@ -1056,8 +1057,6 @@ impl Mobile {
                 entity.read(cx).home_row(index, &entity, window, cx)
             },
         )
-        .min_h_0()
-        .flex_1()
     }
 
     fn shown_home_rows(&self) -> (&[HomeRow], usize) {
@@ -1148,6 +1147,7 @@ impl Mobile {
         let choose = support.scratch.then(|| {
             row().child(
                 button("new-thread-with", "New thread with…")
+                    .flex_1()
                     .disabled(busy)
                     .accessibility_label("Choose the harness and provider, then start a new thread")
                     .on_click(window.listener_for(entity, |app, _, window, cx| {

@@ -29,7 +29,7 @@ use crate::{
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _,
     IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder, px, relative, rgb,
 };
 #[cfg(target_os = "android")]
@@ -97,6 +97,9 @@ mod memory_view;
 mod projects_view;
 mod route_selector;
 pub(crate) mod scroll_rows;
+use scroll_rows::mobile_list;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+mod alignment_test;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 mod scroll_test;
 mod worker_launch;
@@ -1131,6 +1134,10 @@ impl Mobile {
             app.apply_appearance(cx);
             app.gallery_scene = Some(config.scene);
             app.screen = Screen::ArcadeGallery;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if alignment_test::start(&mut app, cx) {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -6722,7 +6729,7 @@ impl Mobile {
             self.sessions_revision = revision;
         }
         let view = cx.weak_entity();
-        list(self.sessions_list.list.clone(), move |index, window, cx| {
+        mobile_list(self.sessions_list.list.clone(), move |index, window, cx| {
             let Some(entity) = view.upgrade() else {
                 return div().into_any_element();
             };
@@ -6748,8 +6755,6 @@ impl Mobile {
                 div().into_any_element()
             }
         })
-        .min_h_0()
-        .flex_1()
     }
 
     fn sessions_header(
@@ -8601,21 +8606,15 @@ impl Mobile {
                     },
                 )))
             })
-            .child(
-                list(self.list.clone(), move |index, window, cx| {
-                    weak.upgrade().map_or_else(
-                        || div().into_any_element(),
-                        |app| {
-                            let view = app.read(cx);
-                            view.message_row(index, &app, window, cx)
-                        },
-                    )
-                })
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .flex_1(),
-            )
+            .child(mobile_list(self.list.clone(), move |index, window, cx| {
+                weak.upgrade().map_or_else(
+                    || div().into_any_element(),
+                    |app| {
+                        let view = app.read(cx);
+                        view.message_row(index, &app, window, cx)
+                    },
+                )
+            }))
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 let controls: Vec<AnyElement> = self
@@ -8966,16 +8965,15 @@ impl Mobile {
             return view.child("No matches in loaded messages.");
         }
         let view_handle = cx.weak_entity();
-        view.child(
-            list(self.find_list.list.clone(), move |index, window, cx| {
+        view.child(mobile_list(
+            self.find_list.list.clone(),
+            move |index, window, cx| {
                 let Some(entity) = view_handle.upgrade() else {
                     return div().into_any_element();
                 };
                 entity.read(cx).find_result_row(index, &entity, window)
-            })
-            .min_h_0()
-            .flex_1(),
-        )
+            },
+        ))
     }
 
     fn find_result_row(&self, index: usize, entity: &Entity<Self>, window: &Window) -> AnyElement {
@@ -9061,7 +9059,7 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        let message = match transcript.row(index) {
+        match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
                 .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
@@ -9074,8 +9072,7 @@ impl Mobile {
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
-        };
-        div().w_full().min_w_0().child(message).into_any_element()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

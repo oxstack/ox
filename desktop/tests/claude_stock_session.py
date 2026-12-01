@@ -118,6 +118,8 @@ class Provider(BaseHTTPRequestHandler):
                 {"question": "Which fruit?", "header": "Fruit", "multiSelect": True,
                  "options": [{"label": "Apple", "description": "An apple"},
                              {"label": "Pear", "description": "A pear"}]}]}}]
+        elif "<task-notification>" in prompt and "<status>completed</status>" in prompt:
+            output = [{"type": "text", "text": "Acknowledged the completed worker."}]
         elif "SUBAGENT" in prompt:
             output = [
                 {

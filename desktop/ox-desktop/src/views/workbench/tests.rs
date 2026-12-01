@@ -1088,7 +1088,6 @@ fn claude_workbench_session() {
         s.transcript(&fork)
             .is_some_and(|t| t.is_ready() && t.len() >= 2)
     });
-    let previous_fork_turn = a.store.last_result(&fork).map(|result| result.turn.clone());
     a.send("SUBAGENT from forked session");
     a.wait("nested Claude worker", |s| {
         s.threads()
@@ -1109,13 +1108,26 @@ fn claude_workbench_session() {
     });
     assert_eq!(a.store.selected(), Some(child.id.as_str()));
     a.act(Action::SelectThread(fork.clone()));
-    a.wait("fork turn and child task completed", |s| {
-        s.last_result(&fork).is_some_and(|result| {
-            result.outcome == SessionOutcome::Completed
-                && previous_fork_turn.as_deref() != Some(result.turn.as_str())
-        }) && s
-            .last_result(&child.id)
-            .is_some_and(|result| result.outcome == SessionOutcome::Completed)
+    // Stock Claude starts a separate parent turn for the background worker's
+    // notification. The original turn and child can both be idle before it starts.
+    a.wait("completed worker acknowledgment", |s| {
+        let (Some(parent), Some(result)) = (s.transcript(&fork), s.last_result(&fork)) else {
+            return false;
+        };
+        let acknowledged = (0..parent.len()).any(|i| {
+            let Some(Row::Message(key)) = parent.row(i) else {
+                return false;
+            };
+            key.turn == result.turn
+                && matches!(
+                    &parent.entry(key).unwrap().item,
+                    Item::AgentMessage { text, .. } if text == "Acknowledged the completed worker."
+                )
+        });
+        acknowledged
+            && result.outcome == SessionOutcome::Completed
+            && s.last_result(&child.id)
+                .is_some_and(|result| result.outcome == SessionOutcome::Completed)
             && !s.thread_busy(&fork)
             && !s.thread_busy(&child.id)
     });
