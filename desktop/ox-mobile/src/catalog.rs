@@ -233,7 +233,10 @@ impl Catalog {
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         let token = self.token;
-        let task = cx.background_spawn(async move { remote::watch_catalog(client) });
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn(async move {
+            remote::read_with_retry(executor, || remote::watch_catalog(client.clone())).await
+        });
         self.startup = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
