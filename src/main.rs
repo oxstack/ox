@@ -415,13 +415,18 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     }
     app.client_kind = client_kind;
     // Hosted parents can delegate across hosts on their own billing route.
-    let gateway = if host_lifetime::hosted() {
-        match workers::Relay::load(&codex_home).await? {
-            Some(relay) => {
-                Some(relay.attach(&args, &codex_home, client_kind, workers::Tools::Hosted)?)
-            }
-            None => None,
-        }
+    let tools = if host_lifetime::hosted() {
+        Some(workers::Tools::Hosted)
+    } else if workers::antigravity_installed() {
+        Some(workers::Tools::Consultation)
+    } else {
+        None
+    };
+    let gateway = if let Some(tools) = tools {
+        workers::Relay::load(&codex_home)
+            .await?
+            .map(|relay| relay.attach(&args, &codex_home, client_kind, tools))
+            .transpose()?
     } else {
         None
     };

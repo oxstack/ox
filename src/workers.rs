@@ -1,6 +1,8 @@
 //! Launch-scoped MCP tools for sending a task to an API model from a
 //! subscription session. The stock client retains its own inference and tools.
 
+mod antigravity;
+pub(crate) use antigravity::installed as antigravity_installed;
 mod jobs;
 mod picker;
 
@@ -54,7 +56,10 @@ impl Relay {
             return Ok(None);
         }
         let path = CodeoxConfig::path(home);
-        if !crate::host_lifetime::hosted() && !path.try_exists()? {
+        if !crate::host_lifetime::hosted()
+            && !path.try_exists()?
+            && antigravity::executable().is_none()
+        {
             return Ok(None);
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -72,12 +77,22 @@ impl Relay {
         home: &Path,
         client: ClientKind,
     ) -> Result<u8, RelayError> {
-        let (mcp, gateway) = self.attach(args, home, client, Tools::All)?;
+        let tools = if self.app.is_none()
+            && !crate::host_lifetime::hosted()
+            && !CodeoxConfig::path(home).try_exists()?
+        {
+            Tools::Consultation
+        } else {
+            Tools::All
+        };
+        let (mcp, gateway) = self.attach(args, home, client, tools)?;
         command.env(TOKEN_ENV, &gateway.token);
         command.args(mcp);
         command.args(args);
         crate::exempt_loopback_proxy(&mut command);
-        if gateway.service.app.get().is_some() || CodeoxConfig::path(home).is_file() {
+        if tools == Tools::Consultation {
+            eprintln!("ox: Ask Antigravity for a design review in this session.");
+        } else if gateway.service.app.get().is_some() || CodeoxConfig::path(home).is_file() {
             eprintln!(
                 "ox: API workers enabled. Ask for the ox model list or name an API model to delegate to."
             );
@@ -168,6 +183,17 @@ impl Relay {
 pub(crate) enum Tools {
     All,
     Hosted,
+    Consultation,
+}
+
+impl Tools {
+    fn allows(self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Hosted => name != "delegate_to_ox_model",
+            Self::Consultation => matches!(name, "ask_ox_antigravity" | "list_ox_models"),
+        }
+    }
 }
 
 pub(crate) struct Gateway {
@@ -648,24 +674,34 @@ impl Service {
             .filter(|s| valid_session(s))
             .map(str::to_owned)
             .or(header_session);
-        if method == "tools/call" {
+        if method == "tools/call" && self.tools != Tools::Consultation {
             self.observe(thread.as_deref()).await;
         }
         let thread = thread.as_deref();
         let result = match method {
-            "initialize" => initialize(params),
+            "initialize" => {
+                let mut info = initialize(params);
+                if self.tools == Tools::Consultation {
+                    info["instructions"] = json!(
+                        "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another."
+                    );
+                }
+                info
+            }
             "ping" => json!({}),
-            "tools/list" if self.tools == Tools::Hosted => {
+            "tools/list" => {
                 let mut all = tools();
                 if let Some(list) = all["tools"].as_array_mut() {
-                    list.retain(|t| t["name"] != "delegate_to_ox_model");
+                    list.retain(|tool| {
+                        self.tools.allows(tool["name"].as_str().unwrap_or_default())
+                    });
                 }
                 all
             }
-            "tools/list" => tools(),
             "tools/call"
-                if self.tools == Tools::Hosted
-                    && params["name"].as_str() == Some("delegate_to_ox_model") =>
+                if !self
+                    .tools
+                    .allows(params["name"].as_str().unwrap_or_default()) =>
             {
                 return rpc_error(id.clone(), -32602, "Unknown worker tool");
             }
@@ -679,6 +715,18 @@ impl Service {
                     Ok(filters) => tool_result(self.list_models(filters).await),
                     Err(_) => return rpc_error(id.clone(), -32602, "Invalid model list filters"),
                 },
+                Some("ask_ox_antigravity") => {
+                    match serde_json::from_value(params["arguments"].clone()) {
+                        Ok(input) => tool_result(self.ask_antigravity(input).await),
+                        Err(_) => {
+                            return rpc_error(
+                                id.clone(),
+                                -32602,
+                                "Provide an Antigravity model ID and a review task",
+                            );
+                        }
+                    }
+                }
                 Some("delegate_to_ox_model") => {
                     match serde_json::from_value(params["arguments"].clone()) {
                         Ok(task) => tool_result(self.delegate(task).await),
@@ -1063,6 +1111,21 @@ impl Service {
 
     async fn list_models(&self, filters: ListModels) -> Result<Value, String> {
         let query = filters.query.trim().to_lowercase();
+        let (agy_models, agy_error) = match antigravity::executable() {
+            Some(program) => match antigravity::models(&program, &query).await {
+                Ok(rows) => (rows, None),
+                Err(error) => (Vec::new(), Some(error)),
+            },
+            None => (
+                Vec::new(),
+                Some("Antigravity CLI is not installed on this host.".into()),
+            ),
+        };
+        if self.tools == Tools::Consultation {
+            return Ok(
+                json!({"antigravity_models": agy_models, "antigravity_models_error": agy_error}),
+            );
+        }
         let mut total = 0;
         let mut models = Vec::new();
         // Every listed model can run. The user's starred models come first, in
@@ -1144,6 +1207,8 @@ impl Service {
             (Vec::new(), None)
         };
         Ok(json!({
+            "antigravity_models": agy_models,
+            "antigravity_models_error": agy_error,
             "models": models,
             "subscription_models": subscription_models,
             "subscription_models_error": picker_error,
@@ -1230,7 +1295,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "serverInfo": {"name": SERVER, "version": crate::VERSION},
         "capabilities": {"tools": {}},
-        "instructions": "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. Use recall_ox_memory for saved user/project preferences or provider routing rules, and save_ox_memory to store durable preferences or facts.",
+        "instructions": "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For a requested Antigravity or Gemini Neon design consultation, search list_ox_models for neon (or the requested family), select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. Use recall_ox_memory for saved user/project preferences or provider routing rules, and save_ox_memory to store durable preferences or facts.",
     })
 }
 
@@ -1239,7 +1304,7 @@ fn tools() -> Value {
         "tools": [
             {
                 "name": "list_ox_models",
-                "description": "List ox API models, the signed-in Claude subscription's exact models, and detected subscription routes. models: API aliases with model, provider, auth (api_key), billing, starred (the user's favourites, listed first), context_window (tokens, null when unknown). subscription_models: exact Claude subscription models (model such as claude-fable-5-2, display_name, billing Claude subscription), read from the account's own model picker without running a turn; start one with start_ox_worker runtime claude and subscription_model, no model. subscriptions: runtime, account, main_client (this launch's client), worker_available (can run start_ox_worker without a model). query filters by alias, provider, runtime or model name, such as fable. Pages of API models hold 40 rows: when next_offset is not null, pass it as offset for more. Use a model alias for delegate_to_ox_model.",
+                "description": "List ox API models, the signed-in Claude subscription's exact models, and detected subscription routes. models: API aliases with model, provider, auth (api_key), billing, starred (the user's favourites, listed first), context_window (tokens, null when unknown). subscription_models: exact Claude subscription models (model such as claude-fable-5-2, display_name, billing Claude subscription), read from the account's own model picker without running a turn; start one with start_ox_worker runtime claude and subscription_model, no model. subscriptions: runtime, account, main_client (this launch's client), worker_available (can run start_ox_worker without a model). query filters by alias, provider, runtime or model name, such as fable. Pages of API models hold 40 rows: when next_offset is not null, pass it as offset for more. antigravity_models lists matching model IDs from the host Google account for ask_ox_antigravity. Use an API alias for delegate_to_ox_model.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1249,6 +1314,19 @@ fn tools() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": {"readOnlyHint": true, "openWorldHint": false},
+            },
+            {
+                "name": "ask_ox_antigravity",
+                "description": "Ask the official Antigravity agent on the host Google account for a one-turn design consultation or plan review. Include the question and relevant excerpts. The reply comes back here. Choose the requested model from list_ox_models.antigravity_models.",
+                "inputSchema": {
+                    "type":"object",
+                    "properties":{
+                        "model":{"type":"string","description":"Exact model ID from agy models."},
+                        "task":{"type":"string","description":"Review question and selected context, up to 96 KiB."}
+                    },
+                    "required":["model","task"],"additionalProperties":false
+                },
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}
             },
             {
                 "name": "delegate_to_ox_model",

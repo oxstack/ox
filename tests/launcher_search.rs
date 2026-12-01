@@ -729,3 +729,61 @@ fn an_old_codex_fails_the_launch_with_the_floor_and_its_own_error() {
     assert!(!stderr.contains("[Y/n]"), "{stderr}");
     assert!(!stderr.contains("alpha-secret"), "{stderr}");
 }
+
+#[test]
+fn a_subscription_session_can_consult_the_hosts_named_antigravity_model() {
+    let bin = TempDir::new("agy-consult-bin");
+    let home = TempDir::new("agy-consult-home");
+    for client in ["claude", "codex"] {
+        executable::write(
+            &bin.0.join(client),
+            include_str!("fixtures/antigravity_consult_client.py"),
+        );
+    }
+    fs::write(
+        home.0.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-token"}}"#,
+    )
+    .unwrap();
+    executable::write(
+        &bin.0.join("agy"),
+        r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+assert "OX_WORKER_SESSION" not in os.environ and "GOOGLE_API_KEY" not in os.environ
+assert os.getcwd() != os.environ["HOME"]
+if args == ["models"]:
+    print("gemini-4-neon-high    Gemini 4 Neon (High)")
+    print("gemini-4-carbon-low   Gemini 4 Carbon (Low)")
+    sys.exit()
+model = args[args.index("--model") + 1]
+assert "--disable-slash-commands" in args
+assert json.loads(args[args.index("--settings") + 1])["toolPermission"] == "strict"
+message, = sys.stdin.readlines()
+assert json.loads(message)["message"]["content"] == "Review this design.\nUse two bullets."
+if model == "missing":
+    print(json.dumps({"event":"result","result":{"status":"ERROR","error":"unknown model"}}))
+    sys.exit(1)
+assert model == "gemini-4-neon-high"
+print(json.dumps({"event":"init","init":{"model":model}}))
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"Consider keyboard navigation."}}))
+"#,
+    );
+    for args in [["claude", "--native"], ["codex", "--chatgpt"]] {
+        let output = Command::new(binary())
+            .args(args)
+            .current_dir(&home.0)
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("CODEX_HOME", &home.0)
+            .env("GOOGLE_API_KEY", "fixture-must-not-leak")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.0.display()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
