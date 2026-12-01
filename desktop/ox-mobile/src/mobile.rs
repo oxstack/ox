@@ -2097,6 +2097,7 @@ impl Mobile {
             self.start_thread_in = None;
             self.carry_draft = None;
         }
+        let leaving_route_pick = self.route_pick;
         if screen != Screen::Routes {
             self.route_pick = RoutePick::Folder;
         }
@@ -2205,13 +2206,16 @@ impl Mobile {
         if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
             self.worker_links = None;
         }
-        if screen == Screen::Conversation
-            && matches!(
-                self.screen,
-                Screen::Projects | Screen::Catalog | Screen::Sessions
-            )
-        {
-            self.conversation_back = self.screen;
+        if screen == Screen::Conversation {
+            match self.screen {
+                Screen::Projects | Screen::Catalog | Screen::Sessions => {
+                    self.conversation_back = self.screen;
+                }
+                Screen::Routes if leaving_route_pick == RoutePick::NewThread => {
+                    self.conversation_back = Screen::Projects;
+                }
+                _ => {}
+            }
         }
         self.screen = screen;
         if screen == Screen::Routes {
