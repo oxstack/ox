@@ -879,7 +879,29 @@ pub(crate) fn subscribe(
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
     scope.project =
         client::runtime()?.block_on(client.choose_project(&scope.project, &scope.route))?;
-    subscribe_link(Link::open(&client)?, scope, None)
+    resubscribe(&client, scope)
+}
+
+/// Reopen the already resolved scope without selecting a project again.
+pub(crate) fn resubscribe(
+    client: &PairedClient,
+    scope: Scope,
+) -> io::Result<(Session, Receiver<LinkEvent>)> {
+    subscribe_link(Link::open(client)?, scope, None)
+}
+
+/// Called on the background executor for idempotent host reads only.
+pub(crate) async fn read_with_retry<T>(
+    executor: gpui::BackgroundExecutor,
+    mut read: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    match read() {
+        Err(error) if crate::reconnect::transient(error.kind()) => {
+            executor.timer(Duration::from_secs(1)).await;
+            read()
+        }
+        result => result,
+    }
 }
 
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]

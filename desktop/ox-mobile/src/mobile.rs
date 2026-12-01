@@ -75,6 +75,7 @@ use crate::{
     drafts::{DraftKey, DraftStorage},
     file_change,
     preferences::EnterKey,
+    reconnect::Recovery,
 };
 
 #[cfg(target_os = "ios")]
@@ -190,6 +191,7 @@ impl RoutePick {
 
 enum SessionOpen {
     Normal,
+    Recover,
     Catalog(catalog::PendingOpen),
     Moved(MovedOpen),
     LinkedWorker(Box<linked_worker::Opening>),
@@ -544,6 +546,7 @@ pub(crate) struct Mobile {
     notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
+    recovery: Recovery,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     qr_scanning: bool,
@@ -997,6 +1000,7 @@ impl Mobile {
             notice: None,
             request: None,
             events: None,
+            recovery: Recovery::default(),
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
             qr_scanning: false,
@@ -1090,6 +1094,8 @@ impl Mobile {
                     }
                 }
                 app.sync_platform_appearance(cx);
+                app.recovery.activated();
+                cx.notify();
             }
         });
         app._subscriptions.push(appearance_changed);
@@ -2059,6 +2065,13 @@ impl Mobile {
             self.flush_drafts();
             self.image_picker.invalidate();
         }
+        if self.recovery == Recovery::Opening
+            && !matches!(screen, Screen::Sessions | Screen::Conversation)
+        {
+            self.request = None;
+            self.busy = false;
+            self.recovery = Recovery::Interrupted;
+        }
         self.session_actions.navigate();
         self.access_picker.navigate();
         self.conversation_tools_open = false;
@@ -2488,6 +2501,7 @@ impl Mobile {
             self.drafts.insert(key, drafts);
         }
         self.events = None;
+        self.recovery = Recovery::default();
         self.session = None;
         self.scope = None;
         self.host_terminal = None;
@@ -2691,7 +2705,10 @@ impl Mobile {
         };
         self.busy = true;
         self.error = None;
-        let task = cx.background_spawn(async move { remote::directory(client) });
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn(async move {
+            remote::read_with_retry(executor, || remote::directory(client.clone())).await
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, _window, cx| {
@@ -2824,6 +2841,8 @@ impl Mobile {
             self.error = None;
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
+        let recovering = matches!(intent, SessionOpen::Recover);
+        let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
             SessionOpen::Moved(opening) => {
@@ -2840,6 +2859,13 @@ impl Mobile {
             if switching_for_tap {
                 return remote::subscribe_approval(&client, subscribing)
                     .map(|(session, directory)| (session, Some((client, directory))));
+            }
+            if recovering {
+                return remote::read_with_retry(executor, || {
+                    remote::resubscribe(&client, subscribing.clone())
+                })
+                .await
+                .map(|subscription| (subscription, None));
             }
             if let Some((receipt, saved)) = target {
                 remote::subscribe_move(&receipt, &saved)
@@ -2927,6 +2953,9 @@ impl Mobile {
                 let ((mut session, incoming), target) = match result {
                     Ok(connection) => connection,
                     Err(error) => {
+                        if recovering {
+                            app.recovery = Recovery::Offline;
+                        }
                         if worker.is_some() {
                             app.linked_worker_unavailable(cx);
                             return;
@@ -3157,6 +3186,11 @@ impl Mobile {
                     app.sessions_list.scroll_to_start();
                 }
                 app.sessions_revision = None;
+                app.recovery = if recovering {
+                    Recovery::Reopened
+                } else {
+                    Recovery::Attached
+                };
                 app.session = Some(session);
                 app.last_route = Some(resolved.route.clone());
                 let start_thread = app.start_thread_in.take() == Some(resolved.project.clone());
@@ -3210,6 +3244,9 @@ impl Mobile {
                             .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)));
                         if app
                             .update_in(cx, |app, window, cx| {
+                                let transport_closed = events.iter().any(|event| {
+                                    matches!(event, ox_desk_core::links::LinkEvent::Closed { .. })
+                                });
                                 app.apply_move_control_reply(&events);
                                 let was_opening = app.store().is_some_and(Store::opening_thread);
                                 let old_selection =
@@ -3234,6 +3271,13 @@ impl Mobile {
                                     store.drain(events, Instant::now()).surfaces() & Changed::DRAFT
                                         != 0
                                 });
+                                if transport_closed
+                                    && app.store().is_some_and(|store| {
+                                        matches!(store.state(), Connection::Closed(_))
+                                    })
+                                {
+                                    app.recovery.transport_closed();
+                                }
                                 if let Some(reply) = handoff_reply {
                                     app.finish_handoff(reply, window, cx);
                                 }
@@ -4849,6 +4893,22 @@ impl Render for Mobile {
             self.publish_native_transcript();
         }
 
+        let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
+        if session_visible
+            && self.recovery == Recovery::Interrupted
+            && window.is_window_active()
+            && !self.busy
+            && let Some(scope) = self.scope.clone()
+        {
+            self.recovery = Recovery::Opening;
+            self.connect(scope, SessionOpen::Recover, window, cx);
+        }
+        let restoring_session =
+            session_visible && matches!(self.recovery, Recovery::Interrupted | Recovery::Opening);
+        let connecting_session = session_visible
+            && self
+                .store()
+                .is_some_and(|store| store.state() == &Connection::Connecting);
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::SessionDetails => ("Session details", Some(Screen::Conversation)),
@@ -4924,6 +4984,7 @@ impl Render for Mobile {
         };
         let palette = Palette::get(cx);
         let activity = match self.screen {
+            _ if restoring_session || connecting_session => Some((Scene::Loading, 0)),
             Screen::Conversation => self
                 .owner()
                 .and_then(|id| scene::live_for_thread(self.store()?, id)),
@@ -5148,7 +5209,13 @@ impl Render for Mobile {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(tone.color(palette)))
-                            .child(scene.label()),
+                            .child(if restoring_session {
+                                "Reconnecting to host…"
+                            } else if connecting_session {
+                                "Connecting to host…"
+                            } else {
+                                scene.label()
+                            }),
                     )
             });
         #[cfg(target_os = "ios")]
@@ -8086,10 +8153,10 @@ impl Mobile {
     }
 
     fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
+        if matches!(self.recovery, Recovery::Interrupted | Recovery::Opening) {
+            return div().into_any_element();
+        }
         let message = match self.store().map(Store::state) {
-            Some(Connection::Connecting) => {
-                return div().text_sm().child("Connecting…").into_any_element();
-            }
             Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
