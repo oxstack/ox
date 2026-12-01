@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder, rgb,
+    Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{Disableable as _, Selectable as _};
 use std::time::Duration;
@@ -197,12 +197,12 @@ impl Mobile {
                             && alerts.authorization == Some(AuthorizationStatus::NotDetermined),
                         |row| {
                             row.child(
-                                button("request-alert-permission", "Allow notifications").on_click(
-                                    cx.listener(|app, _, window, cx| {
+                                button("request-alert-permission", "Allow notifications")
+                                    .h(px(arcade::PRIMARY_HEIGHT))
+                                    .on_click(cx.listener(|app, _, window, cx| {
                                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                         app.set_alerts(Intent::On, window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                         },
                     )

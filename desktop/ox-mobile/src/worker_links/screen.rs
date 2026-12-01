@@ -5,7 +5,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
-    div, prelude::FluentBuilder as _, rgb,
+    div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _};
 use ox_desk_core::modes::Level;
@@ -259,6 +259,7 @@ fn incoming(
                 if pending { "Saving…" } else { action },
             )
             .w_full()
+            .h(px(arcade::PRIMARY_HEIGHT))
             .accessibility_label(format!("{action} for {}", link.label))
             .disabled(view.busy)
             .on_click(cx.listener(move |view, _, window, cx| {
