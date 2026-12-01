@@ -213,7 +213,10 @@ async fn check_claude_subscription(home: &Path) -> Result<(), RelayError> {
     Err(CLAUDE_SIGN_IN.into())
 }
 
-async fn launch_claude_subscription(args: &[OsString], home: &Path) -> Result<u8, RelayError> {
+pub(crate) async fn launch_claude_subscription(
+    args: &[OsString],
+    home: &Path,
+) -> Result<u8, RelayError> {
     launch_claude_subscription_with(args, home, None).await
 }
 

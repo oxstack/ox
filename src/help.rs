@@ -177,6 +177,7 @@ See https://developers.openai.com/api/docs/guides/chatgpt-api-credits.
 
 Claude subscription in Claude Code
   ox login claude [status]            Open Claude Code's native sign-in or check its account
+  ox claude --model MODEL -p \"Your task\"  Use a Claude model when no API provider is configured
   ox claude --native [args...]         Start Claude Code with its own settings
 
 Subscription sessions use your usual client profile. The installed clients manage
@@ -366,7 +367,8 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
                 );
                 if client == "claude" {
                     println!(
-                        "--client-classifier auto|ALIAS  Use an Anthropic model for separate Auto mode\n\
+                        "With a subscription and no API provider, use ox claude --model MODEL -p \"Your task\".\n\
+                         --client-classifier auto|ALIAS  Use an Anthropic model for separate Auto mode\n\
                          classifier requests. API usage may be billed."
                     );
                 }
