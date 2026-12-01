@@ -269,6 +269,11 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
             return Err("--client-classifier needs an ox API provider. Run ox setup first.".into());
         }
         if !args.is_empty() {
+            if matches!(client_kind, ClientKind::Claude)
+                && native::has_saved_account(client_kind, &codex_home)
+            {
+                return native::launch_claude_subscription(&args, &codex_home).await;
+            }
             return Err(NO_PROVIDER.into());
         }
         if let Some(code) = native::launch_if_signed_in(client_kind, &codex_home).await? {

@@ -268,6 +268,7 @@ fn native_sign_in_and_launch_use_stock_clients() {
             &capture.0,
             &fake_bin.0,
             &[
+                ("CLAUDE_CONFIG_DIR", home.0.to_str().unwrap()),
                 ("FAKE_CODEX_LOGIN_STATUS", status),
                 (
                     "FAKE_CLAUDE_STATUS",
@@ -297,6 +298,11 @@ fn native_sign_in_and_launch_use_stock_clients() {
         r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-token"}}"#,
     )
     .unwrap();
+    fs::write(
+        home.0.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"fixture-account"}}"#,
+    )
+    .unwrap();
     let cases: &[(&[&str], &str)] = &[
         (
             &["login", "chatgpt", "--device-auth"],
@@ -310,13 +316,27 @@ fn native_sign_in_and_launch_use_stock_clients() {
         (&["claude", "--native", "--continue"], "--continue\n"),
         // A new Claude session gets a session ID OX knows before the first turn.
         (&["claude", "--subscription"], "--session-id\n{uuid}\n"),
+        (
+            &[
+                "claude",
+                "--model",
+                "claude-fable-5-2",
+                "-p",
+                "Which model?",
+            ],
+            "--session-id\n{uuid}\n--model\nclaude-fable-5-2\n-p\nWhich model?\n",
+        ),
+        (
+            &["claude", "--resume", "8d273b20-2f06-48cf-96c4-49052445898a"],
+            "--resume\n8d273b20-2f06-48cf-96c4-49052445898a\n",
+        ),
     ];
     for &(args, forwarded) in cases {
         let output = run(args, "Logged in using ChatGPT");
         assert!(output.status.success(), "{:?}", output.stderr);
         let mut received = read(&capture.0.join("run-args"));
-        if args == ["claude", "--subscription"] {
-            // Even with no further arguments the launch carries the checked settings overlay.
+        let subscription = args[0] == "claude" && args[1] != "--native";
+        if subscription {
             let mut lines = received.splitn(3, '\n');
             assert_eq!(lines.next(), Some("--settings"));
             let overlay: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -335,7 +355,7 @@ fn native_sign_in_and_launch_use_stock_clients() {
             None => assert_eq!(received, forwarded),
         }
         let env = read(&capture.0.join("run-env"));
-        if args == ["login", "claude"] || args == ["claude", "--subscription"] {
+        if args == ["login", "claude"] || subscription {
             assert!(!env.contains("ANTHROPIC_BASE_URL="));
             assert!(!env.contains("ANTHROPIC_AUTH_TOKEN="));
             assert!(!env.contains("ANTHROPIC_PROFILE="));
