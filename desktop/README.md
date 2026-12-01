@@ -58,6 +58,8 @@ On the phone, **Sessions → ••• → Settings** opens the host’s **Accou
 
 **Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. On the phone, choose **Sessions → ••• → Host terminal** or open **••• → Project terminal** in a session. Review the program and folder, then tap **Run**. Commands are visible as you type. When the terminal switches off echo for a password prompt, OX masks the field. **Show** and **Hide** change the display on your phone for that prompt. Input goes directly to the terminal and stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
 
+Terminal processes keep the stock client configuration directories (`CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Store API keys for resumed sessions in OX Settings. The host keeps its shell credentials and control socket out of the terminal environment.
+
 To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal**. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
 
 ## Appearance and controls
