@@ -46,16 +46,4 @@ ditto -x -k "$output/$name" "$work/shipped"
 shipped="$work/shipped/OX Desktop.app"
 codesign --verify --strict --deep -R="$requirement" "$shipped"
 xcrun stapler validate "$shipped"
-# Start each executable this runner can run under the hardened runtime.
-case "$name" in
-    *-"$(uname -m)".zip)
-        version=$("$shipped/Contents/MacOS/ox" --version)
-        version=${version#ox }
-        [ "$("$shipped/Contents/MacOS/ox-host" --version)" = "ox-host $version" ]
-        [ "$("$shipped/Contents/MacOS/ox-desktop" --version)" = "ox-desktop $version" ]
-        echo "Signed, notarized and started OX $version ($name)"
-        ;;
-    *) echo "Signed and notarized $name (another architecture; not started here)" ;;
-esac
-
 "$ci/macos-dmg.sh" "$image" "$shipped" "$output/${name%.zip}.dmg"

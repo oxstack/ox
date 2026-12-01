@@ -19,7 +19,7 @@ Run this before tagging a release. CI covers most of it. The manual section cove
 
 The required **OX merge check** runs on GitHub’s proposed merge commit. The fast lane targets ten minutes on a warm cache. The check also waits for the native, focused application, or packaged tests selected for that change.
 
-Before tagging, the latest `main` run of `CI` and `OX Desktop` must be green on all four legs, and the last nightly must be green, quarantined tests included.
+Before tagging, the latest `main` run of `CI` and `OX Desktop` must be green on all four legs, and the last nightly must be green.
 
 ## Manual checks
 

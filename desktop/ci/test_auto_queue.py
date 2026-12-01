@@ -51,7 +51,7 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
                event=None, reason=None):
-        base = {"state": "open", "draft": False, "user": {"login": "maintainer"},
+        base = {"auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
                 "head": {"sha": HEAD, "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         base.update(pull or {})
@@ -81,7 +81,7 @@ class AutoQueue(unittest.TestCase):
             if reason:
                 env["AUTO_QUEUE_REASON"] = reason
             run = subprocess.run(["bash", str(SCRIPT), "38"], env=env, capture_output=True, text=True)
-            self.assertEqual(run.returncode, 1 if fail else 0, run.stderr)
+            self.assertEqual(run.returncode, 1 if fail or (pull or {}).get("auto_merge") else 0, run.stderr)
             calls = (tmp / "calls").read_text() if (tmp / "calls").exists() else ""
             return run.stdout.strip(), calls
 
@@ -89,6 +89,10 @@ class AutoQueue(unittest.TestCase):
         out, calls = self.decide()
         self.assertIn("queue:", out)
         self.assertIn(f"--auto --match-head-commit {HEAD}", calls)
+
+    def test_hold_fails_when_auto_merge_stays_on(self):
+        _, calls = self.decide(pull={"draft": True, "auto_merge": {"enabled_by": "maintainer"}})
+        self.assertIn("--disable-auto", calls)
 
     def test_a_read_that_fails_holds_and_fails_the_run(self):
         for file in ("pull.json", "comments.json", "threads.json"):
@@ -180,7 +184,7 @@ class AutoQueue(unittest.TestCase):
         out, calls = self.decide(comments=comments + [asked])
         self.assertIn("pr comment", calls)
 
-    def test_once_asked_a_finished_review_of_the_head_commit_queues(self):
+    def test_an_ordinary_review_cannot_stand_in_for_security(self):
         # Codex answers the request with a review of the head commit and may
         # leave its security entry at an earlier commit (seen on #39).
         asked = {"user": {"login": "maintainer", "type": "User"},
@@ -188,7 +192,7 @@ class AutoQueue(unittest.TestCase):
         asked["created_at"] = "2026-11-27T17:00:18Z"
         for state, updated, expected in (
                 ("running", "2026-11-27T17:00:33Z", "hold: no finished review"),
-                ("completed", "2026-11-27T17:01:40Z", "queue:"),
+                ("completed", "2026-11-27T17:01:40Z", "hold: no answer yet"),
                 # A review that was finished before the request is not its answer.
                 ("completed", "2026-11-27T16:59:00Z", "hold: no answer yet"),
                 ("completed", "2026-11-27T17:00:18Z", "hold: no answer yet")):

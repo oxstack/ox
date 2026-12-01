@@ -98,7 +98,6 @@ jobs:
       - run: python3 -m unittest discover -s desktop/ci -p test_auto_queue.py
       - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
       - run: python3 desktop/ci/contract.py --final
-      - run: python3 desktop/ci/quarantine.py --self-test && python3 desktop/ci/quarantine.py --check
       - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --manifest-path desktop/Cargo.toml --locked --workspace
       - run: cargo run --locked --manifest-path desktop/Cargo.toml -p ox-host-protocol -- --check

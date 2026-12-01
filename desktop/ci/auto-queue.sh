@@ -19,11 +19,8 @@
 #     security review marker.
 # Otherwise auto-merge is turned off. The security review runs by itself only
 # when a pull request opens, so a labelled pull request gets one asked for,
-# once per head commit, in a comment from the maintainer's token. Codex
-# answers such a request by reviewing the head commit again, and its state
-# comment may keep the security review at an earlier commit; so the answer
-# is awaited as a finished review of the head commit after the request, not
-# as a security entry for it. Anything this script cannot read counts
+# once per head commit, in a comment from the maintainer's token. A completed security entry for the current head is required.
+# Anything this script cannot read counts
 # as "not reviewed": a failed lookup or a change in the reviewer's comment
 # format stops automatic merges; it never lets one through.
 #
@@ -51,7 +48,7 @@ request=''
 comments=''
 labelled=''
 decide() {
-    local pr summary stated reviewed security asked threads blocking
+    local pr summary reviewed security asked threads blocking
     if ! pr="$(gh api "repos/${repo}/pulls/${number}")" || [ -z "${pr}" ]; then
         decision="hold: could not read the pull request"; return
     fi
@@ -80,8 +77,6 @@ decide() {
         '.[] | select(.login == $bot and .type == "Bot") | .body' <<< "${comments}" |
         grep -o 'codex-review-state:v1 [^>]*' | tail -n 1 |
         sed -e 's/^codex-review-state:v1 //' -e 's/ *--$//' -e 's/&#123;/{/g' -e 's/&#125;/}/g' || true)"
-    stated="$(jq -r --arg bot "${reviewer}[bot]" '[.[] | select(.login == $bot and .type == "Bot")
-        | select(.body | contains("codex-review-state:v1")) | .updated] | last // ""' <<< "${comments}")"
     # Before any hold below, so the two reviews run side by side. A security
     # review that finished with nothing to report leaves both findings fields
     # null, so only an explicit `true` counts as open.
@@ -100,9 +95,7 @@ decide() {
         'select(.code_review.commit_sha == $head and .code_review.status == "completed") | "yes"' \
         <<< "${summary:-null}" 2>/dev/null || true)"
     if [ "${reviewed}" != yes ]; then decision="hold: no finished review of ${head:0:7}"; return; fi
-    # The reviewer's state has to have changed since the request. A review
-    # that was already finished when the request went out is not its answer.
-    if [ -z "${security}" ] && [[ ! "${stated}" > "${asked}" ]]; then
+    if [ -z "${security}" ]; then
         decision="hold: no answer yet to the security review request for ${head:0:7}"; return
     fi
     case "${security}" in
@@ -147,7 +140,12 @@ case "${decision}" in
     # Bound to the commit that was judged: if a push landed since, GitHub
     # refuses, and that push's own run decides about the new commit.
     queue:*) [ -n "${removed}" ] || gh pr merge "${url}" --auto --match-head-commit "${head}" ;;
-    hold:*) gh pr merge "${url}" --disable-auto || true ;;
+    hold:*)
+        gh pr merge "${url}" --disable-auto || echo "::warning::Checking whether auto-merge is already off" >&2
+        if ! gh api "repos/${repo}/pulls/${number}" | jq -e 'has("auto_merge") and .auto_merge == null and .merged == false' > /dev/null; then
+            echo "::error::Could not confirm auto-merge is off for #${number}" >&2
+            exit 1
+        fi ;;
 esac
 
 # One comment that says where the pull request stands, written when it first

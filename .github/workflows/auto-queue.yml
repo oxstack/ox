@@ -52,6 +52,7 @@ jobs:
        github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
        github.event.comment.user.type == 'Bot')
     runs-on: ubuntu-24.04
+    environment: auto-queue
     timeout-minutes: 5
     env:
       NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
@@ -92,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN}" ]; then
-            echo "::error::AUTO_QUEUE_TOKEN is not set as a repository secret"
+            echo "::error::AUTO_QUEUE_TOKEN is not set in the main-only auto-queue environment"
             exit 1
           fi
           desktop/ci/auto-queue.sh "${NUMBER}"

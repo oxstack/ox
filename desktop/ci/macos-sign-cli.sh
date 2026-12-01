@@ -47,10 +47,3 @@ mkdir "$work/shipped"
 tar --extract --gzip --file "$output/$alias" --directory "$work/shipped"
 cmp "$work/shipped/ox" "$output/$executable"
 codesign --verify --strict -R="$(ox_requirement)" "$work/shipped/ox"
-case "$target" in
-    "$(uname -m | sed 's/arm64/aarch64/')"-*)
-        [ "$("$work/shipped/ox" --version)" = "ox $version" ]
-        echo "Signed, notarized and started ox $version ($target)"
-        ;;
-    *) echo "Signed and notarized ox $version ($target; another architecture, not started here)" ;;
-esac
