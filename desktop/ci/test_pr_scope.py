@@ -48,6 +48,11 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertTrue(flags["packages"] and flags["mac_package"])
                 self.assertFalse(flags["focused"])
 
+    def test_unrelated_cli_source_does_not_schedule_macos_or_mobile(self):
+        flags = lanes(["src/picker.rs"], False)
+        self.assertNotIn("macos-26", flags["focused"])
+        self.assertFalse(flags["mobile"])
+
     def test_macos_implements_the_desktop_platform_paths(self):
         for path in ("desktop/ox-desktop/src/platform.rs", "desktop/ox-desktop/src/platform/probe.rs",
                      "desktop/ox-desktop/src/terminal.rs"):

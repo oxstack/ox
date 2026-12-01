@@ -44,6 +44,7 @@ reviewer='chatgpt-codex-connector'
 # commit the merge request is bound to.
 decision=''
 head=''
+node=''
 request=''
 comments=''
 labelled=''
@@ -55,6 +56,7 @@ decide() {
     if [ "$(jq -r '.state' <<< "${pr}")" != open ]; then decision="skip: not open"; return; fi
     if [ "$(jq -r '.user.login' <<< "${pr}")" != "${maintainer}" ]; then decision="skip: not the maintainer's"; return; fi
     if [ "$(jq -r '.head.repo.full_name' <<< "${pr}")" != "${repo}" ]; then decision="skip: from another repository"; return; fi
+    node="$(jq -r .node_id <<< "${pr}")"
     head="$(jq -r '.head.sha' <<< "${pr}")"
     if [ "$(jq -r '.draft' <<< "${pr}")" != false ]; then decision="hold: draft"; return; fi
     if ! jq -e '.labels | map(.name) | index("full-ci")' <<< "${pr}" > /dev/null; then decision="hold: no full-ci label"; return; fi
@@ -139,7 +141,19 @@ fi
 case "${decision}" in
     # Bound to the commit that was judged: if a push landed since, GitHub
     # refuses, and that push's own run decides about the new commit.
-    queue:*) [ -n "${removed}" ] || gh pr merge "${url}" --auto --match-head-commit "${head}" ;;
+    queue:*)
+        if [ -z "${removed}" ]; then
+            # Enqueue only this reviewed SHA. A standing auto-merge request can survive a push.
+            if checks=$(gh pr checks "${url}" --required --json name,bucket) &&
+               jq -e 'any(.[]; .name == "OX merge check" and .bucket == "pass") and all(.[]; .bucket == "pass" or .bucket == "skipping")' <<< "${checks}" >/dev/null; then
+                entry=$(gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{mergeQueueEntry{id}}}}' --jq '.data.node.mergeQueueEntry.id // ""')
+                if [ -z "${entry}" ]; then
+                    gh api graphql -f id="${node}" -f sha="${head}" -f query='mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}' > /dev/null
+                fi
+            else
+                decision="hold: waiting for required checks on ${head:0:7}"
+            fi
+        fi ;;
     hold:*)
         gh pr merge "${url}" --disable-auto || echo "::warning::Checking whether auto-merge is already off" >&2
         if ! gh api "repos/${repo}/pulls/${number}" | jq -e 'has("auto_merge") and .auto_merge == null and .merged == false' > /dev/null; then
@@ -156,7 +170,7 @@ if [ -n "${removed}" ]; then
     status="**${removed}.** The run that tested it on top of \`main\` is in this pull request's checks: read the failed job there. It goes back in line with the next push, or when \`full-ci\` is removed and added again."
 elif [ "${labelled}" = yes ]; then
     case "${decision}" in
-        queue:*) status="**In line to merge.** Commit ${head:0:7} is reviewed with nothing blocking; it enters the merge queue when \`OX merge check\` passes." ;;
+        queue:*) status="**In line to merge.** Commit ${head:0:7} is reviewed with nothing blocking; it has entered the merge queue." ;;
         *"not the default branch") status="**Not in line to merge:** this pull request ${decision#hold: }. Change its base to \`main\` first; see \"Stacked pull requests\" in \`AGENTS.md\`." ;;
         *"finding"*) status="**Not in line to merge:** ${decision#hold: }. Fix or answer each one, resolve its thread, then comment \`@codex review\`." ;;
         "hold: could not read"*) status="**Not in line to merge:** the merge check ${decision#hold: }. See the failed Auto queue run." ;;

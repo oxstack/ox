@@ -27,7 +27,9 @@ def lanes(paths, full_ci):
     )
     # ox-desktop and the browser's real server share these local build inputs.
     shared = (*build_inputs, "desktop/ox-desk-core/src/*", "desktop/ox-pty/src/*", "desktop/ox-memory/src/*",
-              "src/*.rs", "desktop/ox-host-service/src/*",
+              "src/claude_models.rs", "src/claude_worker_contract.rs", "src/settings_protocol*",
+              "src/worker_checkout.rs", "src/desktop_state.rs", "src/update_preferences.rs",
+              "desktop/ox-host-service/src/*",
               ".github/workflows/ci.yml", "desktop/ci/pr_scope.py")
     mac_desktop = (*shared, "desktop/ox-desktop/*", "desktop/ox-host-service/src/*",
                    "desktop/ox-host-web/src/*", "src/version.rs")
