@@ -56,10 +56,11 @@ fn reported_ids(reply: serde_json::Value) -> Option<Vec<String>> {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod native {
     use super::{Target, reported_ids};
+    use crate::mobile::scroll_rows::mobile_list;
     use crate::providers::{ProviderView, Providers, button, column};
     use gpui::{
         AnyElement, App, AppContext as _, Context, Entity, IntoElement as _, ListAlignment,
-        ListState, ParentElement as _, Styled as _, Task, WeakEntity, Window, div, list, px,
+        ListState, ParentElement as _, Styled as _, Task, WeakEntity, Window, div, px,
     };
     use gpui_component::{
         ActiveTheme as _, Disableable as _,
@@ -271,16 +272,12 @@ mod native {
                     button("back-to-providers", "Back to providers")
                         .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
                 )
-                .child(
-                    list(self.list.clone(), move |index, _, cx| {
-                        screen.upgrade().map_or_else(
-                            || div().into_any_element(),
-                            |screen| screen.read(cx).row(index, &screen, cx),
-                        )
-                    })
-                    .min_h_0()
-                    .flex_1(),
-                )
+                .child(mobile_list(self.list.clone(), move |index, _, cx| {
+                    screen.upgrade().map_or_else(
+                        || div().into_any_element(),
+                        |screen| screen.read(cx).row(index, &screen, cx),
+                    )
+                }))
         }
     }
 }

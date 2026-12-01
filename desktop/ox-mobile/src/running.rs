@@ -11,13 +11,16 @@
 //! asked.
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, column, scroll_rows::ScrollRows},
+    mobile::{
+        Mobile, button, column,
+        scroll_rows::{ScrollRows, mobile_list},
+    },
     remote,
     session_end::{self, Target},
 };
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div, list, prelude::FluentBuilder as _, rgb,
+    Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::host_protocol::{ProcessView, Scope};
@@ -309,7 +312,7 @@ fn kind_label(kind: &str) -> &str {
 
 pub(crate) fn screen(app: &Mobile, cx: &Context<Mobile>) -> impl IntoElement {
     let view = cx.weak_entity();
-    list(app.running.list.list.clone(), move |index, window, cx| {
+    mobile_list(app.running.list.list.clone(), move |index, window, cx| {
         let Some(entity) = view.upgrade() else {
             return div().into_any_element();
         };
@@ -331,8 +334,6 @@ pub(crate) fn screen(app: &Mobile, cx: &Context<Mobile>) -> impl IntoElement {
                 },
             )
     })
-    .min_h_0()
-    .flex_1()
 }
 
 fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::Div {

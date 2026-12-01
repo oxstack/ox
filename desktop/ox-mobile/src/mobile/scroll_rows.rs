@@ -1,5 +1,31 @@
 //! Variable-height lists with a scrolling header and footer.
-use gpui::{FocusHandle, ListAlignment, ListState, px};
+use gpui::{
+    AnyElement, App, FocusHandle, IntoElement as _, List, ListAlignment, ListState,
+    ParentElement as _, Styled as _, Window, div, list, px,
+};
+
+/// GPUI measures each virtual row as a separate layout root. Give it the
+/// list's content width so cards stretch and text wraps or truncates inside.
+pub(crate) fn mobile_list(
+    state: ListState,
+    mut render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+) -> List {
+    list(state, move |index, window, cx| {
+        let row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(render_row(index, window, cx));
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let row = super::alignment_test::observe(index, row);
+        row.into_any_element()
+    })
+    .w_full()
+    .min_w_0()
+    .min_h_0()
+    .flex_1()
+}
 
 pub(crate) struct ScrollRows<K> {
     pub(crate) list: ListState,

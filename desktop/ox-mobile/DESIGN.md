@@ -53,6 +53,7 @@ and always pair color with visible text.
 
 - **Touch targets:** Every interactive control is at least `44pt` tall (`arcade::TOUCH_TARGET`),
   and primary CTAs / approval decisions are `48pt` (`arcade::PRIMARY_HEIGHT`).
+- **List alignment:** Use `mobile_list` for virtual lists. Headers, cards, and section rules share the viewport’s horizontal margins. Chips can keep their natural widths inside a wrapping row.
 - **Dynamic Type / Large text:** Never clip controls horizontally. Use `.min_w_0().truncate()`
   on single-line titles/paths, and `.flex_wrap()` on horizontal action/chip rows so
   small screens (320pt) at `Largest` text size stay usable.

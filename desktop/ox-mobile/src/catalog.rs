@@ -7,13 +7,16 @@ use crate::{
     arcade::{self, Palette, Tone},
     catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
-    mobile::{Mobile, button, column, keyboard, scroll_rows::ScrollRows},
+    mobile::{
+        Mobile, button, column, keyboard,
+        scroll_rows::{ScrollRows, mobile_list},
+    },
     remote::{self, CatalogEvent},
 };
 use gpui::{
     App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, list, prelude::FluentBuilder, px, rgb,
+    div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -354,6 +357,22 @@ impl Catalog {
         cx.notify();
     }
 
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(crate) fn seed_alignment_rows(
+        &mut self,
+        scope: Scope,
+        rows: Vec<SessionView>,
+        cx: &mut Context<Mobile>,
+    ) {
+        self.receive(
+            self.token,
+            vec![CatalogEvent::Live(Box::new(LiveCatalogEvent::Replace(
+                scope, rows,
+            )))],
+            cx,
+        );
+    }
+
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
         if token == self.token && matches!(self.state, State::Loading | State::Ready) {
             let _ = self.watch.take();
@@ -431,7 +450,7 @@ impl Catalog {
             self.rows_dirty = false;
         }
         let view = cx.weak_entity();
-        list(self.scrolling.list.clone(), move |index, window, cx| {
+        mobile_list(self.scrolling.list.clone(), move |index, window, cx| {
             let Some(entity) = view.upgrade() else {
                 return div().into_any_element();
             };
@@ -447,8 +466,6 @@ impl Catalog {
                 catalog.footer(&entity, window, cx)
             }
         })
-        .min_h_0()
-        .flex_1()
     }
 
     fn header(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
