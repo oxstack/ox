@@ -479,6 +479,7 @@ impl Catalog {
             for (index, (project, status)) in self.pinned_projects.iter().enumerate() {
                 let status = *status;
                 let id = project.id.clone();
+                let active_bg = arcade::pressed_card_bg(palette);
                 strip = strip.child(
                     arcade::card(palette)
                         .id(("pinned-project", index))
@@ -489,6 +490,9 @@ impl Catalog {
                         .px(px(12.))
                         .gap(px(4.))
                         .border_color(rgb(status_border(palette, status)))
+                        .active(move |style| {
+                            style.bg(rgb(active_bg)).border_color(rgb(palette.accent))
+                        })
                         .on_click(window.listener_for(entity, move |app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.open_defined_project(id.clone(), window, cx);
@@ -510,21 +514,39 @@ impl Catalog {
                 .child(arcade::section_rule(palette, "PINNED", cx))
                 .child(strip);
         }
-        view = view.child(keyboard_on_tap(
-            Input::new(&self.search),
-            self.search.read(cx).focus_handle(cx),
-        ));
+        let has_query = !self.search.read(cx).value().is_empty();
+        view = view.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                    Input::new(&self.search),
+                    self.search.read(cx).focus_handle(cx),
+                )))
+                .when(has_query, |row| {
+                    row.child(button("catalog-clear-search", "Clear").on_click(
+                        window.listener_for(entity, |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.catalog
+                                .search
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            app.catalog.reset_query();
+                            cx.notify();
+                        }),
+                    ))
+                }),
+        );
         match &self.state {
             State::Loading => {
                 return view
-                    .child(
-                        arcade::card(palette).child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(palette.muted))
-                                .child("Loading active sessions…"),
-                        ),
-                    )
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Accent,
+                        "LOADING",
+                        "Loading active sessions…",
+                        cx,
+                    ))
                     .into_any_element();
             }
             State::UpdateHost => {
@@ -555,13 +577,35 @@ impl Catalog {
                 }
                 if rows.is_empty() {
                     let searching = !self.search.read(cx).value().trim().is_empty();
+                    let filtered = self.filter != Filter::All || searching;
                     view = view.child(
-                        arcade::card(palette).child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(palette.muted))
-                                .child(catalog_rows::empty_message(self.filter, searching)),
-                        ),
+                        arcade::card(palette)
+                            .items_center()
+                            .py(px(16.))
+                            .when(!filtered, |card| card.child(arcade::ox(palette, 0, 2.)))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child(catalog_rows::empty_message(self.filter, searching)),
+                            )
+                            .when(filtered, |card| {
+                                card.child(
+                                    button("catalog-reset-filters", "Reset filters").on_click(
+                                        window.listener_for(entity, |app, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.catalog.set_filter(Filter::All);
+                                            app.catalog.search.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            app.catalog.reset_query();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
                     );
                 } else {
                     view = view.child(arcade::section_rule(
@@ -588,14 +632,16 @@ impl Catalog {
         let id = row.id.clone();
         let kind = arcade::cartridge_for_route(&scope.route);
         let disabled = self.pending.is_some();
+        let live = !row.waiting && row.status == "running";
         let border = if row.waiting {
             palette.warning
+        } else if live {
+            palette.success
         } else {
             palette.line
         };
         column().pb_2().child(
-            arcade::selectable_card(palette, false)
-                .id(("catalog-session", index))
+            arcade::tappable_card(("catalog-session", index), palette, false)
                 .border_color(rgb(border))
                 .on_click(window.listener_for(entity, move |app, _, window, cx| {
                     if !disabled {
@@ -620,12 +666,10 @@ impl Catalog {
                                 .child(row.title.clone()),
                         )
                         .when(row.waiting, |item| {
-                            item.child(arcade::status_pill(
-                                palette,
-                                Tone::Warning,
-                                "NEEDS APPROVAL",
-                                cx,
-                            ))
+                            item.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
+                        })
+                        .when(live, |item| {
+                            item.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
                         })
                         .child(
                             div()
@@ -697,6 +741,7 @@ impl Catalog {
                     .accessibility_label(filter.accessibility_label())
                     .disabled(pending)
                     .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.catalog.set_filter(filter);
                         cx.notify();
                     })),
@@ -717,6 +762,7 @@ impl Catalog {
                     .accessibility_label(sort.accessibility_label())
                     .disabled(pending)
                     .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.catalog.set_sort(sort);
                         cx.notify();
                     })),

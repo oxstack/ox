@@ -12,10 +12,9 @@ use crate::{
     route_picker::{self, BillingMode, PickerState},
 };
 use gpui::{
-    AppContext as _, Context, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, ElementId, Entity, Focusable as _, FontWeight, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -125,62 +124,65 @@ impl Mobile {
                     let cartridge = arcade::cartridge_for_route(&runtime.route(None));
                     let routes_for_click = routes_owned.clone();
                     let on_pick = on_pick.clone();
-                    arcade::selectable_card(p, active)
-                        .id(ElementId::from(format!("{prefix}-harness-{index}")))
-                        .min_w(px(104.))
-                        .flex_1()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if disabled {
-                                return;
-                            }
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            let changed = app.route_picker.state.runtime != Some(runtime);
-                            app.route_picker
+                    arcade::tappable_card(
+                        ElementId::from(format!("{prefix}-harness-{index}")),
+                        p,
+                        active,
+                    )
+                    .min_w(px(128.))
+                    .flex_1()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if disabled {
+                            return;
+                        }
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        let changed = app.route_picker.state.runtime != Some(runtime);
+                        app.route_picker
+                            .state
+                            .select_runtime(runtime, &routes_for_click);
+                        if changed {
+                            app.route_picker.clear_search(window, cx);
+                        }
+                        if mode == ActionMode::SelectSingle
+                            && app
+                                .route_picker
                                 .state
-                                .select_runtime(runtime, &routes_for_click);
-                            if changed {
-                                app.route_picker.clear_search(window, cx);
-                            }
-                            if mode == ActionMode::SelectSingle
-                                && app
-                                    .route_picker
-                                    .state
-                                    .resolved_billing(&routes_for_click, runtime)
-                                    == BillingMode::Subscription
-                                && let Some(sub) =
-                                    route_picker::subscription_route(&routes_for_click, runtime)
-                            {
-                                on_pick(app, sub, window, cx);
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .min_w_0()
-                                .child(arcade::cartridge(p, cartridge, active))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.fg))
-                                        .child(runtime.name()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pl(px(22.))
-                                .min_w_0()
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(rgb(if active { p.accent } else { p.muted }))
-                                .child(summary),
-                        )
+                                .resolved_billing(&routes_for_click, runtime)
+                                == BillingMode::Subscription
+                            && let Some(sub) =
+                                route_picker::subscription_route(&routes_for_click, runtime)
+                        {
+                            on_pick(app, sub, window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(p, cartridge, active))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.fg))
+                                    .child(runtime.name()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(if active { p.accent } else { p.muted }))
+                            .child(summary),
+                    )
                 }),
         );
         view = view
@@ -258,50 +260,48 @@ impl Mobile {
                     let pick_route = route.clone();
                     let on_pick = on_pick.clone();
                     view = view.child(
-                        arcade::selectable_card(p, is_selected)
-                            .id(ElementId::from(format!("{prefix}-sub-route")))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if disabled {
-                                    return;
-                                }
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                on_pick(app, pick_route.clone(), window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w_0()
-                                    .child(arcade::cartridge(p, cartridge, true))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(p.fg))
-                                            .child(label),
-                                    )
-                                    .when(marked, |row| {
-                                        row.child(arcade::status_pill(
-                                            p,
-                                            Tone::Accent,
-                                            "DEFAULT",
-                                            cx,
-                                        ))
-                                    })
-                                    .child(Self::route_trailing(p, mode, is_selected, cx)),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(22.))
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(subtitle),
-                            ),
+                        arcade::tappable_card(
+                            ElementId::from(format!("{prefix}-sub-route")),
+                            p,
+                            is_selected,
+                        )
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if disabled {
+                                return;
+                            }
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            on_pick(app, pick_route.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(p, cartridge, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.fg))
+                                        .child(label),
+                                )
+                                .when(marked, |row| {
+                                    row.child(arcade::status_pill(p, Tone::Accent, "DEFAULT", cx))
+                                })
+                                .child(Self::route_trailing(p, mode, is_selected, cx)),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.))
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(subtitle),
+                        ),
                     );
                 }
             }
@@ -353,6 +353,7 @@ impl Mobile {
                         .selected(active_provider.is_none())
                         .disabled(disabled)
                         .on_click(cx.listener(|app, _, _, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.route_picker.state.select_provider(None);
                             cx.notify();
                         })),
@@ -369,6 +370,7 @@ impl Mobile {
                             .disabled(disabled)
                             .on_click(cx.listener(
                                 move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     app.route_picker
                                         .state
                                         .select_provider(Some(provider_click.clone()));
@@ -469,8 +471,7 @@ impl Mobile {
         let is_selected = selected.contains(&item.route);
         let marked = self.route_default_mark(&item.route);
         let route = item.route;
-        arcade::selectable_card(p, is_selected)
-            .id(id)
+        arcade::tappable_card(id, p, is_selected)
             .on_click(cx.listener(move |app, _, window, cx| {
                 if disabled {
                     return;
@@ -542,7 +543,20 @@ impl Mobile {
             (ActionMode::ToggleMulti, true) => {
                 arcade::status_pill(p, Tone::Success, "ALLOWED", cx).into_any_element()
             }
-            (ActionMode::SelectSingle | ActionMode::ToggleMulti, false) => div().into_any_element(),
+            (ActionMode::SelectSingle, false) => div()
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child(SharedString::from("○"))
+                .into_any_element(),
+            (ActionMode::ToggleMulti, false) => div()
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child(SharedString::from("☐"))
+                .into_any_element(),
         }
     }
 }

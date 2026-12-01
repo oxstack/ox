@@ -29,7 +29,7 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity
             android:name="dev.ox.mobile.OXQrScannerActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:windowSoftInputMode="stateAlwaysHidden" />

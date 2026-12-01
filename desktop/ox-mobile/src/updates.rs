@@ -113,34 +113,52 @@ fn channel_label(channel: Channel) -> &'static str {
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let busy = app.updates.busy;
     let load_error = app.updates.load_error.clone();
     let failed = load_error.is_some();
     let status = app.updates.status.clone();
     scroll("host-updates")
-        .child(
-            button(
-                "refresh-host-updates",
-                if busy {
-                    "Refreshing…"
-                } else {
-                    "Refresh status"
-                },
+        .when(!failed, |view| {
+            view.child(
+                button(
+                    "refresh-host-updates",
+                    if busy {
+                        "Refreshing…"
+                    } else {
+                        "Refresh status"
+                    },
+                )
+                .w_full()
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    refresh(app, window, cx);
+                })),
             )
-            .disabled(busy)
-            .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
-        )
+        })
         .when_some(load_error, |view, error| {
-            let palette = Palette::get(cx);
             view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
                 .child(
                     arcade::primary_keycap(button("retry-host-updates", "Try again"), palette)
+                        .w_full()
                         .disabled(busy)
-                        .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            refresh(app, window, cx);
+                        })),
                 )
         })
+        .when(status.is_none() && busy && !failed, |view| {
+            view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "LOADING",
+                "Checking update status on the host…",
+                cx,
+            ))
+        })
         .when(status.is_none() && !busy && !failed, |view| {
-            let palette = Palette::get(cx);
             view.child(
                 arcade::card(palette).child(
                     div()
@@ -208,6 +226,7 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
                 .disabled(busy)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if current_mode != mode {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         perform(app, window, cx, Command::SetMode { mode });
                     }
                 })),
@@ -224,19 +243,26 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
                     .disabled(busy)
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if current_channel != channel {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             perform(app, window, cx, Command::SetChannel { channel });
                         }
                     }))
             }),
     );
-    let schedule = if status.scheduled {
+    let scheduled = status.scheduled;
+    let schedule = if scheduled {
         Command::Cancel
     } else {
         Command::UpdateWhenIdle
     };
+    let schedule_btn = if scheduled {
+        button("update-when-idle", "Cancel scheduled update").w_full()
+    } else {
+        arcade::primary_keycap(button("update-when-idle", "Update when idle"), palette).w_full()
+    };
     card.child(arcade::section_rule(palette, "RELEASE CHANNEL", cx))
         .child(channels)
-        .when(status.scheduled, |card| {
+        .when(scheduled, |card| {
             card.child(arcade::banner(
                 palette,
                 Tone::Warning,
@@ -246,17 +272,15 @@ fn card(status: &Status, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
             ))
         })
         .child(
-            button(
-                "update-when-idle",
-                if status.scheduled {
-                    "Cancel scheduled update"
-                } else {
-                    "Update when idle"
-                },
-            )
-            .disabled(busy)
-            .on_click(cx.listener(move |app, _, window, cx| {
-                perform(app, window, cx, schedule);
-            })),
+            schedule_btn
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(if scheduled {
+                        arcade::haptics::Haptic::Light
+                    } else {
+                        arcade::haptics::Haptic::Medium
+                    });
+                    perform(app, window, cx, schedule);
+                })),
         )
 }

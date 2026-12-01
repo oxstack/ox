@@ -213,9 +213,21 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .child(arcade::section_rule(palette, "TOKEN USAGE", cx))
             .child(
                 arcade::card(palette)
-                    .child(metric("Total tokens", tokens.total.to_string(), cx))
-                    .child(metric("Input", tokens.input.to_string(), cx))
-                    .child(metric("Output", tokens.output.to_string(), cx)),
+                    .child(metric(
+                        "Total tokens",
+                        session_usage::format_count(tokens.total),
+                        cx,
+                    ))
+                    .child(metric(
+                        "Input",
+                        session_usage::format_count(tokens.input),
+                        cx,
+                    ))
+                    .child(metric(
+                        "Output",
+                        session_usage::format_count(tokens.output),
+                        cx,
+                    )),
             );
     } else {
         view = view.child(arcade::card(palette).child(muted(

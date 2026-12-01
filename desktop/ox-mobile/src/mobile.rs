@@ -3,7 +3,7 @@ use crate::android_qr as qr;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
 use crate::arcade::{
-    self, Palette, Tone,
+    self, Palette, TabIcon, Tone,
     runner::Runner,
     scene::{self, Scene},
 };
@@ -387,6 +387,7 @@ pub(crate) struct Mobile {
     _text_scale_events: Task<()>,
     enter_key: EnterKey,
     enter_key_back: Screen,
+    conversation_back: Screen,
     before_test: Screen,
     probe: Option<Entity<Probe>>,
     pub(crate) catalog: catalog::Catalog,
@@ -543,7 +544,7 @@ pub(crate) struct Mobile {
     /// Holds the opaque local identity for the locked revalidation; never
     /// displayed.
     damaged_pairing: Option<remote::DamagedPairing>,
-    notice: Option<String>,
+    pub(crate) notice: Option<String>,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
@@ -884,6 +885,7 @@ impl Mobile {
             _text_scale_events: text_scale_events,
             enter_key,
             enter_key_back: Screen::Pair,
+            conversation_back: Screen::Sessions,
             before_test: Screen::Pair,
             probe: None,
             catalog,
@@ -1083,6 +1085,10 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
+                #[cfg(target_os = "ios")]
+                if arcade::refresh_ios_motion(cx) {
+                    app.arcade_runner.update(cx, Runner::motion_changed);
+                }
                 #[cfg(target_os = "android")]
                 {
                     app.sync_android_text_size(cx);
@@ -2104,6 +2110,7 @@ impl Mobile {
             self.start_thread_in = None;
             self.carry_draft = None;
         }
+        let leaving_route_pick = self.route_pick;
         if screen != Screen::Routes {
             self.route_pick = RoutePick::Folder;
         }
@@ -2182,11 +2189,6 @@ impl Mobile {
         if self.screen == Screen::Connection && screen != Screen::Connection {
             self.host_connection.reset();
         }
-        // The connection status follows a live link. Leaving the screen closes
-        // it, so no later sample lands on another screen.
-        if self.screen == Screen::Connection && screen != Screen::Connection {
-            self.host_connection.reset();
-        }
         // An update reply belongs to the screen that asked. Leaving it drops
         // the wait, and coming back asks the host again.
         if self.screen == Screen::Updates && screen != Screen::Updates {
@@ -2216,6 +2218,17 @@ impl Mobile {
         }
         if self.screen == Screen::WorkerLinks && screen != Screen::WorkerLinks {
             self.worker_links = None;
+        }
+        if screen == Screen::Conversation {
+            match self.screen {
+                Screen::Projects | Screen::Catalog | Screen::Sessions => {
+                    self.conversation_back = self.screen;
+                }
+                Screen::Routes if leaving_route_pick == RoutePick::NewThread => {
+                    self.conversation_back = Screen::Projects;
+                }
+                _ => {}
+            }
         }
         self.screen = screen;
         if screen == Screen::Routes {
@@ -4050,6 +4063,8 @@ impl Mobile {
         // A refused send put the draft back in memory; save it again.
         self.flush_drafts();
         if sent {
+            #[cfg(target_os = "android")]
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.list.scroll_to_end();
         }
     }
@@ -4817,22 +4832,40 @@ fn key_transfer_row(
     chosen: bool,
     disabled: bool,
     cx: &mut Context<Mobile>,
-) -> gpui::Div {
+) -> impl IntoElement {
     let palette = Palette::get(cx);
     let selection = row.selection();
-    let mut card = arcade::card(palette)
+    let interactive = !disabled && row.available;
+    let card_selection = selection.clone();
+    let mut card = arcade::tappable_card(("key-transfer-card", index), palette, chosen)
         .gap(px(4.))
         .child(
-            Checkbox::new(("key-transfer-row", index))
-                .label(row.label())
-                .checked(chosen)
-                .disabled(disabled || !row.available)
-                .on_change(cx.listener(move |app, checked: &bool, _, cx| {
-                    app.set_key_transfer_choice(selection.clone(), *checked, cx);
-                })),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .child(
+                    Checkbox::new(("key-transfer-row", index))
+                        .label(row.label())
+                        .checked(chosen)
+                        .disabled(!interactive)
+                        .on_change(cx.listener(move |app, checked: &bool, _, cx| {
+                            cx.stop_propagation();
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.set_key_transfer_choice(selection.clone(), *checked, cx);
+                        })),
+                )
+                .when(!row.available, |header| {
+                    header.child(arcade::status_pill(palette, Tone::Error, "UNAVAILABLE", cx))
+                }),
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .text_color(rgb(palette.muted))
                 .child(row.key.scope.clone()),
@@ -4843,13 +4876,11 @@ fn key_transfer_row(
                 .text_color(rgb(palette.muted))
                 .child(row.status.clone()),
         );
-    if !row.available {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(rgb(palette.error))
-                .child("Unavailable on this destination"),
-        );
+    if interactive {
+        card = card.on_click(cx.listener(move |app, _, _, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.set_key_transfer_choice(card_selection.clone(), !chosen, cx);
+        }));
     }
     card
 }
@@ -4904,79 +4935,66 @@ impl Render for Mobile {
             self.publish_native_transcript();
         }
 
-        let (title, back) = match self.screen {
-            Screen::Usage => ("Usage", Some(Screen::Conversation)),
-            Screen::SessionDetails => ("Session details", Some(Screen::Conversation)),
-            Screen::Model => ("Conversation model", Some(Screen::Conversation)),
-            Screen::Pair => ("OX Mobile", self.pair_back),
-            Screen::FindTranscript => ("Find in conversation", Some(Screen::Conversation)),
-            Screen::Appearance => ("Appearance", Some(self.appearance_back)),
-            Screen::TextSize => ("Text size", Some(self.text_size_back)),
-            Screen::EnterKey => ("Hardware Enter key", Some(self.enter_key_back)),
-            Screen::Projects => ("Home", None),
-            Screen::Project => ("Project", Some(Screen::Projects)),
-            Screen::NewProject => ("New project", Some(Screen::Projects)),
-            Screen::AddToProject => ("Add to project", Some(Screen::Projects)),
-            // Without an open host the list came from removing one, so there
-            // is no project screen to go back to; every row still opens.
-            Screen::Hosts => (
-                "Paired hosts",
-                self.client.is_some().then_some(Screen::Projects),
-            ),
-            Screen::Folders => ("Choose a folder", Some(self.folders_back())),
-            Screen::Routes => (self.route_pick.title(), Some(self.route_pick.back())),
-            Screen::ProjectMemory => ("OX Memory", Some(Screen::Conversation)),
-            Screen::Catalog => (
-                "Activity",
-                self.client.is_none().then_some(Screen::Projects),
-            ),
-            Screen::Sessions => ("Sessions", Some(Screen::Projects)),
-            Screen::Conversation => ("Conversation", Some(Screen::Sessions)),
-            Screen::TurnReview => ("Turn review", Some(Screen::Conversation)),
-            Screen::StarredModels => ("Starred models", Some(Screen::Settings)),
-            Screen::Terminal => (
-                self.host_terminal
-                    .as_ref()
-                    .map_or("Terminal", |terminal| terminal.read(cx).title()),
-                Some(self.host_terminal_back),
-            ),
-            Screen::WorkerLaunch => ("Start worker", Some(Screen::Conversation)),
-            Screen::Handoff => ("Continue in…", Some(Screen::Conversation)),
-            Screen::MoveDestinations => ("Move destinations", Some(Screen::Conversation)),
-            Screen::WorkerLinks => ("Worker links", Some(Screen::Settings)),
-            Screen::LinkedWorkers => ("Workers", Some(Screen::Conversation)),
-            Screen::Settings => (
-                "Host settings",
-                self.client.is_none().then_some(Screen::Projects),
-            ),
-            Screen::Connection => ("Host connection", Some(Screen::Settings)),
-            Screen::ChatGpt => ("Sign in to ChatGPT", Some(Screen::Settings)),
-            Screen::KeyTransfer => ("Review key transfer", Some(Screen::Settings)),
-            Screen::Devices => ("Paired devices", Some(Screen::Settings)),
-            Screen::Updates => ("Host updates", Some(Screen::Settings)),
-            Screen::HostDetails => ("Host details", Some(Screen::Settings)),
-            Screen::AdvancedConfiguration => (
-                "Advanced configuration",
-                self.advanced_configuration
-                    .as_ref()
-                    .is_none_or(|view| !view.read(cx).editing())
-                    .then_some(Screen::Settings),
-            ),
-            Screen::Running => ("Running processes", Some(Screen::Settings)),
-            Screen::Claude => ("Sign in to Claude Code", Some(Screen::Settings)),
-            Screen::Antigravity => ("Sign in to Antigravity", Some(Screen::Settings)),
-            Screen::Providers => ("Providers", Some(Screen::Settings)),
-            Screen::InputTest => ("Input test", Some(self.before_test)),
-            Screen::ArcadeGallery => (
-                self.gallery_scene
-                    .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
-                match self.gallery_scene {
-                    Some(arcade::gallery::GalleryScene::Projects) => None,
-                    _ => Some(Screen::Projects),
-                },
-            ),
-            Screen::ProviderKeys => ("API keys", Some(Screen::Settings)),
+        let title = match self.screen {
+            Screen::Usage => "Usage",
+            Screen::SessionDetails => "Session details",
+            Screen::Model => "Conversation model",
+            Screen::Pair => "OX Mobile",
+            Screen::FindTranscript => "Find in conversation",
+            Screen::Appearance => "Appearance",
+            Screen::TextSize => "Text size",
+            Screen::EnterKey => "Hardware Enter key",
+            Screen::Projects => "Home",
+            Screen::Project => "Project",
+            Screen::NewProject => "New project",
+            Screen::AddToProject => "Add to project",
+            Screen::Hosts => "Paired hosts",
+            Screen::Folders => "Choose a folder",
+            Screen::Routes => self.route_pick.title(),
+            Screen::ProjectMemory => "OX Memory",
+            Screen::Catalog => "Activity",
+            Screen::Sessions => "Sessions",
+            Screen::Conversation => self
+                .owner()
+                .and_then(|id| {
+                    self.store()?
+                        .threads()
+                        .iter()
+                        .find(|thread| thread.id == id)
+                        .map(|thread| thread.title())
+                })
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("New conversation"),
+            Screen::TurnReview => "Turn review",
+            Screen::StarredModels => "Starred models",
+            Screen::Terminal => self
+                .host_terminal
+                .as_ref()
+                .map_or("Terminal", |terminal| terminal.read(cx).title()),
+            Screen::WorkerLaunch => "Start worker",
+            Screen::Handoff => "Continue in…",
+            Screen::MoveDestinations => "Move destinations",
+            Screen::WorkerLinks => "Worker links",
+            Screen::LinkedWorkers => "Workers",
+            Screen::Settings => "Host settings",
+            Screen::Connection => "Host connection",
+            Screen::ChatGpt => "Sign in to ChatGPT",
+            Screen::KeyTransfer => "Review key transfer",
+            Screen::Devices => "Paired devices",
+            Screen::Updates => "Host updates",
+            Screen::HostDetails => "Host details",
+            Screen::AdvancedConfiguration => "Advanced configuration",
+            Screen::Running => "Running processes",
+            Screen::Claude => "Sign in to Claude Code",
+            Screen::Antigravity => "Sign in to Antigravity",
+            Screen::Providers => "Providers",
+            Screen::InputTest => "Input test",
+            Screen::ArcadeGallery => self
+                .gallery_scene
+                .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
+            Screen::ProviderKeys => "API keys",
         };
+        let back = self.screen_back(cx);
         let palette = Palette::get(cx);
         let activity = match self.screen {
             _ if restoring_session => Some((Scene::Loading, 0)),
@@ -5016,7 +5034,7 @@ impl Render for Mobile {
             .text_lg()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(palette.fg))
-            .child(title);
+            .child(title.to_owned());
         let (inline_title, below_controls) = if separate_title {
             (None, Some(title))
         } else {
@@ -5040,6 +5058,7 @@ impl Render for Mobile {
                         // reply owns this screen, so Back waits for it.
                         .disabled(back_locked)
                         .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             if app.screen == Screen::Pair {
                                 app.leave_pair(window, cx);
@@ -5253,32 +5272,56 @@ impl Render for Mobile {
                     .when_some(
                         self.session_actions.feedback().map(str::to_owned),
                         |root, feedback| {
-                            root.child(arcade::banner(
-                                palette,
-                                Tone::Accent,
-                                "SESSION",
-                                feedback,
-                                cx,
-                            ))
+                            root.child(
+                                arcade::banner(palette, Tone::Accent, "SESSION", feedback, cx)
+                                    .child(
+                                        div().flex().items_center().pr(px(8.)).child(
+                                            button("dismiss-session-feedback", "Dismiss")
+                                                .ghost()
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.session_actions.clear_feedback();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            )
                         },
                     )
                     .when_some(self.error.as_ref(), |root, error| {
-                        root.child(arcade::banner(
-                            palette,
-                            Tone::Error,
-                            "ERROR",
-                            error.clone(),
-                            cx,
-                        ))
+                        root.child(
+                            arcade::banner(palette, Tone::Error, "ERROR", error.clone(), cx).child(
+                                div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-global-error", "Dismiss").ghost().on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.error = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                            ),
+                        )
                     })
                     .when_some(self.notice.as_ref(), |root, notice| {
-                        root.child(arcade::banner(
-                            palette,
-                            Tone::Success,
-                            "STATUS",
-                            notice.clone(),
-                            cx,
-                        ))
+                        root.child(
+                            arcade::banner(palette, Tone::Success, "STATUS", notice.clone(), cx)
+                                .child(div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-global-notice", "Dismiss").ghost().on_click(
+                                        cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.notice = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )),
+                        )
                     })
                     .when_some(alert_offer, |root, offer| root.child(offer))
                     .child(body),
@@ -5467,7 +5510,9 @@ impl Mobile {
         };
         let locked = self.navigation_locked;
         let mono = cx.theme().mono_font_family.clone();
+        let active_tab_bg = arcade::pressed_tab_bg(palette);
         let tab = |id: &'static str,
+                   icon: TabIcon,
                    label: &'static str,
                    active: bool,
                    badge: Option<usize>|
@@ -5483,11 +5528,12 @@ impl Mobile {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .min_h(px(50.))
+                .min_h(px(54.))
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
                 .px(px(6.))
+                .pt(px(6.))
                 .pb(px(6.))
                 .border_t(px(2.))
                 .border_color(if active {
@@ -5495,28 +5541,41 @@ impl Mobile {
                 } else {
                     rgb(palette.nav)
                 })
+                .active(move |style| style.bg(rgb(active_tab_bg)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(fg))
-                                .child(label),
-                        )
+                        .gap(px(4.))
+                        .child(arcade::tab_icon(palette, icon, active))
                         .when_some(badge.filter(|count| *count > 0), |row, count| {
-                            row.child(arcade::status_pill(
-                                palette,
-                                Tone::Warning,
-                                count.to_string(),
-                                cx,
-                            ))
+                            row.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(arcade::mix(palette.panel, palette.warning, 22)))
+                                    .border_1()
+                                    .border_color(rgb(palette.warning))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(palette.warning))
+                                    .child(count.to_string()),
+                            )
                         }),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(fg))
+                        .child(label),
                 )
         };
         Some(
@@ -5533,6 +5592,7 @@ impl Mobile {
                 .child(
                     tab(
                         "tab-projects",
+                        TabIcon::Home,
                         "HOME",
                         self.screen == Screen::Projects || gallery_projects,
                         None,
@@ -5551,6 +5611,7 @@ impl Mobile {
                 .child(
                     tab(
                         "tab-live",
+                        TabIcon::Activity,
                         "ACTIVITY",
                         self.screen == Screen::Catalog,
                         Some(approvals),
@@ -5569,6 +5630,7 @@ impl Mobile {
                 .child(
                     tab(
                         "tab-settings",
+                        TabIcon::Settings,
                         "SETTINGS",
                         self.screen == Screen::Settings,
                         None,
@@ -5613,7 +5675,7 @@ impl Mobile {
                 return;
             }
         }
-        let Some(back) = self.back_screen(cx) else {
+        let Some(back) = self.screen_back(cx) else {
             return;
         };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -5625,8 +5687,7 @@ impl Mobile {
         }
     }
 
-    #[cfg(target_os = "ios")]
-    fn back_screen(&self, cx: &App) -> Option<Screen> {
+    fn screen_back(&self, cx: &App) -> Option<Screen> {
         match self.screen {
             Screen::Usage
             | Screen::SessionDetails
@@ -5643,13 +5704,16 @@ impl Mobile {
             Screen::TextSize => Some(self.text_size_back),
             Screen::EnterKey => Some(self.enter_key_back),
             Screen::Projects => None,
+            // Without an open host the list came from removing one, so there
+            // is no project screen to go back to; every row still opens.
             Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
             Screen::Folders => Some(self.folders_back()),
-            Screen::Project | Screen::NewProject | Screen::AddToProject => Some(Screen::Projects),
-            Screen::Routes | Screen::Catalog | Screen::Sessions | Screen::Settings => {
+            Screen::Routes => Some(self.route_pick.back()),
+            Screen::Project | Screen::NewProject | Screen::AddToProject | Screen::Sessions => {
                 Some(Screen::Projects)
             }
-            Screen::Conversation => Some(Screen::Sessions),
+            Screen::Catalog | Screen::Settings => self.client.is_none().then_some(Screen::Projects),
+            Screen::Conversation => Some(self.conversation_back),
             Screen::Terminal => Some(self.host_terminal_back),
             Screen::AdvancedConfiguration => self
                 .advanced_configuration
@@ -5670,7 +5734,10 @@ impl Mobile {
             | Screen::Providers
             | Screen::ProviderKeys => Some(Screen::Settings),
             Screen::InputTest => Some(self.before_test),
-            Screen::ArcadeGallery => None,
+            Screen::ArcadeGallery => match self.gallery_scene {
+                Some(arcade::gallery::GalleryScene::Projects) => None,
+                _ => Some(Screen::Projects),
+            },
         }
     }
 
@@ -6015,6 +6082,7 @@ impl Mobile {
             catalog::ProjectStatus::Live => Some((Tone::Success, "LIVE")),
             catalog::ProjectStatus::Idle => None,
         };
+        let active_bg = arcade::pressed_card_bg(palette);
         arcade::card(palette)
             .id((
                 gpui::ElementId::from("project-folder"),
@@ -6025,6 +6093,7 @@ impl Mobile {
             .px(px(12.))
             .gap(px(4.))
             .border_color(rgb(border))
+            .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.interrupt_tap();
@@ -6075,14 +6144,24 @@ impl Mobile {
     }
 
     fn text_size_button(&self, cx: &mut Context<Self>) -> Button {
-        button("open-text-size", "Text size").on_click(cx.listener(|app, _, window, cx| {
+        button(
+            "open-text-size",
+            format!("Text size · {}", self.text_size.label()),
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             app.text_size_back = app.screen;
             app.navigate(Screen::TextSize, window, cx);
         }))
     }
 
     fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
-        button("open-appearance", "Appearance").on_click(cx.listener(|app, _, window, cx| {
+        button(
+            "open-appearance",
+            format!("Appearance · {}", self.appearance.label()),
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             app.appearance_back = app.screen;
             app.navigate(Screen::Appearance, window, cx);
         }))
@@ -6093,25 +6172,48 @@ impl Mobile {
         scroll("appearance")
             .child(arcade::section_rule(palette, "OX ARCADE THEME", cx))
             .child(
-                arcade::card(palette)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("System follows this phone's light or dark setting."),
-                    )
-                    .children(Appearance::ALL.into_iter().enumerate().map(
-                        |(index, appearance)| {
-                            let selected = self.appearance == appearance;
-                            button(("phone-appearance", index), appearance.label())
-                                .selected(selected)
-                                .toggled(selected)
-                                .accessibility_label(appearance.accessibility_label())
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.set_appearance(appearance, cx)
-                                }))
-                        },
-                    )),
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("System follows this phone's light or dark setting."),
+            )
+            .children(
+                Appearance::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, appearance)| {
+                        let selected = self.appearance == appearance;
+                        arcade::tappable_card(("phone-appearance", index), palette, selected)
+                            .aria_label(appearance.accessibility_label())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.set_appearance(appearance, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(appearance.label()),
+                                    )
+                                    .when(selected, |row| {
+                                        row.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Accent,
+                                            "CURRENT",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                    }),
             )
     }
 
@@ -6167,8 +6269,13 @@ impl Mobile {
     }
 
     fn enter_key_button(&self, cx: &mut Context<Self>) -> Button {
-        button("open-enter-key", "Hardware Enter key").on_click(cx.listener(
+        let short = match self.enter_key {
+            EnterKey::NewLine => "New line",
+            EnterKey::Send => "Send",
+        };
+        button("open-enter-key", format!("Hardware Enter key · {short}")).on_click(cx.listener(
             |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.enter_key_back = app.screen;
                 app.navigate(Screen::EnterKey, window, cx);
             },
@@ -6180,19 +6287,38 @@ impl Mobile {
         scroll("enter-key")
             .child(arcade::section_rule(palette, "HARDWARE KEYBOARD", cx))
             .child(
-                arcade::card(palette)
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+            )
+            .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
+                let selected = self.enter_key == key;
+                arcade::tappable_card(("enter-key-choice", index), palette, selected)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_enter_key(key, cx);
+                    }))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("Choose what Enter does in the conversation composer when a hardware keyboard is connected."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(key.label()),
+                            )
+                            .when(selected, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "CURRENT", cx))
+                            }),
                     )
-                    .children(EnterKey::ALL.into_iter().enumerate().map(|(index, key)| {
-                        button(("enter-key-choice", index), key.label())
-                            .selected(self.enter_key == key)
-                            .on_click(cx.listener(move |app, _, _, cx| app.set_enter_key(key, cx)))
-                    })),
-            )
+            }))
     }
 
     fn set_enter_key(&mut self, key: EnterKey, cx: &mut Context<Self>) {
@@ -6233,18 +6359,35 @@ impl Mobile {
         let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
             .child(arcade::section_rule(palette, "TEXT SCALE", cx))
-            .child(
-                arcade::card(palette)
-                    .child(div().text_sm().text_color(rgb(palette.muted)).child(detail))
-                    .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
-                        let selected = self.text_size == size;
-                        button(("phone-text-size", index), size.label())
-                            .selected(selected)
-                            .toggled(selected)
-                            .accessibility_label(size.accessibility_label())
-                            .on_click(cx.listener(move |app, _, _, cx| app.set_text_size(size, cx)))
-                    })),
-            )
+            .child(div().text_sm().text_color(rgb(palette.muted)).child(detail))
+            .children(TextSize::ALL.into_iter().enumerate().map(|(index, size)| {
+                let selected = self.text_size == size;
+                arcade::tappable_card(("phone-text-size", index), palette, selected)
+                    .aria_label(size.accessibility_label())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_text_size(size, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(size.label()),
+                            )
+                            .when(selected, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "CURRENT", cx))
+                            }),
+                    )
+            }))
     }
 
     fn set_text_size(&mut self, size: TextSize, cx: &mut Context<Self>) {
@@ -6290,6 +6433,13 @@ impl Mobile {
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
                 arcade::card(palette)
+                    .border_color(rgb(if open {
+                        palette.success
+                    } else if current {
+                        palette.accent
+                    } else {
+                        palette.line
+                    }))
                     .child(
                         div()
                             .flex()
@@ -6424,8 +6574,7 @@ impl Mobile {
         .children(folders.folders.iter().enumerate().map(|(index, name)| {
             let path = folders.path.join(name);
             let label = name.clone();
-            arcade::selectable_card(palette, false)
-                .id(("folder", index))
+            arcade::tappable_card(("folder", index), palette, false)
                 .justify_center()
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if !busy {
@@ -6989,58 +7138,61 @@ impl Mobile {
             palette.line
         };
         column().pb_2().child(
-            arcade::selectable_card(palette, false)
-                .id((
+            arcade::tappable_card(
+                (
                     gpui::ElementId::from("thread"),
                     SharedString::from(id.clone()),
-                ))
-                .border_color(rgb(border))
-                .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.open_thread(id.clone(), window, cx)
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .min_w_0()
-                        .child(arcade::cartridge(palette, kind, waiting || live))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(thread.title().to_owned()),
-                        )
-                        .when(waiting, |row| {
-                            row.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
-                        })
-                        .when(!waiting && live, |row| {
-                            row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_sm()
-                                .text_color(rgb(palette.muted))
-                                .child("›"),
-                        ),
-                )
-                .when(!thread.preview.is_empty(), |row| {
-                    row.child(
+                ),
+                palette,
+                false,
+            )
+            .border_color(rgb(border))
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_thread(id.clone(), window, cx)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, kind, waiting || live))
+                    .child(
                         div()
-                            .pl(px(22.))
+                            .flex_1()
                             .min_w_0()
-                            .text_xs()
                             .truncate()
-                            .text_color(rgb(palette.muted))
-                            .child(thread.preview.clone()),
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(thread.title().to_owned()),
                     )
-                }),
+                    .when(waiting, |row| {
+                        row.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
+                    })
+                    .when(!waiting && live, |row| {
+                        row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("›"),
+                    ),
+            )
+            .when(!thread.preview.is_empty(), |row| {
+                row.child(
+                    div()
+                        .pl(px(22.))
+                        .min_w_0()
+                        .text_xs()
+                        .truncate()
+                        .text_color(rgb(palette.muted))
+                        .child(thread.preview.clone()),
+                )
+            }),
         )
     }
 
@@ -7200,8 +7352,8 @@ impl Mobile {
                     .child(
                         button("chatgpt-sign-in", "Sign in with ChatGPT")
                             .flex_1()
-                            .primary()
                             .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.navigate(Screen::ChatGpt, window, cx);
                                 app.refresh_sign_in_status(window, cx);
                             })),
@@ -7210,6 +7362,7 @@ impl Mobile {
                         button("refresh-chatgpt", "Refresh")
                             .accessibility_label("Refresh ChatGPT account")
                             .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.refresh_sign_in_status(window, cx)
                             })),
                     ),
@@ -7252,8 +7405,8 @@ impl Mobile {
                     .child(
                         button("claude-sign-in", "Sign in with Claude")
                             .flex_1()
-                            .primary()
                             .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.navigate(Screen::Claude, window, cx);
                                 app.refresh_sign_in_status(window, cx);
                             })),
@@ -7262,6 +7415,7 @@ impl Mobile {
                         button("refresh-claude", "Refresh")
                             .accessibility_label("Refresh Claude account")
                             .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.refresh_sign_in_status(window, cx)
                             })),
                     ),
@@ -7297,13 +7451,27 @@ impl Mobile {
                     .child(self.antigravity_status()),
             )
             .child(
-                button("antigravity-sign-in", "Sign in with Google")
-                    .w_full()
-                    .primary()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::Antigravity, window, cx);
-                        app.refresh_sign_in_status(window, cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("antigravity-sign-in", "Sign in with Google")
+                            .flex_1()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.navigate(Screen::Antigravity, window, cx);
+                                app.refresh_sign_in_status(window, cx);
+                            })),
+                    )
+                    .child(
+                        button("refresh-antigravity", "Refresh")
+                            .accessibility_label("Refresh Antigravity account")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.refresh_sign_in_status(window, cx)
+                            })),
+                    ),
             );
 
         let models_card = arcade::card(palette)
@@ -7356,39 +7524,51 @@ impl Mobile {
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.open_advanced_configuration(window, cx);
                     })),
-            )
-            .children(android_alert_controls)
-            .children(notification_controls);
+            );
 
         #[cfg(target_os = "ios")]
         let fleet_card = fleet_card
             .child(
-                Switch::new("terminal-protection")
-                    .label("Require Face ID or passcode for terminal")
-                    .checked(device_auth::required_for_terminal())
-                    .disabled(self.device_protection_request.is_some())
-                    .on_change(cx.listener(|app, required: &bool, window, cx| {
-                        app.change_device_protection(
-                            device_auth::Protection::Terminal,
-                            *required,
-                            window,
-                            cx,
-                        );
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("terminal-protection")
+                            .label("Require Face ID or passcode for terminal")
+                            .checked(device_auth::required_for_terminal())
+                            .disabled(self.device_protection_request.is_some())
+                            .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.change_device_protection(
+                                    device_auth::Protection::Terminal,
+                                    *required,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
             .child(
-                Switch::new("key-transfer-protection")
-                    .label("Require Face ID or passcode for key transfer")
-                    .checked(device_auth::Protection::KeyTransfer.required())
-                    .disabled(self.device_protection_request.is_some())
-                    .on_change(cx.listener(|app, required: &bool, window, cx| {
-                        app.change_device_protection(
-                            device_auth::Protection::KeyTransfer,
-                            *required,
-                            window,
-                            cx,
-                        );
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("key-transfer-protection")
+                            .label("Require Face ID or passcode for key transfer")
+                            .checked(device_auth::Protection::KeyTransfer.required())
+                            .disabled(self.device_protection_request.is_some())
+                            .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.change_device_protection(
+                                    device_auth::Protection::KeyTransfer,
+                                    *required,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             );
 
         let app_card = arcade::card(palette)
@@ -7408,7 +7588,10 @@ impl Mobile {
                     .w_full()
                     .danger()
                     .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| app.forget(window, cx))),
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                        app.forget(window, cx);
+                    })),
             );
 
         // Keep each section a flat child of the scroll container so iOS stays
@@ -7424,6 +7607,8 @@ impl Mobile {
             .children(self.new_threads_setting(cx))
             .child(arcade::section_rule(palette, "DEVICES & SECURITY", cx))
             .child(fleet_card)
+            .children(android_alert_controls)
+            .children(notification_controls)
             .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
             .child(app_card)
             .child(arcade::section_rule(palette, "DANGER ZONE", cx))
@@ -7936,40 +8121,47 @@ impl Mobile {
     }
 
     fn key_transfer_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let busy = self.key_transfer.busy;
         let sending = self.key_transfer.sending;
         let stale = self.key_transfer.stale;
         let blocked = self.key_transfer.blocked();
-        let mut view = scroll("key-transfer").child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Choose a destination to review which keys are available for transfer."),
-        );
-        let refresh = button(
-            "refresh-key-destinations",
-            if busy {
-                "Refreshing…"
-            } else {
-                "Refresh destinations"
-            },
-        )
-        .disabled(blocked)
-        .on_click(cx.listener(|app, _, window, cx| {
-            app.refresh_key_destinations(window, cx);
-        }));
-        view = view.child(refresh);
+        let mut view =
+            scroll("key-transfer").child(
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                        "Choose a destination to review which keys are available for transfer.",
+                    ))
+                    .child(
+                        button(
+                            "refresh-key-destinations",
+                            if busy && self.key_transfer.selected.is_none() {
+                                "Refreshing…"
+                            } else {
+                                "Refresh destinations"
+                            },
+                        )
+                        .w_full()
+                        .disabled(blocked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_key_destinations(window, cx);
+                        })),
+                    ),
+            );
 
         match (
             &self.key_transfer.destinations,
             &self.key_transfer.destinations_error,
         ) {
             (Some(hosts), _) if hosts.is_empty() => {
-                view = view.child(
-                    div().text_sm().child(
-                        "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
-                    ),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Muted,
+                    "NO DESTINATIONS",
+                    "No destination hosts are paired with this host yet. Pair one on the host, then refresh.",
+                    cx,
+                ));
             }
             (Some(hosts), error) => {
                 view = view.child(key_transfer_section("Destinations", cx));
@@ -7980,81 +8172,143 @@ impl Mobile {
                         .as_ref()
                         .is_some_and(|current| current.id == destination.id);
                     let destination = destination.clone();
-                    view = view.child(
-                        button(("key-destination", index), destination.label())
-                            .selected(selected)
-                            .disabled(blocked)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.select_key_destination(destination.clone(), window, cx);
-                            })),
-                    );
+                    let label = destination.label();
+                    let mut card =
+                        arcade::tappable_card(("key-destination", index), palette, selected).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if blocked {
+                                            palette.muted
+                                        } else {
+                                            palette.fg
+                                        }))
+                                        .child(label),
+                                )
+                                .when(selected, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Accent,
+                                        "SELECTED",
+                                        cx,
+                                    ))
+                                })
+                                .when(!selected, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_sm()
+                                            .text_color(rgb(palette.muted))
+                                            .child("›"),
+                                    )
+                                }),
+                        );
+                    if !blocked {
+                        card = card.on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.select_key_destination(destination.clone(), window, cx);
+                        }));
+                    }
+                    view = view.child(card);
                 }
                 if let Some(error) = error {
-                    view = view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error.clone()),
-                    );
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "DESTINATION ERROR",
+                        error.clone(),
+                        cx,
+                    ));
                 }
             }
             (None, Some(error)) => {
                 view = view
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "DESTINATIONS UNAVAILABLE",
+                        error.clone(),
+                        cx,
+                    ))
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error.clone()),
-                    )
-                    .child(
-                        button("retry-key-destinations", "Try again")
-                            .disabled(blocked)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.refresh_key_destinations(window, cx);
-                            })),
+                        arcade::primary_keycap(
+                            button("retry-key-destinations", "Try again"),
+                            palette,
+                        )
+                        .w_full()
+                        .disabled(blocked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_key_destinations(window, cx);
+                        })),
                     );
             }
             (None, None) if busy => {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Reading destinations…"),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading destinations…",
+                    cx,
+                ));
             }
             (None, None) => {}
         }
 
         if let Some(selected) = &self.key_transfer.selected {
-            view = view.child(key_transfer_section(&selected.label(), cx));
-            if let Some(error) = &self.key_transfer.review_error {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
+            view = view
+                .child(arcade::section_rule(palette, "SELECTED DESTINATION", cx))
+                .child(
+                    arcade::card(palette).child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(selected.label()),
+                    ),
                 );
+            if let Some(error) = &self.key_transfer.review_error {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "REVIEW ERROR",
+                    error.clone(),
+                    cx,
+                ));
             }
             let mut sendable = false;
             if let Some(review) = &self.key_transfer.review {
                 if review.rows.is_empty() {
-                    view = view.child(
-                        div()
-                            .text_sm()
-                            .child("This host has no configured API keys to copy."),
-                    );
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "NO KEYS",
+                        "This host has no configured API keys to copy.",
+                        cx,
+                    ));
                 } else {
                     sendable = true;
                     // The same warning the browser settings page shows before
                     // its selection: what the destination can do with a copy.
-                    view = view.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(
-                                "Anyone with access to the destination’s OX key store can use these keys and incur charges. The originals stay on this host. Revoking the pairing later leaves the copies on the destination.",
-                            ),
-                    );
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "SECURITY NOTICE",
+                        "Anyone with access to the destination’s OX key store can use these keys and incur charges. The originals stay on this host. Revoking the pairing later leaves the copies on the destination.",
+                        cx,
+                    ));
                     for (index, row) in review.rows.iter().enumerate() {
                         let chosen = self.key_transfer.chosen.contains(&row.selection());
                         view =
@@ -8062,46 +8316,62 @@ impl Mobile {
                     }
                     view = view.child(
                         div()
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(rgb(palette.muted))
                             .child(format!("{} selected", self.key_transfer.chosen.len())),
                     );
                 }
             } else if busy && self.key_transfer.review_error.is_none() {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Reading the destination review…"),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading the destination review…",
+                    cx,
+                ));
             }
 
             if let Some(error) = &self.key_transfer.send_error {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "TRANSFER ERROR",
+                    error.clone(),
+                    cx,
+                ));
             }
             if let Some((receipt, requested)) = &self.key_transfer.receipt {
                 let (message, partial) = receipt.summary(*requested);
-                view = view.child(div().text_sm().child(message));
+                view = view.child(arcade::banner(
+                    palette,
+                    if partial {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    if partial {
+                        "PARTIAL TRANSFER"
+                    } else {
+                        "TRANSFER COMPLETE"
+                    },
+                    message,
+                    cx,
+                ));
                 if partial {
-                    view = view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(
-                                "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
-                            ),
-                    );
+                    view = view.child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "CHECK DESTINATION",
+                        "The destination confirmed fewer keys than the review sent. Refresh the review before sending again.",
+                        cx,
+                    ));
                 }
                 if stale {
                     view = view.child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(rgb(palette.muted))
                             .child("Refresh the review before sending again."),
                     );
                 }
@@ -8112,18 +8382,23 @@ impl Mobile {
             // another write.
             if sendable && !stale {
                 view = view.child(
-                    button(
-                        "send-selected-keys",
-                        if sending {
-                            "Sending…"
-                        } else if self.key_transfer.authenticating {
-                            "Verifying device…"
-                        } else {
-                            "Send selected keys"
-                        },
+                    arcade::primary_keycap(
+                        button(
+                            "send-selected-keys",
+                            if sending {
+                                "Sending…"
+                            } else if self.key_transfer.authenticating {
+                                "Verifying device…"
+                            } else {
+                                "Send selected keys"
+                            },
+                        ),
+                        palette,
                     )
+                    .w_full()
                     .disabled(blocked || self.key_transfer.chosen.is_empty())
                     .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
                         app.send_selected_keys(window, cx);
                     })),
                 );
@@ -8132,14 +8407,16 @@ impl Mobile {
             view = view.child(
                 button(
                     "refresh-key-review",
-                    if busy {
+                    if busy && self.key_transfer.selected.is_some() {
                         "Refreshing…"
                     } else {
                         "Refresh review"
                     },
                 )
+                .w_full()
                 .disabled(blocked)
                 .on_click(cx.listener(|app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     app.refresh_key_review(window, cx);
                 })),
             );
@@ -8148,19 +8425,29 @@ impl Mobile {
     }
 
     fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        let message = match self.store().map(Store::state) {
+        let palette = Palette::get(cx);
+        let banner = match self.store().map(Store::state) {
             Some(Connection::Connecting) => {
-                return div().text_sm().child("Connecting…").into_any_element();
+                return arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "CONNECTING",
+                    "Connecting to the host…",
+                    cx,
+                )
+                .into_any_element();
             }
-            Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
-            Some(Connection::Closed(reason)) => div()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(reason.clone()),
+            Some(Connection::SignInRequired) => {
+                arcade::banner(palette, Tone::Warning, "SIGN IN", SIGN_IN_TO_RUNTIME, cx)
+            }
+            Some(Connection::Closed(reason)) => {
+                arcade::banner(palette, Tone::Error, "DISCONNECTED", reason.clone(), cx)
+            }
             _ => return div().into_any_element(),
         };
         column()
-            .child(message)
+            .flex_shrink_0()
+            .child(banner)
             .child(
                 button(
                     "reconnect",
@@ -8170,8 +8457,10 @@ impl Mobile {
                         "Reconnect"
                     },
                 )
+                .w_full()
                 .disabled(self.busy)
                 .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     app.interrupt_tap();
                     if let Some(scope) = app.scope.clone() {
                         app.connect_scope(scope, window, cx);
@@ -8233,36 +8522,44 @@ impl Mobile {
 
     /// Open workers already in this scope and show summaries from linked hosts.
     fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let view = scroll("linked-workers");
         let Some(binding) = self
             .linked_workers_owner
             .as_ref()
             .filter(|_| self.linked_workers_current())
         else {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("This conversation changed. Open Workers again."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This conversation changed. Open Workers again.",
+                cx,
+            ));
         };
         if !self
             .store()
             .is_some_and(|store| store.state() == &Connection::Ready)
         {
-            return view.child("Reconnect to the host to see workers.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "OFFLINE",
+                "Reconnect to the host to see workers.",
+                cx,
+            ));
         }
         let workers = self.linked_workers();
         let local = self.local_workers().collect::<Vec<_>>();
         if workers.is_empty() && local.is_empty() {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("This conversation has no available workers."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "NO WORKERS",
+                "This conversation has no available workers.",
+                cx,
+            ));
         }
-        let palette = Palette::get(cx);
         view.when(!local.is_empty(), |view| {
             view.child(arcade::section_rule(palette, "THIS HOST", cx))
                 .children(local.into_iter().map(|row| {
@@ -8270,47 +8567,50 @@ impl Mobile {
                     let open_id = id.clone();
                     let binding = binding.clone();
                     let title = row.title().to_owned();
-                    arcade::selectable_card(palette, false)
-                        .id(SharedString::from(format!("local-worker-{id}")))
-                        .justify_center()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.screen == Screen::LinkedWorkers
-                                && app.worker_binding().as_ref() == Some(&binding)
-                                && app.local_workers().any(|row| row.id == open_id)
-                            {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.open_thread(open_id.clone(), window, cx);
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .min_w_0()
-                                .child(arcade::cartridge(
-                                    palette,
-                                    ox_desk_core::cartridge::Cartridge::Worker,
-                                    true,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_sm()
-                                        .text_color(rgb(palette.muted))
-                                        .child("›"),
-                                ),
-                        )
+                    arcade::tappable_card(
+                        SharedString::from(format!("local-worker-{id}")),
+                        palette,
+                        false,
+                    )
+                    .justify_center()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.screen == Screen::LinkedWorkers
+                            && app.worker_binding().as_ref() == Some(&binding)
+                            && app.local_workers().any(|row| row.id == open_id)
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(open_id.clone(), window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(
+                                palette,
+                                ox_desk_core::cartridge::Cartridge::Worker,
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
                 }))
         })
         .when(!workers.is_empty(), |view| {
@@ -8438,12 +8738,24 @@ impl Mobile {
             || self.can_start_worker();
         let tools_open = self.conversation_tools_open && has_tools;
         let has_transcript = transcript.is_some_and(|transcript| !transcript.is_empty());
-        let route_subtitle = self.scope.as_ref().map(|scope| {
-            let (route_title, route_sub) = route_picker::compact_route_parts(&scope.route);
-            format!("{route_title} · {route_sub}")
-        });
+        let route_control = self.route_control(model_btn.is_some(), cx);
+        let show_route_subtitle = route_control.is_none() && model_btn.is_none();
+        let route_subtitle = show_route_subtitle
+            .then(|| {
+                self.scope.as_ref().map(|scope| {
+                    let (route_title, route_sub) = route_picker::compact_route_parts(&scope.route);
+                    format!("{route_title} · {route_sub}")
+                })
+            })
+            .flatten();
+        let project_label = self
+            .scope
+            .as_ref()
+            .map(|scope| compact_project_path(std::path::Path::new(&scope.project)));
         let header_card = arcade::card(palette)
             .flex_shrink_0()
+            .py(px(8.))
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
@@ -8456,9 +8768,14 @@ impl Mobile {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(title.to_owned()),
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(
+                                route_subtitle
+                                    .or_else(|| project_label.clone())
+                                    .unwrap_or_else(|| title.to_owned()),
+                            ),
                     )
                     .when(has_tools, |row| {
                         row.child(
@@ -8472,33 +8789,23 @@ impl Mobile {
                                     window.blur(cx);
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     app.conversation_tools_open = !app.conversation_tools_open;
+                                    if app.conversation_tools_open {
+                                        app.session_actions.close();
+                                        app.access_picker.close();
+                                    }
                                     cx.notify();
                                 },
                             )),
                         )
                     }),
             )
-            .when_some(route_subtitle, |card, subtitle| {
-                card.child(
-                    div()
-                        .pl(px(22.))
-                        .min_w_0()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child(subtitle),
-                )
-            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .when_some(self.route_control(model_btn.is_some(), cx), |row, route| {
-                        row.child(route)
-                    })
+                    .when_some(route_control, |row, route| row.child(route))
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
@@ -8511,6 +8818,7 @@ impl Mobile {
                                         && (!app.linked_workers().is_empty()
                                             || app.local_workers().next().is_some())
                                     {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                         app.linked_workers_owner = Some(binding);
                                         app.navigate(Screen::LinkedWorkers, window, cx);
                                     }
@@ -8519,9 +8827,12 @@ impl Mobile {
                         )
                     })
                     .when(has_transcript, |row| {
-                        row.child(button("find-transcript", "Find").on_click(
-                            cx.listener(|app, _, window, cx| app.open_find_transcript(window, cx)),
-                        ))
+                        row.child(button("find-transcript", "Find").on_click(cx.listener(
+                            |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.open_find_transcript(window, cx);
+                            },
+                        )))
                     }),
             );
         let tools_drawer = tools_open.then(|| {
@@ -8670,15 +8981,57 @@ impl Mobile {
                     },
                 )))
             })
-            .child(mobile_list(self.list.clone(), move |index, window, cx| {
-                weak.upgrade().map_or_else(
-                    || div().into_any_element(),
-                    |app| {
-                        let view = app.read(cx);
-                        view.message_row(index, &app, window, cx)
-                    },
+            .when(!has_transcript, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .py(px(16.))
+                        .child(
+                            arcade::card(palette)
+                                .w_full()
+                                .items_center()
+                                .py(px(20.))
+                                .gap(px(8.))
+                                .child(arcade::ox(palette, 0, 2.5))
+                                .child(arcade::eyebrow(
+                                    palette,
+                                    Tone::Accent,
+                                    "READY · PLAYER 1",
+                                    cx,
+                                ))
+                                .when_some(project_label.clone(), |card, folder| {
+                                    card.child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(rgb(palette.muted))
+                                            .child(folder),
+                                    )
+                                })
+                                .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                                    "Type a message, / for commands, or @ to mention files.",
+                                )),
+                        ),
                 )
-            }))
+            })
+            .when(has_transcript, |view| {
+                view.child(mobile_list(self.list.clone(), move |index, window, cx| {
+                    weak.upgrade().map_or_else(
+                        || div().into_any_element(),
+                        |app| {
+                            let view = app.read(cx);
+                            view.message_row(index, &app, window, cx)
+                        },
+                    )
+                }))
+            })
             .when_some(self.ask(), |view, ask| view.child(self.approval(ask, cx)))
             .children({
                 let controls: Vec<AnyElement> = self
@@ -8693,50 +9046,70 @@ impl Mobile {
                     controls.push(self.suggestion_list(suggestions, cx).into_any_element());
                 }
                 #[cfg(target_os = "android")]
-                controls.extend([
-                    keyboard_on_tap(
-                        Textarea::new(&self.composer),
-                        self.composer.read(cx).focus_handle(cx),
-                    )
-                    .into_any_element(),
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_2()
-                        .when(self.can_attach_from_composer(), |row| {
-                            row.child(
-                                button("attach-image", "+ Photo")
-                                    .accessibility_label("Attach photo")
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                        app.pick_image(window, cx);
-                                    })),
-                            )
-                        })
-                        .when_some(owner.filter(|_| running).map(str::to_owned), |row, id| {
-                            row.child(button("stop", "Stop").danger().on_click(cx.listener(
-                                move |app, _, window, cx| {
-                                    app.action(Action::Stop(id.clone()), window, cx);
-                                },
-                            )))
-                        })
+                controls.push(
+                    column()
+                        .flex_shrink_0()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(arcade::CARD_RADIUS))
+                        .bg(rgb(palette.nav))
+                        .border_1()
+                        .border_color(rgb(palette.line))
+                        .child(keyboard_on_tap(
+                            Textarea::new(&self.composer),
+                            self.composer.read(cx).focus_handle(cx),
+                        ))
                         .child(
-                            arcade::primary_keycap(
-                                button("send", if running { "Steer" } else { "Send" }),
-                                palette,
-                            )
-                            .disabled(!can_send)
-                            .on_click(cx.listener(|app, _, window, cx| app.submit(window, cx))),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .when(self.can_attach_from_composer(), |row| {
+                                    row.child(
+                                        button("attach-image", "+ Photo")
+                                            .accessibility_label("Attach photo")
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.pick_image(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when_some(
+                                    owner.filter(|_| running).map(str::to_owned),
+                                    |row, id| {
+                                        row.child(button("stop", "Stop").danger().on_click(
+                                            cx.listener(move |app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Medium,
+                                                );
+                                                app.action(Action::Stop(id.clone()), window, cx);
+                                            }),
+                                        ))
+                                    },
+                                )
+                                .child(
+                                    arcade::primary_keycap(
+                                        button("send", if running { "Steer" } else { "Send" }),
+                                        palette,
+                                    )
+                                    .disabled(!can_send)
+                                    .on_click(
+                                        cx.listener(|app, _, window, cx| app.submit(window, cx)),
+                                    ),
+                                ),
                         )
                         .into_any_element(),
-                ]);
+                );
                 controls
             })
     }
 
     /// A bounded vertical list directly above the composer: rows are easier to
-    /// read at thumb width than wrapped chips, and the height stays fixed while
+    /// read at thumb width than wrapped chips, and the height stays bounded while
     /// the list scrolls.
     #[cfg(target_os = "android")]
     fn suggestion_list(
@@ -8744,13 +9117,13 @@ impl Mobile {
         rows: Vec<SuggestionRow>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const ROW: f32 = 44.;
-        const GAP: f32 = 6.;
-        const VISIBLE: f32 = 4.;
-        let mut list = column()
+        let palette = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let mut list = arcade::card(palette)
             .id("composer-suggestions")
-            .gap_1()
-            .max_h(px(ROW * VISIBLE + GAP * (VISIBLE - 1.)))
+            .p(px(6.))
+            .gap(px(4.))
+            .max_h(px(224.))
             .overflow_y_scroll();
         for (index, row) in rows.into_iter().enumerate() {
             let title = row.title().to_owned();
@@ -8758,28 +9131,34 @@ impl Mobile {
             let accessible = row.accessibility_label();
             let chosen = row.clone();
             list = list.child(
-                Button::new(("composer-suggestion", index))
+                arcade::tappable_card(("composer-suggestion", index), palette, false)
                     .w_full()
-                    .h(px(ROW))
-                    .accessibility_label(accessible)
+                    .py(px(6.))
+                    .px(px(10.))
+                    .gap(px(2.))
                     .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.choose_suggestion(chosen.clone(), window, cx);
                     }))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .items_start()
                             .w_full()
                             .min_w_0()
-                            .child(div().text_sm().child(title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(label),
-                            ),
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.accent))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(if label.is_empty() { accessible } else { label }),
                     ),
             );
         }
@@ -8839,12 +9218,25 @@ impl Mobile {
                     ),
                 );
         }
+        let primary_allow_index = ask.decisions().iter().position(|d| {
+            arcade::haptics::approval_haptic(&d.label) == arcade::haptics::Haptic::Success
+        });
         content = content.children(ask.decisions().iter().enumerate().map(|(index, decision)| {
             let review = review.clone();
             let haptic = arcade::haptics::approval_haptic(&decision.label);
+            let is_negative = haptic == arcade::haptics::Haptic::Warning;
+            let is_primary = primary_allow_index == Some(index);
             let label = match &decision.detail {
                 Some(detail) => format!("{}. {detail}", decision.label),
                 None => decision.label.clone(),
+            };
+            let base = button(("decision", index), decision.label.clone()).w_full();
+            let decision_btn = if is_primary {
+                arcade::primary_keycap(base, palette)
+            } else if is_negative {
+                base.danger().h(px(arcade::PRIMARY_HEIGHT))
+            } else {
+                base.h(px(arcade::PRIMARY_HEIGHT))
             };
             column()
                 .when_some(decision.detail.as_ref(), |choice, detail| {
@@ -8856,8 +9248,7 @@ impl Mobile {
                     )
                 })
                 .child(
-                    button(("decision", index), decision.label.clone())
-                        .h(px(arcade::PRIMARY_HEIGHT))
+                    decision_btn
                         .accessibility_label(label)
                         .disabled(review.is_none())
                         .on_click(cx.listener(move |app, _, window, cx| {
@@ -8906,11 +9297,12 @@ impl Mobile {
                                         cx.notify();
                                     }))
                             }))
-                            .child(keyboard_on_tap(
-                                Input::new(field)
-                                    .disabled(!choices.is_empty() && !question.is_other),
-                                field.read(cx).focus_handle(cx),
-                            ))
+                            .when(choices.is_empty() || question.is_other, |row| {
+                                row.child(keyboard_on_tap(
+                                    Input::new(field),
+                                    field.read(cx).focus_handle(cx),
+                                ))
+                            })
                     },
                 ))
                 .child(
@@ -8978,27 +9370,62 @@ impl Mobile {
         self.find_input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    fn find_transcript_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
+    fn find_transcript_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::transcript_find::{matches, query};
 
+        let palette = Palette::get(cx);
         let view = column().flex_1();
         let Some(binding) = self
             .find_owner
             .as_ref()
             .filter(|binding| self.find_binding().as_ref() == Some(binding))
         else {
-            return view.child("This conversation changed. Go back and open Find again.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This conversation changed. Go back and open Find again.",
+                cx,
+            ));
         };
         let Some(transcript) = self
             .store()
             .and_then(|store| store.transcript(binding.thread()))
         else {
-            return view.child("The transcript is unavailable.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "UNAVAILABLE",
+                "The transcript is unavailable.",
+                cx,
+            ));
         };
-        let view = view.child(keyboard_on_tap(
-            Input::new(&self.find_input),
-            self.find_input.read(cx).focus_handle(cx),
-        ));
+        let has_query = !self.find_input.read(cx).value().is_empty();
+        let view =
+            view.child(
+                arcade::card(palette).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                            Input::new(&self.find_input),
+                            self.find_input.read(cx).focus_handle(cx),
+                        )))
+                        .when(has_query, |row| {
+                            row.child(button("clear-find-transcript", "Clear").on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.find_input
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    app.find_results = None;
+                                    app.find_list.replace(Vec::new());
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                ),
+            );
         if self.find_results.is_none() {
             let needle = query(self.find_input.read(cx).value().as_ref());
             if needle.is_empty() {
@@ -9021,26 +9448,45 @@ impl Mobile {
                 .replace(rows.iter().map(|(key, _)| key.clone()).collect());
             self.find_results = Some((rows, more));
         }
-        if self
-            .find_results
-            .as_ref()
-            .is_some_and(|(rows, _)| rows.is_empty())
-        {
-            return view.child("No matches in loaded messages.");
+        if let Some((rows, more)) = self.find_results.as_ref() {
+            if rows.is_empty() {
+                return view.child(arcade::banner(
+                    palette,
+                    Tone::Muted,
+                    "NO MATCHES",
+                    "No matches in loaded messages.",
+                    cx,
+                ));
+            }
+            let heading = if *more {
+                format!("MATCHES · {}+", rows.len())
+            } else {
+                format!("MATCHES · {}", rows.len())
+            };
+            let view_handle = cx.weak_entity();
+            return view
+                .child(arcade::section_rule(palette, heading, cx))
+                .child(mobile_list(
+                    self.find_list.list.clone(),
+                    move |index, window, cx| {
+                        let Some(entity) = view_handle.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        entity.read(cx).find_result_row(index, &entity, window, cx)
+                    },
+                ));
         }
-        let view_handle = cx.weak_entity();
-        view.child(mobile_list(
-            self.find_list.list.clone(),
-            move |index, window, cx| {
-                let Some(entity) = view_handle.upgrade() else {
-                    return div().into_any_element();
-                };
-                entity.read(cx).find_result_row(index, &entity, window)
-            },
-        ))
+        view
     }
 
-    fn find_result_row(&self, index: usize, entity: &Entity<Self>, window: &Window) -> AnyElement {
+    fn find_result_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
         let Some((rows, more)) = &self.find_results else {
             return div().into_any_element();
         };
@@ -9050,18 +9496,29 @@ impl Mobile {
         if let Some((key, text)) = rows.get(index) {
             let key = key.clone();
             let binding = self.find_owner.clone();
+            let (role, preview) = text.split_once(" · ").unwrap_or(("MATCH", text.as_str()));
             return column()
                 .pb_2()
                 .child(
-                    Button::new(SharedString::from(format!(
-                        "transcript-result-{}-{}",
-                        key.turn, key.item
-                    )))
-                    .min_h(px(44.))
-                    .h_auto()
-                    .py_2()
-                    .accessibility_label(text.clone())
-                    .child(div().w_full().min_w_0().child(text.clone()))
+                    arcade::tappable_card(
+                        SharedString::from(format!("transcript-result-{}-{}", key.turn, key.item)),
+                        palette,
+                        false,
+                    )
+                    .child(arcade::eyebrow(
+                        palette,
+                        Tone::Accent,
+                        role.to_uppercase(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(palette.fg))
+                            .child(preview.to_owned()),
+                    )
                     .on_click(window.listener_for(
                         entity,
                         move |app, _, window, cx| {
@@ -9084,6 +9541,7 @@ impl Mobile {
                                     match_row(current, index, &needle).map(|item| item.index)
                                 });
                             let Some(index) = index else { return };
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.navigate(Screen::Conversation, window, cx);
                             app.list.scroll_to(gpui::ListOffset {
                                 item_ix: index,
@@ -9097,8 +9555,10 @@ impl Mobile {
         }
         if *more {
             return button("more-transcript-results", "Show older matches")
+                .w_full()
                 .on_click(window.listener_for(entity, |app, _, _, cx| {
                     if app.screen == Screen::FindTranscript {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.find_limit = app
                             .find_limit
                             .saturating_add(crate::transcript_find::RESULTS_PER_PAGE);
@@ -9160,7 +9620,7 @@ impl Mobile {
                         .collect::<Vec<_>>()
                         .join("\n");
                     div()
-                        .py(px(4.))
+                        .py(px(6.))
                         .child(
                             div()
                                 .flex()
@@ -9181,9 +9641,7 @@ impl Mobile {
                                         .pr(px(12.))
                                         .py(px(10.))
                                         .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
-                                        .child(
-                                            div().text_sm().text_color(rgb(palette.fg)).child(text),
-                                        ),
+                                        .child(div().text_color(rgb(palette.fg)).child(text)),
                                 ),
                         )
                         .into_any_element()
@@ -9236,44 +9694,73 @@ impl Mobile {
                 } => {
                     let open = self.open_command.as_ref() == Some(key);
                     let (state, tone) = if let Some(code) = exit_code.filter(|code| *code != 0) {
-                        (format!("Exit {code}"), Tone::Error)
+                        (format!("EXIT {code}"), Tone::Error)
                     } else if patch_pending(status) {
-                        ("Running".into(), Tone::Muted)
+                        ("RUNNING".into(), Tone::Accent)
                     } else {
                         match status.as_str() {
-                            "completed" => ("Done".into(), Tone::Muted),
-                            "failed" => ("Failed".into(), Tone::Error),
-                            "declined" => ("Declined".into(), Tone::Warning),
-                            status => (status.to_owned(), Tone::Muted),
+                            "completed" => ("DONE".into(), Tone::Success),
+                            "failed" => ("FAILED".into(), Tone::Error),
+                            "declined" => ("DECLINED".into(), Tone::Warning),
+                            status => (status.to_uppercase(), Tone::Muted),
                         }
                     };
+                    let preview = command
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned();
                     let key = key.clone();
                     column()
-                        .gap_0()
+                        .py(px(3.))
+                        .gap(px(4.))
                         .child(
-                            button(SharedString::from(format!("command-{}", key.item)), "")
-                                .ghost()
-                                .w_full()
-                                .accessibility_label(format!(
-                                    "{} command details. {state}",
-                                    if open { "Hide" } else { "Show" }
-                                ))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(div().child(if open { "▾" } else { "▸" }))
-                                        .child(arcade::eyebrow(palette, Tone::Muted, "COMMAND", cx))
-                                        .when(!state.is_empty(), |row| {
-                                            row.child(arcade::status_pill(palette, tone, state, cx))
-                                        }),
-                                )
-                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                            arcade::tappable_card(
+                                SharedString::from(format!("command-{}", key.item)),
+                                palette,
+                                open,
+                            )
+                            .py(px(8.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(rgb(palette.muted))
+                                            .child(if open { "▾" } else { "▸" }),
+                                    )
+                                    .child(arcade::eyebrow(palette, Tone::Muted, "CMD", cx))
+                                    .when(!preview.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(rgb(palette.fg))
+                                                .child(preview),
+                                        )
+                                    })
+                                    .when(!state.is_empty(), |row| {
+                                        row.child(arcade::status_pill(palette, tone, state, cx))
+                                    }),
+                            )
+                            .on_click(window.listener_for(
+                                entity,
+                                move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     app.toggle_command(&key, cx);
-                                })),
+                                },
+                            )),
                         )
                         .when(open, |row| {
                             let output = excerpt(if entry.output.is_empty() {
@@ -9450,24 +9937,6 @@ impl Mobile {
                 .map(|review| review.file_groups())
                 .unwrap_or_default()
         };
-        let showable = changes.iter().any(|change| {
-            file_change::has_text(change.diff.as_ref())
-                || turn_patches.iter().any(|(path, patches)| {
-                    *path == change.path.as_str()
-                        && patches
-                            .iter()
-                            .any(|patch| file_change::has_text(patch.diff.as_ref()))
-                })
-        });
-        if showable {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Tap a file to show or hide its patch."),
-            );
-        }
-
         if let Some(binding) =
             self.scope
                 .clone()
@@ -9489,6 +9958,7 @@ impl Mobile {
                 .on_click(window.listener_for(
                     entity,
                     move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.turn_review = Some(turn_review::State::new(binding.clone()));
                         app.navigate(Screen::TurnReview, window, cx);
                     },
@@ -9544,16 +10014,39 @@ impl Mobile {
             let open = shown.is_some();
             let toggle_key = patch_key.clone();
             let mut file = column().gap_1().child(
-                button(
+                arcade::tappable_card(
                     SharedString::from(format!("file-patch-{}-{file_index}", key.item)),
-                    format!("{} {path}", if open { "▾" } else { "▸" }),
+                    palette,
+                    open,
                 )
-                .w_full()
-                .accessibility_label(format!(
-                    "{} patch for {path}",
-                    if open { "Hide" } else { "Show" }
-                ))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(if open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(path.to_owned()),
+                        ),
+                )
                 .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     let previous = app.file_patch.take();
                     if let Some(((turn, item, _), _)) = &previous
                         && let Some(old_index) = app
@@ -9665,17 +10158,15 @@ impl Mobile {
         rows: impl IntoIterator<Item = AnyElement>,
         cx: &App,
     ) -> gpui::Div {
+        let palette = Palette::get(cx);
         let lines = column()
             .gap_1()
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .children(rows);
-        column()
+        arcade::mono_well(palette, cx)
             .w_full()
             .min_w_0()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
             .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
     }
 
@@ -9796,52 +10287,63 @@ impl Mobile {
     /// A review of the changed files already projected for the turn the
     /// person opened. Copy is local and requires an explicit tap.
     fn turn_review_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let view = scroll("turn-review");
         let Some(state) = self.turn_review.as_ref() else {
-            return view.child("Open a turn review from a file edit in the conversation.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "TURN REVIEW",
+                "Open a turn review from a file edit in the conversation.",
+                cx,
+            ));
         };
         if !state
             .binding
             .is_current(self.scope.as_ref(), self.owner(), &self.origin)
         {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().warning)
-                    .child("This review belongs to a conversation that is no longer selected. Go back and open Review this turn again."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "CONVERSATION CHANGED",
+                "This review belongs to a conversation that is no longer selected. Go back and open Review this turn again.",
+                cx,
+            ));
         }
         let Some(transcript) = self.owner().and_then(|id| self.store()?.transcript(id)) else {
-            return view.child("The transcript is not available yet. Go back and try again.");
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "UNAVAILABLE",
+                "The transcript is not available yet. Go back and try again.",
+                cx,
+            ));
         };
         let Some(files) = turn_review::changed_files(&transcript.reviews, &state.binding.turn)
         else {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No changed files reported for this turn yet. This page updates when the host sends the patch."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "WAITING",
+                "No changed files reported for this turn yet. This page updates when the host sends the patch.",
+                cx,
+            ));
         };
         if files.is_empty() {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No changed files in this turn."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "NO FILES",
+                "No changed files in this turn.",
+                cx,
+            ));
         }
 
-        let count = match files.len() {
-            1 => "1 changed file".to_owned(),
-            count => format!("{count} changed files"),
-        };
-        let mut view = view.child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(count),
-        );
+        let mut view = view.child(arcade::section_rule(
+            palette,
+            format!("CHANGED FILES · {}", files.len()),
+            cx,
+        ));
 
         for (index, (path, patches)) in files.into_iter().enumerate() {
             let label = if path.is_empty() {
@@ -9855,13 +10357,21 @@ impl Mobile {
                 .any(|patch| file_change::has_text(patch.diff.as_ref()))
             {
                 view = view.child(
-                    column()
-                        .py_1()
-                        .child(div().text_sm().child(label.to_owned()))
+                    arcade::card(palette)
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(label.to_owned()),
+                        )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(rgb(palette.muted))
                                 .child("No patch text in this transcript."),
                         ),
                 );
@@ -9871,16 +10381,38 @@ impl Mobile {
             let open = shown.is_some();
             let toggle_path = path.to_owned();
             view = view.child(
-                button(
+                arcade::tappable_card(
                     SharedString::from(format!("review-file-{index}")),
-                    format!("{} {label}", if open { "▾" } else { "▸" }),
+                    palette,
+                    open,
                 )
-                .w_full()
-                .accessibility_label(format!(
-                    "{} patch for {label}",
-                    if open { "Hide" } else { "Show" }
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(if open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .child(label.to_owned()),
+                        ),
+                )
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     if let Some(state) = app.turn_review.as_mut() {
                         state.toggle(&toggle_path);
                     }
@@ -10034,6 +10566,9 @@ impl Mobile {
             return;
         };
         let succeeded = turn_review::write_clipboard(text);
+        if succeeded {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        }
         // GPUI's Android editor reads its own clipboard store for in-app paste.
         #[cfg(target_os = "android")]
         if succeeded {

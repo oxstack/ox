@@ -205,6 +205,21 @@ fn reset(resets_at: i64, now: i64) -> Option<String> {
     })
 }
 
+/// Format a non-negative integer count with ASCII comma thousands separators.
+#[allow(dead_code)]
+pub(crate) fn format_count(value: i64) -> String {
+    let raw = value.max(0).to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Collapse a host label onto one line and cap it at `max` characters,
 /// marking a cut with an ellipsis.
 pub(crate) fn bounded(text: &str, max: usize) -> String {
@@ -467,5 +482,14 @@ mod tests {
         assert_eq!(compact(10_000), "10.0k");
         assert_eq!(compact(12_345), "12.3k");
         assert_eq!(compact(1_000_000), "1.0M");
+    }
+
+    #[test]
+    fn format_count_adds_thousands_separators() {
+        assert_eq!(format_count(-5), "0");
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1,000");
+        assert_eq!(format_count(1_428_910), "1,428,910");
     }
 }

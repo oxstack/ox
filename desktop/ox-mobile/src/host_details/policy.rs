@@ -1,11 +1,12 @@
-use crate::mobile::{Mobile, button, column};
+use crate::{
+    arcade::{self, Palette, Tone},
+    mobile::{Mobile, button, column},
+};
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
-};
+use gpui_component::{Disableable as _, Selectable as _};
 use ox_desk_core::host_policy::HostPolicy;
 use ox_host_web::client::{self, PairedClient};
 use serde::Deserialize;
@@ -117,6 +118,7 @@ fn send(
 }
 
 pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let state = &app.details.policy;
     let busy = state.request.is_some();
     let generation = state.generation;
@@ -125,60 +127,83 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
         .client
         .as_ref()
         .map(|client| client.local_pairing_id().to_owned());
-    column()
-        .child(super::section("Starting permissions", cx))
-        .child(
-            div()
-                .text_sm()
-                .child("Applies to new sessions opened from paired devices."),
-        )
-        .when_some(state.current, |view, current| {
-            view.child(
+    let mut card = arcade::card(palette).child(
+        div()
+            .text_sm()
+            .text_color(rgb(palette.muted))
+            .child("Applies to new sessions opened from paired devices."),
+    );
+    if let Some(current) = state.current {
+        let is_yolo = current == HostPolicy::AlwaysYolo;
+        card = card
+            .child(
                 div()
-                    .text_sm()
-                    .child(format!("On this host: {}", current.label())),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(palette, Tone::Muted, "ON THIS HOST", cx))
+                    .child(arcade::status_pill(
+                        palette,
+                        if is_yolo { Tone::Warning } else { Tone::Accent },
+                        current.label().to_uppercase(),
+                        cx,
+                    )),
             )
-            .children(
-                HostPolicy::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        button(("host-start-mode", index), choice.label())
-                            .selected(state.selected == Some(choice))
-                            .disabled(busy)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                let state = &mut app.details.policy;
-                                if state.generation == generation
-                                    && state.current == Some(current)
-                                    && state.request.is_none()
-                                {
-                                    state.selected = Some(choice);
-                                    state.saved = false;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
+            .child(
+                div().flex().flex_wrap().gap_2().children(
+                    HostPolicy::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, choice)| {
+                            button(("host-start-mode", index), choice.label())
+                                .selected(state.selected == Some(choice))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    let state = &mut app.details.policy;
+                                    if state.generation == generation
+                                        && state.current == Some(current)
+                                        && state.request.is_none()
+                                    {
+                                        arcade::haptics::trigger(
+                                            if choice == HostPolicy::AlwaysYolo {
+                                                arcade::haptics::Haptic::Warning
+                                            } else {
+                                                arcade::haptics::Haptic::Light
+                                            },
+                                        );
+                                        state.selected = Some(choice);
+                                        state.saved = false;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                ),
             )
             .when(state.selected == Some(HostPolicy::AlwaysYolo), |view| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .child("Always YOLO starts new sessions without permission prompts."),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "ALWAYS YOLO",
+                    "Always YOLO starts new sessions without permission prompts.",
+                    cx,
+                ))
             })
             .when(
                 state.selected == Some(HostPolicy::YoloAsksEveryTime),
                 |view| {
                     view.child(
                         div()
-                            .text_sm()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
                             .child("A paired device must confirm each new entry into YOLO."),
                     )
                 },
             )
             .child(
                 button("save-host-start-mode", "Save starting permissions")
-                    .primary()
+                    .w_full()
                     .disabled(edit.is_none() || pairing.is_none())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if let Some(edit) = edit
@@ -187,23 +212,50 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                             && app.client.as_ref().map(PairedClient::local_pairing_id)
                                 == pairing.as_deref()
                         {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
                             send(app, Some(edit), window, cx);
                         }
                     })),
-            )
-        })
-        .when(busy, |view| {
-            view.child(div().text_sm().child("Contacting host…"))
-        })
-        .when(state.saved, |view| {
-            view.child(div().text_sm().child("Saved on the host."))
-        })
-        .when_some(state.error.clone(), |view, error| {
-            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
-        })
+            );
+    }
+    column()
+        .child(super::section("Starting permissions", cx))
         .child(
-            button("refresh-host-start-mode", "Refresh starting permissions")
-                .disabled(busy)
-                .on_click(cx.listener(|app, _, window, cx| read(app, window, cx))),
+            card.when(busy, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "CONTACTING HOST",
+                    "Contacting host…",
+                    cx,
+                ))
+            })
+            .when(state.saved, |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Success,
+                    "SAVED",
+                    "Saved on the host.",
+                    cx,
+                ))
+            })
+            .when_some(state.error.clone(), |view, error| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "POLICY ERROR",
+                    error,
+                    cx,
+                ))
+            })
+            .child(
+                button("refresh-host-start-mode", "Refresh starting permissions")
+                    .w_full()
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        read(app, window, cx);
+                    })),
+            ),
         )
 }

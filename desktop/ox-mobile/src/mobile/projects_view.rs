@@ -919,6 +919,7 @@ impl Mobile {
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
         let open = project.id.clone();
+        let active_bg = arcade::pressed_card_bg(palette);
         arcade::card(palette)
             .id((
                 gpui::ElementId::from("project"),
@@ -929,6 +930,7 @@ impl Mobile {
             .px(px(12.))
             .gap(px(4.))
             .border_color(rgb(catalog::status_border(palette, status)))
+            .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.open_defined_project(open.clone(), window, cx);
@@ -1261,6 +1263,7 @@ impl Mobile {
         let title = recent.title.clone();
         let opened = recent.clone();
         let disabled = self.busy || pending;
+        let active_bg = arcade::pressed_card_bg(palette);
         arcade::card(palette)
             .gap(px(8.))
             .border_color(rgb(catalog::status_border(palette, recent.status)))
@@ -1272,6 +1275,8 @@ impl Mobile {
                     .min_h(px(arcade::TOUCH_TARGET))
                     .justify_center()
                     .gap(px(4.))
+                    .rounded(px(arcade::CONTROL_RADIUS))
+                    .active(move |style| style.bg(rgb(active_bg)))
                     .on_click(window.listener_for(entity, move |app, _, window, cx| {
                         if !disabled {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -1513,19 +1518,60 @@ impl Mobile {
                 .map(|(index, project)| {
                     let id = project.id.clone();
                     let folder = folder.clone();
-                    button(("join-project", index), project.name.clone())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
+                    let name = project.name.clone();
+                    let folder_count = project.folders.len();
+                    let mut card = arcade::tappable_card(("join-project", index), palette, false)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if busy {
+                                            palette.muted
+                                        } else {
+                                            palette.fg
+                                        }))
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child(format!(
+                                            "{folder_count} {} ›",
+                                            if folder_count == 1 {
+                                                "folder"
+                                            } else {
+                                                "folders"
+                                            }
+                                        )),
+                                ),
+                        );
+                    if !busy {
+                        card = card.on_click(cx.listener(move |app, _, window, cx| {
                             let Some(project) = app.find_project(&id).cloned() else {
                                 return;
                             };
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
                             app.send_edit(
                                 defined::add_folder(&project, &folder),
                                 After::Home(format!("Added the folder to {}.", project.name)),
                                 window,
                                 cx,
                             );
-                        }))
+                        }));
+                    }
+                    card
                 }),
         )
     }

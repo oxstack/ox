@@ -155,6 +155,65 @@ pub(crate) fn contrast(a: u32, b: u32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
+/// 7x7 pixel tab icons for the bottom navigation bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum TabIcon {
+    Home,
+    Activity,
+    Settings,
+}
+
+impl TabIcon {
+    #[allow(dead_code)]
+    pub(crate) const fn pixels(self) -> [u8; 7] {
+        match self {
+            // Crisp 7x7 arcade house silhouette.
+            Self::Home => [
+                0b0001000, // ...#...
+                0b0011100, // ..###..
+                0b0111110, // .#####.
+                0b1111111, // #######
+                0b0100010, // .#...#.
+                0b0101010, // .#.#.#.
+                0b0111110, // .#####.
+            ],
+            // Crisp 7x7 live activity pulse wave.
+            Self::Activity => [
+                0b0010000, // ..#....
+                0b0010000, // ..#....
+                0b0101000, // .#.#...
+                0b1001001, // #..#..#
+                0b0001010, // ...#.#.
+                0b0000100, // ....#..
+                0b0000100, // ....#..
+            ],
+            // Crisp 7x7 arcade control sliders.
+            Self::Settings => [
+                0b0011000, // ..##...
+                0b1111111, // #######
+                0b0011000, // ..##...
+                0b0000000, // .......
+                0b0000110, // ....##.
+                0b1111111, // #######
+                0b0000110, // ....##.
+            ],
+        }
+    }
+}
+
+/// Pressed touch-down surface for tappable arcade cards.
+#[allow(dead_code)]
+pub(crate) const fn pressed_card_bg(p: Palette) -> u32 {
+    mix(p.panel, p.accent, 18)
+}
+
+/// Pressed touch-down surface for bottom tab bar items.
+#[allow(dead_code)]
+pub(crate) const fn pressed_tab_bg(p: Palette) -> u32 {
+    mix(p.nav, p.accent, 14)
+}
+
 /// Semantic tone for arcade banners, badges, and status chips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -214,8 +273,9 @@ fn android_animators_enabled() -> Option<bool> {
 mod gpui_impl {
     use super::*;
     use gpui::{
-        App, Bounds, Div, FontWeight, Global, IntoElement, ParentElement as _, SharedString,
-        Styled as _, canvas, div, fill, point, px, rgb, size,
+        App, Bounds, Div, ElementId, FontWeight, Global, InteractiveElement as _, IntoElement,
+        ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+        canvas, div, fill, point, px, rgb, size,
     };
     use gpui_component::{
         ActiveTheme as _, Theme, ThemeMode,
@@ -231,6 +291,18 @@ mod gpui_impl {
                 .copied()
                 .unwrap_or_else(|| Self::house(!cx.theme().is_dark()))
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn refresh_ios_motion(cx: &mut App) -> bool {
+        let mut palette = Palette::get(cx);
+        let motion = !reduce_motion_enabled();
+        if palette.motion == motion {
+            return false;
+        }
+        palette.motion = motion;
+        cx.set_global(palette);
+        true
     }
 
     #[cfg(target_os = "android")]
@@ -653,6 +725,34 @@ mod gpui_impl {
         .flex_shrink_0()
     }
 
+    /// Crisp 7x7 pixel navigation icon for bottom tabs (14x14pt on 2px grid).
+    #[allow(dead_code)]
+    pub(crate) fn tab_icon(p: Palette, kind: TabIcon, active: bool) -> impl IntoElement {
+        let pattern = kind.pixels();
+        let ink = if active { p.accent } else { p.muted };
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (y, line) in pattern.iter().enumerate() {
+                    for x in 0..7 {
+                        if line & (1 << (6 - x)) != 0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
+                                    size(px(2.), px(2.)),
+                                ),
+                                rgb(ink),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w(px(14.))
+        .h(px(14.))
+        .flex_shrink_0()
+    }
+
     /// Arcade section header: short accent dash, uppercase monospaced label, and hairline rule.
     #[allow(dead_code)]
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
@@ -793,6 +893,20 @@ mod gpui_impl {
             .border_color(rgb(if selected { p.accent } else { p.line }))
     }
 
+    /// Interactive list-row card with tactile touch-down (`.active`) feedback.
+    #[allow(dead_code)]
+    pub(crate) fn tappable_card(
+        id: impl Into<ElementId>,
+        p: Palette,
+        selected: bool,
+    ) -> Stateful<Div> {
+        let active_bg = pressed_card_bg(p);
+        let active_border = p.accent;
+        selectable_card(p, selected)
+            .id(id)
+            .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(active_border)))
+    }
+
     /// Signature OX Arcade primary key-cap CTA: 48pt height, accent fill, and a
     /// crisp 3pt bottom bevel in `accent_dim`.
     pub(crate) fn primary_keycap(button: Button, p: Palette) -> Button {
@@ -834,11 +948,13 @@ mod gpui_impl {
 
 #[cfg(target_os = "android")]
 pub(crate) use gpui_impl::refresh_android_motion;
+#[cfg(target_os = "ios")]
+pub(crate) use gpui_impl::refresh_ios_motion;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, card, cartridge, eyebrow, flame, marquee, mono_well, ox,
-    primary_keycap, section_rule, selectable_card, status_pill,
+    primary_keycap, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
 };
 
 #[cfg(test)]
@@ -952,5 +1068,19 @@ mod tests {
             cartridge_for_route(&Runtime::OpenCode.route(None)).pixels(),
             Cartridge::Api.pixels()
         );
+    }
+
+    #[test]
+    fn tab_icons_and_pressed_surfaces_stay_legible() {
+        for icon in [TabIcon::Home, TabIcon::Activity, TabIcon::Settings] {
+            let pixels = icon.pixels();
+            assert!(pixels.iter().any(|&row| row != 0));
+            assert!(pixels.iter().all(|&row| row <= 0b111_1111));
+        }
+        for light in [false, true] {
+            let p = Palette::house(light);
+            assert!(contrast(p.fg, pressed_card_bg(p)) >= 4.5);
+            assert!(contrast(p.accent, pressed_tab_bg(p)) >= 4.5);
+        }
     }
 }

@@ -159,6 +159,7 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
 
 // Scene activation and pending approval notices are serialized on the main thread.
 static NSString *OXPendingApprovalNotice;
+static UIUserInterfaceStyle OXPreferredAppearanceStyle = UIUserInterfaceStyleUnspecified;
 static void OXPresentPendingApprovalNotice(void);
 
 @implementation ProbeAppDelegate
@@ -197,6 +198,7 @@ static void OXPresentPendingApprovalNotice(void);
     ox_ios_push_capture_scene_response(options.notificationResponse);
     ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.overrideUserInterfaceStyle = OXPreferredAppearanceStyle;
     self.window.rootViewController = app.mobileController;
     [self.window makeKeyAndVisible];
 }
@@ -355,15 +357,20 @@ void ox_ios_set_appearance(int32_t style) {
     } else if (style == 2) {
         value = UIUserInterfaceStyleDark;
     }
+    OXPreferredAppearanceStyle = value;
     // GPUI renders on this thread, so the override lands before the next frame.
     ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
-    if (!app.mobileController) {
-        // The app delegate creates the controller before its scene connects,
-        // so this only holds if the call arrives from outside OX Mobile's
-        // launch and scene lifecycle.
-        return;
+    if (app.mobileController) {
+        app.mobileController.overrideUserInterfaceStyle = value;
     }
-    app.mobileController.overrideUserInterfaceStyle = value;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            window.overrideUserInterfaceStyle = value;
+        }
+    }
 }
 
 // The phone's own appearance, unaffected by the override above: `UIScreen`
@@ -377,34 +384,36 @@ bool ox_ios_reduce_motion_enabled(void) {
 }
 
 static void ox_ios_fire_haptic(uint8_t kind) {
+    static UIImpactFeedbackGenerator *lightGen;
+    static UIImpactFeedbackGenerator *mediumGen;
+    static UINotificationFeedbackGenerator *notifyGen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lightGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        mediumGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        notifyGen = [[UINotificationFeedbackGenerator alloc] init];
+    });
     switch (kind) {
-        case 0: {
-            UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-            [gen impactOccurred];
+        case 0:
+            [lightGen impactOccurred];
+            [lightGen prepare];
             break;
-        }
-        case 1: {
-            UIImpactFeedbackGenerator *gen =
-                [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-            [gen impactOccurred];
+        case 1:
+            [mediumGen impactOccurred];
+            [mediumGen prepare];
             break;
-        }
-        case 2: {
-            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
-            [gen notificationOccurred:UINotificationFeedbackTypeSuccess];
+        case 2:
+            [notifyGen notificationOccurred:UINotificationFeedbackTypeSuccess];
+            [notifyGen prepare];
             break;
-        }
-        case 3: {
-            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
-            [gen notificationOccurred:UINotificationFeedbackTypeWarning];
+        case 3:
+            [notifyGen notificationOccurred:UINotificationFeedbackTypeWarning];
+            [notifyGen prepare];
             break;
-        }
-        case 4: {
-            UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
-            [gen notificationOccurred:UINotificationFeedbackTypeError];
+        case 4:
+            [notifyGen notificationOccurred:UINotificationFeedbackTypeError];
+            [notifyGen prepare];
             break;
-        }
         default:
             break;
     }

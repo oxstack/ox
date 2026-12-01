@@ -337,6 +337,7 @@ pub(crate) fn screen(app: &Mobile, cx: &Context<Mobile>) -> impl IntoElement {
 }
 
 fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::Div {
+    let palette = Palette::get(cx);
     let busy = app.running.busy;
     let ending = app.running.ending;
     let bulk_ending = app.running.bulk_ending;
@@ -350,8 +351,12 @@ fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> g
                 "refresh-running",
                 if busy { "Refreshing…" } else { "Refresh" },
             )
+            .w_full()
             .disabled(busy || ending)
-            .on_click(window.listener_for(entity, |app, _, window, cx| refresh(app, window, cx))),
+            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                refresh(app, window, cx);
+            })),
         )
         .when(idle_count > 0 || bulk_ending, |view| {
             let label = if bulk_ending {
@@ -367,44 +372,47 @@ fn header(app: &Mobile, entity: &Entity<Mobile>, window: &Window, cx: &App) -> g
             };
             view.child(
                 button("end-idle-sessions", label)
+                    .w_full()
                     .danger()
                     .disabled(busy || ending)
-                    .on_click(
-                        window.listener_for(entity, |app, _, window, cx| end_idle(app, window, cx)),
-                    ),
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                        end_idle(app, window, cx);
+                    })),
             )
         })
         .when_some(note, |view, note| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note),
-            )
+            view.child(arcade::banner(palette, Tone::Accent, "STATUS", note, cx))
         })
         .when(app.running.has_idle, |view| {
             view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Ending a session also ends its idle workers. Transcript history is kept.",
-                    ),
+                div().text_xs().text_color(rgb(palette.muted)).child(
+                    "Ending a session also ends its idle workers. Transcript history is kept.",
+                ),
             )
         })
+        .when(processes.is_none() && busy, |view| {
+            view.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "LOADING",
+                "Reading running processes from the host…",
+                cx,
+            ))
+        })
         .when(processes.is_some_and(Vec::is_empty), |view| {
-            view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No processes are running on this host."),
-            )
+            view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "ALL CLEAR",
+                "No processes are running on this host.",
+                cx,
+            ))
         })
 }
 
 /// One card per host process: its project, whether it is busy, and the runtime
-/// and model it serves. Only a card that is one idle session offers an end,
-/// and it sends nothing until the in-page confirmation is approved.
+/// and model it serves. Only a card that is one idle session offers an end.
 fn card(
     app: &Mobile,
     process: &ProcessView,
@@ -452,12 +460,14 @@ fn card(
                         .min_w_0()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .truncate()
+                        .text_color(rgb(palette.fg))
                         .child(project.clone()),
                 )
                 .child(arcade::status_pill(palette, tone, status, cx)),
         )
         .child(
             div()
+                .min_w_0()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .truncate()
@@ -473,6 +483,7 @@ fn card(
             .danger()
             .disabled(app.running.ending || app.running.busy)
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                 if app.running.host_generation == host_generation {
                     end(app, window, cx, target.clone());
                 }

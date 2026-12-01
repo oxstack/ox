@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, rgb,
+    Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{Disableable as _, button::ButtonVariants as _};
 use ox_host_web::client::{self, PairedClient};
@@ -463,6 +463,9 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.fg))
                         .child(label.clone()),
@@ -477,7 +480,7 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                     if waiting.approved {
                         "APPROVED"
                     } else {
-                        "NEEDS APPROVAL"
+                        "NEEDS YOU"
                     },
                     cx,
                 )),
@@ -492,11 +495,15 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(
-                        arcade::primary_keycap(button(("approve-pending", index), "Approve"), p)
+                        button(("approve-pending", index), "Approve")
+                            .flex_1()
+                            .h(px(arcade::PRIMARY_HEIGHT))
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
                                 perform(
                                     app,
                                     window,
@@ -510,8 +517,11 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                     )
                     .child(
                         button(("deny-pending", index), "Decline")
+                            .danger()
+                            .h(px(arcade::PRIMARY_HEIGHT))
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                                 perform(
                                     app,
                                     window,
@@ -559,6 +569,9 @@ fn device_row(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.fg))
                         .child(label.clone()),
@@ -573,9 +586,9 @@ fn device_row(
                             p,
                             if this { Tone::Accent } else { Tone::Muted },
                             if this {
-                                "THIS PHONE"
+                                "THIS PHONE".to_owned()
                             } else {
-                                device.class.label()
+                                device.class.label().to_uppercase()
                             },
                             cx,
                         ))
@@ -591,6 +604,7 @@ fn device_row(
                     .danger()
                     .disabled(busy)
                     .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                         perform(
                             app,
                             window,

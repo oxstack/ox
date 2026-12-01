@@ -1,12 +1,14 @@
-use super::{Mobile, Screen, button, column, keyboard, scroll};
-use crate::{keyboard_on_tap, project_memory};
+use super::{Mobile, Screen, button, keyboard, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    keyboard_on_tap, project_memory,
+};
 use gpui::{
     AppContext as _, Context, Entity, EntityId, Focusable as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, Window, div,
+    Styled as _, Subscription, Task, Window, div, px, rgb,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
-    button::ButtonVariants as _,
+    Disableable as _,
     input::{InputEvent, Textarea, TextareaState},
 };
 use ox_desk_core::host_protocol::Scope;
@@ -307,6 +309,7 @@ impl Mobile {
     }
 
     pub(super) fn project_memory_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
         let project = self.project_memory.scope.as_ref().map(|scope| {
             scope.project.file_name().map_or_else(
                 || scope.project.display().to_string(),
@@ -317,44 +320,66 @@ impl Mobile {
         let generation = state.generation;
         let busy = state.pending.is_some();
         let saving = matches!(state.pending, Some(Pending::Add | Pending::Edit));
-        let mut view = scroll("project-memory")
-            .child(div().text_sm().child(format!(
-                "Saved memory available to {}.",
-                project.as_deref().unwrap_or("this project")
-            )))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Local-only entries can be viewed on the host."),
-            )
-            .child(
-                button(
-                    "refresh-project-memory",
-                    if state.pending == Some(Pending::Read) {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    },
+        let mut view = scroll("project-memory").child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT MEMORY", cx))
+                .child(div().text_sm().text_color(rgb(palette.fg)).child(format!(
+                    "Saved memory available to {}.",
+                    project.as_deref().unwrap_or("this project")
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Local-only entries can be viewed on the host."),
                 )
-                .disabled(
-                    busy || state
-                        .draft
-                        .as_ref()
-                        .is_some_and(|draft| draft.edit.is_none()),
-                )
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    if app.memory_view_current(generation)
-                        && app
-                            .project_memory
-                            .draft
-                            .as_ref()
-                            .is_none_or(|draft| draft.edit.is_some())
-                    {
-                        app.refresh_project_memory(window, cx);
-                    }
-                })),
-            );
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button(
+                                "refresh-project-memory",
+                                if state.pending == Some(Pending::Read) {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh"
+                                },
+                            )
+                            .disabled(
+                                busy || state
+                                    .draft
+                                    .as_ref()
+                                    .is_some_and(|draft| draft.edit.is_none()),
+                            )
+                            .on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    if app.memory_view_current(generation)
+                                        && app
+                                            .project_memory
+                                            .draft
+                                            .as_ref()
+                                            .is_none_or(|draft| draft.edit.is_some())
+                                    {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.refresh_project_memory(window, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .children((state.draft.is_none() && state.entries.is_some()).then(|| {
+                            arcade::primary_keycap(button("add-memory-note", "Add note"), palette)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.memory_view_current(generation) {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.open_memory_draft(None, window, cx);
+                                    }
+                                }))
+                        })),
+                ),
+        );
         if let Some(draft) = &state.draft {
             let focus = draft.text.read(cx).focus_handle(cx);
             let draft_id = draft.text.entity_id();
@@ -370,12 +395,25 @@ impl Mobile {
                         && !ox_desk_core::memory::normalize_text(&text)
                             .is_ok_and(|normalized| normalized == edit.base.text)
                 });
-            view = view
-                .child(div().text_sm().child(if draft.edit.is_some() {
-                    "Edit this project note."
-                } else {
-                    "Save a note for future conversations in this project."
-                }))
+            let mut draft_card = arcade::card(palette)
+                .border_color(rgb(palette.accent))
+                .child(arcade::eyebrow(
+                    palette,
+                    Tone::Accent,
+                    if draft.edit.is_some() {
+                        "EDIT NOTE"
+                    } else {
+                        "NEW NOTE"
+                    },
+                    cx,
+                ))
+                .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                    if draft.edit.is_some() {
+                        "Edit this project note."
+                    } else {
+                        "Save a note for future conversations in this project."
+                    },
+                ))
                 .child(keyboard_on_tap(
                     Textarea::new(&draft.text).disabled(busy),
                     focus,
@@ -384,109 +422,136 @@ impl Mobile {
                 match state.entries.as_deref() {
                     Some(entries) if !edit.can_save(entries) => {
                         if let Some(latest) = edit.latest(entries) {
-                            view = view.child(
-                                column()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().secondary)
-                                    .child(div().text_sm().child(
-                                        "Review the current host version before saving your draft.",
-                                    ))
-                                    .child(div().text_sm().child(latest.text.clone()))
-                                    .child(
-                                        button("review-latest-memory-note", "Keep my edits")
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                if !app.memory_view_current(generation)
-                                                    || !app.project_memory.editing(draft_id)
-                                                {
-                                                    return;
-                                                }
-                                                let state = &mut app.project_memory;
-                                                if let Some((entries, edit)) =
-                                                    state.entries.as_deref().zip(
-                                                        state
-                                                            .draft
-                                                            .as_mut()
-                                                            .and_then(|draft| draft.edit.as_mut()),
-                                                    )
-                                                {
-                                                    edit.review(entries, latest.clone());
-                                                    state.error = None;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    ),
-                            );
+                            draft_card = draft_card
+                                .child(arcade::banner(
+                                    palette,
+                                    Tone::Warning,
+                                    "HOST VERSION CHANGED",
+                                    "Review the current host version before saving your draft.",
+                                    cx,
+                                ))
+                                .child(arcade::mono_well(palette, cx).child(latest.text.clone()))
+                                .child(
+                                    button("review-latest-memory-note", "Keep my edits")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            if !app.memory_view_current(generation)
+                                                || !app.project_memory.editing(draft_id)
+                                            {
+                                                return;
+                                            }
+                                            let state = &mut app.project_memory;
+                                            if let Some((entries, edit)) =
+                                                state.entries.as_deref().zip(
+                                                    state
+                                                        .draft
+                                                        .as_mut()
+                                                        .and_then(|draft| draft.edit.as_mut()),
+                                                )
+                                            {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                edit.review(entries, latest.clone());
+                                                state.error = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
                         } else {
-                            view = view.child(div().text_sm().child("This note is no longer available to edit here. Your draft is kept."));
+                            draft_card = draft_card.child(arcade::banner(
+                                palette,
+                                Tone::Warning,
+                                "NOTE REMOVED",
+                                "This note is no longer available to edit here. Your draft is kept.",
+                                cx,
+                            ));
                         }
                     }
                     None => {
-                        view = view.child(
-                            div()
-                                .text_sm()
-                                .child("Refresh to check the current note. Your draft is kept."),
-                        );
+                        draft_card = draft_card.child(arcade::banner(
+                            palette,
+                            Tone::Muted,
+                            "REFRESH NEEDED",
+                            "Refresh to check the current note. Your draft is kept.",
+                            cx,
+                        ));
                     }
                     _ => {}
                 }
             }
-            view = view
-                .child(
-                    button(
-                        "save-memory-note",
-                        if saving { "Saving…" } else { "Save note" },
+            draft_card = draft_card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        arcade::primary_keycap(
+                            button(
+                                "save-memory-note",
+                                if saving { "Saving…" } else { "Save note" },
+                            ),
+                            palette,
+                        )
+                        .flex_1()
+                        .disabled(!can_save)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if app.memory_view_current(generation)
+                                    && app.project_memory.editing(draft_id)
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                                    app.save_memory_note(expected.as_ref(), window, cx);
+                                }
+                            },
+                        )),
                     )
-                    .primary()
-                    .disabled(!can_save)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.memory_view_current(generation)
-                            && app.project_memory.editing(draft_id)
-                        {
-                            app.save_memory_note(expected.as_ref(), window, cx);
-                        }
-                    })),
-                )
-                .child(
-                    button("cancel-memory-note", "Cancel")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.memory_view_current(generation)
-                                && app.project_memory.editing(draft_id)
-                            {
-                                window.blur(cx);
-                                app.project_memory.draft = None;
-                                app.project_memory.error = None;
-                                cx.notify();
-                            }
-                        })),
-                );
-        } else if state.entries.is_some() {
-            view = view.child(
-                button("add-memory-note", "Add note")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if app.memory_view_current(generation) {
-                            app.open_memory_draft(None, window, cx);
-                        }
-                    })),
+                    .child(
+                        button("cancel-memory-note", "Cancel")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.memory_view_current(generation)
+                                    && app.project_memory.editing(draft_id)
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    window.blur(cx);
+                                    app.project_memory.draft = None;
+                                    app.project_memory.error = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             );
+            view = view.child(draft_card);
         }
         if self.project_memory.saved {
-            view = view.child(div().text_sm().child("Note saved on the host."));
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Success,
+                "SAVED",
+                "Note saved on the host.",
+                cx,
+            ));
         }
         if let Some(error) = &self.project_memory.error {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Error,
+                "MEMORY ERROR",
+                error.clone(),
+                cx,
+            ));
         }
         match &self.project_memory.entries {
             Some(entries) if entries.is_empty() => {
-                view = view.child(div().text_sm().child("No saved memories here yet."));
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Muted,
+                    "EMPTY",
+                    "No saved memories here yet.",
+                    cx,
+                ));
             }
             Some(entries) => {
                 let mut ids = HashSet::new();
@@ -495,43 +560,62 @@ impl Mobile {
                     .filter_map(|entry| entry.edit.as_ref().map(|revision| revision.id.as_str()))
                     .filter(|id| !ids.insert(*id))
                     .collect();
-                view = view.children(entries.iter().enumerate().map(|(index, entry)| {
-                    let mut row = column()
-                        .p_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .child(div().text_sm().child(entry.text.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(entry.detail()),
-                        );
-                    if let Some(target) = entry
-                        .edit_target()
-                        .filter(|target| !duplicates.contains(target.revision.id.as_str()))
-                    {
-                        row = row.child(
-                            button(("edit-memory-note", index), "Edit")
-                                .accessibility_label("Edit project note")
-                                .disabled(busy || state.draft.is_some())
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    if app.memory_view_current(generation) {
-                                        app.open_memory_draft(Some(target.clone()), window, cx);
-                                    }
-                                })),
-                        );
-                    }
-                    row
-                }));
+                view = view
+                    .child(arcade::section_rule(
+                        palette,
+                        format!("SAVED NOTES · {}", entries.len()),
+                        cx,
+                    ))
+                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                        let mut row = arcade::card(palette)
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.fg))
+                                    .child(entry.text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(entry.detail()),
+                            );
+                        if let Some(target) = entry
+                            .edit_target()
+                            .filter(|target| !duplicates.contains(target.revision.id.as_str()))
+                        {
+                            row = row.child(
+                                div().flex().justify_end().child(
+                                    button(("edit-memory-note", index), "Edit")
+                                        .accessibility_label("Edit project note")
+                                        .disabled(busy || state.draft.is_some())
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if app.memory_view_current(generation) {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.open_memory_draft(
+                                                    Some(target.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                            );
+                        }
+                        row
+                    }));
             }
             None if busy => {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Reading project memory…"),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading project memory…",
+                    cx,
+                ));
             }
             None => {}
         }

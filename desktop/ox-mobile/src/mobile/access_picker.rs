@@ -10,11 +10,11 @@
 use super::{Mobile, Screen, button};
 use crate::arcade::{self, Palette, Tone};
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     relative, rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _};
+use gpui_component::{Disableable as _, Selectable as _, button::ButtonVariants as _};
 use ox_desk_core::{
     actions::Action,
     host_protocol::Scope,
@@ -348,9 +348,27 @@ impl Mobile {
         if !open && !session && !next {
             return None;
         }
-        let label = if open { "Close" } else { "Permissions" };
+        let active_mode = if session {
+            current(store, Target::Session, owner)
+        } else {
+            current(store, Target::Next, None)
+        };
+        let is_yolo = active_mode.is_some_and(Access::bypasses_permissions);
+        let label = if open {
+            "Close"
+        } else {
+            active_mode.map_or("Permissions", Access::label)
+        };
+        let mut control = button("session-permissions", label).selected(open);
+        if is_yolo && !open {
+            control = control.warning();
+        }
         Some(
-            button("session-permissions", label)
+            control
+                .accessibility_label(match active_mode {
+                    Some(mode) if !open => format!("Permissions: {}", mode.label()),
+                    _ => label.to_owned(),
+                })
                 .on_click(cx.listener(|app, _, window, cx| app.toggle_access_picker(window, cx)))
                 .into_any_element(),
         )
@@ -463,7 +481,9 @@ impl Mobile {
         }
         card = card.children(modes.into_iter().enumerate().map(|(index, mode)| {
             let is_selected = selected == Some(mode);
+            let is_current = current == Some(mode);
             let is_yolo = mode.bypasses_permissions();
+            let interactive = capability.enabled() && !waiting;
             let border = if is_selected && is_yolo {
                 p.warning
             } else if is_selected {
@@ -471,20 +491,51 @@ impl Mobile {
             } else {
                 p.line
             };
-            super::column()
+            let mut row = arcade::tappable_card(("permission-mode", index), p, is_selected)
                 .gap(px(6.))
-                .p(px(12.))
-                .rounded(px(arcade::CONTROL_RADIUS))
-                .bg(rgb(p.nav))
-                .border_1()
                 .border_color(rgb(border))
                 .child(
-                    button(("permission-mode", index), mode.label())
-                        .w_full()
-                        .selected(is_selected)
-                        .disabled(!capability.enabled() || waiting)
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.select_access_mode(mode, cx)),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if interactive { p.fg } else { p.muted }))
+                                .child(mode.label()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .when(is_current, |badges| {
+                                    badges.child(arcade::status_pill(
+                                        p,
+                                        if is_yolo {
+                                            Tone::Warning
+                                        } else {
+                                            Tone::Success
+                                        },
+                                        "CURRENT",
+                                        cx,
+                                    ))
+                                })
+                                .when(is_selected && !is_current, |badges| {
+                                    badges.child(arcade::status_pill(
+                                        p,
+                                        if is_yolo { Tone::Warning } else { Tone::Accent },
+                                        "SELECTED",
+                                        cx,
+                                    ))
+                                }),
                         ),
                 )
                 .when(is_yolo, |row| {
@@ -508,7 +559,12 @@ impl Mobile {
                         .text_xs()
                         .text_color(rgb(p.muted))
                         .child(mode.description()),
-                )
+                );
+            if interactive {
+                row = row
+                    .on_click(cx.listener(move |app, _, _, cx| app.select_access_mode(mode, cx)));
+            }
+            row
         }));
         if limited {
             card = card.child(arcade::banner(
@@ -521,6 +577,7 @@ impl Mobile {
         }
         card = card.child(
             arcade::primary_keycap(button("permission-apply", "Apply"), p)
+                .w_full()
                 .disabled(!can_apply)
                 .on_click(cx.listener(|app, _, window, cx| app.apply_access(window, cx))),
         );
@@ -581,11 +638,14 @@ impl Mobile {
             None => return,
         };
         if self.access_picker.belongs_to(owner.as_deref()) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.access_picker.close();
         } else if session || next {
             window.blur(cx);
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             // Only one inline sheet is open at a time. The message draft stays
             // in the store while either sheet covers the composer.
+            self.conversation_tools_open = false;
             self.session_actions.close();
             self.access_picker.toggle(
                 scope,
@@ -613,6 +673,7 @@ impl Mobile {
             .store()
             .is_some_and(|store| capability(store, target, thread.as_deref()).offered)
         {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.access_picker.select_target(target);
         }
         cx.notify();
@@ -702,7 +763,13 @@ impl Mobile {
             Target::Next => (Pending::Next { mode }, Action::SetNextAccess(mode)),
         };
         self.access_picker.wait_for(pending);
-        if !self.action(action, window, cx) {
+        if self.action(action, window, cx) {
+            arcade::haptics::trigger(if mode.bypasses_permissions() {
+                arcade::haptics::Haptic::Warning
+            } else {
+                arcade::haptics::Haptic::Success
+            });
+        } else {
             self.access_picker.cancel_pending();
         }
         cx.notify();
