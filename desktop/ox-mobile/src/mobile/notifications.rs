@@ -370,6 +370,9 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if self.notifications.busy {
+            return;
+        }
         let binding = client.local_pairing_id().to_owned();
         let epoch = self.pairing_epoch;
         self.notifications.busy = true;
@@ -386,10 +389,16 @@ impl Mobile {
                 {
                     return;
                 }
+                app.notifications.busy = false;
                 match result {
-                    Ok(()) => app.check_alerts(window, cx),
+                    Ok(()) => {
+                        app.notifications.permission_refresh_pending = false;
+                        app.check_alerts(window, cx);
+                    }
                     Err(_) => {
-                        app.notifications.busy = false;
+                        if std::mem::take(&mut app.notifications.permission_refresh_pending) {
+                            app.refresh_alert_permission();
+                        }
                         app.notifications.error =
                             Some("Could not turn push alerts on for this host.");
                     }
