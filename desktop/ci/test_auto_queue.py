@@ -17,6 +17,11 @@ FAKE_GH = r"""#!/bin/bash
 dir="$(dirname "$0")"
 fail="$(cat "$dir/fail" 2>/dev/null || true)"
 case "$*" in
+    *"pr checks"*) echo '[{"name":"OX merge check","bucket":"pass","link":"https://github.com/o/r/actions/runs/123/job/456"}]'; exit 0 ;;
+    *enqueuePullRequest*) echo "$*" >> "$dir/calls"; exit 0 ;;
+    *dequeuePullRequest*) echo "$*" >> "$dir/calls"; [ "$fail" = dequeue ] || rm -f "$dir/queued"; exit 0 ;;
+    *mergeQueueEntry*) if [ -f "$dir/queued" ]; then echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":{"id":"entry"}}}}'; else echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":null}}}'; fi; exit 0 ;;
+    *"/actions/runs/123/jobs"*) if [ -f "$dir/scoped" ]; then echo '{"jobs":[{"name":"Check the release asset list","conclusion":"skipped"}]}'; exit 0; fi; echo '{"jobs":[{"name":"Check the release asset list","conclusion":"success"}]}'; exit 0 ;;
     *"pr merge"*|*"pr comment"*|*"--method"*) echo "$*" >> "$dir/calls"; exit 0 ;;
     *graphql*) file=threads.json ;;
     */comments*) file=comments.json ;;
@@ -50,8 +55,8 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
-               event=None, reason=None):
-        base = {"state": "open", "draft": False, "user": {"login": "maintainer"},
+               event=None, reason=None, queued=False, scoped=False):
+        base = {"node_id": "PR_38", "auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
                 "head": {"sha": HEAD, "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         base.update(pull or {})
@@ -66,6 +71,10 @@ class AutoQueue(unittest.TestCase):
             (tmp / "threads.json").write_text(json.dumps(
                 {"data": {"repository": {"pullRequest": {"reviewThreads": {
                     "pageInfo": {"hasNextPage": more_threads}, "nodes": threads or []}}}}}))
+            if scoped:
+                (tmp / "scoped").touch()
+            if queued:
+                (tmp / "queued").touch()
             if fail:
                 (tmp / "fail").write_text(fail)
             gh = tmp / "gh"
@@ -81,14 +90,18 @@ class AutoQueue(unittest.TestCase):
             if reason:
                 env["AUTO_QUEUE_REASON"] = reason
             run = subprocess.run(["bash", str(SCRIPT), "38"], env=env, capture_output=True, text=True)
-            self.assertEqual(run.returncode, 1 if fail else 0, run.stderr)
+            self.assertEqual(run.returncode, 1 if fail or (pull or {}).get("auto_merge") else 0, run.stderr)
             calls = (tmp / "calls").read_text() if (tmp / "calls").exists() else ""
             return run.stdout.strip(), calls
 
     def test_a_reviewed_labelled_pull_request_is_queued_at_the_commit_that_was_judged(self):
         out, calls = self.decide()
         self.assertIn("queue:", out)
-        self.assertIn(f"--auto --match-head-commit {HEAD}", calls)
+        self.assertIn(f"sha={HEAD}", calls)
+
+    def test_hold_fails_when_auto_merge_stays_on(self):
+        _, calls = self.decide(pull={"draft": True, "auto_merge": {"enabled_by": "maintainer"}})
+        self.assertIn("--disable-auto", calls)
 
     def test_a_read_that_fails_holds_and_fails_the_run(self):
         for file in ("pull.json", "comments.json", "threads.json"):
@@ -96,14 +109,14 @@ class AutoQueue(unittest.TestCase):
                 out, calls = self.decide(fail=file)
                 self.assertIn("hold: could not read", out)
                 self.assertIn("--disable-auto", calls)
-                self.assertNotIn("--auto --match", calls)
+                self.assertNotIn("enqueuePullRequest", calls)
 
     def test_a_resolved_or_minor_finding_does_not_block(self):
         out, calls = self.decide(threads=[thread("![P1 Badge](x) fixed", resolved=True),
                                           thread("![P2 Badge](x) nit"),
                                           thread("![P1 Badge](x) a person quoting it", author="someone", kind="User")])
         self.assertIn("queue:", out)
-        self.assertIn("--auto", calls)
+        self.assertIn("enqueuePullRequest", calls)
 
     def test_an_unresolved_p0_or_p1_finding_turns_auto_merge_off(self):
         for badge in ("P0", "P1"):
@@ -111,7 +124,7 @@ class AutoQueue(unittest.TestCase):
                 out, calls = self.decide(threads=[thread(f"**![{badge} Badge](x)** leak")])
                 self.assertIn("hold: 1 unresolved", out)
                 self.assertIn("--disable-auto", calls)
-                self.assertNotIn("--auto --match", calls)
+                self.assertNotIn("enqueuePullRequest", calls)
 
     def test_threads_beyond_the_page_read_hold(self):
         out, calls = self.decide(more_threads=True)
@@ -158,7 +171,7 @@ class AutoQueue(unittest.TestCase):
             with self.subTest(name):
                 out, calls = self.decide(pull=pull)
                 self.assertIn(word, out)
-                self.assertNotIn("--auto --match", calls)
+                self.assertNotIn("enqueuePullRequest", calls)
                 # A pull request this workflow does not own is left alone.
                 if word == "skip:":
                     self.assertEqual(calls, "")
@@ -180,7 +193,7 @@ class AutoQueue(unittest.TestCase):
         out, calls = self.decide(comments=comments + [asked])
         self.assertIn("pr comment", calls)
 
-    def test_once_asked_a_finished_review_of_the_head_commit_queues(self):
+    def test_an_ordinary_review_cannot_stand_in_for_security(self):
         # Codex answers the request with a review of the head commit and may
         # leave its security entry at an earlier commit (seen on #39).
         asked = {"user": {"login": "maintainer", "type": "User"},
@@ -188,7 +201,7 @@ class AutoQueue(unittest.TestCase):
         asked["created_at"] = "2026-11-27T17:00:18Z"
         for state, updated, expected in (
                 ("running", "2026-11-27T17:00:33Z", "hold: no finished review"),
-                ("completed", "2026-11-27T17:01:40Z", "queue:"),
+                ("completed", "2026-11-27T17:01:40Z", "hold: no answer yet"),
                 # A review that was finished before the request is not its answer.
                 ("completed", "2026-11-27T16:59:00Z", "hold: no answer yet"),
                 ("completed", "2026-11-27T17:00:18Z", "hold: no answer yet")):
@@ -230,7 +243,7 @@ class AutoQueue(unittest.TestCase):
         self.assertIn("**In line to merge.**", calls)
         # The same state again writes nothing; a new state edits that comment.
         said = "<!-- ox-auto-queue -->\n**In line to merge.** Commit 9b8d038 is reviewed with nothing blocking; " \
-               "it enters the merge queue when `OX merge check` passes."
+               "it has entered the merge queue."
         mine = {"id": 77, "user": {"login": "maintainer", "type": "User"}, "body": said}
         out, calls = self.decide(comments=[reviewed, mine])
         self.assertNotIn("--method", calls)
@@ -255,6 +268,17 @@ class AutoQueue(unittest.TestCase):
         # A merged pull request also leaves the queue; that needs no comment.
         out, calls = self.decide(pull={"state": "closed"}, event="dequeued")
         self.assertEqual(calls, "")
+
+    def test_a_green_scoped_run_cannot_enqueue_before_full_checks_pass(self):
+        _, calls = self.decide(scoped=True)
+        self.assertNotIn("enqueuePullRequest", calls)
+        self.assertIn("--disable-auto", calls)
+
+    def test_a_held_pr_is_removed_from_the_queue_and_reread(self):
+        for fail in (None, "dequeue"):
+            out, calls = self.decide(pull={"draft": True}, queued=True, fail=fail)
+            self.assertIn("hold: draft", out)
+            self.assertIn("dequeuePullRequest", calls)
 
     def test_dry_run_changes_nothing(self):
         out, calls = self.decide(dry_run=True)

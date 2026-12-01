@@ -24,15 +24,7 @@ name: OX Desktop
 # deployment rule in the repository settings (main and v* tags); a manual run
 # with `sign` works only on a ref that rule admits. The signed archives are
 # the ones clean-account installs and the release publishes.
-#
-# Flake rule: a window test that fails intermittently is quarantined, not
-# retried and not deleted. Add it to desktop/ci/quarantine.toml with the
-# issue that tracks it (optionally only for the runners where it flakes).
-# Window test steps run through desktop/ci/quarantine.py, which skips a
-# quarantined test on pull requests and main and runs it, blocking, in the
-# nightly schedule, manual runs and tags. Fix the flake, then delete the entry
-# and close the issue. Entries expire after at most 30 days, and the fast lane
-# rejects an entry without an issue or past its date.
+
 on:
   schedule:
     - cron: '41 2 * * *'
@@ -64,7 +56,7 @@ permissions:
   contents: read
 concurrency:
   # A nightly run must not cancel the release build ci.yml calls on main.
-  group: desktop-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
+  group: desktop-${{ github.ref }}-${{ github.workflow }}-${{ github.event_name }}
   cancel-in-progress: true
 env:
   OX_BUILD_SHA: ${{ github.sha }}
@@ -215,7 +207,7 @@ jobs:
         run: desktop/ci/claude-protocol.sh desktop/target/release/ox
       - name: Open the packaged Linux app on X11
         if: runner.os == 'Linux'
-        run: python3 desktop/ci/quarantine.py packaged-window -- xvfb-run -a desktop/tests/packaged-window.sh desktop/dist/*.tar.gz
+        run: xvfb-run -a desktop/tests/packaged-window.sh desktop/dist/*.tar.gz
       - name: Prepare isolated Linux window tests
         id: window-tests
         if: runner.os == 'Linux' && !cancelled() && steps.probe.outcome == 'success'
@@ -230,8 +222,8 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          python3 desktop/ci/quarantine.py local_terminal_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
-          python3 desktop/ci/quarantine.py remote_permission_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
       - name: Prepare matched headless Chromium and ChromeDriver
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         id: browser
@@ -250,31 +242,31 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          python3 desktop/ci/quarantine.py host_continuity_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/host_continuity_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/host_continuity_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/claude"
       - name: Exercise concurrent stock sessions in the packaged Linux window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          python3 desktop/ci/quarantine.py concurrent_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/concurrent_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/concurrent_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
       - name: Exercise Codex and Claude together in the packaged Linux workbench
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          python3 desktop/ci/quarantine.py mixed_runtime_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/mixed_runtime_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/mixed_runtime_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex" "$FIXTURE/node_modules/.bin/claude" \
             --failure-image "$RUNNER_TEMP/mixed-runtime-window.png"
-          python3 desktop/ci/quarantine.py native_catalog_window -- xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/native_catalog_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/native_catalog_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex" "$FIXTURE/node_modules/.bin/claude" \
             --failure-image "$RUNNER_TEMP/native-catalog-window.png"
       - name: Exercise keyboard and IME in the packaged Wayland window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
-        run: python3 desktop/ci/quarantine.py keyboard_window -- python3 desktop/tests/keyboard_window.py "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
+        run: python3 desktop/tests/keyboard_window.py "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
       - name: Measure packaged rendering, interaction and secure entry
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
@@ -282,7 +274,7 @@ jobs:
         run: |
           # The simulated disconnect must reach the normal recovery screen for an installed CLI.
           export PATH="$FIXTURE/node_modules/.bin:$PATH"
-          python3 desktop/ci/quarantine.py gate-x11 -- xvfb-run -a -s '-screen 0 1280x900x24' desktop/target/release/ox-desk-probe gate \
+          xvfb-run -a -s '-screen 0 1280x900x24' desktop/target/release/ox-desk-probe gate \
             --app "$FIXTURE/ox-desktop/ox-desktop" --ox "$FIXTURE/ox-desktop/ox" \
             --scenarios G4,G6,G7,G8,G9,G10,G11,G12,reconnect,navigation,layout,remote-access --out "$RUNNER_TEMP/desktop-gate.json"
       - name: Measure packaged restored-thread launch milestones
@@ -298,7 +290,7 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          python3 desktop/ci/quarantine.py gate-wayland-claude -- dbus-run-session -- desktop/ci/wayland-smoke.sh --run \
+          dbus-run-session -- desktop/ci/wayland-smoke.sh --run \
             desktop/target/release/ox-desk-probe gate --wayland --scenarios claude \
             --app "$FIXTURE/ox-desktop/ox-desktop" --ox "$FIXTURE/ox-desktop/ox" \
             --out "$RUNNER_TEMP/claude-gate.json"
@@ -459,6 +451,16 @@ jobs:
           # On a signing run, macOS installs the archive that ships.
           name: ox-desktop-${{ startsWith(matrix.runner, 'macos') && needs.sign-macos.result != 'skipped' && 'signed-' || '' }}${{ matrix.runner }}
           path: ${{ runner.temp }}/dist
+      - name: Start signed desktop executables
+        if: runner.os == 'macOS' && steps.package.outcome == 'success' && needs.sign-macos.result == 'success'
+        run: |
+          ditto -x -k "$RUNNER_TEMP/dist/ox-desktop-macos-arm64.zip" "$RUNNER_TEMP/shipped"
+          bin="$RUNNER_TEMP/shipped/OX Desktop.app/Contents/MacOS"
+          cli=$("$bin/ox" --version)
+          version=${cli#ox }
+          test "$cli" = "ox $version"
+          test "$("$bin/ox-host" --version)" = "ox-host $version"
+          test "$("$bin/ox-desktop" --version)" = "ox-desktop $version"
       - name: No package for this platform
         if: steps.package.outcome != 'success'
         run: echo "::notice title=Clean-account install skipped::package (${{ matrix.runner }}) produced no package; see that job."

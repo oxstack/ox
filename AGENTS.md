@@ -191,7 +191,7 @@ you call it done.
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
-| Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | Both triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first labelled pull request. |
+| Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first labelled pull request. |
 
 ## Traps we have already paid for
 
@@ -217,8 +217,7 @@ you call it done.
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel only run with `full-ci` or on `main`.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
-  TestFlight delivery is independent. `retry-main.yml` re-runs failed jobs
-  once; it does not make an intermittent test acceptable.
+  TestFlight delivery is independent. Read the failed job before a manual retry.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
@@ -307,7 +306,7 @@ that goes wrong.
   every finding. A review of an earlier commit does not cover a later push.
 - The security review runs by itself only when the pull request opens. The
   `full-ci` label asks for one of the head commit, and again after each later
-  push, and holds the merge until Codex has answered. Do not ask by hand as
+  push, and holds the merge until the security summary records that exact commit. Do not ask by hand as
   well: a request the workflow did not write is not counted. Ask by hand
   (`@codex security review`) only after resolving a security finding.
 - Ask by hand (`@codex review`) in two cases only: no review of the head

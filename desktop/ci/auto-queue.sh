@@ -19,11 +19,8 @@
 #     security review marker.
 # Otherwise auto-merge is turned off. The security review runs by itself only
 # when a pull request opens, so a labelled pull request gets one asked for,
-# once per head commit, in a comment from the maintainer's token. Codex
-# answers such a request by reviewing the head commit again, and its state
-# comment may keep the security review at an earlier commit; so the answer
-# is awaited as a finished review of the head commit after the request, not
-# as a security entry for it. Anything this script cannot read counts
+# once per head commit, in a comment from the maintainer's token. A completed security entry for the current head is required.
+# Anything this script cannot read counts
 # as "not reviewed": a failed lookup or a change in the reviewer's comment
 # format stops automatic merges; it never lets one through.
 #
@@ -47,17 +44,19 @@ reviewer='chatgpt-codex-connector'
 # commit the merge request is bound to.
 decision=''
 head=''
+node=''
 request=''
 comments=''
 labelled=''
 decide() {
-    local pr summary stated reviewed security asked threads blocking
+    local pr summary reviewed security asked threads blocking
     if ! pr="$(gh api "repos/${repo}/pulls/${number}")" || [ -z "${pr}" ]; then
         decision="hold: could not read the pull request"; return
     fi
     if [ "$(jq -r '.state' <<< "${pr}")" != open ]; then decision="skip: not open"; return; fi
     if [ "$(jq -r '.user.login' <<< "${pr}")" != "${maintainer}" ]; then decision="skip: not the maintainer's"; return; fi
     if [ "$(jq -r '.head.repo.full_name' <<< "${pr}")" != "${repo}" ]; then decision="skip: from another repository"; return; fi
+    node="$(jq -r .node_id <<< "${pr}")"
     head="$(jq -r '.head.sha' <<< "${pr}")"
     if [ "$(jq -r '.draft' <<< "${pr}")" != false ]; then decision="hold: draft"; return; fi
     if ! jq -e '.labels | map(.name) | index("full-ci")' <<< "${pr}" > /dev/null; then decision="hold: no full-ci label"; return; fi
@@ -80,8 +79,6 @@ decide() {
         '.[] | select(.login == $bot and .type == "Bot") | .body' <<< "${comments}" |
         grep -o 'codex-review-state:v1 [^>]*' | tail -n 1 |
         sed -e 's/^codex-review-state:v1 //' -e 's/ *--$//' -e 's/&#123;/{/g' -e 's/&#125;/}/g' || true)"
-    stated="$(jq -r --arg bot "${reviewer}[bot]" '[.[] | select(.login == $bot and .type == "Bot")
-        | select(.body | contains("codex-review-state:v1")) | .updated] | last // ""' <<< "${comments}")"
     # Before any hold below, so the two reviews run side by side. A security
     # review that finished with nothing to report leaves both findings fields
     # null, so only an explicit `true` counts as open.
@@ -100,9 +97,7 @@ decide() {
         'select(.code_review.commit_sha == $head and .code_review.status == "completed") | "yes"' \
         <<< "${summary:-null}" 2>/dev/null || true)"
     if [ "${reviewed}" != yes ]; then decision="hold: no finished review of ${head:0:7}"; return; fi
-    # The reviewer's state has to have changed since the request. A review
-    # that was already finished when the request went out is not its answer.
-    if [ -z "${security}" ] && [[ ! "${stated}" > "${asked}" ]]; then
+    if [ -z "${security}" ]; then
         decision="hold: no answer yet to the security review request for ${head:0:7}"; return
     fi
     case "${security}" in
@@ -143,12 +138,47 @@ removed=''
 if [ "${AUTO_QUEUE_EVENT:-}" = dequeued ] && [[ "${decision}" != skip:* ]]; then
     removed="GitHub removed this pull request from the merge queue${AUTO_QUEUE_REASON:+ (${AUTO_QUEUE_REASON})}"
 fi
-case "${decision}" in
-    # Bound to the commit that was judged: if a push landed since, GitHub
-    # refuses, and that push's own run decides about the new commit.
-    queue:*) [ -n "${removed}" ] || gh pr merge "${url}" --auto --match-head-commit "${head}" ;;
-    hold:*) gh pr merge "${url}" --disable-auto || true ;;
-esac
+queue_entry() {
+    gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{id mergeQueueEntry{id}}}}' |
+        jq -er --arg id "${node}" '.data.node | select(.id == $id and has("mergeQueueEntry")) | .mergeQueueEntry.id // "none"'
+}
+full_checks_passed() {
+    local checks run
+    checks=$(gh pr checks "${url}" --required --json name,bucket,link) || return 1
+    run=$(jq -er 'select(all(.[]; .bucket == "pass" or .bucket == "skipping"))
+        | [.[] | select(.name == "OX merge check" and .bucket == "pass")]
+        | select(length == 1) | .[0].link | capture("/actions/runs/(?<id>[0-9]+)/jobs?/").id' <<< "${checks}") || return 1
+    # A green scoped run can still be visible just after adding full-ci.
+    gh api --paginate "repos/${repo}/actions/runs/${run}/jobs?per_page=100" |
+        jq -es 'any(.[].jobs[]; .name == "Check the release asset list" and .conclusion == "success")' >/dev/null
+}
+if [[ "${decision}" == queue:* ]] && [ -z "${removed}" ]; then
+    if full_checks_passed; then
+        entry=$(queue_entry)
+        if [ "${entry}" = none ]; then
+            gh api graphql -f id="${node}" -f sha="${head}" -f query='mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}' > /dev/null
+        fi
+    else
+        decision="hold: waiting for required checks on ${head:0:7}"
+    fi
+fi
+if [[ "${decision}" == hold:* ]]; then
+    gh pr merge "${url}" --disable-auto || echo "::warning::Checking whether auto-merge is already off" >&2
+    pr=$(gh api "repos/${repo}/pulls/${number}")
+    node=$(jq -er '.node_id' <<< "${pr}")
+    entry=$(queue_entry)
+    if [ "${entry}" != none ]; then
+        gh api graphql -f id="${node}" -f query='mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}' >/dev/null ||
+            echo "::warning::Checking whether GitHub already removed the queue entry" >&2
+    fi
+    # A missing field, failed read or concurrent merge cannot confirm a hold.
+    pr=$(gh api "repos/${repo}/pulls/${number}")
+    entry=$(queue_entry)
+    if [ "${entry}" != none ] || ! jq -e 'has("auto_merge") and .auto_merge == null and .merged == false' <<< "${pr}" >/dev/null; then
+        echo "::error::Could not confirm auto-merge and the queue are both off for #${number}" >&2
+        exit 1
+    fi
+fi
 
 # One comment that says where the pull request stands, written when it first
 # has something to say and edited only when that changes.
@@ -158,7 +188,7 @@ if [ -n "${removed}" ]; then
     status="**${removed}.** The run that tested it on top of \`main\` is in this pull request's checks: read the failed job there. It goes back in line with the next push, or when \`full-ci\` is removed and added again."
 elif [ "${labelled}" = yes ]; then
     case "${decision}" in
-        queue:*) status="**In line to merge.** Commit ${head:0:7} is reviewed with nothing blocking; it enters the merge queue when \`OX merge check\` passes." ;;
+        queue:*) status="**In line to merge.** Commit ${head:0:7} is reviewed with nothing blocking; it has entered the merge queue." ;;
         *"not the default branch") status="**Not in line to merge:** this pull request ${decision#hold: }. Change its base to \`main\` first; see \"Stacked pull requests\" in \`AGENTS.md\`." ;;
         *"finding"*) status="**Not in line to merge:** ${decision#hold: }. Fix or answer each one, resolve its thread, then comment \`@codex review\`." ;;
         "hold: could not read"*) status="**Not in line to merge:** the merge check ${decision#hold: }. See the failed Auto queue run." ;;

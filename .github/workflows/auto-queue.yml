@@ -1,30 +1,14 @@
 name: Auto queue
 
-# The full-ci label on a pull request from the maintainer's account means
-# "merge this when it is green and reviewed". desktop/ci/auto-queue.sh turns
-# auto-merge on when the pull request is labelled, not a draft, and Codex has
-# finished a review of its current head commit with no unresolved P0 or P1
-# finding and no open security finding; it turns auto-merge off otherwise.
-# The security review runs by itself only when a pull request opens, so for a
-# labelled pull request the script asks for one per head commit, in a comment
-# from the maintainer's account, and waits for Codex's answer. With auto-merge
-# on, GitHub moves the pull request into the merge queue as soon as
-# `OX merge check` passes.
-#
-# A push makes the head commit unreviewed, so it takes the pull request out of
-# line until the review of the new commit is in. Resolving a finding raises no
-# event: ask for a review again (`@codex review`) to have it counted.
-#
-# It uses AUTO_QUEUE_TOKEN, a token of the maintainer, not the workflow's own
-# token: GitHub starts no workflow for an event caused by the built-in token,
-# so a merge it started could land on main without a release build.
-#
-# Both triggers run this file and the script as they are on main, never the
-# pull request's copy, and nothing here runs pull request code. A branch
-# therefore cannot rewrite the steps that hold the token.
+# Queue the reviewed head of a maintainer PR after its required checks pass.
+# CI completion, reviewer comments and PR changes all re-evaluate the same decision.
+# The environment's token must be restricted to main. Never run PR code in this job.
 on:
   pull_request_target:
     types: [labeled, unlabeled, ready_for_review, converted_to_draft, synchronize, dequeued]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
   issue_comment:
     types: [created, edited]
 
@@ -33,7 +17,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: auto-queue-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: auto-queue-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +28,9 @@ jobs:
     # the token. Comments matter only on a pull request and only from the
     # reviewer, whose summary comment changes when a review starts and ends.
     if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.pull_requests[0].number &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.user.login == 'n0rpan' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
@@ -52,9 +39,10 @@ jobs:
        github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
        github.event.comment.user.type == 'Bot')
     runs-on: ubuntu-24.04
+    environment: auto-queue
     timeout-minutes: 5
     env:
-      NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
     steps:
       # A pull request event already passed the repository test above; it
       # needs no lookup, so a failed read cannot stop a push from taking the
@@ -82,7 +70,7 @@ jobs:
         if: steps.own.outputs.ok == 'true'
         with:
           persist-credentials: false
-      - name: Turn auto-merge on or off
+      - name: Apply reviewed queue decision
         if: steps.own.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.AUTO_QUEUE_TOKEN }}
@@ -92,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN}" ]; then
-            echo "::error::AUTO_QUEUE_TOKEN is not set as a repository secret"
+            echo "::error::AUTO_QUEUE_TOKEN is not set in the main-only auto-queue environment"
             exit 1
           fi
           desktop/ci/auto-queue.sh "${NUMBER}"

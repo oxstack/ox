@@ -15,7 +15,7 @@ def lanes(paths, full_ci):
     window_tests = (
         "desktop/gate.toml", "desktop/ci/linux-deps.sh", "desktop/ci/apt_archives.py", "desktop/ci/test_apt_archives.py",
         "desktop/ci/browser-runtime.sh",
-        "desktop/ci/*protocol.sh", "desktop/ci/test-bin.sh", "desktop/ci/quarantine.*", "desktop/ci/wayland-smoke.sh",
+        "desktop/ci/*protocol.sh", "desktop/ci/test-bin.sh", "desktop/ci/wayland-smoke.sh",
         "desktop/ox-desk-probe/*", "desktop/tests/*_window.py", "desktop/tests/packaged-window*",
         "desktop/tests/probe_input.py", "desktop/tests/stock_*.py", "desktop/tests/gtk_drop.py",
         "desktop/tests/claude_stock_session.py",
@@ -27,12 +27,14 @@ def lanes(paths, full_ci):
     )
     # ox-desktop and the browser's real server share these local build inputs.
     shared = (*build_inputs, "desktop/ox-desk-core/src/*", "desktop/ox-pty/src/*", "desktop/ox-memory/src/*",
-              "src/claude_worker_contract.rs", "src/settings_protocol*",
+              "src/claude_models.rs", "src/claude_worker_contract.rs", "src/settings_protocol*",
+              "src/worker_checkout.rs", "src/managed_install.rs", "src/desktop_state.rs", "src/update_preferences.rs",
+              "desktop/ox-host-service/src/*",
               ".github/workflows/ci.yml", "desktop/ci/pr_scope.py")
     mac_desktop = (*shared, "desktop/ox-desktop/*", "desktop/ox-host-service/src/*",
                    "desktop/ox-host-web/src/*", "src/version.rs")
     # The phone settings tests launch the ox CLI against a temporary configuration.
-    browser = (*shared, "desktop/ox-host-web/*", "src/*", "desktop/ci/browser-runtime.sh")
+    browser = (*shared, "desktop/ox-host/*", "desktop/ox-host-web/*", "src/*", "desktop/ci/browser-runtime.sh")
     mobile = (*shared, "desktop/ox-host-web/src/*", "desktop/ox-host-protocol/*",
               "desktop/ox-mobile/*", "desktop/packaging/ox-desktop.png", ".github/workflows/mobile.yml")
     native_tests = (

@@ -32,7 +32,7 @@ class PullRequestLanes(unittest.TestCase):
 
     def test_mobile_and_shared_inputs_select_mobile_checks(self):
         for path in ("desktop/ox-mobile/src/mobile.rs", "desktop/Cargo.lock",
-                     "desktop/ox-desk-core/src/store/replica/transport.rs",
+                     "src/desktop_state.rs", "src/managed_install.rs", "desktop/ox-desk-core/src/store/replica/transport.rs",
                      "desktop/ox-host-web/src/client.rs", ".github/workflows/mobile.yml"):
             with self.subTest(path=path):
                 self.assertTrue(lanes([path], False)["mobile"])
@@ -48,6 +48,11 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertTrue(flags["packages"] and flags["mac_package"])
                 self.assertFalse(flags["focused"])
 
+    def test_unrelated_cli_source_does_not_schedule_macos_or_mobile(self):
+        flags = lanes(["src/picker.rs"], False)
+        self.assertNotIn("macos-26", flags["focused"])
+        self.assertFalse(flags["mobile"])
+
     def test_macos_implements_the_desktop_platform_paths(self):
         for path in ("desktop/ox-desktop/src/platform.rs", "desktop/ox-desktop/src/platform/probe.rs",
                      "desktop/ox-desktop/src/terminal.rs"):
@@ -57,7 +62,7 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertFalse(flags["packages"])
 
     def test_browser_inputs_run_the_browser_itself(self):
-        for path in ("desktop/ox-host-web/assets/operator.js", "desktop/ox-host-web/assets/style.css",
+        for path in ("desktop/ox-host/src/engine.rs", "desktop/ox-host-web/assets/operator.js", "desktop/ox-host-web/assets/style.css",
                      "desktop/ox-host-web/tests/operator_browser.py", "desktop/ox-host-web/tests/check.sh"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
@@ -67,7 +72,7 @@ class PullRequestLanes(unittest.TestCase):
     def test_build_inputs_exercise_both_consumers(self):
         for path in ("Cargo.lock", "desktop/Cargo.lock", "desktop/ox-desktop/Cargo.toml",
                      "desktop/ox-pty/build.rs", "build.rs", "desktop/.cargo/config.toml",
-                     "desktop/ox-desk-core/src/host_protocol.rs"):
+                     "src/claude_models.rs", "desktop/ox-desk-core/src/host_protocol.rs"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
                 self.assertTrue(flags["native"])
