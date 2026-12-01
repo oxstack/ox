@@ -1,12 +1,14 @@
 package dev.ox.mobile;
 
 import java.lang.ref.WeakReference;
+import java.util.List;
 
 import android.app.Activity;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 
 /**
  * Reports the software-keyboard inset of the window to the GPUI application.
@@ -54,6 +56,21 @@ public final class OxKeyboardInset {
                 report(insets);
                 return insets;
             });
+            // Track IME animation frames smoothly on Android 15+ so the composer
+            // and Done bar glide with the software keyboard instead of snapping.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setWindowInsetsAnimationCallback(
+                        new WindowInsetsAnimation.Callback(
+                                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                            @Override
+                            public WindowInsets onProgress(
+                                    WindowInsets insets,
+                                    List<WindowInsetsAnimation> runningAnimations) {
+                                report(insets);
+                                return insets;
+                            }
+                        });
+            }
         }
 
         void report(WindowInsets insets) {

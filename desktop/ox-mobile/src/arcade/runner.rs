@@ -91,11 +91,7 @@ fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> A
         Scene::Loading => ox(p, frame, 2.).into_any_element(),
         _ => {
             // A redraw for unrelated content must not rotate the still scene.
-            let seconds = if cfg!(target_os = "android") && !motion {
-                0
-            } else {
-                uptime()
-            };
+            let seconds = if !motion { 0 } else { uptime() };
             let variant = scene::thinking_variant(seed, seconds);
             cabinet(p, scene, variant, frame, false).into_any_element()
         }
@@ -147,7 +143,6 @@ impl Runner {
         cx.notify();
     }
 
-    #[cfg(target_os = "android")]
     pub(crate) fn motion_changed(&mut self, cx: &mut Context<Self>) {
         self.tick = None;
         self.bonus_frames = 0;

@@ -17,6 +17,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
@@ -120,21 +121,25 @@ public final class ProviderKeyPrompt {
         }
 
         EditText input = buildInput(activity);
+        input.setContentDescription("API key");
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(activity, 20);
-        body.setPadding(pad, dp(activity, 8), pad, 0);
+        body.setPadding(pad, dp(activity, 12), pad, dp(activity, 4));
         if (detail != null && !detail.isEmpty()) {
             TextView text = new TextView(activity);
             text.setText(detail);
             text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            text.setPadding(0, 0, 0, dp(activity, 12));
             body.addView(text, matchWrap());
         }
         body.addView(input, matchWrap());
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(body);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(activity)
                 .setTitle(title == null ? "" : title)
-                .setView(body)
+                .setView(scroll)
                 .setPositiveButton("Save key", null)
                 .setNegativeButton("Cancel", null)
                 .setCancelable(true);

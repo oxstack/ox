@@ -419,14 +419,21 @@ impl Terminal {
             )
             .child(
                 arcade::primary_keycap(button("terminal-run", "Run"), palette)
+                    .w_full()
                     .accessibility_label("Run the reviewed command")
-                    .on_click(cx.listener(|terminal, _, _, cx| terminal.run(cx))),
+                    .on_click(cx.listener(|terminal, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                        terminal.run(cx);
+                    })),
             )
     }
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(arcade::TOUCH_TARGET))
+    Button::new(id)
+        .label(label)
+        .min_h(px(arcade::TOUCH_TARGET))
+        .flex_shrink_0()
 }
 
 impl Render for Terminal {
@@ -460,6 +467,7 @@ impl Render for Terminal {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -519,13 +527,14 @@ impl Render for Terminal {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .when(running, |row| {
                         row.child(
-                            button("terminal-send", "Send")
-                                .primary()
+                            arcade::primary_keycap(button("terminal-send", "Send"), palette)
                                 .accessibility_label("Send the command line")
                                 .on_click(cx.listener(|terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     let command = terminal.command.clone();
                                     terminal.send_line(&command, window, cx);
                                 })),
@@ -535,6 +544,7 @@ impl Render for Terminal {
                                 .danger()
                                 .accessibility_label("Interrupt the running command")
                                 .on_click(cx.listener(|terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                                     terminal.interrupt(window, cx);
                                 })),
                         )
@@ -544,18 +554,24 @@ impl Render for Terminal {
                             button("terminal-disconnect", "Disconnect")
                                 .accessibility_label("Close the socket and end the terminal")
                                 .on_click(cx.listener(|terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                                     terminal.disconnect(window, cx);
                                 })),
                         )
                     })
                     .when(reconnect, |row| {
                         row.child(
-                            button("terminal-reconnect", "Reconnect")
-                                .primary()
-                                .accessibility_label("Open a new terminal on this host")
-                                .on_click(cx.listener(|terminal, _, window, cx| {
+                            arcade::primary_keycap(
+                                button("terminal-reconnect", "Reconnect"),
+                                palette,
+                            )
+                            .accessibility_label("Open a new terminal on this host")
+                            .on_click(cx.listener(
+                                |terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
                                     terminal.reconnect(window, cx);
-                                })),
+                                },
+                            )),
                         )
                     }),
             )

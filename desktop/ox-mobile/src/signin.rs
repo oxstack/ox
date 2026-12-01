@@ -1,15 +1,17 @@
-use super::{Mobile, button, column, scroll};
-use crate::{keyboard_on_tap, remote, signin_policy::SignInRuntime};
+use super::{Mobile, button, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    keyboard_on_tap, remote,
+    signin_policy::SignInRuntime,
+};
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, div, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
-    button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
-    link::Link,
 };
 use ox_host_web::{
     client::Operator,
@@ -136,16 +138,6 @@ impl SubscriptionLogin {
             self.sign_in_url = Some(url);
         }
     }
-}
-
-fn code_line(text: impl Into<SharedString>, family: SharedString) -> gpui::Div {
-    div()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .font_family(family)
-        .text_xs()
-        .child(text.into())
 }
 
 /// Hand the stock sign-in page to the system browser. GPUI's own mobile
@@ -498,83 +490,137 @@ impl Mobile {
     }
 
     fn login_screen(&self, runtime: SignInRuntime, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let palette = Palette::get(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let (view_id, status, intro) = match runtime {
+        let (view_id, status, intro, cartridge) = match runtime {
             SignInRuntime::ChatGpt => (
                 "chatgpt-sign-in",
                 self.chatgpt_status(),
                 "Review the command to start Codex sign-in on the host.",
+                ox_desk_core::cartridge::Cartridge::Codex,
             ),
             SignInRuntime::Claude => (
                 "claude-sign-in",
                 self.claude_status(),
                 "Review the command to start Claude Code sign-in on the host.",
+                ox_desk_core::cartridge::Cartridge::Claude,
             ),
             SignInRuntime::Antigravity => (
                 "antigravity-sign-in",
                 self.antigravity_status(),
                 "Review the command to start Antigravity sign-in on the host.",
+                ox_desk_core::cartridge::Cartridge::Antigravity,
             ),
         };
-        let mut view = scroll(view_id)
-            .child(div().text_sm().child(status))
-            .child(div().text_sm().text_color(muted).child(intro));
+        let mut overview = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, cartridge, true))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(status),
+                    ),
+            )
+            .child(div().text_sm().text_color(rgb(palette.muted)).child(intro));
         if runtime == SignInRuntime::ChatGpt {
-            view = view.child(div().text_xs().text_color(muted).child(
+            overview = overview.child(div().text_xs().text_color(rgb(palette.muted)).child(
                 "Device sign-in must be enabled in the ChatGPT account's security settings.",
             ));
         }
         if runtime == SignInRuntime::Antigravity {
-            view = view.child(div().text_xs().text_color(muted).child(
+            overview = overview.child(div().text_xs().text_color(rgb(palette.muted)).child(
                 "The host prints Google's sign-in page and accepts the code Google gives you. This phone opens only the complete page the host captured.",
             ));
         }
+        let mut view = scroll(view_id).child(overview);
 
         match &self.terminal {
             None => {
                 view = view
-                    .child(div().text_sm().child("Checking terminal access…"))
-                    .child(button("check-terminal", "Check again").on_click(
-                        cx.listener(|app, _, window, cx| app.refresh_sign_in_status(window, cx)),
-                    ));
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Accent,
+                        "CHECKING",
+                        "Checking terminal access…",
+                        cx,
+                    ))
+                    .child(
+                        button("check-terminal", "Check again").on_click(cx.listener(
+                            |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.refresh_sign_in_status(window, cx);
+                            },
+                        )),
+                    );
             }
             Some(access) if !access.allowed => {
                 let grant = self.grant_command();
                 let copy = grant.clone();
-                view = view
-                    .child(div().text_sm().child(
-                        "Terminal access is off for this device. In OX Desktop, open Settings → Remote access and allow terminal access. On a headless host, run:",
-                    ))
-                    .child(code_line("ox host devices", mono.clone()))
-                    .child(code_line(grant, mono.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button("copy-terminal-grant", "Copy command").on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ));
-                                    },
-                                )),
-                            )
-                            .child(
-                                button("recheck-terminal", "Check again").on_click(cx.listener(
-                                    |app, _, window, cx| app.refresh_sign_in_status(window, cx),
-                                )),
-                            ),
-                    );
+                view = view.child(
+                    arcade::card(palette)
+                        .border_color(rgb(palette.warning))
+                        .child(arcade::eyebrow(
+                            palette,
+                            Tone::Warning,
+                            "TERMINAL ACCESS OFF",
+                            cx,
+                        ))
+                        .child(div().text_sm().text_color(rgb(palette.fg)).child(
+                            "Terminal access is off for this device. In OX Desktop, open Settings → Remote access and allow terminal access. On a headless host, run:",
+                        ))
+                        .child(
+                            arcade::mono_well(palette, cx)
+                                .child("ox host devices")
+                                .child(grant),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button("copy-terminal-grant", "Copy command").on_click(
+                                        cx.listener(move |app, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy.clone(),
+                                            ));
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.notice = Some("Copied command.".into());
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    button("recheck-terminal", "Check again").on_click(
+                                        cx.listener(|app, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.refresh_sign_in_status(window, cx);
+                                        }),
+                                    ),
+                                ),
+                        ),
+                );
             }
             Some(_) => {
-                view = view.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Terminal access is allowed for this device."),
-                );
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Success,
+                    "TERMINAL READY",
+                    "Terminal access is allowed for this device.",
+                    cx,
+                ));
             }
         }
 
@@ -586,59 +632,85 @@ impl Mobile {
         if self.login.is_none() {
             let allowed = self.terminal.as_ref().is_some_and(|access| access.allowed);
             view = view.child(
-                button(
-                    start_id,
-                    if allowed {
-                        "Sign in on the host"
-                    } else {
-                        "Terminal access required"
-                    },
+                arcade::primary_keycap(
+                    button(
+                        start_id,
+                        if allowed {
+                            "Sign in on the host"
+                        } else {
+                            "Terminal access required"
+                        },
+                    ),
+                    palette,
                 )
-                .primary()
+                .w_full()
                 .disabled(!allowed)
-                .on_click(
-                    cx.listener(move |app, _, window, cx| app.open_login(runtime, window, cx)),
-                ),
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                    app.open_login(runtime, window, cx);
+                })),
             );
         }
 
         let Some(login) = self.login.as_ref().filter(|login| login.runtime == runtime) else {
             return view;
         };
-        let state = match login.phase {
-            LoginPhase::Opening | LoginPhase::WaitingForReview => {
-                "Waiting for the host to review the command…"
-            }
-            LoginPhase::Review => "Review the command before it runs.",
-            LoginPhase::Starting => "Starting the reviewed command on the host…",
-            LoginPhase::Running => match runtime {
-                SignInRuntime::Antigravity => "Waiting for Google sign-in on the host to finish.",
-                SignInRuntime::ChatGpt | SignInRuntime::Claude => {
-                    "Waiting for the browser sign-in to finish."
-                }
-            },
-            LoginPhase::Finished | LoginPhase::Failed => "The sign-in terminal has ended.",
+        let (phase_tone, phase_pill, state) = match login.phase {
+            LoginPhase::Opening | LoginPhase::WaitingForReview => (
+                Tone::Accent,
+                "PREPARING",
+                "Waiting for the host to review the command…",
+            ),
+            LoginPhase::Review => (
+                Tone::Warning,
+                "REVIEW",
+                "Review the command before it runs.",
+            ),
+            LoginPhase::Starting => (
+                Tone::Accent,
+                "STARTING",
+                "Starting the reviewed command on the host…",
+            ),
+            LoginPhase::Running => (
+                Tone::Success,
+                "RUNNING",
+                match runtime {
+                    SignInRuntime::Antigravity => {
+                        "Waiting for Google sign-in on the host to finish."
+                    }
+                    SignInRuntime::ChatGpt | SignInRuntime::Claude => {
+                        "Waiting for the browser sign-in to finish."
+                    }
+                },
+            ),
+            LoginPhase::Finished => (Tone::Success, "DONE", "The sign-in terminal has ended."),
+            LoginPhase::Failed => (Tone::Error, "ENDED", "The sign-in terminal has ended."),
         };
-        let mut card = column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(state));
+        let mut card = arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(palette, phase_tone, "HOST SIGN-IN", cx))
+                    .child(arcade::status_pill(palette, phase_tone, phase_pill, cx)),
+            )
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(state),
+            );
         if let Some((command, cwd)) = &login.review {
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("The host will run:"),
-                )
-                .child(code_line(command.clone(), mono.clone()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Folder: {}", cwd.display())),
-                );
+            card = card.child(
+                arcade::mono_well(palette, cx)
+                    .child(arcade::eyebrow(palette, Tone::Muted, "COMMAND", cx))
+                    .child(command.clone())
+                    .child(arcade::eyebrow(palette, Tone::Muted, "FOLDER", cx))
+                    .child(cwd.display().to_string()),
+            );
         }
         if login.phase == LoginPhase::Review {
             let (run_id, cancel_id) = match runtime {
@@ -646,20 +718,27 @@ impl Mobile {
                 SignInRuntime::Claude => ("run-claude-login", "cancel-claude-login"),
                 SignInRuntime::Antigravity => ("run-antigravity-login", "cancel-antigravity-login"),
             };
-            card =
-                card.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button(run_id, "Run").primary().on_click(
-                                cx.listener(|app, _, window, cx| app.run_login(window, cx)),
-                            ),
-                        )
-                        .child(button(cancel_id, "Cancel").on_click(
-                            cx.listener(|app, _, window, cx| app.cancel_login(window, cx)),
-                        )),
-                );
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        arcade::primary_keycap(button(run_id, "Run"), palette)
+                            .flex_1()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                                app.run_login(window, cx);
+                            })),
+                    )
+                    .child(button(cancel_id, "Cancel").on_click(cx.listener(
+                        |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.cancel_login(window, cx);
+                        },
+                    ))),
+            );
         }
         if login.runtime == SignInRuntime::ChatGpt
             && login.runtime.shows_terminal_output()
@@ -668,46 +747,69 @@ impl Mobile {
         {
             let screen = rendered_screen(&login.screen);
             card = card
-                .child(div().text_xs().text_color(muted).child(
+                .child(div().text_xs().text_color(rgb(palette.muted)).child(
                     "At the sign-in page, enter the one-time code printed in this host output.",
                 ))
-                .child(terminal_output("chatgpt-terminal", screen, &mono, cx));
+                .child(terminal_output("chatgpt-terminal", screen, palette, cx));
         }
         if let Some(code) = &login.device_code {
             let copy = code.clone();
-            card = card
-                .child(div().text_sm().child("One-time code"))
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_xl()
-                        .child(code.clone()),
-                )
-                .child(
-                    button("copy-chatgpt-code", "Copy code").on_click(cx.listener(
-                        move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        },
-                    )),
-                );
+            card =
+                card.child(arcade::eyebrow(palette, Tone::Accent, "ONE-TIME CODE", cx))
+                    .child(
+                        arcade::mono_well(palette, cx).child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(palette.accent))
+                                .child(code.clone()),
+                        ),
+                    )
+                    .child(button("copy-chatgpt-code", "Copy code").w_full().on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.notice = Some("Copied one-time code.".into());
+                            cx.notify();
+                        }),
+                    ));
         }
         if login.runtime == SignInRuntime::Claude
             && login.runtime.shows_terminal_output()
             && !login.screen.is_empty()
         {
             let screen = rendered_screen(&login.screen);
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Follow the host output, then paste the code here."),
-            );
-            card = card.child(terminal_output("claude-terminal", screen, &mono, cx));
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Follow the host output, then paste the code here."),
+                )
+                .child(terminal_output("claude-terminal", screen, palette, cx));
         }
-        if login.runtime.asks_for_code()
+        let asks_for_code = login.runtime.asks_for_code()
             && login.phase == LoginPhase::Running
-            && let Some(input) = &login.code
-        {
+            && login.code.is_some();
+        if let Some(url) = &login.sign_in_url {
+            let target = url.clone();
+            let (id, label) = match runtime {
+                SignInRuntime::ChatGpt => ("chatgpt-device-page", "Open ChatGPT sign-in"),
+                SignInRuntime::Claude => ("claude-sign-in-page", "Open Claude sign-in"),
+                SignInRuntime::Antigravity => ("antigravity-sign-in-page", "Open Google sign-in"),
+            };
+            let open_btn = if asks_for_code {
+                button(id, label).w_full()
+            } else {
+                arcade::primary_keycap(button(id, label), palette).w_full()
+            };
+            card = card.child(open_btn.on_click(cx.listener(move |_, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                open_stock_page(cx, &target);
+            })));
+        }
+        if asks_for_code && let Some(input) = &login.code {
             let value = input.read(cx).value();
             let ready = login.runtime.auth_code(&value).is_some();
             let (label, send_id) = match login.runtime {
@@ -719,43 +821,37 @@ impl Mobile {
                 }
             };
             card = card
-                .child(div().text_sm().child(label))
+                .child(div().text_sm().text_color(rgb(palette.fg)).child(label))
                 .child(keyboard_on_tap(
                     Input::new(input),
                     input.read(cx).focus_handle(cx),
                 ))
                 .child(
-                    button(send_id, "Send code")
-                        .primary()
+                    arcade::primary_keycap(button(send_id, "Send code"), palette)
+                        .w_full()
                         .disabled(!ready)
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.send_login_code(window, cx)),
-                        ),
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                            app.send_login_code(window, cx);
+                        })),
                 );
             if let Some(error) = &login.code_error {
-                card = card.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
-                );
+                card = card.child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "CODE ERROR",
+                    error.clone(),
+                    cx,
+                ));
             }
         }
-        if let Some(url) = &login.sign_in_url {
-            let target = url.clone();
-            let (id, label) = match runtime {
-                SignInRuntime::ChatGpt => ("chatgpt-device-page", "Open ChatGPT sign-in"),
-                SignInRuntime::Claude => ("claude-sign-in-page", "Open Claude sign-in"),
-                SignInRuntime::Antigravity => ("antigravity-sign-in-page", "Open Google sign-in"),
-            };
-            card = card.child(
-                Link::new(id)
-                    .on_click(cx.listener(move |_, _, _, cx| open_stock_page(cx, &target)))
-                    .child(label),
-            );
-        }
         if let Some(summary) = &login.summary {
-            card = card.child(div().text_sm().child(summary.clone()));
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(summary.clone()),
+            );
         }
         if matches!(login.phase, LoginPhase::Finished | LoginPhase::Failed) {
             let (retry_id, close_id) = match runtime {
@@ -765,23 +861,28 @@ impl Mobile {
                     ("retry-antigravity-login", "close-antigravity-login")
                 }
             };
-            card =
-                card.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button(retry_id, "Sign in again")
-                                .primary()
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.cancel_login(window, cx);
-                                    app.open_login(runtime, window, cx);
-                                })),
-                        )
-                        .child(button(close_id, "Close").on_click(
-                            cx.listener(|app, _, window, cx| app.cancel_login(window, cx)),
-                        )),
-                );
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        arcade::primary_keycap(button(retry_id, "Sign in again"), palette)
+                            .flex_1()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                                app.cancel_login(window, cx);
+                                app.open_login(runtime, window, cx);
+                            })),
+                    )
+                    .child(button(close_id, "Close").on_click(cx.listener(
+                        |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.cancel_login(window, cx);
+                        },
+                    ))),
+            );
         }
         view.child(card)
     }
@@ -798,17 +899,13 @@ fn rendered_screen(screen: &str) -> String {
 fn terminal_output(
     id: &'static str,
     screen: String,
-    mono: &SharedString,
+    palette: Palette,
     cx: &mut Context<Mobile>,
 ) -> impl IntoElement {
-    div()
+    arcade::mono_well(palette, cx)
         .id(id)
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().background)
         .max_h(px(320.))
         .overflow_y_scroll()
-        .font_family(mono.clone())
         .text_xs()
         .child(screen)
 }

@@ -74,13 +74,18 @@ public final class OXQrScanner {
                     == PackageManager.PERMISSION_GRANTED;
             SharedPreferences preferences =
                     activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            boolean requested = preferences.getBoolean(REQUESTED, false);
-            if (!granted && requested) {
-                // The user has already answered the system prompt once. Do not
-                // ask again from the app; the pairing screen points at Settings.
-                return result(RESULT_DENIED, null);
-            }
-            if (!granted) {
+            if (granted) {
+                // Clear any prior denial marker so a one-time ("Only this time")
+                // grant can re-prompt cleanly after Android auto-revokes it.
+                preferences.edit().putBoolean(REQUESTED, false).apply();
+            } else {
+                boolean requested = preferences.getBoolean(REQUESTED, false);
+                boolean rationale = activity.shouldShowRequestPermissionRationale(
+                        Manifest.permission.CAMERA);
+                if (requested && !rationale) {
+                    // Permanently denied; point the user to Android Settings.
+                    return result(RESULT_DENIED, null);
+                }
                 preferences.edit().putBoolean(REQUESTED, true).commit();
             }
 

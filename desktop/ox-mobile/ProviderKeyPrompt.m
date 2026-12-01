@@ -26,6 +26,7 @@
 @end
 
 static NSString *const OXProviderKeySaveTitle = @"Save key";
+static const NSUInteger OXProviderKeyMaxChars = 8192;
 
 static void OXProviderKeyComplete(uint64_t ticket, NSString * _Nullable value) {
     if (ticket == 0) {
@@ -125,6 +126,7 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
             textField.textContentType = @"";
             textField.passwordRules = nil;
             textField.placeholder = @"API key";
+            textField.accessibilityLabel = @"API key";
             textField.returnKeyType = UIReturnKeyDone;
             textField.delegate = self;
             [textField addTarget:self
@@ -177,12 +179,23 @@ static UIViewController * _Nullable OXProviderKeyPresentedViewController(void) {
     return YES;
 }
 
+- (BOOL)textField:(UITextField *)textField
+    shouldChangeCharactersInRange:(NSRange)range
+                replacementString:(NSString *)string {
+    NSUInteger currentLength = textField.text.length;
+    if (range.location + range.length > currentLength) {
+        return NO;
+    }
+    NSUInteger nextLength = currentLength - range.length + string.length;
+    return nextLength <= OXProviderKeyMaxChars;
+}
+
 - (void)fieldChanged:(UITextField *)field {
-    self.saveAction.enabled = field.text.length > 0;
+    self.saveAction.enabled = field.text.length > 0 && field.text.length <= OXProviderKeyMaxChars;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    if (textField.text.length == 0) {
+    if (textField.text.length == 0 || textField.text.length > OXProviderKeyMaxChars) {
         return NO;
     }
     UIViewController *presenter = self.presenter;

@@ -4,7 +4,8 @@ use crate::{
     device_invitation::{Owner, PairingCode},
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
+    AppContext as _, ClipboardItem, Context, IntoElement, ParentElement as _, Styled as _, Task,
+    Window, div, rgb,
 };
 use gpui_component::Disableable as _;
 use ox_host_web::client::{self, PairedClient};
@@ -118,10 +119,12 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
     {
         let minutes = remaining.as_millis().div_ceil(60_000);
         let expiry = if minutes <= 1 {
-            "Expires within a minute".into()
+            "< 1 MIN".into()
         } else {
-            format!("Expires within {minutes} minutes")
+            format!("{minutes} MIN LEFT")
         };
+        let copy_code = code.code.clone();
+        let copy_address = code.address.clone();
         return view.child(
             arcade::card(p)
                 .border_color(rgb(p.accent))
@@ -145,6 +148,34 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     arcade::mono_well(p, cx)
                         .child(format!("Host address: {}", code.address))
                         .child(format!("Pairing code: {}", code.code)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("copy-pairing-code", "Copy code").on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_code.clone(),
+                                    ));
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.notice = Some("Copied pairing code.".into());
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(button("copy-pairing-address", "Copy address").on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_address.clone(),
+                                ));
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.notice = Some("Copied host address.".into());
+                                cx.notify();
+                            }),
+                        )),
                 ),
         );
     }

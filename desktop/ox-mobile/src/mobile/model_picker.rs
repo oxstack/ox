@@ -4,9 +4,8 @@ use crate::{
     keyboard_on_tap, route_picker,
 };
 use gpui::{
-    Context, ElementId, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px, rgb,
+    Context, ElementId, Focusable as _, FontWeight, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
 use ox_desk_core::{
@@ -262,81 +261,82 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         let selected = schema.is_current_model(current, id);
         let model = id.clone();
         let binding = binding.clone();
-        arcade::selectable_card(p, selected)
-            .id(ElementId::from(format!(
-                "choose-conversation-model-{index}"
-            )))
-            .on_click(cx.listener(move |app, _, window, cx| {
-                if selected
-                    || !can_choose
-                    || app.screen != Screen::Model
-                    || app.model_open.as_ref() != Some(&binding)
-                {
-                    return;
-                }
-                let Some(store) = store_for(app, &binding) else {
-                    return;
-                };
-                let thread = binding.thread();
-                let schema = store.command_caps(Some(thread));
-                let options = store.options(Some(thread));
-                if editable(store, thread)
-                    && store.same_model_route(&model)
-                    && schema.models.contains_key(&model)
-                    && !schema.is_current_model(current_model(&options, &schema), &model)
-                {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.action(
-                        ox_desk_core::actions::Action::ModelOptions(
-                            Some(thread.to_owned()),
-                            Choice::Model(model.clone()),
-                        ),
-                        window,
-                        cx,
-                    );
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(arcade::cartridge(p, cartridge, selected))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.fg))
-                            .child(label),
-                    )
-                    .when(selected, |row| {
-                        row.child(arcade::status_pill(p, Tone::Accent, "CURRENT", cx))
-                    })
-                    .when(!selected && can_choose, |row| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_sm()
-                                .text_color(rgb(p.muted))
-                                .child(SharedString::from("›")),
-                        )
-                    }),
-            )
-            .when(show_raw, |card| {
-                card.child(
+        arcade::tappable_card(
+            ElementId::from(format!("choose-conversation-model-{index}")),
+            p,
+            selected,
+        )
+        .on_click(cx.listener(move |app, _, window, cx| {
+            if selected
+                || !can_choose
+                || app.screen != Screen::Model
+                || app.model_open.as_ref() != Some(&binding)
+            {
+                return;
+            }
+            let Some(store) = store_for(app, &binding) else {
+                return;
+            };
+            let thread = binding.thread();
+            let schema = store.command_caps(Some(thread));
+            let options = store.options(Some(thread));
+            if editable(store, thread)
+                && store.same_model_route(&model)
+                && schema.models.contains_key(&model)
+                && !schema.is_current_model(current_model(&options, &schema), &model)
+            {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.action(
+                    ox_desk_core::actions::Action::ModelOptions(
+                        Some(thread.to_owned()),
+                        Choice::Model(model.clone()),
+                    ),
+                    window,
+                    cx,
+                );
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(arcade::cartridge(p, cartridge, selected))
+                .child(
                     div()
-                        .pl(px(22.))
+                        .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(rgb(p.muted))
-                        .child(raw_id),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.fg))
+                        .child(label),
                 )
-            })
+                .when(selected, |row| {
+                    row.child(arcade::status_pill(p, Tone::Accent, "CURRENT", cx))
+                })
+                .when(!selected && can_choose, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(p.muted))
+                            .child(SharedString::from("›")),
+                    )
+                }),
+        )
+        .when(show_raw, |card| {
+            card.child(
+                div()
+                    .pl(px(22.))
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(raw_id),
+            )
+        })
     }))
 }

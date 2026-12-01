@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
     Window, div, prelude::FluentBuilder, rgb,
 };
-use gpui_component::Disableable as _;
+use gpui_component::{Disableable as _, Selectable as _};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -177,6 +177,7 @@ impl Mobile {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
                     .child(toggle)
                     .when(
@@ -184,7 +185,10 @@ impl Mobile {
                         |row| {
                             row.child(
                                 button("open-ios-notification-settings", "Open iOS Settings")
-                                    .on_click(cx.listener(|_, _, _, _| push::open_settings())),
+                                    .on_click(cx.listener(|_, _, _, _| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        push::open_settings();
+                                    })),
                             )
                         },
                     )
@@ -193,13 +197,12 @@ impl Mobile {
                             && alerts.authorization == Some(AuthorizationStatus::NotDetermined),
                         |row| {
                             row.child(
-                                arcade::primary_keycap(
-                                    button("request-alert-permission", "Allow notifications"),
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    |app, _, window, cx| app.set_alerts(Intent::On, window, cx),
-                                )),
+                                button("request-alert-permission", "Allow notifications").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.set_alerts(Intent::On, window, cx);
+                                    }),
+                                ),
                             )
                         },
                     )
@@ -209,7 +212,8 @@ impl Mobile {
                             row.child(
                                 button("turn-on-host-push", "Turn on for this host").on_click(
                                     cx.listener(|app, _, window, cx| {
-                                        app.turn_on_host_push(window, cx)
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.turn_on_host_push(window, cx);
                                     }),
                                 ),
                             )
@@ -218,9 +222,10 @@ impl Mobile {
                     .child(
                         button("check-approval-alert-status", "Check again")
                             .disabled(alerts.busy)
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.check_alerts(window, cx)),
-                            ),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.check_alerts(window, cx);
+                            })),
                     ),
             )
             .when_some(
@@ -235,10 +240,16 @@ impl Mobile {
                                 .flex_wrap()
                                 .gap_2()
                                 .children(Event::ALL.map(|event| {
-                                    let next = !preferences.get(event);
+                                    let active = preferences.get(event);
+                                    let next = !active;
                                     button(event.control_id(), preferences.control_label(event))
+                                        .selected(active)
+                                        .toggled(active)
                                         .disabled(alerts.preferences_busy)
                                         .on_click(cx.listener(move |app, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
                                             app.alert_preferences(Some((event, next)), window, cx)
                                         }))
                                 })),
@@ -361,6 +372,7 @@ impl Mobile {
         };
         let binding = client.local_pairing_id().to_owned();
         let epoch = self.pairing_epoch;
+        self.notifications.busy = true;
         self.notifications.error = None;
         let task = cx.background_spawn(async move { alert_settings::turn_on_host_push(&client) });
         self.notifications.host_push_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -377,6 +389,7 @@ impl Mobile {
                 match result {
                     Ok(()) => app.check_alerts(window, cx),
                     Err(_) => {
+                        app.notifications.busy = false;
                         app.notifications.error =
                             Some("Could not turn push alerts on for this host.");
                     }

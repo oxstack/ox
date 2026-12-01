@@ -17,7 +17,7 @@ use crate::{
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -797,12 +797,13 @@ impl Providers {
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
         let required = !self.id.read(cx).value().trim().is_empty()
             && !self.base_url.read(cx).value().trim().is_empty()
             && !self.model_id.read(cx).value().trim().is_empty();
         let has_presets = !self.presets.is_empty();
         let draft_empty = has_presets && self.draft(cx).is_empty();
-        let mut protocols = div().flex().gap_2();
+        let mut protocols = div().flex().flex_wrap().gap_2();
         for (index, wire) in WIRE_CHOICES.into_iter().enumerate() {
             let selected = self.wire.unwrap_or("responses") == wire;
             protocols = protocols.child(
@@ -810,27 +811,35 @@ impl Providers {
                     .selected(selected)
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         this.wire = Some(wire);
                         cx.notify();
                     })),
             );
         }
-        column()
-            .p_2()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .child(section("Add one provider and static model", cx))
+        arcade::card(palette)
+            .child(arcade::section_rule(
+                palette,
+                "ADD PROVIDER & STATIC MODEL",
+                cx,
+            ))
             .when(has_presets, |form| {
                 form.child(
                     column()
-                        .child(section("Provider presets", cx))
-                        .children(self.presets.iter().cloned().enumerate().map(|(index, preset)| {
-                            button(("provider-preset", index), format!("Prefill {}", preset.label))
+                        .child(arcade::eyebrow(palette, Tone::Muted, "PRESETS", cx))
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            self.presets.iter().cloned().enumerate().map(|(index, preset)| {
+                                button(
+                                    ("provider-preset", index),
+                                    format!("Prefill {}", preset.label),
+                                )
                                 .disabled(busy || !draft_empty)
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     this.prefill(&preset, window, cx);
                                 }))
-                        })),
+                            }),
+                        )),
                 )
             })
             .child(field("Provider ID (required)", &self.id, busy, cx))
@@ -840,7 +849,7 @@ impl Providers {
                 "HTTPS, or HTTP on a loopback host such as 127.0.0.1 or localhost.",
                 cx,
             ))
-            .child(section("Protocol", cx))
+            .child(arcade::eyebrow(palette, Tone::Muted, "PROTOCOL", cx))
             .child(protocols)
             .child(field(
                 "Key environment variable (optional)",
@@ -852,7 +861,7 @@ impl Providers {
                 "Enter a variable name such as OPENROUTER_API_KEY. The key value stays on the host and is never sent from this screen.",
                 cx,
             ))
-            .child(section("Static model", cx))
+            .child(arcade::section_rule(palette, "STATIC MODEL", cx))
             .child(field("Upstream model ID (required)", &self.model_id, busy, cx))
             .child(field("Model display name", &self.model_name, busy, cx))
             .child(field(
@@ -862,23 +871,31 @@ impl Providers {
                 cx,
             ))
             .child(
-                button(
-                    "save-provider",
-                    if busy && !self.testing_connection() {
-                        "Saving…"
-                    } else {
-                        "Save provider on this host"
-                    },
+                arcade::primary_keycap(
+                    button(
+                        "save-provider",
+                        if busy && !self.testing_connection() {
+                            "Saving…"
+                        } else {
+                            "Save provider on this host"
+                        },
+                    ),
+                    palette,
                 )
-                .primary()
+                .w_full()
                 .disabled(busy || !required)
-                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                    this.save(window, cx);
+                })),
             )
             .when(has_presets && !draft_empty, |form| {
                 form.child(
                     button("clear-provider-form", "Clear form")
+                        .w_full()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             this.clear_preset_draft(window, cx);
                         })),
                 )
@@ -908,6 +925,7 @@ impl Render for Providers {
                 .min_h_0()
                 .child(catalog.clone());
         }
+        let palette = Palette::get(cx);
         let busy = self.busy;
         let message = self.message.as_ref().filter(|message| {
             message.success
@@ -917,32 +935,57 @@ impl Render for Providers {
         });
         let mut view = scroll("providers")
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("API keys stay on the host. Connection tests use the provider settings saved there."),
+                arcade::card(palette)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("API keys stay on the host. Connection tests use the provider settings saved there."),
+                    )
+                    .child(
+                        button(
+                            "refresh-providers",
+                            if busy && !self.testing_connection() {
+                                "Loading…"
+                            } else {
+                                "Refresh"
+                            },
+                        )
+                        .w_full()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            this.load(window, cx);
+                        })),
+                    ),
             )
             .when_some(message, |view, message| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(if message.success {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(message.text.clone()),
-                )
-            })
-            .child(
-                button(
-                    "refresh-providers",
-                    if busy && !self.testing_connection() { "Loading…" } else { "Refresh" },
-                )
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
-            );
+                view.child(arcade::banner(
+                    palette,
+                    if message.success {
+                        Tone::Success
+                    } else {
+                        Tone::Error
+                    },
+                    if message.success {
+                        "UPDATED"
+                    } else {
+                        "PROVIDER ERROR"
+                    },
+                    message.text.clone(),
+                    cx,
+                ))
+            });
         if !self.loaded {
+            if busy {
+                view = view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading providers from the host…",
+                    cx,
+                ));
+            }
             return view;
         }
         if let Some(editor) = &self.legacy_editor {
@@ -954,30 +997,41 @@ impl Render for Providers {
         if self.legacy.is_some() && self.model_editor.is_none() {
             view = view.child(
                 button("edit-legacy-codex", "Legacy Codex settings")
+                    .w_full()
                     .disabled(busy)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.begin_edit_legacy(window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        this.begin_edit_legacy(window, cx);
+                    })),
             );
         }
         if !self.registry_readable {
-            return view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child("The host could not read its provider registry. Correct it on the host, then refresh."),
-            );
+            return view.child(arcade::banner(
+                palette,
+                Tone::Error,
+                "REGISTRY UNREADABLE",
+                "The host could not read its provider registry. Correct it on the host, then refresh.",
+                cx,
+            ));
         }
         if self.rows.is_empty() && !busy {
-            view = view.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No providers are configured on this host yet."),
-            );
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "NO PROVIDERS",
+                "No providers are configured on this host yet.",
+                cx,
+            ));
         }
         if let Some(editor) = &self.model_editor {
             return view.child(self.edit_model_form(editor, cx));
+        }
+        if !self.rows.is_empty() {
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("CONFIGURED · {}", self.rows.len()),
+                cx,
+            ));
         }
         for provider in &self.rows {
             view = view.child(card(provider, self, cx));
@@ -987,6 +1041,8 @@ impl Render for Providers {
 }
 
 fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    let mono = cx.theme().mono_font_family.clone();
     let busy = view.busy;
     let test = view
         .connection_test
@@ -1001,59 +1057,67 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
     let env_key = provider
         .env_key
         .as_deref()
-        .map(|name| format!("Key environment variable: {name}"))
+        .map(|name| format!("Key env: {name}"))
         .unwrap_or_else(|| "No key environment variable".to_owned());
-    let mut card = column()
-        .p_2()
-        .rounded_md()
-        .bg(cx.theme().secondary)
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-        .child(hint(format!("ID: {}", provider.id), cx))
-        .child(hint(format!("Endpoint: {endpoint}"), cx))
-        .child(hint(format!("Protocol: {wire}"), cx))
-        .child(hint(env_key, cx));
-    if provider_setup::display_name::visible_name(provider).is_some() {
-        let id = provider.id.clone();
-        let revision = view.revision.clone();
-        card = card.child(
-            button(
-                SharedString::from(format!("edit-provider-name-{id}")),
-                "Edit display name",
-            )
-            .accessibility_label(format!("Edit display name for {id}"))
-            .disabled(busy || revision.is_empty())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.begin_edit_provider_name(
-                    provider_setup::display_name::Target {
-                        id: id.clone(),
-                        revision: revision.clone(),
-                    },
-                    window,
+    let mut card = arcade::card(palette)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(title),
+                )
+                .child(arcade::status_pill(
+                    palette,
+                    Tone::Accent,
+                    wire_label(wire).to_uppercase(),
                     cx,
-                );
-            })),
-        );
-    }
+                )),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(mono.clone())
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(format!("{} · {endpoint}", provider.id)),
+        )
+        .child(hint(env_key, cx));
     if provider.models.is_empty() {
         card = card.child(hint("No static models listed", cx));
-    }
-    for (index, model) in provider.models.iter().enumerate() {
-        let label = model_label(model);
-        if let Some(id) = model.id.clone().filter(|id| !id.is_empty()) {
-            let provider = provider.id.clone();
-            let revision = view.revision.clone();
-            card = card.child(
-                button(
-                    SharedString::from(format!("edit-static-model-{provider}-{index}")),
-                    format!("Edit {label}"),
-                )
-                .disabled(busy || revision.is_empty())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.begin_model(&provider, &revision, Some(&id), window, cx);
-                })),
-            );
-        } else {
-            card = card.child(hint(label, cx));
+    } else {
+        card = card.child(arcade::eyebrow(palette, Tone::Muted, "STATIC MODELS", cx));
+        for (index, model) in provider.models.iter().enumerate() {
+            let label = model_label(model);
+            if let Some(id) = model.id.clone().filter(|id| !id.is_empty()) {
+                let provider = provider.id.clone();
+                let revision = view.revision.clone();
+                card = card.child(
+                    button(
+                        SharedString::from(format!("edit-static-model-{provider}-{index}")),
+                        format!("Edit {label}"),
+                    )
+                    .w_full()
+                    .disabled(busy || revision.is_empty())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        this.begin_model(&provider, &revision, Some(&id), window, cx);
+                    })),
+                );
+            } else {
+                card = card.child(hint(label, cx));
+            }
         }
     }
     if provider.has_private {
@@ -1063,49 +1127,82 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
     let revision = view.revision.clone();
     let add_id = id.clone();
     let add_revision = revision.clone();
-    card.child(
-        button(
-            SharedString::from(format!("add-static-model-{id}")),
-            "Add static model",
+    let mut actions = div().flex().flex_wrap().gap_2();
+    if provider_setup::display_name::visible_name(provider).is_some() {
+        let edit_id = provider.id.clone();
+        let edit_revision = view.revision.clone();
+        actions = actions.child(
+            button(
+                SharedString::from(format!("edit-provider-name-{edit_id}")),
+                "Edit display name",
+            )
+            .accessibility_label(format!("Edit display name for {edit_id}"))
+            .disabled(busy || edit_revision.is_empty())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                this.begin_edit_provider_name(
+                    provider_setup::display_name::Target {
+                        id: edit_id.clone(),
+                        revision: edit_revision.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            })),
+        );
+    }
+    actions = actions
+        .child(
+            button(
+                SharedString::from(format!("add-static-model-{add_id}")),
+                "Add static model",
+            )
+            .accessibility_label(format!("Add static model to {add_id}"))
+            .disabled(busy || add_revision.is_empty())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                view.begin_model(&add_id, &add_revision, None, window, cx);
+            })),
         )
-        .accessibility_label(format!("Add static model to {id}"))
-        .disabled(busy || add_revision.is_empty())
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.begin_model(&add_id, &add_revision, None, window, cx);
-        })),
-    )
-    .children(view.catalog_entry(provider, cx))
-    .child(
-        button(
-            SharedString::from(format!("test-saved-provider-{id}")),
-            if test.is_some_and(|test| test.result.is_none()) {
-                "Testing…"
-            } else {
-                "Test connection"
+        .children(view.catalog_entry(provider, cx))
+        .child(
+            button(
+                SharedString::from(format!("test-saved-provider-{id}")),
+                if test.is_some_and(|test| test.result.is_none()) {
+                    "Testing…"
+                } else {
+                    "Test connection"
+                },
+            )
+            .accessibility_label(format!("Test saved connection for {id}"))
+            .disabled(busy || revision.is_empty())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                view.test_saved_connection(&id, &revision, window, cx);
+            })),
+        );
+    card.child(actions)
+        .when_some(
+            test.and_then(|test| test.result.as_ref()),
+            |card, result| {
+                card.child(arcade::banner(
+                    palette,
+                    if result.success {
+                        Tone::Success
+                    } else {
+                        Tone::Error
+                    },
+                    if result.success {
+                        "CONNECTED"
+                    } else {
+                        "TEST FAILED"
+                    },
+                    result.text.clone(),
+                    cx,
+                ))
             },
         )
-        .accessibility_label(format!("Test saved connection for {id}"))
-        .disabled(busy || revision.is_empty())
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.test_saved_connection(&id, &revision, window, cx);
-        })),
-    )
-    .when_some(
-        test.and_then(|test| test.result.as_ref()),
-        |card, result| {
-            card.child(
-                div()
-                    .text_sm()
-                    .text_color(if result.success {
-                        cx.theme().success
-                    } else {
-                        cx.theme().danger
-                    })
-                    .child(result.text.clone()),
-            )
-        },
-    )
-    .child(view.remove_provider_action(provider, cx))
+        .child(view.remove_provider_action(provider, cx))
 }
 
 struct ConnectionTest {
@@ -1169,5 +1266,8 @@ fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(44.))
+    Button::new(id)
+        .label(label)
+        .min_h(px(arcade::TOUCH_TARGET))
+        .flex_shrink_0()
 }

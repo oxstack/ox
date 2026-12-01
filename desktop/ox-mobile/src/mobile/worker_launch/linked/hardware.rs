@@ -143,26 +143,32 @@ impl Mobile {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(requirement_button(
-                            "linked-worker-min-ram",
-                            needs.memory_gb.map_or_else(
-                                || "RAM: Any".into(),
-                                |gb| format!("RAM: {gb} GB min"),
-                            ),
-                            snapshot,
-                            |needs| needs.memory_gb = next(RAM_GB, needs.memory_gb.as_ref()),
-                            cx,
-                        ))
-                        .child(requirement_button(
-                            "linked-worker-min-cpus",
-                            needs.cpus.map_or_else(
-                                || "CPUs: Any".into(),
-                                |count| format!("CPUs: {count} min"),
-                            ),
-                            snapshot,
-                            |needs| needs.cpus = next(CPUS, needs.cpus.as_ref()),
-                            cx,
-                        ))
+                        .child(
+                            requirement_button(
+                                "linked-worker-min-ram",
+                                needs.memory_gb.map_or_else(
+                                    || "RAM: Any".into(),
+                                    |gb| format!("RAM: {gb} GB min"),
+                                ),
+                                snapshot,
+                                |needs| needs.memory_gb = next(RAM_GB, needs.memory_gb.as_ref()),
+                                cx,
+                            )
+                            .selected(needs.memory_gb.is_some()),
+                        )
+                        .child(
+                            requirement_button(
+                                "linked-worker-min-cpus",
+                                needs.cpus.map_or_else(
+                                    || "CPUs: Any".into(),
+                                    |count| format!("CPUs: {count} min"),
+                                ),
+                                snapshot,
+                                |needs| needs.cpus = next(CPUS, needs.cpus.as_ref()),
+                                cx,
+                            )
+                            .selected(needs.cpus.is_some()),
+                        )
                         .child(
                             requirement_button(
                                 "linked-worker-os",
@@ -171,6 +177,7 @@ impl Mobile {
                                 move |needs| needs.os = next(&systems, needs.os.as_ref()),
                                 cx,
                             )
+                            .selected(needs.os.is_some())
                             .disabled(os_unavailable),
                         )
                         .child(

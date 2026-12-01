@@ -1,4 +1,4 @@
-use super::{Mobile, Screen, button};
+use super::{Mobile, Screen, button, column};
 use crate::{
     arcade::{self, Palette, Tone},
     move_destinations, move_status,
@@ -129,7 +129,7 @@ impl Mobile {
             .move_control
             .as_ref()
             .is_some_and(|state| state.pending.is_some());
-        let mut view = arcade::card(p)
+        let mut view = column()
             .child(arcade::section_rule(p, "MOVE CONTROLS", cx))
             .child(
                 div()

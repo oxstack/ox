@@ -3,11 +3,14 @@
 //! This uses the same allowlisted `ReadRows` snapshot and signed `EditKey`
 //! request as OX Desktop. The host reports key status and destinations. A
 //! saved value never comes back to the phone.
-use crate::provider_key_prompt;
+use crate::{
+    arcade::{self, Palette, Tone},
+    provider_key_prompt,
+};
 use gpui::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
@@ -56,6 +59,17 @@ impl Row {
             (_, true, false) => "Using environment key",
             (_, false, true) => "Saved key configured",
             _ => "No key configured",
+        }
+    }
+
+    fn badge(&self) -> (Tone, &'static str) {
+        match (self.configured, self.environment, self.saved) {
+            (false, _, true) => (Tone::Warning, "SAVED · INACTIVE"),
+            (false, _, false) => (Tone::Muted, "INACTIVE"),
+            (_, true, true) => (Tone::Warning, "ENV OVERRIDE"),
+            (_, true, false) => (Tone::Accent, "ENV KEY"),
+            (_, false, true) => (Tone::Success, "SAVED"),
+            _ => (Tone::Muted, "NOT SET"),
         }
     }
 
@@ -388,100 +402,161 @@ fn text(fields: &Values, key: Key) -> Option<&str> {
 
 impl Render for ProviderKeys {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let mono = cx.theme().mono_font_family.clone();
         scroll("provider-keys")
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Keys stay on the host. This phone never stores or shows a saved key."),
+                arcade::card(palette)
+                    .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                        "Keys stay on the host. This phone never stores or shows a saved key.",
+                    ))
+                    .child(
+                        button(
+                            "refresh-provider-keys",
+                            if self.busy { "Loading…" } else { "Refresh" },
+                        )
+                        .w_full()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            this.message = None;
+                            this.load(window, cx);
+                        })),
+                    ),
             )
             .when_some(self.message.as_ref(), |view, message| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(if message.success {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(message.text.clone()),
-                )
+                view.child(arcade::banner(
+                    palette,
+                    if message.success {
+                        Tone::Success
+                    } else {
+                        Tone::Error
+                    },
+                    if message.success {
+                        "UPDATED"
+                    } else {
+                        "KEY ERROR"
+                    },
+                    message.text.clone(),
+                    cx,
+                ))
             })
-            .child(
-                button(
-                    "refresh-provider-keys",
-                    if self.busy { "Loading…" } else { "Refresh" },
-                )
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.message = None;
-                    this.load(window, cx);
-                })),
-            )
+            .when(self.busy && self.rows.is_empty(), |view| {
+                view.child(arcade::banner(
+                    palette,
+                    Tone::Accent,
+                    "LOADING",
+                    "Reading API key status from the host…",
+                    cx,
+                ))
+            })
             .when(
                 !self.busy && self.rows.is_empty() && self.message.is_none(),
                 |view| {
-                    view.child(
+                    view.child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "NO DESTINATIONS",
                         "Configure a provider or Brave Search on the host to add its API key.",
-                    )
+                        cx,
+                    ))
                 },
             )
+            .when(!self.rows.is_empty(), |view| {
+                view.child(arcade::section_rule(
+                    palette,
+                    format!("DESTINATIONS · {}", self.rows.len()),
+                    cx,
+                ))
+            })
             .children(self.rows.iter().enumerate().map(|(index, row)| {
-                let mut card = column()
-                    .p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
+                let (tone, pill) = row.badge();
+                let mut card = arcade::card(palette)
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(row.label.clone()),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(row.label.clone()),
+                            )
+                            .child(arcade::status_pill(palette, tone, pill, cx)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(row.detail.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(row.detail.clone()),
-                    )
-                    .child(div().text_sm().child(row.status()));
+                            .text_color(rgb(palette.muted))
+                            .child(row.status()),
+                    );
                 let target = KeyTarget {
                     revision: self.revision.clone(),
                     name: row.name.clone(),
                     scope: row.scope.clone(),
                 };
-                if row.configured {
-                    let save_target = target.clone();
-                    card = card.child(
-                        button(("save-provider-key", index), row.action())
-                            .primary()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.prompt(save_target.clone(), window, cx)
-                            })),
-                    );
-                }
-                if row.saved {
-                    card = card.child(
-                        button(("remove-provider-key", index), "Remove saved key")
-                            .danger()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove(target.clone(), window, cx)
-                            })),
-                    );
+                if row.configured || row.saved {
+                    let mut actions = div().flex().flex_wrap().gap_2();
+                    if row.configured {
+                        let save_target = target.clone();
+                        actions = actions.child(
+                            button(("save-provider-key", index), row.action())
+                                .flex_1()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    this.prompt(save_target.clone(), window, cx)
+                                })),
+                        );
+                    }
+                    if row.saved {
+                        actions = actions.child(
+                            button(("remove-provider-key", index), "Remove saved key")
+                                .danger()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                    this.remove(target.clone(), window, cx)
+                                })),
+                        );
+                    }
+                    card = card.child(actions);
                 }
                 card
             }))
     }
 }
 
-fn column() -> gpui::Div {
-    div().flex().flex_col().min_h_0().gap_2()
-}
-
 fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    column().id(id).flex_1().overflow_y_scroll()
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_2()
+        .overflow_y_scroll()
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).label(label).h(px(44.))
+    Button::new(id)
+        .label(label)
+        .min_h(px(arcade::TOUCH_TARGET))
+        .flex_shrink_0()
 }
