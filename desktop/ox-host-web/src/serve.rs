@@ -15,9 +15,9 @@ pub enum Config {
     Public,
 }
 
-/// Persist the Serve target inside the host's owner-private state directory.
+/// Use the same private socket directory selection as the administration endpoint.
 pub fn socket_path(dir: &std::path::Path, port: u16) -> std::path::PathBuf {
-    dir.join(format!("serve-{port}.sock"))
+    crate::admin::named_socket_path(dir, &format!("serve-{port}.sock"))
 }
 
 pub fn proxy_target(dir: &std::path::Path, port: u16) -> String {

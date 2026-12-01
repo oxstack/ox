@@ -7,10 +7,14 @@ use std::{
 };
 
 pub const SOCKET: &str = "remote-admin.sock";
-/// Both Darwin and Linux limit sockaddr_un. Isolate long state paths by owner and a stable hash.
 pub fn socket_path(state_dir: &Path) -> PathBuf {
+    named_socket_path(state_dir, SOCKET)
+}
+
+/// Both Darwin and Linux limit sockaddr_un. Isolate long state paths by owner and a stable hash.
+pub(crate) fn named_socket_path(state_dir: &Path, name: &str) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
-    let path = state_dir.join(SOCKET);
+    let path = state_dir.join(name);
     if path.as_os_str().as_bytes().len() < 100 {
         return path;
     }
@@ -25,7 +29,7 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
         .join(format!("ox-remote-{}-{hash:016x}", unsafe {
             libc::geteuid()
         }))
-        .join(SOCKET)
+        .join(name)
 }
 
 #[derive(Serialize, Deserialize)]

@@ -485,6 +485,7 @@ impl Backend {
             Err(e) => return Err(e),
         };
         let path = app.state.lock().unwrap().serve_socket(port);
+        state::private_dir(path.parent().expect("Serve socket directory"))?;
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.file_type().is_socket()
                 || meta.uid() != unsafe { libc::geteuid() }
@@ -1499,6 +1500,27 @@ mod tests {
         assert!(backend.tcp.is_none());
         assert!(crate::serve::socket_path(live.state_dir(), port).exists());
     }
+    #[tokio::test]
+    async fn serve_binds_the_configured_private_target_for_a_long_state_path() {
+        let live = live::start().await;
+        let dir = live.state_dir().join("long-state-directory".repeat(7));
+        let app = App {
+            state: Arc::new(Mutex::new(State::load(&dir).unwrap())),
+            ..live.app.clone()
+        };
+        let backend = Backend::bind(&app, 0, false).await.unwrap();
+        let target = crate::serve::proxy_target(&dir, backend.port);
+        let path = std::path::Path::new(target.strip_prefix("unix:").unwrap());
+        let parent = path.parent().unwrap();
+        assert_ne!(parent, dir);
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        UnixStream::connect(path).await.unwrap();
+        drop(backend);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(parent).unwrap();
+    }
+
     #[tokio::test]
     async fn serve_reaches_the_http_router_through_an_owner_private_socket() {
         let live = live::start().await;
