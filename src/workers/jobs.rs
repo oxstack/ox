@@ -1196,10 +1196,7 @@ mod worker_contract_tests {
         assert_eq!(value_after(&args, "--permission-mode"), "acceptEdits");
         // The shell does not depend on the sandbox: Claude Code runs it sandboxed
         // where it can and otherwise unsandboxed, as in a terminal.
-        assert_eq!(
-            value_after(&args, "--tools"),
-            "Read,Glob,Grep,Edit,Write,Bash,Workflow"
-        );
+        assert_eq!(value_after(&args, "--tools"), "default");
         assert_eq!(value_after(&args, "--allowedTools"), "Read,Glob,Grep,Bash");
         let settings = value_after(&args, "--settings");
         assert_eq!(

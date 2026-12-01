@@ -660,9 +660,8 @@ fn native_expiry(ttl: Duration, lifetime: Duration) -> Option<i64> {
 /// provider, the routing token and the pairing hint in place of the
 /// installation id, and the kind of event. Such a worker is also sent
 /// finished and failed sessions. Every alert follows the phone's own
-/// notification preferences. Each phone gets at
-/// most one attempt per ask: the client does not retry, and a repeated
-/// `(installation, reference)` is a relay-side duplicate.
+/// notification preferences. Retries are bounded by the alert lifetime and recheck
+/// enrollment and the active ask before another send.
 async fn native_notifications<F>(
     app: App,
     service: Arc<crate::push_relay::service::Service>,
@@ -735,14 +734,14 @@ async fn native_notifications<F>(
                 && let Some(reference) = session_alert::reference_suffix(&ask.reference)
             {
                 service.session_alerts.lock().unwrap().remember(
-                    target.device,
+                    target.device.clone(),
                     reference.to_owned(),
                     session_alert::Sent {
                         target: session_alert::Target {
                             scope: ask.scope.clone(),
                             thread: thread.clone(),
                         },
-                        installation: target.installation_id,
+                        installation: target.installation_id.clone(),
                         expires_at,
                     },
                     epoch_ms(),
@@ -756,10 +755,53 @@ async fn native_notifications<F>(
                 Some(hint),
                 native_kind(event),
             );
-            tokio::select! {biased;
-                _ = answered(ask.done.clone()) => break,
-                // One attempt. Any error is final for this ask and phone.
-                _ = relay.queue(&notification) => {}
+            for attempt in 0..3 {
+                let result = tokio::select! { biased;
+                    _ = answered(ask.done.clone()) => break,
+                    result = relay.queue(&notification) => result,
+                };
+                let Err(error) = result else { break };
+                let delay = match error {
+                    push_relay::Error::RateLimited { retry_after } => {
+                        retry_after.unwrap_or(Duration::from_secs(2))
+                    }
+                    push_relay::Error::StoreUnavailable | push_relay::Error::Internal => {
+                        Duration::from_secs(1 << attempt)
+                    }
+                    // A credentialed relay deduplicates the reference. A stateless send
+                    // whose response was lost might already have reached the phone.
+                    push_relay::Error::Timeout | push_relay::Error::Transport
+                        if !relay.session_events() =>
+                    {
+                        Duration::from_secs(1 << attempt)
+                    }
+                    _ => {
+                        eprintln!("ox: native push delivery failed: {error}");
+                        break;
+                    }
+                };
+                if attempt == 2
+                    || delay.as_millis() >= expires_at.saturating_sub(epoch_ms()).max(0) as u128
+                {
+                    eprintln!("ox: native push delivery exhausted retries: {error}");
+                    break;
+                }
+                tokio::select! { biased;
+                    _ = answered(ask.done.clone()) => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if !live_phone(&app, &target.device)
+                    || ask.event_for(&app, &target.device).is_none()
+                    || !service
+                        .current_delivery(&target.device)
+                        .await
+                        .is_some_and(|d| {
+                            d.generation() == generation
+                                && d.installation_id() == &target.installation_id
+                        })
+                {
+                    break;
+                }
             }
         }
     }

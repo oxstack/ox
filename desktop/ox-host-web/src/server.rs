@@ -137,10 +137,30 @@ async fn serve(
     fs::set_permissions(&local, fs::Permissions::from_mode(0o600))?;
     let mut listener = None;
     let prior = app.state.lock().unwrap().configuration();
-    if let Some((origin, port)) = prior
-        && let Ok((_, active)) = listen(app.clone(), origin, port).await
-    {
-        listener = Some(active);
+    if let Some((origin, port)) = prior {
+        match listen(app.clone(), origin, port, true).await {
+            Ok((_, active)) => {
+                listener = Some(active);
+                let paths = ox_host_service::Paths {
+                    socket: (*app.host).clone(),
+                    state_dir: dir.clone(),
+                };
+                tokio::task::spawn_blocking(move || {
+                    match crate::access::run(&paths, crate::access::Operation::MigrateLegacy) {
+                        Ok(report) if report.denied.is_some() => eprintln!(
+                            "ox-host: enable Tailscale Serve in Remote access to authorize the private socket migration"
+                        ),
+                        Err(e) => eprintln!(
+                            "ox-host: could not check the Tailscale backend migration: {e}"
+                        ),
+                        _ => (),
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("ox-host: could not restore remote access on local port {port}: {e}")
+            }
+        }
     }
     tokio::spawn(push::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
@@ -231,7 +251,7 @@ async fn shutdown(listener: &mut Option<Listener>) {
 enum ServeChange {
     Enable {
         origin: String,
-        socket: Option<TcpListener>,
+        socket: Option<Backend>,
     },
     Remove,
 }
@@ -343,7 +363,7 @@ async fn administer(
                 }
                 None
             } else {
-                Some(bind(port).await?)
+                Some(Backend::bind(app, port, false).await?)
             };
             let ticket = state::random();
             reservation = Some(ticket.clone());
@@ -385,7 +405,7 @@ async fn administer(
                     origin,
                     socket: Some(socket),
                 } => {
-                    let port = socket.local_addr()?.port();
+                    let port = socket.port;
                     app.state
                         .lock()
                         .unwrap()
@@ -409,7 +429,7 @@ async fn administer(
                         "Disable the current Serve address before changing it",
                     ));
                 }
-                let (port, l) = listen(app.clone(), origin.clone(), port).await?;
+                let (port, l) = listen(app.clone(), origin.clone(), port, false).await?;
                 if let Err(e) = app.state.lock().unwrap().set_origin(Some(origin), port) {
                     let _ = l.stop.send(());
                     return Err(e);
@@ -445,12 +465,52 @@ async fn bind(port: u16) -> io::Result<TcpListener> {
     }
     Ok(listener)
 }
-async fn listen(app: App, origin: String, port: u16) -> io::Result<(u16, Listener)> {
-    let listener = bind(port).await?;
-    let actual = listener.local_addr()?.port();
-    Ok((actual, start_listener(app, origin, listener)))
+struct Backend {
+    tcp: Option<TcpListener>,
+    port: u16,
+    unix: UnixListener,
 }
-fn start_listener(app: App, origin: String, listener: TcpListener) -> Listener {
+impl Backend {
+    async fn bind(app: &App, port: u16, restoring: bool) -> io::Result<Self> {
+        // Retain the existing loopback address for on-host clients and upgrades.
+        // Serve itself connects only through the owner-private Unix endpoint.
+        let (tcp, port) = match bind(port).await {
+            Ok(tcp) => {
+                let port = tcp.local_addr()?.port();
+                (Some(tcp), port)
+            }
+            // A previous Serve mapping can still target this port. Migrate
+            // the persisted mapping even when its former TCP port is occupied.
+            Err(e) if restoring && e.kind() == io::ErrorKind::AddrInUse => (None, port),
+            Err(e) => return Err(e),
+        };
+        let path = app.state.lock().unwrap().serve_socket(port);
+        state::private_dir(path.parent().expect("Serve socket directory"))?;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || std::os::unix::net::UnixStream::connect(&path).is_ok()
+            {
+                return Err(io::Error::other("Tailscale backend socket is occupied"));
+            }
+            fs::remove_file(&path)?;
+        }
+        let unix = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        Ok(Self { tcp, unix, port })
+    }
+}
+async fn listen(
+    app: App,
+    origin: String,
+    port: u16,
+    restoring: bool,
+) -> io::Result<(u16, Listener)> {
+    let backend = Backend::bind(&app, port, restoring).await?;
+    let actual = backend.port;
+    Ok((actual, start_listener(app, origin, backend)))
+}
+fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
     let router = Router::new()
         .route(
             "/",
@@ -651,14 +711,35 @@ fn start_listener(app: App, origin: String, listener: TcpListener) -> Listener {
         .with_state(app);
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = rx.await;
-        })
-        .await;
+        let (shutdown, mut tcp_stop) = tokio::sync::watch::channel(());
+        let mut unix_stop = tcp_stop.clone();
+        let unix_router = router
+            .clone()
+            .layer(axum::Extension(ConnectInfo(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                0,
+            )))));
+        let _ = tokio::join!(
+            async {
+                let _ = rx.await;
+                drop(shutdown);
+            },
+            async {
+                if let Some(tcp) = backend.tcp {
+                    let _ = axum::serve(
+                        tcp,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = tcp_stop.changed().await;
+                    })
+                    .await;
+                }
+            },
+            axum::serve(backend.unix, unix_router).with_graceful_shutdown(async move {
+                let _ = unix_stop.changed().await;
+            }),
+        );
     });
     Listener { stop, task }
 }
@@ -709,7 +790,7 @@ async fn guard(
         ("x-frame-options", "DENY"),
         (
             "permissions-policy",
-            "camera=(self), microphone=(), geolocation=()",
+            "camera=(self), microphone=(), geolocation=(self)",
         ),
     ] {
         h.insert(k, HeaderValue::from_static(v));
@@ -1192,9 +1273,9 @@ mod tests {
                     dir.path().to_path_buf(),
                 ))),
             };
-            let tcp = bind(0).await.unwrap();
-            let addr = tcp.local_addr().unwrap();
-            let listener = start_listener(app.clone(), ORIGIN.into(), tcp);
+            let backend = Backend::bind(&app, 0, false).await.unwrap();
+            let addr = backend.tcp.as_ref().unwrap().local_addr().unwrap();
+            let listener = start_listener(app.clone(), ORIGIN.into(), backend);
             Live {
                 _dir: dir,
                 app,
@@ -1408,6 +1489,51 @@ mod tests {
             out.extend(payload.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
             out
         }
+    }
+
+    #[tokio::test]
+    async fn an_occupied_legacy_tcp_port_does_not_prevent_private_socket_migration() {
+        let live = live::start().await;
+        let reserved = bind(0).await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let backend = Backend::bind(&live.app, port, true).await.unwrap();
+        assert!(backend.tcp.is_none());
+        assert!(crate::serve::socket_path(live.state_dir(), port).exists());
+    }
+    #[tokio::test]
+    async fn serve_binds_the_configured_private_target_for_a_long_state_path() {
+        let live = live::start().await;
+        let dir = live.state_dir().join("long-state-directory".repeat(7));
+        let app = App {
+            state: Arc::new(Mutex::new(State::load(&dir).unwrap())),
+            ..live.app.clone()
+        };
+        let backend = Backend::bind(&app, 0, false).await.unwrap();
+        let target = crate::serve::proxy_target(&dir, backend.port);
+        let path = std::path::Path::new(target.strip_prefix("unix:").unwrap());
+        let parent = path.parent().unwrap();
+        assert_ne!(parent, dir);
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        UnixStream::connect(path).await.unwrap();
+        drop(backend);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_reaches_the_http_router_through_an_owner_private_socket() {
+        let live = live::start().await;
+        let path = crate::serve::socket_path(live.state_dir(), live.addr.port());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: unpaired.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
     }
 
     #[tokio::test]

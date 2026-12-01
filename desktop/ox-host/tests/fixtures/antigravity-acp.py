@@ -55,12 +55,18 @@ def ask(key):
          params={"sessionId": SESSION, "toolCall": tool, "options": options})
 
 
+# This program is installed in the fixture's private bin directory.
+root = Path(__file__).resolve().parent.parent
+assert "GEMINI_API_KEY" not in os.environ
+assert "OX_HOST_LIFETIME_SOCKET" not in os.environ
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+expect_yolo = (root / "expect-yolo").exists()
 expected_args = ["acp"]
-if os.environ.get("OX_TEST_AGY_YOLO"):
+if expect_yolo:
     expected_args.append("--dangerously-skip-permissions")
 assert sys.argv[1:] == expected_args, sys.argv
-log_path = Path(os.environ["OX_TEST_AGY_LOG"])
-saved_prompt = Path(os.environ["OX_TEST_AGY_PROMPT"])
+log_path = root / "agy.jsonl"
+saved_prompt = root / "agy-prompt"
 for line in sys.stdin:
     frame = json.loads(line)
     with log_path.open("a") as log:
@@ -77,7 +83,7 @@ for line in sys.stdin:
               authMethods=[{"id": "oauth-personal", "name": "Log in with Google"}])
     elif method == "session/new":
         assert params == {"cwd": os.getcwd(), "mcpServers": []}, params
-        if os.environ.get("OX_TEST_AGY_SIGNED_OUT"):
+        if (root / "signed-out").exists():
             send(id=key, error={"code": -32000, "message": "Authentication required"})
         else:
             reply(key, sessionId=SESSION, configOptions=config_options())
@@ -119,7 +125,7 @@ for line in sys.stdin:
             chunk("agent", REOPEN_REPLY, "agent-continuation")
             reply(key, stopReason="end_turn")
         elif text in ("Start in explicit YOLO", "Follow up in explicit YOLO"):
-            assert os.environ.get("OX_TEST_AGY_YOLO"), expected_args
+            assert expect_yolo, expected_args
             chunk("agent", "YOLO fixture response", str(key))
             reply(key, stopReason="end_turn")
         else:

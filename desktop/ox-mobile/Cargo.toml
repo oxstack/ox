@@ -56,6 +56,8 @@ uuid = { version = "1", features = ["v4"] }
 # also link protected frameworks such as CoreBluetooth, which OX Mobile never uses.
 gpui-mobile.workspace = true
 security-framework = "3"
+core-foundation = "0.10"
+security-framework-sys = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { workspace = true, features = ["default"] }

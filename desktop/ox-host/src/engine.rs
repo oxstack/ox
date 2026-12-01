@@ -335,7 +335,10 @@ pub(crate) const DEFAULT_IDLE_MINUTES: u64 = 30;
 pub(crate) fn idle_timeout(setting: Option<&str>) -> Duration {
     let minutes = setting
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_IDLE_MINUTES);
+        .unwrap_or_else(|| {
+            ox_desk_core::desktop_behavior::read()
+                .map_or(DEFAULT_IDLE_MINUTES, |s| s.behavior.idle_minutes)
+        });
     Duration::from_secs(minutes.saturating_mul(60))
 }
 /// Whether the reaper ends a process: it has sat unused for the whole timeout and
@@ -1882,16 +1885,6 @@ impl Engine {
                 .launch(caller, start, Replier::Client(id, key.to_owned()))
                 .map(|_| ());
         }
-        if let Action::SetAccess(target, _) = &action
-            && self.running.values().any(|l| {
-                l.launching.as_ref().is_some_and(|w| {
-                    w.origin.parent.scope.as_ref() == Some(scope)
-                        && w.origin.parent.session.as_deref() == Some(target)
-                })
-            })
-        {
-            return Err(io::Error::other("A worker is starting on this parent."));
-        }
         let target = match &action {
             Action::SetAccess(t, _)
             | Action::ForkThread(t)
@@ -1908,15 +1901,6 @@ impl Engine {
             .as_deref()
             .and_then(|t| self.workers.get(scope, t))
             .map(|e| e.origin.clone());
-        let active_workers = target.as_deref().is_some_and(|t| {
-            self.workers.children_of(scope, t).any(|(s, child)| {
-                self.running.get(s).is_some_and(|l| {
-                    l.store
-                        .transcript(child)
-                        .is_some_and(|t| t.active_turn().is_some())
-                })
-            })
-        });
         let live = self.running.get_mut(scope).expect("validated live scope");
         let from_catalog = |key: &str| {
             self.discovered
@@ -1961,7 +1945,7 @@ impl Engine {
             }
             action => action,
         };
-        crate::policy::check(&live.store, &action, origin.as_ref(), active_workers)?;
+        crate::policy::check(&live.store, &action, origin.as_ref())?;
         let parsed = match &action {
             Action::PaletteCommand(owner, text) | Action::NativeCommand(owner, text) => {
                 live.store.parse_command(owner.as_deref(), text)
@@ -2214,9 +2198,8 @@ impl Engine {
                     .retain(|id, _| live.store.asks().iter().any(|a| &a.id == id));
             }
         }
-        // A read worker asking to leave Plan mode has finished its plan, and no
-        // person could grant the exit within its ceiling. Answer it here so the
-        // worker reports instead of waiting for an operator.
+        // A worker still delegated only to read reports its plan. After the
+        // operator raises the worker, native plan exits return to normal approvals.
         let plan_exits: Vec<_> = live
             .store
             .asks()
@@ -2226,10 +2209,13 @@ impl Engine {
                     .claude_ask_tool(&ask.id)
                     .is_some_and(|(owner, tool)| {
                         tool == "ExitPlanMode"
-                            && self
-                                .workers
-                                .get(scope, owner)
-                                .is_some_and(|e| crate::workers::declines_plan_exit(&e.origin))
+                            && self.workers.get(scope, owner).is_some_and(|e| {
+                                crate::workers::declines_plan_exit(
+                                    &e.origin,
+                                    live.store.applied_access(Some(owner)),
+                                    live.store.claude_resume_access(owner),
+                                )
+                            })
                     })
             })
             .map(|ask| ask.id.clone())
@@ -2904,6 +2890,7 @@ impl Engine {
     fn worker_source(
         &self,
         caller: &Caller,
+        request: ox_desk_core::modes::ModeRequest,
     ) -> Result<(PathBuf, Option<String>, Option<Level>, bool), String> {
         let (project, parent, ceiling, parent_origin, external, parent_scope) = match caller {
             Caller::Hosted { scope, hint, .. } => {
@@ -2948,6 +2935,11 @@ impl Engine {
             Caller::External(c) => (c.project.clone(), None, None, None, true, None),
         };
         let source = match caller {
+            Caller::External(_) => Some(crate::workers::terminal_ceiling()),
+            Caller::Operator { .. } => match request {
+                ox_desk_core::modes::ModeRequest::Level(level) => Some(level),
+                ox_desk_core::modes::ModeRequest::Inherit => ceiling,
+            },
             Caller::Linked { stamp, .. } => Some(stamp.verified_level.min(stamp.link_ceiling)),
             _ => parent_scope
                 .and_then(|_| crate::workers::source_level(ceiling, parent_origin.as_ref())),
@@ -3018,7 +3010,8 @@ impl Engine {
     }
     fn accept_launch(&mut self, caller: &Caller, start: WorkerStart) -> Result<Accepted, String> {
         start.validate()?;
-        let (project, parent, source, external) = self.worker_source(caller)?;
+        let (project, parent, source, external) =
+            self.worker_source(caller, start.mode_request())?;
         let rules = self.launch_rules(caller, &project)?;
         let max = Self::guard_launch(caller, rules.as_ref(), &start)?;
         let source = source.map(|s| max.map_or(s, |m| s.min(m)));
@@ -3026,7 +3019,7 @@ impl Engine {
             crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
         let policy = HostPolicy::read(&self.state_dir)
             .map_err(|e| format!("Could not read the host mode policy: {e}"))?;
-        let ceiling = source.unwrap_or(crate::workers::TERMINAL_CEILING);
+        let ceiling = source.unwrap_or_else(crate::workers::terminal_ceiling);
         let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
         let requested = resolved.level;
         let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
@@ -3090,7 +3083,7 @@ impl Engine {
                     );
                 }
                 Caller::External(_) => {
-                    return Err("A terminal launch cannot start YOLO workers.".into());
+                    origin.yolo = Some(YoloAllowance::HostPolicy);
                 }
             }
         }
@@ -3837,6 +3830,9 @@ impl Engine {
     }
     /// End sessions and empty routes unused for the idle timeout. The sessions stay resumable.
     fn reap_idle(&mut self, now: Instant) -> io::Result<()> {
+        if !cfg!(test) {
+            self.idle = idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref());
+        }
         let mut due: Vec<(Scope, String)> = Vec::new();
         let mut empty: Vec<Scope> = Vec::new();
         for (scope, live) in &mut self.running {
@@ -5654,7 +5650,7 @@ mod tests {
         }
 
         #[test]
-        fn the_operator_cannot_raise_a_worker_above_its_ceiling() {
+        fn the_operator_can_raise_a_worker_above_its_delegation_ceiling() {
             let root = tempfile::tempdir().unwrap();
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
@@ -5671,33 +5667,6 @@ mod tests {
                 "w",
                 origin(workers_parent(&parent, "p"), Ceiling::Read),
             );
-            let err = engine
-                .act(
-                    1,
-                    "k1",
-                    &worker,
-                    Action::SetAccess("w".into(), Access::Workspace),
-                    None,
-                )
-                .unwrap_err();
-            assert!(err.to_string().contains("ceiling"), "{err}");
-            assert!(
-                engine
-                    .act(
-                        1,
-                        "k2",
-                        &worker,
-                        Action::SetAccess("w".into(), Access::Yolo),
-                        None
-                    )
-                    .is_err()
-            );
-            assert!(
-                log.lock().unwrap().is_empty(),
-                "nothing reached the runtime"
-            );
-            // Within the ceiling the operator's change goes through and is reported to the parent.
-            engine.workers.get_mut(&worker, "w").unwrap().origin.ceiling = Ceiling::Write;
             engine
                 .act(
                     1,
@@ -6695,7 +6664,6 @@ mod tests {
             let child = launched(engine.accept_launch(&caller, inherit(Runtime::Codex)));
             assert_eq!(child.started, Some(Access::ReadOnly));
             assert_eq!(child.ceiling, Ceiling::Yolo);
-            assert!(crate::workers::operator_access(&child, Access::Workspace).is_ok());
             engine.set_grant(&parent, "a", true).unwrap();
             save(HostPolicy::YoloAsksEveryTime);
             assert!(matches!(
@@ -9401,7 +9369,7 @@ mod tests {
             for a in [&first[0], &resumed[1]] {
                 let tools = at(a, "--tools").unwrap();
                 let allowed = at(a, "--allowedTools").unwrap();
-                assert!(tools.split(',').any(|t| t == "Bash"));
+                assert_eq!(tools, "default");
                 assert!(allowed.split(',').any(|t| t == "Bash"));
                 assert!(
                     at(a, "--settings")

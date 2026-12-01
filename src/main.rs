@@ -1184,7 +1184,7 @@ impl App {
                             ),
                         }
                     }
-                    Ok(response) => stream_response(response),
+                    Ok(response) => responses_response(response, &self.secrets).await,
                     Err(_) => {
                         error_response(StatusCode::BAD_GATEWAY, "Model catalog request failed")
                     }
@@ -1987,6 +1987,7 @@ async fn read_bundled_catalog(
     strip: &BTreeSet<String>,
 ) -> Result<Result<BundledModels, (String, Vec<u8>)>, RelayError> {
     let mut command = Command::new("codex");
+    host_lifetime::strip_control_env(&mut command);
     command
         .env("CODEX_HOME", codex_home)
         .env_remove("CODEX_SQLITE_HOME")
@@ -2042,7 +2043,9 @@ async fn offer_codex_update(old: &str, codex: &Path) -> bool {
     if !yes {
         return false;
     }
-    let status = Command::new(tool).args(args).status().await;
+    let mut command = Command::new(tool);
+    host_lifetime::strip_control_env(&mut command);
+    let status = command.args(args).status().await;
     match status {
         Ok(status) if status.success() => {
             eprintln!("ox: Codex updated; continuing the launch");
@@ -2071,6 +2074,7 @@ fn read_codex_update_confirmation(mut input: impl std::io::BufRead) -> bool {
 /// `codex --version` output, used only to explain a failed launch.
 async fn codex_version(strip: &BTreeSet<String>) -> Option<String> {
     let mut command = Command::new("codex");
+    host_lifetime::strip_control_env(&mut command);
     command
         .arg("--version")
         .env("NO_COLOR", "1")
@@ -2091,6 +2095,7 @@ async fn codex_version(strip: &BTreeSet<String>) -> Option<String> {
 
 fn codex_relay_command(home: &Path) -> Result<Command, RelayError> {
     let mut command = Command::new("codex");
+    host_lifetime::strip_control_env(&mut command);
     let state = home.to_str().ok_or("Codex profile path must be UTF-8")?;
     let logs = home.join("log");
     let logs = logs.to_str().ok_or("Codex log path must be UTF-8")?;

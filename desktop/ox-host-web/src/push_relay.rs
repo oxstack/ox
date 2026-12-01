@@ -69,6 +69,11 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(feature = "server")]
+    fn supports(&self, provider: Provider) -> bool {
+        self.origin != crate::push_service::DEFAULT_ORIGIN || provider == Provider::Apns
+    }
+
     /// `origin` must be a canonical HTTPS origin: no userinfo, path, query or
     /// fragment, and no trailing slash. `credential` is a separately supplied
     /// 32-byte base64url value (43 characters).
@@ -568,6 +573,7 @@ impl Client {
         }
     }
 
+    #[cfg(any(test, feature = "server"))]
     fn matches_config(&self, config: &Config) -> bool {
         self.origin == config.origin
             && self.max_notification_lifetime == config.max_notification_lifetime
@@ -615,6 +621,12 @@ impl Client {
     ) -> Result<RegistrationStatus, Error> {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
+        if self.is_stateless()
+            && self.origin == crate::push_service::DEFAULT_ORIGIN
+            && installation.provider == Provider::Fcm
+        {
+            return Err(Error::ProviderUnavailable);
+        }
         if self.is_stateless() {
             return Ok(RegistrationStatus::Registered);
         }

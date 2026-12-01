@@ -198,16 +198,14 @@ fetch() {
     esac
     status=0
     if [ "$fetcher" = "curl" ]; then
-        curl --fail --silent --show-error --location --retry 2 \
-            --connect-timeout 15 --output "$2" "$1" 2>"$work/fetch.err" || status=$?
-        # curl exits 22 for an HTTP status of 400 or above.
-        if [ "$status" -eq 22 ]; then
+        http_status=$(curl --fail --silent --show-error --location --retry 2 \
+            --connect-timeout 15 --write-out '%{http_code}' --output "$2" "$1" 2>"$work/fetch.err") || status=$?
+        if [ "$status" -eq 22 ] && [ "$http_status" = 404 ]; then
             return 44
         fi
     else
-        wget --quiet --tries=3 --timeout=15 --output-document="$2" "$1" 2>"$work/fetch.err" || status=$?
-        # wget exits 8 when the server answers with an error status.
-        if [ "$status" -eq 8 ]; then
+        wget --server-response --tries=3 --timeout=15 --output-document="$2" "$1" 2>"$work/fetch.err" || status=$?
+        if [ "$status" -eq 8 ] && [ "$(awk '$1 ~ /^HTTP\// {code=$2} END {print code}' "$work/fetch.err")" = 404 ]; then
             return 44
         fi
     fi
@@ -221,7 +219,7 @@ fetch() {
 # codes as fetch.
 download() {
     fetch "$1/${asset}" "$work/${asset}" || return $?
-    fetch "$1/${asset}.sha256" "$work/${asset}.sha256" || return $?
+    fetch "$1/${asset}.sha256" "$work/${asset}.sha256" || return 1
     return 0
 }
 
@@ -471,6 +469,11 @@ main() {
         step "Downloading ox for ${target}"
         download "$stable_base" || result=$?
         if [ "$result" -eq 44 ] && [ -z "$explicit_channel" ]; then
+            # A stable release may exist without an asset for this platform.
+            metadata_status=0
+            fetch "https://api.github.com/repos/${REPOSITORY}/releases/latest" "$work/latest.json" || metadata_status=$?
+            [ "$metadata_status" -eq 1 ] && die "could not check whether a stable release exists."
+            [ "$metadata_status" -eq 44 ] || die "the latest stable release is missing the ${target} asset."
             info "${yellow}No stable ox release is published yet. Installing the dev build instead.${reset}"
             channel="dev"
             source_name="the dev pre-release"

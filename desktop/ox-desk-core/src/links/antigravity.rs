@@ -53,6 +53,9 @@ pub fn executable(path: &OsStr) -> Option<PathBuf> {
         })
 }
 
+#[path = "../../../ox-pty/src/environment.rs"]
+mod environment;
+
 fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
     let program = executable(path).ok_or_else(|| {
         io::Error::new(
@@ -61,6 +64,10 @@ fn command(path: &OsStr, project: &Path, yolo: bool) -> io::Result<Command> {
         )
     })?;
     let mut command = Command::new(program);
+    environment::configure(&mut command);
+    if let Some(preference) = std::env::var_os("AGY_CLI_DISABLE_AUTO_UPDATE") {
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", preference);
+    }
     command.arg("acp").current_dir(project).env("PATH", path);
     // Antigravity's bypass switch applies to the entire process, independently of its ACP mode.
     if yolo {

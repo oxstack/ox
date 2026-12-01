@@ -19,7 +19,6 @@ use ox_desk_core::{
     actions::Action,
     host_protocol::Scope,
     modes::Level,
-    origin::Origin,
     runtime::{Access, Runtime},
     store::{Connection, Store},
 };
@@ -129,9 +128,7 @@ fn current(store: &Store, target: Target, thread: Option<&str>) -> Option<Access
     })
 }
 
-/// The modes this target may use. A worker or its fork keeps the ceiling its
-/// launch stamp recorded; a handoff target belongs to the operator and has no
-/// parent ceiling. Antigravity gets its own runtime list.
+/// Apply any fixed host starting policy to a new conversation.
 fn allowed(runtime: Runtime, ceiling: Option<Level>) -> Vec<Access> {
     bounded(runtime, Access::choices(runtime).iter().copied(), ceiling)
 }
@@ -147,19 +144,12 @@ fn bounded(
         .collect()
 }
 
-fn ceiling(store: &Store, target: Target, thread: Option<&str>) -> Option<Level> {
-    match target {
-        Target::Session => thread
-            .and_then(|id| store.origin(id))
-            .and_then(Origin::limits_children),
-        // A fixed host policy clamps the next conversation's starting mode too.
-        Target::Next => store.starting_ceiling(),
-    }
-}
-
 fn choices(store: &Store, target: Target, thread: Option<&str>) -> Vec<Access> {
     let runtime = store.profile().route.runtime;
-    let ceiling = ceiling(store, target, thread);
+    let ceiling = match target {
+        Target::Next => store.starting_ceiling(),
+        Target::Session => None,
+    };
     match (target, thread) {
         // An open Antigravity session is limited to the modes the host
         // negotiated for that session; new conversations use the runtime list.
@@ -863,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_ceiling_limits_the_modes_the_phone_lists() {
+    fn a_fixed_host_start_limits_the_modes_the_phone_lists() {
         assert_eq!(
             allowed(Runtime::Codex, Some(Level::Write)),
             vec![Access::ReadOnly, Access::Workspace]
@@ -990,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn host_session_choices_still_respect_the_inherited_ceiling() {
+    fn operator_can_raise_a_worker_to_any_negotiated_session_mode() {
         let mut store = remote(Runtime::Antigravity);
         let origin = json!({
             "relation": "worker",
@@ -1018,7 +1008,7 @@ mod tests {
         );
         assert_eq!(
             choices(&store, Target::Session, Some("agent")),
-            vec![Access::Default, Access::AcceptEdits]
+            vec![Access::Default, Access::AcceptEdits, Access::Yolo]
         );
     }
 

@@ -736,10 +736,14 @@ async fn install(
         .ok_or("Missing CLI install directory.")?;
     let mut stage = tempfile::NamedTempFile::new_in(parent)?;
     download_verified(client, url, update, stage.as_file_mut()).await?;
-    replace_cli(stage.path(), installation)
+    replace_cli(&stage.into_temp_path(), installation, &update.version).await
 }
 
-fn replace_cli(stage: &Path, installation: &Installation) -> Result<(), RelayError> {
+async fn replace_cli(
+    stage: &Path,
+    installation: &Installation,
+    version: &str,
+) -> Result<(), RelayError> {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // Every path that replaces the CLI ends here: staged background updates,
@@ -752,6 +756,16 @@ fn replace_cli(stage: &Path, installation: &Installation) -> Result<(), RelayErr
     let file = File::open(stage)?;
     file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
     file.sync_all()?;
+    let mut probe = tokio::process::Command::new(stage);
+    probe.arg("--version").kill_on_drop(true);
+    let start = tokio::time::timeout(Duration::from_secs(10), probe.output())
+        .await
+        .map_err(|_| "Downloaded ox timed out during its startup check.")??;
+    if !start.status.success() || start.stdout != format!("ox {version}\n").as_bytes() {
+        return Err(
+            format!("Downloaded ox failed its startup check for version {version}.").into(),
+        );
+    }
     let current = fs::symlink_metadata(executable)?;
     if !current.is_file() || current.dev() != metadata.dev() || current.ino() != metadata.ino() {
         return Err(
@@ -789,7 +803,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     const TARGET: &str = "aarch64-apple-darwin";
-    const DOWNLOAD: &[u8] = b"new release binary fixture";
+    const DOWNLOAD: &[u8] = b"#!/bin/sh\necho ox 0.2.0\n";
 
     fn version(text: &str) -> Version {
         parse_version(text).unwrap_or_else(|| panic!("{text} should parse"))
@@ -1192,8 +1206,9 @@ mod tests {
         let home = TempHome::new();
         let executable = home.0.join("ox");
         fs::write(&executable, "original").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let installation = Installation::lock(&executable).unwrap();
-        let (base, server) = mock_release(DOWNLOAD).await;
+        let (base, server) = mock_release(b"#!/bin/sh\necho ox 0.2.1-dev.7\n").await;
         let client = Client::builder().no_proxy().build().unwrap();
 
         let metadata = format!("{base}/dev");
@@ -1225,7 +1240,10 @@ mod tests {
         install(&client, &format!("{base}/binary"), &update, &installation)
             .await
             .unwrap();
-        assert_eq!(fs::read(&executable).unwrap(), DOWNLOAD);
+        assert_eq!(
+            fs::read(&executable).unwrap(),
+            b"#!/bin/sh\necho ox 0.2.1-dev.7\n"
+        );
 
         let missing = format!("{base}/missing");
         let error = latest(&client, &missing, Channel::Stable, false, "0.1.0", TARGET)

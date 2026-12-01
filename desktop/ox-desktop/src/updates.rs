@@ -169,6 +169,9 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                 cx.update(cancel_idle);
                 break;
             }
+            if cx.update(|cx| crate::views::workbench::drafts::busy(cx)) {
+                continue;
+            }
             let path = store.clone();
             match cx
                 .background_spawn(async move { platform::reserve_idle_update(&path) })
@@ -269,6 +272,14 @@ fn apply(
             }
             Ok(true) if finder_install(cx) && candidate.version == VERSION => {
                 cx.global_mut::<Updates>().state = State::Current;
+            }
+            Ok(true) if automatic && crate::views::workbench::drafts::busy(cx) => {
+                // Activation succeeded while the user was typing. The installed
+                // version is available on the next normal restart.
+                cx.global_mut::<Updates>().state = State::Ready(Candidate {
+                    digest: "current".into(),
+                    ..candidate
+                });
             }
             Ok(true) => {
                 #[cfg(target_os = "macos")]

@@ -238,6 +238,13 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
         ))?;
     }
     let mut process = Command::new(command.program);
+    environment::configure(&mut process);
+    // A native session resumes from the same stock configuration and history directories.
+    for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        if let Some(directory) = std::env::var_os(key) {
+            process.env(key, directory);
+        }
+    }
     process
         .args(command.args)
         .current_dir(project)
@@ -611,3 +618,5 @@ pub fn child_path() -> OsString {
 
 #[cfg(test)]
 mod tests;
+
+mod environment;

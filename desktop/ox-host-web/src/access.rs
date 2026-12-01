@@ -45,6 +45,8 @@ pub fn validate_ports(
 pub enum Operation {
     Status,
     Enable,
+    /// Upgrade an active persisted TCP Serve mapping when the host starts.
+    MigrateLegacy,
     EnableOn {
         https_port: Option<u16>,
         loopback_port: Option<u16>,
@@ -92,6 +94,7 @@ pub struct Node {
     pub https_port: u16,
     pub loopback_port: u16,
     state: Config,
+    legacy: bool,
 }
 use crate::serve::Config;
 impl Node {
@@ -99,9 +102,12 @@ impl Node {
         self.state == Config::Owned
     }
     pub fn available(&self) -> bool {
-        matches!(self.state, Config::Owned | Config::Free)
+        self.legacy || matches!(self.state, Config::Owned | Config::Free)
     }
     pub fn reason(&self) -> Option<String> {
+        if self.legacy {
+            return None;
+        }
         let port = self.https_port;
         match self.state {
             Config::Public => Some(format!(
@@ -134,7 +140,7 @@ enum ServeChange {
 }
 
 impl ServeChange {
-    fn args(self) -> Vec<String> {
+    fn args(self, dir: &Path) -> Vec<String> {
         match self {
             Self::Enable {
                 https_port,
@@ -143,7 +149,7 @@ impl ServeChange {
                 "serve".into(),
                 "--bg".into(),
                 format!("--https={https_port}"),
-                format!("http://127.0.0.1:{loopback_port}"),
+                crate::serve::proxy_target(dir, loopback_port),
             ],
             Self::Disable { https_port, .. } => {
                 vec![
@@ -211,17 +217,44 @@ impl PermissionHelp {
         matches!(self.change, ServeChange::Disable { .. }) && self.expected_enabled
     }
     pub fn suggested(&self) -> String {
-        format!("sudo tailscale {}", self.change.args().join(" "))
+        format!(
+            "sudo tailscale {}",
+            self.change
+                .args(&self.paths.state_dir)
+                .iter()
+                .map(|arg| {
+                    if arg
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"/:._=-".contains(&c))
+                    {
+                        arg.clone()
+                    } else {
+                        format!("'{}'", arg.replace('\'', "'\\''"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
     }
     pub fn args(&self) -> Vec<OsString> {
         std::iter::once("tailscale".to_owned())
-            .chain(self.change.args())
+            .chain(self.change.args(&self.paths.state_dir))
             .map(OsString::from)
             .collect()
     }
     fn check_mapping(&self, expected: Config) -> Result<(), String> {
-        let node = inspect_ports(self.change.https_port(), self.change.loopback_port())?;
-        if node.origin != self.origin || node.login != self.login || node.state != expected {
+        let node = inspect_ports(
+            &self.paths,
+            self.change.https_port(),
+            self.change.loopback_port(),
+        )?;
+        if node.origin != self.origin
+            || node.login != self.login
+            || !(node.state == expected
+                || (node.legacy
+                    && expected == Config::Owned
+                    && matches!(self.change, ServeChange::Disable { .. })))
+        {
             return Err(node.reason().unwrap_or_else(|| {
                 "The Tailscale account or Serve mapping changed. Refresh Remote access.".into()
             }));
@@ -232,7 +265,7 @@ impl PermissionHelp {
         let paths = &self.paths;
         match self.change {
             ServeChange::Enable { loopback_port, .. } => {
-                let node = inspect_ports(self.change.https_port(), loopback_port)?;
+                let node = inspect_ports(&self.paths, self.change.https_port(), loopback_port)?;
                 if node.origin != self.origin || node.login != self.login {
                     return Err(
                         "The Tailscale account or Serve mapping changed. Refresh Remote access."
@@ -246,9 +279,9 @@ impl PermissionHelp {
                     DEFAULT_LOOPBACK_PORT
                 };
                 let owned_prior = prior_loopback != loopback_port
-                    && inspect_ports(self.change.https_port(), prior_loopback)
+                    && inspect_ports(&self.paths, self.change.https_port(), prior_loopback)
                         .is_ok_and(|n| n.ready());
-                if node.state != Config::Free && !owned_prior {
+                if node.state != Config::Free && !node.legacy && !owned_prior {
                     return Err(node.reason().unwrap_or_else(|| {
                         "The Tailscale account or Serve mapping changed. Refresh Remote access."
                             .into()
@@ -257,10 +290,10 @@ impl PermissionHelp {
                 let lease =
                     admin::Reservation::bind(&paths.state_dir, self.origin.clone(), loopback_port)
                         .map_err(|e| e.to_string())?;
-                let after = inspect_ports(self.change.https_port(), loopback_port)?;
+                let after = inspect_ports(&self.paths, self.change.https_port(), loopback_port)?;
                 if after.origin != self.origin
                     || after.login != self.login
-                    || (after.state != Config::Free && !owned_prior)
+                    || (after.state != Config::Free && !after.legacy && !owned_prior)
                 {
                     return Err(after.reason().unwrap_or_else(|| {
                         "The Tailscale account or Serve mapping changed. Refresh Remote access."
@@ -380,13 +413,8 @@ fn output(args: &[&str]) -> Result<Vec<u8>, String> {
     }
     Ok(stdout)
 }
-fn configuration(v: &Value, authority: &str, https_port: u16, loopback_port: u16) -> Config {
-    crate::serve::configuration(
-        v,
-        authority,
-        &https_port.to_string(),
-        &format!("http://127.0.0.1:{loopback_port}"),
-    )
+fn configuration(v: &Value, authority: &str, https_port: u16, proxy: &str) -> Config {
+    crate::serve::configuration(v, authority, &https_port.to_string(), proxy)
 }
 /// A browser can select a new key recipient without someone at the source console.
 #[cfg(feature = "server")]
@@ -429,7 +457,11 @@ pub(crate) fn verify_key_destination(origin: &str, login: &str) -> Result<(), &'
 }
 
 /// The Tailscale Serve status of this host, with its own login when it has one.
-pub fn inspect_ports(https_port: u16, loopback_port: u16) -> Result<Node, String> {
+fn inspect_ports(
+    paths: &ox_host_service::Paths,
+    https_port: u16,
+    loopback_port: u16,
+) -> Result<Node, String> {
     let v: Value = serde_json::from_slice(&output(&["status", "--json", "--peers=false"])?)
         .map_err(|_| "Tailscale returned an unreadable status.")?;
     if v["BackendState"] != "Running" {
@@ -451,13 +483,29 @@ pub fn inspect_ports(https_port: u16, loopback_port: u16) -> Result<Node, String
     let raw = output(&["serve", "status", "--json"])?;
     let v: Value = serde_json::from_slice(&raw)
         .map_err(|_| "Tailscale returned an unreadable Serve configuration.")?;
+    let origin = format!("https://{authority}");
+    let target = crate::serve::proxy_target(&paths.state_dir, loopback_port);
+    let state = configuration(&v, &authority, https_port, &target);
+    // A previous version of OX configured this exact origin and TCP backend.
+    // Only its locally recorded owner may migrate or remove that mapping.
+    let legacy = state == Config::Conflict
+        && configuration(
+            &v,
+            &authority,
+            https_port,
+            &format!("http://127.0.0.1:{loopback_port}"),
+        ) == Config::Owned
+        && status(paths).is_ok_and(|prior| {
+            prior.origin.as_deref() == Some(&origin) && prior.port == loopback_port
+        });
     Ok(Node {
-        origin: format!("https://{authority}"),
+        origin,
         login,
         tags,
         https_port,
         loopback_port,
-        state: configuration(&v, &authority, https_port, loopback_port),
+        state,
+        legacy,
     })
 }
 
@@ -536,7 +584,7 @@ pub fn run_with(
         .or_else(|| (prior.port != 0).then_some(prior.port))
         .unwrap_or(DEFAULT_LOOPBACK_PORT);
     validate_ports(Some(https_port), Some(loopback_port))?;
-    let mut network = inspect_ports(https_port, loopback_port);
+    let mut network = inspect_ports(paths, https_port, loopback_port);
     let mut denied = None;
     let requested_login = invitation_login(
         for_login,
@@ -546,6 +594,9 @@ pub fn run_with(
         },
     );
     let host = match op {
+        Operation::MigrateLegacy if !prior.enabled || !network.as_ref().is_ok_and(|n| n.legacy) => {
+            prior
+        }
         Operation::Status => prior,
         Operation::TerminalGrant(id, enabled) => request(Request::TerminalGrant { id, enabled })?,
         Operation::Revoke(id) => request(Request::Revoke { id })?,
@@ -568,7 +619,7 @@ pub fn run_with(
                 request(Request::WorkerInvitation { login })?
             }
         }
-        Operation::Enable | Operation::EnableOn { .. } => {
+        Operation::MigrateLegacy | Operation::Enable | Operation::EnableOn { .. } => {
             let prior_loopback = if prior.port != 0 {
                 prior.port
             } else {
@@ -577,7 +628,7 @@ pub fn run_with(
             let mut node = network.as_ref().map_err(Clone::clone)?.clone();
             if node.state == Config::Conflict
                 && prior_loopback != loopback_port
-                && inspect_ports(https_port, prior_loopback).is_ok_and(|n| n.ready())
+                && inspect_ports(paths, https_port, prior_loopback).is_ok_and(|n| n.ready())
             {
                 // The HTTPS port is already owned by OX's previous loopback port.
                 // Treat it as available to update to the new loopback port.
@@ -611,18 +662,18 @@ pub fn run_with(
                     && old_https != https_port
                 {
                     let old_loopback = if prior.port != 0 { prior.port } else { PORT };
-                    if let Ok(old_node) = inspect_ports(old_https, old_loopback)
-                        && old_node.ready()
+                    if let Ok(old_node) = inspect_ports(paths, old_https, old_loopback)
+                        && (old_node.ready() || old_node.legacy)
                     {
                         let change = ServeChange::Disable {
                             https_port: old_https,
                             loopback_port: old_loopback,
                         };
-                        let args = change.args();
+                        let args = change.args(&paths.state_dir);
                         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                         match output(&refs) {
                             Ok(_) => {
-                                let after = inspect_ports(old_https, old_loopback)?;
+                                let after = inspect_ports(paths, old_https, old_loopback)?;
                                 if after.state != Config::Free
                                     || after.origin != old_node.origin
                                     || after.login != old_node.login
@@ -667,11 +718,11 @@ pub fn run_with(
                     https_port,
                     loopback_port,
                 };
-                let args = change.args();
+                let args = change.args(&paths.state_dir);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 match output(&refs) {
                     Ok(_) => {
-                        let after = inspect_ports(https_port, loopback_port)?;
+                        let after = inspect_ports(paths, https_port, loopback_port)?;
                         if !after.ready()
                             || node.origin != after.origin
                             || node.login != after.login
@@ -696,7 +747,7 @@ pub fn run_with(
         }
         Operation::Disable => {
             if let Ok(node) = &network
-                && node.ready()
+                && (node.ready() || node.legacy)
                 && prior
                     .origin
                     .as_ref()
@@ -712,11 +763,11 @@ pub fn run_with(
                     https_port,
                     loopback_port,
                 };
-                let args = change.args();
+                let args = change.args(&paths.state_dir);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 match output(&refs) {
                     Ok(_) => {
-                        let after = inspect_ports(https_port, loopback_port)?;
+                        let after = inspect_ports(paths, https_port, loopback_port)?;
                         if after.state != Config::Free
                             || after.origin != node.origin
                             || after.login != node.login
@@ -744,11 +795,14 @@ pub fn run_with(
             }
         }
     };
+    let notice = network.as_ref().ok().filter(|node| node.legacy).map(|_| {
+        "Enable Tailscale Serve again to migrate this host to its private socket.".to_string()
+    });
     Ok(Report {
         host,
         network,
         denied,
-        notice: None,
+        notice,
     })
 }
 #[cfg(test)]
@@ -758,7 +812,7 @@ mod tests {
         invitation_login, self_identity, validate_ports,
     };
     use serde_json::{Value, json};
-    const PROXY: &str = "http://127.0.0.1:48162";
+    const PROXY: &str = "unix:/private/host/serve-48162.sock";
     #[test]
     fn an_invitation_binds_only_a_login_the_operator_named() {
         assert_eq!(invitation_login(None, None), None);
@@ -815,12 +869,8 @@ mod tests {
             tags: Vec::new(),
             https_port: DEFAULT_HTTPS_PORT,
             loopback_port: DEFAULT_LOOPBACK_PORT,
-            state: configuration(
-                &cases[case],
-                authority,
-                DEFAULT_HTTPS_PORT,
-                DEFAULT_LOOPBACK_PORT,
-            ),
+            legacy: false,
+            state: configuration(&cases[case], authority, DEFAULT_HTTPS_PORT, PROXY),
         };
         let private = node("private");
         assert!(private.ready());
@@ -841,7 +891,7 @@ mod tests {
         let key = "work.tail.ts.net:8443";
         let owned =
             json!({"TCP":{"8443":{"HTTPS":true}},"Web":{(key):{"Handlers":{"/":{"Proxy":PROXY}}}}});
-        let cfg = |v: &Value| configuration(v, key, DEFAULT_HTTPS_PORT, DEFAULT_LOOPBACK_PORT);
+        let cfg = |v: &Value| configuration(v, key, DEFAULT_HTTPS_PORT, PROXY);
         assert_eq!(cfg(&json!({})), Config::Free);
         assert_eq!(cfg(&owned), Config::Owned);
         let mut other = owned.clone();
@@ -863,9 +913,14 @@ mod tests {
             Config::Free
         );
         let custom_key = "work.tail.ts.net:9443";
-        let custom_owned = json!({"TCP":{"9443":{"HTTPS":true}},"Web":{(custom_key):{"Handlers":{"/":{"Proxy":"http://127.0.0.1:49000"}}}}});
+        let custom_owned = json!({"TCP":{"9443":{"HTTPS":true}},"Web":{(custom_key):{"Handlers":{"/":{"Proxy":"unix:/private/host/serve-49000.sock"}}}}});
         assert_eq!(
-            configuration(&custom_owned, custom_key, 9443, 49000),
+            configuration(
+                &custom_owned,
+                custom_key,
+                9443,
+                "unix:/private/host/serve-49000.sock"
+            ),
             Config::Owned
         );
         assert!(validate_ports(Some(9443), Some(49000)).is_ok());

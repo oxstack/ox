@@ -100,6 +100,9 @@ def check_terminal(js, admin, wait, root, host):
                 && bounds('#operator-screen').height>40
                 && [...panel.querySelectorAll('[data-key]')].every(b=>b.getBoundingClientRect().width>=44);
             } finally {panel.style.removeProperty('--terminal-height')}""")
+        line('test -n "$CODEX_HOME" && test -n "$CLAUDE_CONFIG_DIR" && '
+             'test -z "${GARDEN_TOKEN+x}${OX_HOST_LIFETIME_SOCKET+x}" && touch env-checked')
+        wait(lambda: (project / "env-checked").exists())
         # The marker starts only after Run; the entered canary must never appear on the noecho screen.
         line("test -t 0 && test -t 1 && pwd -P > cwd; echo $$ > pid; stty -echo; printf 'MarkerInput> '; read -r value; stty echo; test -n \"$value\" && touch received")
         wait(lambda:"MarkerInput>" in text("operator-screen") and (project/"cwd").exists())

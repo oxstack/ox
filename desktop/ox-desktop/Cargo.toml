@@ -44,6 +44,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSD
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.19"
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "location"] }
+tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ox-host-web = { path = "../ox-host-web", features = ["fixture-transport"] }
+
+[build-dependencies]
+cc = "1"

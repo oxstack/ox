@@ -26,7 +26,7 @@ install code that is not ours.
 
 | Party | Trust |
 | --- | --- |
-| The local user, and any process running as that user | Fully trusted. A same-user process can already read the user's files and keys. |
+| The local user, and any process running as that user | Fully trusted. A same-user process can read files and keys and act as the operator on the host socket, including answering pending approvals. |
 | The model and the agent | Trusted as much as the user's chosen permission mode says. Their actions are the user's actions. |
 | A paired device (phone, desktop, worker host) | Trusted as the user, within the grants the user gave that device. |
 | The user's Tailscale network | Trusted to deliver the identity of the tailnet user. Not trusted alone: a request also needs a paired device's cookie and signature. |
@@ -103,9 +103,9 @@ install code that is not ours.
 - OX Mobile generates a software P-256 signing key. Its saved credential
   contains that private key, the paired origin and the host's session token.
   On iPhone, OX stores it as an app-scoped generic password in the iOS
-  Keychain. iOS enforces Keychain access through the app's signing identity.
+  Keychain with WhenUnlockedThisDeviceOnly protection.
   On Android, OX uses a 0600 file in the app's UID-private internal storage
-  and disables Android app backup in its manifest. Phone signing keys are
+  and excludes the credential directory from cloud backup and device transfer. Phone signing keys are
   loaded into the app process to sign requests. A compromise that can read
   the app's protected storage or memory can recover the credential and act
   within that pairing's grants until the host revokes or expires it.
@@ -114,8 +114,10 @@ install code that is not ours.
 
 ### What is reachable from where
 
-- The relay, the gateway and the host web server listen on loopback only.
-  Sockets are 0600 and check that the peer is the same user.
+- The relay, gateway and host web server bind their TCP listeners to loopback.
+  Tailscale Serve targets a Unix socket inside the host’s 0700 state directory.
+  Existing TCP mappings migrate on startup or through Remote access when
+  Tailscale needs sudo. The legacy mapping requires migration to protect a stopped host.
 - The host web server is published only through Tailscale Serve. OX refuses
   Tailscale Funnel, so nothing is reachable from the public internet. Requests
   must carry the Serve origin and exactly one Tailscale login.
@@ -137,8 +139,9 @@ A paired device doing any of this is the user acting remotely.
 
 - Modes are read, write, classifier and YOLO, mapped to the stock clients' own
   presets. OX adds no restriction to a session beyond the stock client's.
-- A worker or handoff never gets more than the session that started it. Only
-  the operator can raise one, and never above its recorded ceiling.
+- An agent’s launches are bounded by its active session and recorded grant.
+  The operator can explicitly start or raise a worker above the parent’s mode.
+  Linked hosts also apply their own grants.
 - Starting a worker in YOLO needs the operator's confirmation, a standing
   grant, or a host policy the user set. Guards of this kind are settings.
 
@@ -264,7 +267,7 @@ Report these.
   replayed.
 - A device gets a terminal without the terminal grant, or a worker gets more
   access than the session that started it.
-- A worker or an agent answers its own approval or YOLO request, or reads
+- A worker tool allows an agent to answer its own approval or YOLO request, or read
   another user's or another chain's sessions.
 - An update or install accepts code that fails its checksum, or on a signed
   macOS installation code that is not signed by our team, without the user

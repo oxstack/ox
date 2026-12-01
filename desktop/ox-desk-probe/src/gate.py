@@ -261,7 +261,7 @@ if args == ["status","--json","--peers=false"]:
                       "User":{"44":{"LoginName":"fixture@example.test"}}}))
 elif args == ["serve","status","--json"]:
     print(state.read_text() if state.exists() else "{}")
-elif args == ["serve","--bg","--https=8443","http://127.0.0.1:48162"]:
+elif args == ["serve","--bg","--https=8443","unix:" + str(Path(os.environ["XDG_STATE_HOME"]) / "ox/host/serve-48162.sock")]:
     state.write_text(json.dumps({"TCP":{"8443":{"HTTPS":True}},
         "Web":{authority:{"Handlers":{"/":{"Proxy":args[-1]}}}}}))
 elif args == ["serve","--https=8443","off"]:

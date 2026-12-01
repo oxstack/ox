@@ -3,7 +3,7 @@
     "TCP": { "8443": { "HTTPS": true } },
     "Web": {
       "work.tail1234.ts.net:8443": {
-        "Handlers": { "/": { "Proxy": "http://127.0.0.1:48162" } }
+        "Handlers": { "/": { "Proxy": "unix:/private/host/serve-48162.sock" } }
       }
     }
   },
@@ -11,7 +11,7 @@
     "TCP": { "8443": { "HTTPS": true } },
     "Web": {
       "work.tail1234.ts.net:8443": {
-        "Handlers": { "/": { "Proxy": "http://127.0.0.1:48162" } }
+        "Handlers": { "/": { "Proxy": "unix:/private/host/serve-48162.sock" } }
       }
     },
     "AllowFunnel": { "work.tail1234.ts.net:8443": true }
@@ -22,7 +22,7 @@
         "TCP": { "8443": { "HTTPS": true } },
         "Web": {
           "work.tail1234.ts.net:8443": {
-            "Handlers": { "/": { "Proxy": "http://127.0.0.1:48162" } }
+            "Handlers": { "/": { "Proxy": "unix:/private/host/serve-48162.sock" } }
           }
         },
         "AllowFunnel": { "work.tail1234.ts.net:8443": true }

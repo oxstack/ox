@@ -477,6 +477,10 @@ impl State {
         }
         Ok(id.to_owned())
     }
+    pub(crate) fn serve_socket(&self, port: u16) -> PathBuf {
+        crate::serve::socket_path(&self.dir, port)
+    }
+
     pub fn worker_directory(&self) -> PathBuf {
         self.dir.join("linked-work")
     }

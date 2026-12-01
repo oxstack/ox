@@ -205,10 +205,6 @@ impl Origin {
     pub fn limits_children(&self) -> Option<Ceiling> {
         (self.relation != Relation::Handoff && self.handoff.is_none()).then_some(self.ceiling)
     }
-    /// Whether the operator's mode changes on this session are bounded by the stamp.
-    pub fn bounds_operator(&self) -> bool {
-        self.limits_children().is_some()
-    }
 }
 
 /// Minimum installed hardware. Available memory and load rank eligible machines.

@@ -49,7 +49,8 @@ def setup(root, host, helper):
     return {"PATH": os.pathsep.join((str(root / "bin"), str(Path(sys.executable).parent), os.defpath)),
             "HOME": str(root / "home"), "CODEX_HOME": str(root / "codex"),
             "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
-            "XDG_CACHE_HOME": str(root / "cache"), "SHELL": "/bin/sh", "LANG": "C"}
+            "XDG_CACHE_HOME": str(root / "cache"), "SHELL": "/bin/sh", "LANG": "C",
+            "GEMINI_API_KEY": "host-only-test-value", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 
 
 def install_fixture(root, name, fixture):
@@ -117,7 +118,6 @@ def run(root, host, helper, log):
     install_fixture(root, "agy", "antigravity-acp.py")
     frames_path = root / "agy.jsonl"
     prompt_path = root / "agy-prompt"
-    env.update(OX_TEST_AGY_LOG=str(frames_path), OX_TEST_AGY_PROMPT=str(prompt_path))
     env["CLAUDE_CONFIG_DIR"] = str(root / "project/native")
     source_scope = scope(root, "claude")
     target_scope = scope(root, "antigravity")
@@ -206,11 +206,9 @@ def signed_out(root, host, helper, agy, log):
     env = setup(root, host, helper)
     if agy is None:
         install_fixture(root, "agy", "antigravity-acp.py")
-        env.update(OX_TEST_AGY_LOG=str(root / "agy.jsonl"), OX_TEST_AGY_PROMPT=str(root / "agy-prompt"),
-                   OX_TEST_AGY_SIGNED_OUT="1")
+        (root / "signed-out").touch()
     else:
         assert sys.platform.startswith("linux"), "The isolated real-CLI check uses Linux"
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         (root / "bin/agy").symlink_to(agy)
     target_scope = scope(root, "antigravity")
     with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as target:
@@ -236,8 +234,8 @@ def yolo_with_memory(root, host, helper, log):
     env = setup(root, host, helper)
     install_fixture(root, "agy", "antigravity-acp.py")
     frames_path = root / "agy.jsonl"
-    env.update(OX_TEST_AGY_LOG=str(frames_path), OX_TEST_AGY_PROMPT=str(root / "agy-prompt"),
-               OX_TEST_AGY_YOLO="1", OX_MEMORY_PATH=str(root / "memory.json"))
+    (root / "expect-yolo").touch()
+    env["OX_MEMORY_PATH"] = str(root / "memory.json")
     for text, sensitivity in ((PINNED_MEMORY, "private"), (LOCAL_MEMORY, "local_only")):
         subprocess.run([helper, "memory", "add", text, "--scope", "global", "--pin",
                         "--sensitivity", sensitivity], env=env, cwd=root / "project",

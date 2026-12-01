@@ -53,7 +53,6 @@ pub enum Reply {
     Turn(TurnStatus),
     Steered(String),
     Acknowledged,
-    UnsupportedVersion(String),
     Unsubscribed(super::commands::Unsubscribed),
     Account(AccountReply),
     Limits(Box<crate::usage::AccountLimits>),
@@ -85,12 +84,16 @@ fn inline_history(value: &mut Value) -> serde_json::Result<Option<TurnPage>> {
 impl Reply {
     pub(super) fn decode(method: Option<Method>, mut value: Value) -> serde_json::Result<Self> {
         Ok(match method {
-            Some(Method::Initialize) => value
-                .get("userAgent")
-                .and_then(Value::as_str)
-                .and_then(super::version::unsupported)
-                .map(Self::UnsupportedVersion)
-                .unwrap_or(Self::Acknowledged),
+            Some(Method::Initialize) => {
+                if let Some(message) = value
+                    .get("userAgent")
+                    .and_then(Value::as_str)
+                    .and_then(super::version::unsupported)
+                {
+                    eprintln!("ox: {message}");
+                }
+                Self::Acknowledged
+            }
             Some(
                 Method::Interrupt
                 | Method::Settings

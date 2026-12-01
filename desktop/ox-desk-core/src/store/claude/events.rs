@@ -799,6 +799,7 @@ impl Store {
         };
         match control {
             Control::Mode(mode) if result["mode"].as_str() == mode.mode() => {
+                self.choose_resume_access(owner, mode);
                 self.claude_mut().sessions.get_mut(owner).unwrap().mode = Some(mode);
                 self.transcripts.entry(owner.into()).or_default().access = Some(mode);
             }

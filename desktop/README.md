@@ -58,6 +58,8 @@ On the phone, **Sessions → ••• → Settings** opens the host’s **Accou
 
 **Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. On the phone, choose **Sessions → ••• → Host terminal** or open **••• → Project terminal** in a session. Review the program and folder, then tap **Run**. Commands are visible as you type. When the terminal switches off echo for a password prompt, OX masks the field. **Show** and **Hide** change the display on your phone for that prompt. Input goes directly to the terminal and stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
 
+Terminal processes keep the stock client configuration directories (`CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Store API keys for resumed sessions in OX Settings. The host keeps its shell credentials and control socket out of the terminal environment.
+
 To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal**. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output belong to the terminal window.
 
 ## Appearance and controls
@@ -174,3 +176,17 @@ python3 desktop/tests/keyboard_window.py desktop/target/debug/ox-desktop "$(mise
 ```
 
 Append `--gtk-drop` to drag a PNG from a GTK 3 window into the composer. Install the Python GObject bindings for GTK 3 and build `ox-desk-probe` beside the GUI. If the probe lives elsewhere, use `--gtk-drop /path/to/ox-desk-probe`.
+
+
+### Stock client launch options
+
+On the host, set extra arguments or environment variables for hosted Codex and Claude sessions in `~/.config/ox/stock-clients.json` (or `$XDG_CONFIG_HOME/ox/stock-clients.json`). Each argument is a separate JSON string. For example:
+
+```json
+{
+  "codex": {"args": ["--profile", "work", "-c", "model_reasoning_effort=\"high\""]},
+  "claude": {"args": ["--add-dir", "/work/shared", "--mcp-config", "/home/me/mcp.json"], "env": {"EDITOR": "vim"}}
+}
+```
+
+Restart the hosted client to apply changes. OX reserves its session and billing environment. Claude workers retain their explicit launch contract.

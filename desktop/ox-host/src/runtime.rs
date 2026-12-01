@@ -244,6 +244,9 @@ impl RuntimeConfig {
                     })?,
                 };
                 let mut args = ox_desk_core::codex::launch_args(&route, &provider);
+                let options = ox_desk_core::stock_options::Options::load("codex")?;
+                // OX consumes the runtime and route first. Keep the app-server subcommand last.
+                args.extend_from_slice(&options.args);
                 args.extend(
                     ["--no-daemon", "app-server", "--listen", "stdio://"].map(String::from),
                 );
@@ -251,6 +254,7 @@ impl RuntimeConfig {
                 let saw = AtomicBool::new(false);
                 let config = self.clone();
                 let mut command = std::process::Command::new(&self.ox);
+                options.forward_environment(&mut command)?;
                 command
                     .args(args)
                     .current_dir(&project)

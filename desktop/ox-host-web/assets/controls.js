@@ -253,30 +253,9 @@ export class SessionControls {
     } else {
       badge.removeAttribute("aria-label");
     }
-    // A worker's mode stays within its recorded ceiling. The host enforces this too.
-    // A handoff target belongs to the operator and has no such bound.
-    const ceiling =
-      own.origin?.relation === "handoff" ? null : own.origin?.ceiling;
-    const order = ["read", "write", "classifier", "yolo"];
-    const levelOf = (x) =>
-      order.indexOf(
-        {
-          read_only: "read",
-          default: "read",
-          plan: "read",
-          workspace: "write",
-          accept_edits: "write",
-          auto_review: "classifier",
-          auto: "classifier",
-          yolo: "yolo",
-          bypass_permissions: "yolo",
-        }[x],
-      );
-    const withinCeiling = (x) =>
-      !ceiling || (levelOf(x) >= 0 && levelOf(x) <= order.indexOf(ceiling));
     $("yolo-grant-row").hidden = draft || !bypass($("permission").value);
     this.allowed = (own.access_choices ?? detail.access_choices ?? []).filter(
-      (x) => Object.hasOwn(modes, x) && withinCeiling(x),
+      (x) => Object.hasOwn(modes, x),
     );
     // Thread actions live in the conversation menu, so they render whether or not settings are open.
     this.threadActions();

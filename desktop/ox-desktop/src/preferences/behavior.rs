@@ -96,7 +96,12 @@ impl Preferences {
             )
             .child(controls)
     }
-    fn save_behavior(&mut self, current: Behavior, next: Behavior, cx: &mut Context<Self>) {
+    pub(super) fn save_behavior(
+        &mut self,
+        current: Behavior,
+        next: Behavior,
+        cx: &mut Context<Self>,
+    ) {
         if current == next || self.busy {
             return;
         }
@@ -434,24 +439,21 @@ impl Preferences {
             .child(self.preference_choices(
                 "OX updates",
                 &[
-                    (if crate::updates::finder_install(cx) { "Install when idle" } else { "Download automatically" }, Behavior { background_updates: true, ..b }),
-                    ("Check manually", Behavior { background_updates: false, ..b }),
-                ], b, p, cx,
-            ))
-            .child(self.preference_choices(
-                "Live weather (MET Norway)",
-                &[
                     (
-                        "Weather on",
+                        if crate::updates::finder_install(cx) {
+                            "Install when idle"
+                        } else {
+                            "Download automatically"
+                        },
                         Behavior {
-                            live_weather: true,
+                            background_updates: true,
                             ..b
                         },
                     ),
                     (
-                        "Weather off",
+                        "Check manually",
                         Behavior {
-                            live_weather: false,
+                            background_updates: false,
                             ..b
                         },
                     ),
@@ -460,11 +462,127 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .child(self.preference_choices(
+                "Automatic session titles",
+                &[
+                    (
+                        "Generate after first turn",
+                        Behavior {
+                            automatic_titles: true,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Manual only",
+                        Behavior {
+                            automatic_titles: false,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "End idle sessions",
+                &[
+                    (
+                        "After 30 minutes",
+                        Behavior {
+                            idle_minutes: 30,
+                            ..b
+                        },
+                    ),
+                    (
+                        "After 2 hours",
+                        Behavior {
+                            idle_minutes: 120,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Never",
+                        Behavior {
+                            idle_minutes: 0,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Terminal worker permission ceiling",
+                &ox_desk_core::modes::Level::ALL.map(|level| {
+                    (
+                        level.name(),
+                        Behavior {
+                            terminal_worker_ceiling: level,
+                            ..b
+                        },
+                    )
+                }),
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "Live weather (MET Norway)",
+                &[
+                    (
+                        "Use timezone",
+                        Behavior {
+                            live_weather: true,
+                            weather_coordinates: None,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Weather off",
+                        Behavior {
+                            live_weather: false,
+                            weather_coordinates: None,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
+            .child(gpui_component::input::Input::new(&self.weather_coordinates))
+            .child(crate::kit::button(
+                p,
+                "save-weather-location",
+                "Use coordinates",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
+            ))
+            .child(crate::kit::button(
+                p,
+                "locate-weather",
+                "Use my location",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
+            ))
             .child(
                 div()
                     .text_size(p.text(Step::Meta))
                     .text_color(rgb(p.muted))
-                    .child("Only a city-level location derived from your timezone is sent to api.met.no. Time of day works without it."),
+                    .child(match b.weather_coordinates {
+                        Some([lat, lon]) if b.live_weather => format!(
+                            "Forecast at {:.2}, {:.2} from MET Norway.",
+                            f64::from(lat) / 100.,
+                            f64::from(lon) / 100.
+                        ),
+                        _ => {
+                            "MET Norway receives city-level coordinates when weather is on.".into()
+                        }
+                    }),
             )
     }
 }

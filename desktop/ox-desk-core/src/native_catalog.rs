@@ -192,7 +192,6 @@ fn collect(command: Command, mut emit: impl FnMut(Vec<ThreadRow>) -> bool) -> io
     link.request(seq, Call::Initialize)?;
     match response(seq)? {
         Reply::Acknowledged => link.initialized()?,
-        Reply::UnsupportedVersion(message) => return Err(io::Error::other(message)),
         _ => return Err(io::Error::other("Unexpected Codex initialization response")),
     }
     let mut seen = HashSet::new();

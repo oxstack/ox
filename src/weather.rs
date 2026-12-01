@@ -438,12 +438,20 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         }
     };
     let zone = system_zone();
-    let place = zone
-        .as_deref()
-        .and_then(zone_coordinates)
-        .map(|(lat, lon)| (round2(lat), round2(lon)));
     let preferences =
         state_dir().and_then(|d| std::fs::read_to_string(d.join("desktop/preferences.json")).ok());
+    let configured = preferences
+        .as_deref()
+        .and_then(|p| serde_json::from_str::<Value>(p).ok())
+        .and_then(|p| serde_json::from_value::<[i16; 2]>(p["weather_coordinates"].clone()).ok())
+        .filter(|[a, b]| (-9000..=9000).contains(a) && (-18000..=18000).contains(b));
+    let place = configured
+        .map(|[a, b]| (f64::from(a) / 100., f64::from(b) / 100.))
+        .or_else(|| {
+            zone.as_deref()
+                .and_then(zone_coordinates)
+                .map(|(lat, lon)| (round2(lat), round2(lon)))
+        });
     let off = disabled(
         std::env::var("OX_WEATHER").ok().as_deref(),
         preferences.as_deref(),
@@ -470,7 +478,14 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     let shown = cache
         .as_ref()
         .filter(|c| place.is_some_and(|(lat, lon)| c.same_place(lat, lon)));
-    let out = report(zone.as_deref(), place, shown, off);
+    let location = configured
+        .map(|[lat, lon]| format!("{:.2}, {:.2}", f64::from(lat) / 100., f64::from(lon) / 100.));
+    let out = report(
+        zone.as_deref().filter(|_| configured.is_none()),
+        place,
+        shown,
+        off,
+    );
     if json {
         println!("{out}");
     } else if let Some(condition) = out["condition"].as_str() {
@@ -480,13 +495,16 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
             .unwrap_or_default();
         println!(
             "{}: {}{temperature}\nWeather data from MET Norway (CC BY 4.0).",
-            zone.as_deref().unwrap_or("unknown zone"),
+            location
+                .as_deref()
+                .or(zone.as_deref())
+                .unwrap_or("unknown location"),
             condition.replace('_', " ")
         );
     } else if off {
         println!("Live weather is off (OX_WEATHER or OX Desktop preferences).");
     } else {
-        println!("No weather available for this timezone right now.");
+        println!("No weather available for this location right now.");
     }
     Ok(0)
 }

@@ -2,7 +2,7 @@
 //! uses the verified launch route and session, rejecting ambiguous concurrent
 //! origins before a child can start.
 use ox_desk_core::{actions::Action, origin::Origin, store::Store};
-use std::{collections::HashSet, io};
+use std::io;
 
 /// Hosted sessions in this scope that could have made a gateway call: those
 /// with an active turn, narrowed to the launch's own session when it has one.
@@ -46,56 +46,18 @@ pub(crate) fn single_parent(store: &Store, hint: Option<&str>) -> Result<String,
     }
 }
 
-fn descends_from<'a>(store: &'a Store, id: &'a str, root: &str) -> bool {
-    let mut current = id;
-    let mut seen = HashSet::new();
-    while seen.insert(current) {
-        match store
-            .catalog_row(current)
-            .and_then(|r| r.parent_thread_id.as_deref())
-        {
-            Some(p) if p == root => return true,
-            Some(p) => current = p,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// `origin` is the target's stamp. `active_workers` says whether host-owned
-/// workers launched from the target are still running.
-pub(crate) fn check(
-    store: &Store,
-    action: &Action,
-    origin: Option<&Origin>,
-    active_workers: bool,
-) -> io::Result<()> {
-    if let Action::SetAccess(id, mode) = action {
-        if let Some(origin) = origin.filter(|o| o.bounds_operator()) {
-            crate::workers::operator_access(origin, *mode).map_err(io::Error::other)?;
-        } else if store
+/// Native subagents inherit their parent's permissions. Hosted workers have
+/// their own runtime session, whose operator can choose its current preset.
+pub(crate) fn check(store: &Store, action: &Action, origin: Option<&Origin>) -> io::Result<()> {
+    if let Action::SetAccess(id, _) = action
+        && origin.and_then(Origin::limits_children).is_none()
+        && store
             .catalog_row(id)
             .is_some_and(|r| r.parent_thread_id.is_some())
-        {
-            return Err(io::Error::other(
-                "Child permissions are inherited from the parent.",
-            ));
-        }
-        if store.applied_access(Some(id)) != Some(*mode)
-            && (active_workers
-                || store.threads().iter().any(|r| {
-                    r.parent_thread_id.is_some()
-                        && descends_from(store, &r.id, id)
-                        && (r.status.as_ref().is_some_and(|s| s.kind == "active")
-                            || store
-                                .transcript(&r.id)
-                                .is_some_and(|t| t.active_turn().is_some()))
-                }))
-        {
-            return Err(io::Error::other(
-                "Stop active children before changing parent permissions.",
-            ));
-        }
+    {
+        return Err(io::Error::other(
+            "Child permissions are inherited from the parent.",
+        ));
     }
     Ok(())
 }

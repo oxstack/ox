@@ -481,6 +481,7 @@ pub(crate) fn codex_command(home: &Path) -> Result<Command, RelayError> {
 
 fn command(client: &str, home: &Path) -> Result<Command, RelayError> {
     let mut command = Command::new(client);
+    crate::host_lifetime::strip_control_env(&mut command);
     let path = CodeoxConfig::path(home);
     if path.try_exists()? {
         for name in CodeoxConfig::load(&path)?.env_refs() {

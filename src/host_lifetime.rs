@@ -77,8 +77,31 @@ fn set_parent_lease_from(command: &mut tokio::process::Command, hosted: bool, le
 }
 
 pub(crate) fn isolate_stock(command: &mut tokio::process::Command) {
+    if hosted()
+        && let Ok(json) = std::env::var("OX_HOST_STOCK_ENV")
+        && let Ok(values) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&json)
+    {
+        for (key, value) in values {
+            // A launcher's explicit removals and relay settings always win.
+            if !key.starts_with("OX_")
+                && !key.is_empty()
+                && !key.contains(['=', '\0'])
+                && !value.contains('\0')
+                && !command.as_std().get_envs().any(|(k, _)| k == key.as_str())
+            {
+                command.env(key, value);
+            }
+        }
+    }
+    strip_control_env(command);
+}
+
+pub(crate) fn strip_control_env(command: &mut tokio::process::Command) {
     for key in [
+        "OX_HOST_STOCK_ENV",
         ENDPOINT,
+        "OX_HOST_HELPER_TOKEN",
         PARENT_LEASE,
         "OX_HOST_WORKER_ROUTE",
         "OX_HOST_WORKER_PARENT",
@@ -118,7 +141,7 @@ impl MemoryReceipt {
         tokio::task::spawn_blocking(move || {
             let socket = request(
                 &addr,
-                json!({"type":"memory_receipt","scope":scope,"parent":parent,"lease":lease}),
+                json!({"type":"memory_receipt","token":env::var("OX_HOST_HELPER_TOKEN").ok()?,"scope":scope,"parent":parent,"lease":lease}),
             )
             .ok()?;
             Some(Self(socket))
@@ -217,12 +240,13 @@ impl HostLink {
                         v.remove("host");
                     }
                 }
+                let token = env::var("OX_HOST_HELPER_TOKEN").map_err(|_| "Missing hosted helper credential")?;
                 let body = match (start, call) {
                     (Some(mut start), _) => {
                         start["parent"] = hint.unwrap_or_default().into();
-                        json!({"type":"launch","scope":scope,"launch":launch,"start":start})
+                        json!({"type":"launch","token":token,"scope":scope,"launch":launch,"start":start})
                     }
-                    (None, call) => json!({"type":"call","scope":scope,"launch":launch,
+                    (None, call) => json!({"type":"call","token":token,"scope":scope,"launch":launch,
                         "parent":hint,"call":call}),
                 };
                 let mut socket =

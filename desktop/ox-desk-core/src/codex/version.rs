@@ -26,7 +26,7 @@ pub fn unsupported(user_agent: &str) -> Option<String> {
     (actual < required || (actual == required && prerelease)).then(|| {
         let (major, minor, patch) = actual;
         format!(
-            "Codex {major}.{minor}.{patch}{} is older than the required {}.",
+            "Codex {major}.{minor}.{patch}{} predates the tested version {}.",
             if prerelease { " pre-release" } else { "" },
             minimum()
         )

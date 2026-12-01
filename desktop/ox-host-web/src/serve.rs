@@ -15,6 +15,15 @@ pub enum Config {
     Public,
 }
 
+/// Use the same private socket directory selection as the administration endpoint.
+pub fn socket_path(dir: &std::path::Path, port: u16) -> std::path::PathBuf {
+    crate::admin::named_socket_path(dir, &format!("serve-{port}.sock"))
+}
+
+pub fn proxy_target(dir: &std::path::Path, port: u16) -> String {
+    format!("unix:{}", socket_path(dir, port).display())
+}
+
 /// HTTPS ports above 1024 are valid for OX Serve mappings.
 pub fn valid_https_port(port: u16) -> bool {
     port >= 1024

@@ -8,6 +8,7 @@ mod hosts;
 mod key_field;
 mod memory;
 mod new_threads;
+mod weather;
 pub(crate) use hosts::{HostDirectory, Hosts};
 mod remote;
 mod sessions;
@@ -75,6 +76,7 @@ pub struct Preferences {
     project: PathBuf,
     prefer_providers: bool,
     settings: Settings,
+    weather_coordinates: Entity<InputState>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
     page: Page,
     section: Section,
@@ -127,6 +129,7 @@ impl Preferences {
             project,
             prefer_providers: false,
             settings: Settings::default(),
+            weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
             remote_behavior: None,
             page: Page::Providers,
             section: Section::Connection,

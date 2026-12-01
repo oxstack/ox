@@ -26,6 +26,7 @@ pub struct Launch {
 pub use super::LinkEvent;
 
 pub struct Link {
+    _credential: Option<crate::helper_identity::Credential>,
     group: u32,
     methods: Arc<Mutex<HashMap<i64, Method>>>,
     writes: mpsc::Sender<Outgoing>,
@@ -50,6 +51,7 @@ impl Link {
         mut command: Command,
         receive: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let credential = crate::helper_identity::Credential::issue(&mut command)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -133,6 +135,7 @@ impl Link {
             });
         });
         Ok(Self {
+            _credential: credential,
             group,
             writes,
             close,

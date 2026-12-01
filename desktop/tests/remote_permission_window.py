@@ -13,7 +13,7 @@ import time
 from host_fixture import session_host
 from mixed_runtime_window import Window
 
-ENABLE = ["tailscale", "serve", "--bg", "--https=8443", "http://127.0.0.1:48162"]
+ENABLE = ["tailscale", "serve", "--bg", "--https=8443", "unix:@HOME@/state/ox/host/serve-48162.sock"]
 DISABLE = ["tailscale", "serve", "--https=8443", "off"]
 ERROR = "Access denied: serve config denied. Fixture advisory text."
 NODE = "workstation.fixture.ts.net"
@@ -23,7 +23,7 @@ SUDO = """#!/usr/bin/env python3
 import json, os, sys, termios
 from pathlib import Path
 home = Path(os.environ["HOME"])
-allowed = %r
+allowed = [[v.replace("@HOME@", str(home)) for v in command] for command in %r]
 assert sys.argv[1:] in allowed and sys.stdin.isatty()
 with (home / "calls").open("a") as out:
     print(json.dumps(sys.argv[1:]), file=out)
@@ -55,7 +55,7 @@ if args == ["status", "--json", "--peers=false"]:
                       "User": {"1": {"LoginName": "fixture@example.test"}}}))
 elif args == ["serve", "status", "--json"]:
     print(mapping.read_text() if mapping.exists() else "{}")
-elif args in %r:
+elif args in [[v.replace("@HOME@", str(home)) for v in command] for command in %r]:
     if not os.environ.get("FIXTURE_PRIVILEGED"):
         sys.exit(%r)
     if (home / "unconfirmed").exists():
@@ -86,6 +86,7 @@ def clipboard():
 
 
 def run(gui, home):
+    enable = [v.replace("@HOME@", str(home)) for v in ENABLE]
     assert Path("/usr/bin/sudo").read_bytes() == SUDO.encode()
     binary = home / "bin"
     binary.mkdir()
@@ -191,11 +192,11 @@ def run(gui, home):
         win.press("Settings")
         win.press("Remote access")
         failed = act("Enable Tailscale Serve")
-        assert failed["notice"] == ERROR and failed["permission"] == "sudo " + " ".join(ENABLE), failed
+        assert failed["notice"] == ERROR and failed["permission"] == "sudo " + " ".join(enable), failed
         win.press("Copy error")
         until_clipboard(ERROR)
         win.press("Copy command")
-        until_clipboard("sudo " + " ".join(ENABLE))
+        until_clipboard("sudo " + " ".join(enable))
         cancelled = close("Cancel", review())
         assert "cancelled" in cancelled["notice"], cancelled
         win.word("cancelled")  # The notice is really drawn, not only held in state.
@@ -237,7 +238,7 @@ def run(gui, home):
         assert not disabled["enabled"], disabled
         win.control("Enable Tailscale Serve")
         assert not mapping.exists() and not status()["enabled"]
-        assert [json.loads(line) for line in (home / "calls").read_text().splitlines()] == [ENABLE, ENABLE, DISABLE]
+        assert [json.loads(line) for line in (home / "calls").read_text().splitlines()] == [enable, enable, DISABLE]
         print("Tailscale permission recovery passed for clipboard, cancel, conflict, PTY non-echo, exact commands and verified host origin.")
 
 

@@ -5037,7 +5037,9 @@ dependencies = [
 name = "ox-desktop"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "flume",
  "futures-lite",
@@ -5065,6 +5067,7 @@ dependencies = [
  "shlex",
  "socket2",
  "tempfile",
+ "tokio",
  "toml_edit 0.25.20+spec-1.1.0",
  "tungstenite",
  "uuid",
@@ -5167,6 +5170,7 @@ dependencies = [
  "android-activity",
  "android_logger",
  "base64 0.22.1",
+ "core-foundation 0.10.0",
  "flume",
  "getrandom 0.3.4",
  "gpui-component",
@@ -5180,6 +5184,7 @@ dependencies = [
  "qrcode",
  "quircs",
  "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tempfile",
