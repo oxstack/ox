@@ -19,7 +19,7 @@ import uuid
 
 from host_antigravity_session import Client, ready, response, setup, snapshot
 from host_fixture import session_host
-from opencode_host_contract import MODEL, report_version
+from opencode_host_contract import MODEL, blocked_proxy_env, report_version
 from opencode_host_runtime import RuntimeProvider
 
 
@@ -119,8 +119,11 @@ def completed(timeline, rows, thread, prompt):
         for item in timeline.get("items", []))
 
 
-def exercise(root, host, ox, stock, provider):
+def exercise(root, host, ox, stock, provider, network):
     env = setup(root, host, ox)
+    # Keep stock’s background plugin install off the public registry while
+    # the host, gateway and fixture provider talk over loopback.
+    env.update(network)
     project = root / "project"
     (project / "opencode.json").write_text(json.dumps({
         "permission": {"bash": "ask", "question": "allow"},
@@ -309,12 +312,12 @@ def main():
     args = parser.parse_args()
     stock, ox, host = (getattr(args, k).resolve(strict=True) for k in ("stock", "ox", "host"))
     report_version(stock)
-    with tempfile.TemporaryDirectory(prefix="ox-host-opencode-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="ox-host-opencode-") as temp, socket.socket() as blocked, \
             ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         service = threading.Thread(target=provider.serve_forever, daemon=True)
         service.start()
         try:
-            exercise(Path(temp).resolve(), host, ox, stock, provider)
+            exercise(Path(temp).resolve(), host, ox, stock, provider, blocked_proxy_env(blocked))
         except BaseException:
             log = Path(temp) / "host.log"
             if log.exists():
