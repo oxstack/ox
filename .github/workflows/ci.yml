@@ -788,8 +788,12 @@ jobs:
       - name: Exercise native processes, sockets, session recovery and worker startup
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
-          cargo +1.100.0 test --locked --manifest-path desktop/Cargo.toml \
-            -p ox-desk-core -p ox-host -p ox-host-service -p ox-pty
+          # The required fast workbench already exercises the full desktop workspace
+          # on Ubuntu ARM. Keep its architecture-specific root CLI tests here.
+          if [ "${{ matrix.runner }}" != ubuntu-24.04-arm ]; then
+            cargo +1.100.0 test --locked --manifest-path desktop/Cargo.toml \
+              -p ox-desk-core -p ox-host -p ox-host-service -p ox-pty
+          fi
           cargo +1.100.0 test --locked --bin ox
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

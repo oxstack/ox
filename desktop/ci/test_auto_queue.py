@@ -17,9 +17,11 @@ FAKE_GH = r"""#!/bin/bash
 dir="$(dirname "$0")"
 fail="$(cat "$dir/fail" 2>/dev/null || true)"
 case "$*" in
-    *"pr checks"*) echo '[{"name":"OX merge check","bucket":"pass"}]'; exit 0 ;;
+    *"pr checks"*) echo '[{"name":"OX merge check","bucket":"pass","link":"https://github.com/o/r/actions/runs/123/job/456"}]'; exit 0 ;;
     *enqueuePullRequest*) echo "$*" >> "$dir/calls"; exit 0 ;;
-    *mergeQueueEntry*) exit 0 ;;
+    *dequeuePullRequest*) echo "$*" >> "$dir/calls"; [ "$fail" = dequeue ] || rm -f "$dir/queued"; exit 0 ;;
+    *mergeQueueEntry*) if [ -f "$dir/queued" ]; then echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":{"id":"entry"}}}}'; else echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":null}}}'; fi; exit 0 ;;
+    *"/actions/runs/123/jobs"*) if [ -f "$dir/scoped" ]; then echo '{"jobs":[{"name":"Check the release asset list","conclusion":"skipped"}]}'; exit 0; fi; echo '{"jobs":[{"name":"Check the release asset list","conclusion":"success"}]}'; exit 0 ;;
     *"pr merge"*|*"pr comment"*|*"--method"*) echo "$*" >> "$dir/calls"; exit 0 ;;
     *graphql*) file=threads.json ;;
     */comments*) file=comments.json ;;
@@ -53,8 +55,8 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
-               event=None, reason=None):
-        base = {"auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
+               event=None, reason=None, queued=False, scoped=False):
+        base = {"node_id": "PR_38", "auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
                 "head": {"sha": HEAD, "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         base.update(pull or {})
@@ -69,6 +71,10 @@ class AutoQueue(unittest.TestCase):
             (tmp / "threads.json").write_text(json.dumps(
                 {"data": {"repository": {"pullRequest": {"reviewThreads": {
                     "pageInfo": {"hasNextPage": more_threads}, "nodes": threads or []}}}}}))
+            if scoped:
+                (tmp / "scoped").touch()
+            if queued:
+                (tmp / "queued").touch()
             if fail:
                 (tmp / "fail").write_text(fail)
             gh = tmp / "gh"
@@ -262,6 +268,17 @@ class AutoQueue(unittest.TestCase):
         # A merged pull request also leaves the queue; that needs no comment.
         out, calls = self.decide(pull={"state": "closed"}, event="dequeued")
         self.assertEqual(calls, "")
+
+    def test_a_green_scoped_run_cannot_enqueue_before_full_checks_pass(self):
+        _, calls = self.decide(scoped=True)
+        self.assertNotIn("enqueuePullRequest", calls)
+        self.assertIn("--disable-auto", calls)
+
+    def test_a_held_pr_is_removed_from_the_queue_and_reread(self):
+        for fail in (None, "dequeue"):
+            out, calls = self.decide(pull={"draft": True}, queued=True, fail=fail)
+            self.assertIn("hold: draft", out)
+            self.assertIn("dequeuePullRequest", calls)
 
     def test_dry_run_changes_nothing(self):
         out, calls = self.decide(dry_run=True)

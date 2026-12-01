@@ -70,7 +70,7 @@ jobs:
         if: steps.own.outputs.ok == 'true'
         with:
           persist-credentials: false
-      - name: Turn auto-merge on or off
+      - name: Apply reviewed queue decision
         if: steps.own.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.AUTO_QUEUE_TOKEN }}

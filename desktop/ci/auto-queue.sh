@@ -138,29 +138,47 @@ removed=''
 if [ "${AUTO_QUEUE_EVENT:-}" = dequeued ] && [[ "${decision}" != skip:* ]]; then
     removed="GitHub removed this pull request from the merge queue${AUTO_QUEUE_REASON:+ (${AUTO_QUEUE_REASON})}"
 fi
-case "${decision}" in
-    # Bound to the commit that was judged: if a push landed since, GitHub
-    # refuses, and that push's own run decides about the new commit.
-    queue:*)
-        if [ -z "${removed}" ]; then
-            # Enqueue only this reviewed SHA. A standing auto-merge request can survive a push.
-            if checks=$(gh pr checks "${url}" --required --json name,bucket) &&
-               jq -e 'any(.[]; .name == "OX merge check" and .bucket == "pass") and all(.[]; .bucket == "pass" or .bucket == "skipping")' <<< "${checks}" >/dev/null; then
-                entry=$(gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{mergeQueueEntry{id}}}}' --jq '.data.node.mergeQueueEntry.id // ""')
-                if [ -z "${entry}" ]; then
-                    gh api graphql -f id="${node}" -f sha="${head}" -f query='mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}' > /dev/null
-                fi
-            else
-                decision="hold: waiting for required checks on ${head:0:7}"
-            fi
-        fi ;;
-    hold:*)
-        gh pr merge "${url}" --disable-auto || echo "::warning::Checking whether auto-merge is already off" >&2
-        if ! gh api "repos/${repo}/pulls/${number}" | jq -e 'has("auto_merge") and .auto_merge == null and .merged == false' > /dev/null; then
-            echo "::error::Could not confirm auto-merge is off for #${number}" >&2
-            exit 1
-        fi ;;
-esac
+queue_entry() {
+    gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{id mergeQueueEntry{id}}}}' |
+        jq -er --arg id "${node}" '.data.node | select(.id == $id and has("mergeQueueEntry")) | .mergeQueueEntry.id // "none"'
+}
+full_checks_passed() {
+    local checks run
+    checks=$(gh pr checks "${url}" --required --json name,bucket,link) || return 1
+    run=$(jq -er 'select(all(.[]; .bucket == "pass" or .bucket == "skipping"))
+        | [.[] | select(.name == "OX merge check" and .bucket == "pass")]
+        | select(length == 1) | .[0].link | capture("/actions/runs/(?<id>[0-9]+)/jobs?/").id' <<< "${checks}") || return 1
+    # A green scoped run can still be visible just after adding full-ci.
+    gh api --paginate "repos/${repo}/actions/runs/${run}/jobs?per_page=100" |
+        jq -es 'any(.[].jobs[]; .name == "Check the release asset list" and .conclusion == "success")' >/dev/null
+}
+if [[ "${decision}" == queue:* ]] && [ -z "${removed}" ]; then
+    if full_checks_passed; then
+        entry=$(queue_entry)
+        if [ "${entry}" = none ]; then
+            gh api graphql -f id="${node}" -f sha="${head}" -f query='mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}' > /dev/null
+        fi
+    else
+        decision="hold: waiting for required checks on ${head:0:7}"
+    fi
+fi
+if [[ "${decision}" == hold:* ]]; then
+    gh pr merge "${url}" --disable-auto || echo "::warning::Checking whether auto-merge is already off" >&2
+    pr=$(gh api "repos/${repo}/pulls/${number}")
+    node=$(jq -er '.node_id' <<< "${pr}")
+    entry=$(queue_entry)
+    if [ "${entry}" != none ]; then
+        gh api graphql -f id="${node}" -f query='mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}' >/dev/null ||
+            echo "::warning::Checking whether GitHub already removed the queue entry" >&2
+    fi
+    # A missing field, failed read or concurrent merge cannot confirm a hold.
+    pr=$(gh api "repos/${repo}/pulls/${number}")
+    entry=$(queue_entry)
+    if [ "${entry}" != none ] || ! jq -e 'has("auto_merge") and .auto_merge == null and .merged == false' <<< "${pr}" >/dev/null; then
+        echo "::error::Could not confirm auto-merge and the queue are both off for #${number}" >&2
+        exit 1
+    fi
+fi
 
 # One comment that says where the pull request stands, written when it first
 # has something to say and edited only when that changes.

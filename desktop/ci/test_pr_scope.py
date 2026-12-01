@@ -32,7 +32,7 @@ class PullRequestLanes(unittest.TestCase):
 
     def test_mobile_and_shared_inputs_select_mobile_checks(self):
         for path in ("desktop/ox-mobile/src/mobile.rs", "desktop/Cargo.lock",
-                     "src/desktop_state.rs", "desktop/ox-desk-core/src/store/replica/transport.rs",
+                     "src/desktop_state.rs", "src/managed_install.rs", "desktop/ox-desk-core/src/store/replica/transport.rs",
                      "desktop/ox-host-web/src/client.rs", ".github/workflows/mobile.yml"):
             with self.subTest(path=path):
                 self.assertTrue(lanes([path], False)["mobile"])
