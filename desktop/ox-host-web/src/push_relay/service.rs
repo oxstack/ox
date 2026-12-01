@@ -43,7 +43,7 @@ use super::{
         self, DeviceId, Enrollment, Error as StateError, PendingRegistration, PendingRevocation,
         Store,
     },
-    host_config,
+    host_config, session_alert,
 };
 use crate::admin::DeviceClass;
 use std::{
@@ -144,6 +144,7 @@ pub(crate) struct Service {
     store: Arc<Mutex<Option<Store>>>,
     /// Wakes the background task after a local mutation.
     notify: Notify,
+    pub(crate) session_alerts: Mutex<session_alert::Cache>,
 }
 
 /// One durable, active enrollment a native alert may target.
@@ -160,6 +161,7 @@ impl Service {
             dir,
             store: Arc::new(Mutex::new(None)),
             notify: Notify::new(),
+            session_alerts: Mutex::default(),
         }
     }
 

@@ -209,6 +209,11 @@ alerts on.
   caller, and a tap still fetches the approval over the paired path.
 - Revocation is the host deleting the routing token. Nothing remains at the
   worker to revoke or to leak.
+- The host associates each routable session alert's random reference with
+  its recipient, exact route and thread in a bounded in-memory cache. The
+  address is available through a signed lookup by that same paired phone
+  while its enrollment is active and the reference is current. The worker
+  receives the reference without the route or thread.
 
 ### The release pipeline
 
