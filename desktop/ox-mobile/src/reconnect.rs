@@ -12,6 +12,10 @@ pub(crate) enum Recovery {
 }
 
 impl Recovery {
+    pub(crate) fn in_progress(self) -> bool {
+        matches!(self, Self::Interrupted | Self::Opening)
+    }
+
     pub(crate) fn transport_closed(&mut self) {
         match self {
             Self::Attached => *self = Self::Interrupted,
@@ -56,6 +60,7 @@ mod tests {
         let mut state = Recovery::Attached;
         state.transport_closed();
         assert_eq!(state, Recovery::Interrupted);
+        assert!(state.in_progress());
         state = Recovery::Opening;
         state.transport_closed();
         state.activated();
@@ -64,6 +69,7 @@ mod tests {
         state.transport_closed();
         state.transport_closed();
         assert_eq!(state, Recovery::Offline);
+        assert!(!state.in_progress());
         state.activated();
         assert_eq!(state, Recovery::Interrupted);
     }

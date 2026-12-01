@@ -4885,14 +4885,6 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "ios")]
-        self.sync_native_composer();
-        #[cfg(target_os = "android")]
-        {
-            self.sync_native_transcript_entry();
-            self.publish_native_transcript();
-        }
-
         let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
         if session_visible
             && self.recovery == Recovery::Interrupted
@@ -4903,12 +4895,15 @@ impl Render for Mobile {
             self.recovery = Recovery::Opening;
             self.connect(scope, SessionOpen::Recover, window, cx);
         }
-        let restoring_session =
-            session_visible && matches!(self.recovery, Recovery::Interrupted | Recovery::Opening);
-        let connecting_session = session_visible
-            && self
-                .store()
-                .is_some_and(|store| store.state() == &Connection::Connecting);
+        let restoring_session = session_visible && self.recovery.in_progress();
+        #[cfg(target_os = "ios")]
+        self.sync_native_composer();
+        #[cfg(target_os = "android")]
+        {
+            self.sync_native_transcript_entry();
+            self.publish_native_transcript();
+        }
+
         let (title, back) = match self.screen {
             Screen::Usage => ("Usage", Some(Screen::Conversation)),
             Screen::SessionDetails => ("Session details", Some(Screen::Conversation)),
@@ -4984,7 +4979,7 @@ impl Render for Mobile {
         };
         let palette = Palette::get(cx);
         let activity = match self.screen {
-            _ if restoring_session || connecting_session => Some((Scene::Loading, 0)),
+            _ if restoring_session => Some((Scene::Loading, 0)),
             Screen::Conversation => self
                 .owner()
                 .and_then(|id| scene::live_for_thread(self.store()?, id)),
@@ -5211,8 +5206,6 @@ impl Render for Mobile {
                             .text_color(rgb(tone.color(palette)))
                             .child(if restoring_session {
                                 "Reconnecting to host…"
-                            } else if connecting_session {
-                                "Connecting to host…"
                             } else {
                                 scene.label()
                             }),
@@ -6906,7 +6899,9 @@ impl Mobile {
                         ),
                 )
             })
-            .child(self.connection(entity, window, cx))
+            .when(!self.recovery.in_progress(), |view| {
+                view.child(self.connection(entity, window, cx))
+            })
             .child(
                 arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
                     .w_full()
@@ -8153,10 +8148,10 @@ impl Mobile {
     }
 
     fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        if matches!(self.recovery, Recovery::Interrupted | Recovery::Opening) {
-            return div().into_any_element();
-        }
         let message = match self.store().map(Store::state) {
+            Some(Connection::Connecting) => {
+                return div().text_sm().child("Connecting…").into_any_element();
+            }
             Some(Connection::SignInRequired) => div().text_sm().child(SIGN_IN_TO_RUNTIME),
             Some(Connection::Closed(reason)) => div()
                 .text_sm()
@@ -8590,7 +8585,9 @@ impl Mobile {
             .min_h_0()
             .child(header_card)
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
-            .child(self.connection(&cx.entity(), window, cx))
+            .when(!self.recovery.in_progress(), |view| {
+                view.child(self.connection(&cx.entity(), window, cx))
+            })
             .when_some(self.move_progress(), |view, move_progress| {
                 view.child(
                     arcade::card(palette)
