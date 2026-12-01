@@ -176,6 +176,7 @@ impl Workbench {
                                     owner.clone(),
                                     text.to_string(),
                                 ));
+                                s.schedule_draft_save(cx);
                                 cx.notify();
                             }
                         }

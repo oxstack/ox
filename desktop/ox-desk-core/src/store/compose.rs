@@ -307,6 +307,12 @@ impl Store {
         drafts.sort_by(|left, right| left.0.cmp(&right.0));
         drafts
     }
+    pub fn has_composer_input(&self) -> bool {
+        self.drafts
+            .values()
+            .any(|d| !d.text.is_empty() || !d.images.is_empty())
+            || self.has_pending_turn()
+    }
     /// Includes the interval between accepting a send and receiving turn/started.
     pub fn has_pending_turn(&self) -> bool {
         self.opencode_pending_turn()

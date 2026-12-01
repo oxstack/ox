@@ -159,23 +159,87 @@ pub(crate) fn discard_damaged(pairing: &str, identity: &str) -> io::Result<bool>
 mod ios {
     use super::Storage;
     use crate::credentials_store::Committed;
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
-    };
+    use security_framework::passwords::{delete_generic_password, get_generic_password};
     use std::io;
 
     const SERVICE: &str = "dev.ox.mobile.pairing";
-    // The versioned envelope sits beside the legacy single-host `host` account.
-    // security-framework 3.7.0 saves with SecItemAdd and, on errSecDuplicateItem,
-    // SecItemUpdate with the data attribute only, so re-saving this account
-    // replaces the item atomically.
     const ACCOUNT: &str = "hosts";
     const LEGACY_ACCOUNT: &str = "host";
     const NOT_FOUND: i32 = -25300;
 
     pub(crate) struct PlatformStorage;
 
+    use core_foundation::{
+        base::{CFType, TCFType},
+        data::CFData,
+        dictionary::CFDictionary,
+        string::{CFString, CFStringRef},
+    };
+    use security_framework_sys::{
+        access_control::kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecValueData,
+        },
+        keychain_item::{SecItemAdd, SecItemUpdate},
+    };
+
+    unsafe extern "C" {
+        static kSecAttrAccessible: CFStringRef;
+    }
+
+    // Updating the existing item's attributes also covers pairings saved by older builds.
+    // A new item gets its protection class in the same SecItemAdd as its secret.
+    fn protect(account: &str, bytes: Option<&[u8]>) -> io::Result<bool> {
+        let string = |key| unsafe { CFString::wrap_under_get_rule(key) };
+        let mut identity = vec![
+            (
+                string(unsafe { kSecClass }),
+                string(unsafe { kSecClassGenericPassword }).as_CFType(),
+            ),
+            (
+                string(unsafe { kSecAttrService }),
+                CFString::new(SERVICE).as_CFType(),
+            ),
+            (
+                string(unsafe { kSecAttrAccount }),
+                CFString::new(account).as_CFType(),
+            ),
+        ];
+        let query = CFDictionary::from_CFType_pairs(&identity);
+        let mut attrs: Vec<(CFString, CFType)> = vec![(
+            string(unsafe { kSecAttrAccessible }),
+            string(unsafe { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }).as_CFType(),
+        )];
+        if let Some(bytes) = bytes {
+            attrs.push((
+                string(unsafe { kSecValueData }),
+                CFData::from_buffer(bytes).as_CFType(),
+            ));
+        }
+        let changes = CFDictionary::from_CFType_pairs(&attrs);
+        let mut status =
+            unsafe { SecItemUpdate(query.as_concrete_TypeRef(), changes.as_concrete_TypeRef()) };
+        if status == NOT_FOUND {
+            if bytes.is_none() {
+                return Ok(false);
+            }
+            identity.extend(attrs);
+            let item = CFDictionary::from_CFType_pairs(&identity);
+            status = unsafe { SecItemAdd(item.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        }
+        if status == 0 {
+            Ok(true)
+        } else {
+            Err(io::Error::other(
+                security_framework::base::Error::from_code(status),
+            ))
+        }
+    }
+
     fn read(account: &str) -> io::Result<Option<Vec<u8>>> {
+        if !protect(account, None)? {
+            return Ok(None);
+        }
         match get_generic_password(SERVICE, account) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.code() == NOT_FOUND => Ok(None),
@@ -193,9 +257,7 @@ mod ios {
         }
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
-            set_generic_password(SERVICE, ACCOUNT, bytes)
-                .map(|()| Committed::Durable)
-                .map_err(io::Error::other)
+            protect(ACCOUNT, Some(bytes)).map(|_| Committed::Durable)
         }
 
         fn delete_legacy(&mut self) -> io::Result<()> {

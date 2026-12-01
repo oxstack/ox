@@ -816,9 +816,6 @@ impl Store {
                         self.apply_options(&id, options)
                     }
                     (Pending::Compose(op), reply) => self.compose_reply(op, reply)?,
-                    (Pending::Initialize, Reply::UnsupportedVersion(message)) => {
-                        self.state = Connection::Closed(message)
-                    }
                     (Pending::Initialize, Reply::Acknowledged) => {
                         self.link.codex()?.initialized()?;
                         if self.profile.route == Route::CODEX_SUBSCRIPTION {

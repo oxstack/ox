@@ -674,7 +674,9 @@ fn watch_appearance(cx: &mut App) {
                 }
                 if previous != next || previous_theme != next_theme {
                     refresh(cx);
-                    if previous.live_weather != next.live_weather {
+                    if previous.live_weather != next.live_weather
+                        || previous.weather_coordinates != next.weather_coordinates
+                    {
                         crate::sky::reload(cx);
                     }
                 }

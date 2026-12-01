@@ -67,7 +67,8 @@ impl Engine {
         }
         let mut prepare = || -> Result<_, String> {
             start.validate()?;
-            let (parent_project, parent, level, external) = self.worker_source(&caller)?;
+            let (parent_project, parent, level, external) =
+                self.worker_source(&caller, start.mode_request())?;
             if let Caller::Hosted { hint, .. } = &mut caller {
                 *hint = parent;
             }
@@ -88,7 +89,7 @@ impl Engine {
                 start.checkout = Some(project.clone());
             }
             let (selector, prefer_parent) = place(&parent_project, &mut start, rules.as_ref())?;
-            let level = level.unwrap_or(crate::workers::TERMINAL_CEILING);
+            let level = level.unwrap_or_else(crate::workers::terminal_ceiling);
             let level = max.map_or(level, |m| level.min(m));
             if external
                 && start.mode_request() == ox_desk_core::modes::ModeRequest::Inherit

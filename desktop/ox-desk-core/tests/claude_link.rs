@@ -84,18 +84,6 @@ fn wait_lines(path: &Path, n: usize) -> Vec<Value> {
 fn stock_version_and_billing_are_checked_before_user_input() {
     for (version, billing, account, expected_login) in [
         (
-            "2.1.330",
-            Billing::Api("fixture/demo".into()),
-            json!({"apiProvider":"firstParty","tokenSource":"ANTHROPIC_AUTH_TOKEN"}),
-            false,
-        ),
-        (
-            "2.1.331-beta.1",
-            Billing::Subscription,
-            json!({"apiProvider":"firstParty","subscriptionType":"Claude Max"}),
-            false,
-        ),
-        (
             minimum(),
             Billing::Subscription,
             // A key in the environment is not fixed by signing in: no sign-in prompt.
@@ -141,12 +129,12 @@ fn each_session_owns_its_launch_and_control_frames() {
     let b = TempDir::new().unwrap();
     let api = fixture(
         a.path(),
-        minimum(),
+        "2.1.330",
         json!({"apiProvider":"firstParty","tokenSource":"ANTHROPIC_AUTH_TOKEN"}),
     );
     let subscription = fixture(
         b.path(),
-        minimum(),
+        "2.1.331-beta.1",
         json!({"apiProvider":"firstParty","subscriptionType":"Claude Max"}),
     );
     let (one, events) = spawn(

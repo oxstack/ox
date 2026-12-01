@@ -33,7 +33,8 @@ without the user having chosen it:
   settings. A revoked device keeps working. A signed request can be replayed.
 - **Gives more access than was granted.** A device opens a terminal without
   the terminal grant. A worker gets more than the session that started it. An
-  agent answers its own approval.
+  agent answers its own approval through a worker tool. The local operator
+  socket trusts processes running under the operator’s OS account.
 - **Installs code that is not ours.** An update or install skips the checksum,
   or the signature rule on a signed macOS installation, without the user's
   override.

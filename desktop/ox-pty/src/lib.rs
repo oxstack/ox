@@ -238,6 +238,7 @@ fn spawn(project: PathBuf, command: TerminalCommand, size: Size) -> io::Result<(
         ))?;
     }
     let mut process = Command::new(command.program);
+    environment::configure(&mut process);
     process
         .args(command.args)
         .current_dir(project)
@@ -611,3 +612,5 @@ pub fn child_path() -> OsString {
 
 #[cfg(test)]
 mod tests;
+
+mod environment;

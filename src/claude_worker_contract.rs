@@ -57,7 +57,7 @@ impl Contract {
     /// `--tools`. Every write worker has a shell.
     pub fn tools(&self) -> &'static str {
         if self.writes {
-            "Read,Glob,Grep,Edit,Write,Bash,Workflow"
+            "default"
         } else {
             "Read,Glob,Grep,Workflow"
         }
@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn contract_matrix() {
         let w = Contract::with_support(true, false, true);
-        assert_eq!(w.tools(), "Read,Glob,Grep,Edit,Write,Bash,Workflow");
+        assert_eq!(w.tools(), "default");
         assert_eq!(w.allowed(), "Read,Glob,Grep,Bash");
         assert_eq!(w.permission_mode(), "acceptEdits");
         assert!(w.settings().is_some() && w.fallback_notice().is_none());

@@ -214,13 +214,13 @@ impl Tailscale {
 
 /// What Tailscale Serve does with OX's HTTPS port, judged by the same rules
 /// as the desktop's Remote access setup.
-pub(crate) fn serve_state(v: &Value, authority: &str, port: u16) -> Config {
+pub(crate) fn serve_state(dir: &std::path::Path, v: &Value, authority: &str, port: u16) -> Config {
     let https_port = authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("8443");
     ox_host_web::serve::configuration(
         v,
         authority,
         https_port,
-        &format!("http://127.0.0.1:{port}"),
+        &ox_host_web::serve::proxy_target(dir, port),
     )
 }
 
@@ -280,7 +280,7 @@ fn remote(paths: &Paths, report: &mut Report, tailscale: &Tailscale) {
             Level::Fail,
             format!("remote access: on for {origin}, but Tailscale Serve could not be read: {e}"),
         ),
-        Ok(v) => match serve_state(&v, &authority, status.port) {
+        Ok(v) => match serve_state(&paths.state_dir, &v, &authority, status.port) {
             Config::Owned => report.info(format!(
                 "remote access: {origin} → 127.0.0.1:{} (tailnet only)",
                 status.port
@@ -383,7 +383,7 @@ fn stock_clients(report: &mut Report, path: &[PathBuf]) {
         let Some(bin) = path.iter().map(|p| p.join(binary)).find(|p| p.is_file()) else {
             report.add(
                 Level::Warn,
-                format!("{binary}: not found on PATH (OX needs {floor} or later to use it)"),
+                format!("{binary}: not found on PATH (tested baseline {floor})"),
             );
             continue;
         };
@@ -406,8 +406,10 @@ fn stock_clients(report: &mut Report, path: &[PathBuf]) {
                 format!("{binary}: {} does not run", bin.display()),
             ),
             Some(v) if below(&v, &floor) => report.add(
-                Level::Fail,
-                format!("{binary}: {v} is below OX's floor {floor}. Update: {install}"),
+                Level::Warn,
+                format!(
+                    "{binary}: {v} is older than OX's tested baseline {floor}. Update: {install}"
+                ),
             ),
             Some(v) => report.info(format!("{binary}: {v} (floor {floor})")),
         }
@@ -487,26 +489,30 @@ mod tests {
 
     #[test]
     fn serve_status_is_routed_off_other_or_funnel() {
+        let dir = std::path::Path::new("/private/host");
         let authority = "box.tail.ts.net:8443";
-        let routed = json!({"TCP":{"8443":{"HTTPS":true}},"Web":{authority:{"Handlers":{"/":{"Proxy":"http://127.0.0.1:48162"}}}}});
-        assert_eq!(serve_state(&routed, authority, 48162), Config::Owned);
-        assert_eq!(serve_state(&json!({}), authority, 48162), Config::Free);
-        assert_eq!(serve_state(&routed, authority, 1234), Config::Conflict);
+        let routed = json!({"TCP":{"8443":{"HTTPS":true}},"Web":{authority:{"Handlers":{"/":{"Proxy":"unix:/private/host/serve-48162.sock"}}}}});
+        assert_eq!(serve_state(dir, &routed, authority, 48162), Config::Owned);
+        assert_eq!(serve_state(dir, &json!({}), authority, 48162), Config::Free);
+        assert_eq!(serve_state(dir, &routed, authority, 1234), Config::Conflict);
         let mut funnel = routed.clone();
         funnel["AllowFunnel"] = json!({authority: true});
-        assert_eq!(serve_state(&funnel, authority, 48162), Config::Public);
+        assert_eq!(serve_state(dir, &funnel, authority, 48162), Config::Public);
         let foreground = json!({"Foreground": {"session": funnel}});
-        assert_eq!(serve_state(&foreground, authority, 48162), Config::Public);
-        let custom_authority = "box.tail.ts.net:9443";
-        let custom_routed = json!({"TCP":{"9443":{"HTTPS":true}},"Web":{custom_authority:{"Handlers":{"/":{"Proxy":"http://127.0.0.1:49000"}}}}});
         assert_eq!(
-            serve_state(&custom_routed, custom_authority, 49000),
+            serve_state(dir, &foreground, authority, 48162),
+            Config::Public
+        );
+        let custom_authority = "box.tail.ts.net:9443";
+        let custom_routed = json!({"TCP":{"9443":{"HTTPS":true}},"Web":{custom_authority:{"Handlers":{"/":{"Proxy":"unix:/private/host/serve-49000.sock"}}}}});
+        assert_eq!(
+            serve_state(dir, &custom_routed, custom_authority, 49000),
             Config::Owned
         );
     }
 
     #[test]
-    fn a_stopped_host_and_an_old_stock_client_are_blocking() {
+    fn a_stopped_host_blocks_but_an_older_client_warns() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             socket: dir.path().join("host.sock"),
@@ -526,12 +532,12 @@ mod tests {
         }
         let mut report = Report::default();
         stock_clients(&mut report, &[bin]);
-        assert_eq!(report.failures(), 1);
+        assert_eq!(report.failures(), 0);
         assert!(
             report
                 .lines
                 .iter()
-                .any(|(l, t)| *l == Level::Fail && t.contains("codex-cli 0.1.0"))
+                .any(|(l, t)| *l == Level::Warn && t.contains("codex-cli 0.1.0"))
         );
 
         let mut report = Report::default();

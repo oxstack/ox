@@ -56,7 +56,7 @@ pub enum Event {
 }
 
 impl Launch {
-    fn command(&self) -> Command {
+    fn command(&self) -> io::Result<Command> {
         let mut cmd = Command::new(&self.ox);
         cmd.current_dir(&self.project)
             .env("PATH", &self.path)
@@ -103,6 +103,13 @@ impl Launch {
                 cmd.args(["--model", model]);
             }
         }
+        if self.contract.is_none() {
+            let options = crate::stock_options::Options::load("claude")?;
+            options.forward_environment(&mut cmd)?;
+            cmd.args(options.args);
+        } else {
+            cmd.env_remove("OX_HOST_STOCK_ENV");
+        }
         cmd.args([
             "-p",
             "--verbose",
@@ -139,11 +146,12 @@ impl Launch {
                 cmd.args(["--resume", source, "--fork-session", "--session-id", id]);
             }
         }
-        cmd
+        Ok(cmd)
     }
 }
 
 pub struct Link {
+    _credential: Option<crate::helper_identity::Credential>,
     process: process::Process,
     ready: Arc<AtomicBool>,
     session_id: String,
@@ -171,8 +179,10 @@ impl Link {
         let answers = ledger.clone();
         let writer = Arc::new(OnceLock::<mpsc::Sender<Value>>::new());
         let hook_writer = writer.clone();
+        let mut command = launch.command()?;
+        let credential = crate::helper_identity::Credential::issue(&mut command)?;
         let process = process::Process::spawn(
-            launch.command(),
+            command,
             move |line| {
                 let row: Value = serde_json::from_slice(line).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "Invalid Claude stream JSON")
@@ -248,6 +258,7 @@ impl Link {
             .extend(fields.as_object().expect("context fields").clone());
         process.send(json!({"type":"control_request","request_id":INIT_ID,"request":request}))?;
         Ok(Self {
+            _credential: credential,
             process,
             ready,
             session_id: launch.session.id().to_owned(),
@@ -382,19 +393,13 @@ fn verify_initialization(reply: &ControlReply, billing: &Billing) -> io::Result<
         .ok_or_else(|| io::Error::other("Claude Code did not initialize the stream controls"))?;
     let actual = caps.claude_code_version.as_deref().and_then(version);
     if !actual.is_some_and(|(n, pre)| n > required || n == required && !pre) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            match caps.claude_code_version.as_deref() {
-                Some(found) => format!(
-                    "Claude Code {found} found; OX Desktop needs {} or later. Update Claude Code, then press Reconnect.",
-                    minimum()
-                ),
-                None => format!(
-                    "OX Desktop needs Claude Code {} or later. Update Claude Code, then press Reconnect.",
-                    minimum()
-                ),
-            },
-        ));
+        eprintln!(
+            "ox: Claude Code {} is outside the tested version range ({} and later).",
+            caps.claude_code_version
+                .as_deref()
+                .unwrap_or("(unknown version)"),
+            minimum()
+        );
     }
     if !matches_account(billing, &caps.account) {
         let key = caps
@@ -472,6 +477,7 @@ mod tests {
         };
         launch
             .command()
+            .unwrap()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -494,7 +500,7 @@ mod tests {
                 // Claude Code decides whether the sandbox runs.
                 assert!(hosted.iter().any(|a| a == "--settings"));
                 let tools = hosted.iter().position(|a| a == "--tools").unwrap();
-                assert!(hosted[tools + 1].contains("Bash"));
+                assert_eq!(hosted[tools + 1], "default");
                 let plain = args(billing, None);
                 assert!(!plain.iter().any(|a| a == "--tools" || a == "--settings"));
             }
@@ -513,6 +519,7 @@ mod tests {
                 model: Some("claude-fable-5-2".into()),
             }
             .command()
+            .unwrap()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()

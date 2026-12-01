@@ -180,9 +180,9 @@ impl Service {
         let Some(device) = device_id(device) else {
             return (Status::NotConfigured, None);
         };
-        if !self.configured().await {
+        let Some(config) = self.config().await else {
             return (Status::NotConfigured, None);
-        }
+        };
         match self
             .file(move |store| {
                 store.settle()?;
@@ -190,6 +190,7 @@ impl Service {
             })
             .await
         {
+            Ok(Some(view)) if !config.supports(view.provider()) => (Status::NotConfigured, None),
             Ok(Some(view)) => match view.state() {
                 enrollment::State::PendingRegistration => (Status::Pending, None),
                 enrollment::State::Active => (
@@ -217,7 +218,7 @@ impl Service {
         let Some(device) = device_id(device) else {
             return Err(StateError::InvalidDeviceId);
         };
-        if !self.configured().await {
+        if !self.config().await.is_some_and(|c| c.supports(provider)) {
             return Ok(Status::NotConfigured);
         }
         let enrollment = self
@@ -422,11 +423,12 @@ impl Service {
         }
     }
 
-    async fn configured(&self) -> bool {
+    async fn config(&self) -> Option<super::Config> {
         let dir = self.dir.clone();
-        tokio::task::spawn_blocking(move || matches!(host_config::load(&dir), Ok(Some(_))))
+        tokio::task::spawn_blocking(move || host_config::load(&dir).ok().flatten())
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     /// The local half of one pass: make a removed pairing ineligible first,

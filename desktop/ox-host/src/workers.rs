@@ -269,13 +269,15 @@ pub(crate) fn source_level(live: Option<Level>, origin: Option<&Origin>) -> Opti
     })
 }
 
-/// A terminal launch's own mode cannot be verified. It may ask for read or
-/// write, as before; inheriting gives read, and nothing above write is granted.
-pub(crate) const TERMINAL_CEILING: Level = Level::Write;
+/// Terminal agents start at read and may request a level up to the operator’s saved ceiling.
+pub(crate) fn terminal_ceiling() -> Level {
+    ox_desk_core::desktop_behavior::read()
+        .map_or(Level::Write, |s| s.behavior.terminal_worker_ceiling)
+}
 
 /// Decide a worker's starting mode before any process starts. Agents and the
-/// operator's `/worker` both inherit the source's level by default and may only
-/// lower it. Returns the resolved level, preset and how it was decided.
+/// operator's `/worker` inherit the source's level by default. Only an operator
+/// can explicitly raise it. Returns the resolved level, preset and decision.
 pub(crate) fn grant(
     source: Option<Level>,
     external: bool,
@@ -287,24 +289,13 @@ pub(crate) fn grant(
             ModeRequest::Inherit => ModeRequest::Level(Level::Read),
             other => other,
         };
-        return modes::resolve(Some(TERMINAL_CEILING), request, runtime).map_err(|_| {
-            "A terminal launch can start read or write workers. Its own mode cannot be verified, so nothing above write is granted.".into()
-        });
+        return modes::resolve(
+            Some(source.unwrap_or_else(terminal_ceiling)),
+            request,
+            runtime,
+        );
     }
     modes::resolve(source, request, runtime)
-}
-
-/// The operator may change a worker's mode only within its recorded ceiling.
-/// Handoff targets belong to the operator and have no such bound.
-pub(crate) fn operator_access(origin: &Origin, access: Access) -> Result<(), String> {
-    if !origin.bounds_operator() || origin.ceiling.allows(origin.runtime, access) {
-        Ok(())
-    } else {
-        Err(format!(
-            "This worker’s recorded ceiling is {}. Start a new worker for broader access.",
-            origin.ceiling.label(origin.runtime)
-        ))
-    }
 }
 
 /// The tool result a read worker receives when it asks to leave Plan mode.
@@ -314,7 +305,7 @@ pub(crate) const PLAN_REPORT: &str = "OX: This worker has read access only and s
 /// host instead of a person: the session is a worker whose ceiling is read, so
 /// leaving Plan mode could never be granted and its plan is its report.
 pub(crate) fn declines_plan_exit(origin: &Origin) -> bool {
-    origin.runtime == Runtime::Claude && origin.bounds_operator() && origin.ceiling == Level::Read
+    origin.runtime == Runtime::Claude && origin.limits_children() == Some(Level::Read)
 }
 
 /// Whether the parent agent may answer this worker request in place of the
@@ -886,8 +877,6 @@ mod tests {
             assert_eq!(f.limits_children(), Some(Level::Read));
         }
         assert_eq!(again.source.as_deref(), Some("w2"));
-        // Continuation keeps the session and its stamp, so the operator check is unchanged.
-        assert!(operator_access(&again, Access::Workspace).is_err());
         let mut registry = Registry::default();
         let s = scope(Route::codex_api("fixture".into()));
         assert!(registry.stamp(&s, "w1", read.clone()));
@@ -898,30 +887,6 @@ mod tests {
         assert_eq!(registry.get(&s, "w1").unwrap().origin.ceiling, Level::Read);
         assert!(registry.stamp(&s, "w2", fork));
         assert_eq!(registry.job(7).map(|(_, id, _)| id), Some("w1"));
-    }
-
-    #[test]
-    fn the_operator_cannot_raise_access_above_the_recorded_ceiling() {
-        let read = worker(Level::Read, Runtime::Codex);
-        assert!(operator_access(&read, Access::ReadOnly).is_ok());
-        assert!(operator_access(&read, Access::Workspace).is_err());
-        assert!(operator_access(&read, Access::Yolo).is_err());
-        let write = worker(Level::Write, Runtime::Codex);
-        assert!(operator_access(&write, Access::Workspace).is_ok());
-        assert!(operator_access(&write, Access::AutoReview).is_err());
-        assert!(operator_access(&write, Access::Yolo).is_err());
-        let claude = worker(Level::Write, Runtime::Claude);
-        assert!(operator_access(&claude, Access::AcceptEdits).is_ok());
-        assert!(operator_access(&claude, Access::BypassPermissions).is_err());
-        assert!(operator_access(&claude, Access::Auto).is_err());
-        let classifier = worker(Level::Classifier, Runtime::Claude);
-        assert!(operator_access(&classifier, Access::Auto).is_ok());
-        assert!(operator_access(&classifier, Access::BypassPermissions).is_err());
-        // A handoff target is the operator's own session.
-        let mut handoff = worker(Level::Read, Runtime::Claude);
-        handoff.relation = Relation::Handoff;
-        assert!(operator_access(&handoff, Access::BypassPermissions).is_ok());
-        assert_eq!(handoff.limits_children(), None);
     }
 
     #[test]

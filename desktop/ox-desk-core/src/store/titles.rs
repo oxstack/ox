@@ -51,7 +51,9 @@ impl Store {
         }
     }
     pub(super) fn title_after_turn(&mut self, id: &str) {
-        if let Some(text) = self.naming.as_mut().and_then(|s| s.first.remove(id)) {
+        if let Some(text) = self.naming.as_mut().and_then(|s| s.first.remove(id))
+            && crate::desktop_behavior::read().is_ok_and(|s| s.behavior.automatic_titles)
+        {
             let _ = self.request_title(id, text, false);
         }
     }

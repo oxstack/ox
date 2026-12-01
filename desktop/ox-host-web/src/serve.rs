@@ -15,6 +15,15 @@ pub enum Config {
     Public,
 }
 
+/// Persist the Serve target inside the host's owner-private state directory.
+pub fn socket_path(dir: &std::path::Path, port: u16) -> std::path::PathBuf {
+    dir.join(format!("serve-{port}.sock"))
+}
+
+pub fn proxy_target(dir: &std::path::Path, port: u16) -> String {
+    format!("unix:{}", socket_path(dir, port).display())
+}
+
 /// HTTPS ports above 1024 are valid for OX Serve mappings.
 pub fn valid_https_port(port: u16) -> bool {
     port >= 1024

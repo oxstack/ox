@@ -31,7 +31,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 unicode-width = "0.2"
-zip = { version = "8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # The shipped binary: whole-program optimisation and no symbol table. This
 # cuts the download by about 40% and the resident memory by about 1 MiB.

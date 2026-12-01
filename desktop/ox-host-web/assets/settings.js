@@ -1605,11 +1605,40 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
       "checkbox",
     );
     motion.checked = prefs.reduce_motion;
-    // Only a city-level place derived from the laptop's timezone reaches api.met.no.
     const weatherBox = onPhone
       ? null
       : textField(form, "Live weather (MET Norway)", "live_weather", "checkbox");
-    if (weatherBox) weatherBox.checked = prefs.live_weather !== false;
+    let latitude, longitude;
+    if (weatherBox) {
+      weatherBox.checked = prefs.live_weather !== false;
+      latitude = textField(form, "Weather latitude", "weather_latitude", "number");
+      longitude = textField(form, "Weather longitude", "weather_longitude", "number");
+      for (const [index, field, limit] of [[0, latitude, 90], [1, longitude, 180]]) {
+        field.min = String(-limit);
+        field.max = String(limit);
+        field.step = "0.01";
+        field.placeholder = "Host time zone";
+        if (prefs.weather_coordinates) field.value = String(prefs.weather_coordinates[index] / 100);
+      }
+      form.append(button("Use host time zone", () => {
+        latitude.value = longitude.value = "";
+        weatherBox.checked = true;
+      }));
+      form.append(button("Use my location for host weather", () => {
+        if (!navigator.geolocation) {
+          status.textContent = "Location unavailable. Enter coordinates or use the host time zone.";
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(({ coords }) => {
+          latitude.value = coords.latitude.toFixed(2);
+          longitude.value = coords.longitude.toFixed(2);
+          weatherBox.checked = true;
+          status.textContent = "Save desktop preferences to use these coordinates.";
+        }, () => {
+          status.textContent = "Location unavailable. Enter coordinates or use the host time zone.";
+        }, { enableHighAccuracy: false, timeout: 35000 });
+      }));
+    }
     submit(
       form,
       onPhone ? "Save phone preferences" : "Save desktop preferences",
@@ -1622,7 +1651,14 @@ export function setupSettings({ request, open, close, pushStatus, enablePush, lo
           enter_sends: enter.value === "send",
           reduce_motion: motion.checked,
         };
-        if (weatherBox) behavior.live_weather = weatherBox.checked;
+        if (weatherBox) {
+          behavior.live_weather = weatherBox.checked;
+          if (weatherBox.checked && Boolean(latitude.value) !== Boolean(longitude.value))
+            throw new Error("Enter both latitude and longitude, or leave both blank for the host time zone.");
+          behavior.weather_coordinates = weatherBox.checked && latitude.value !== ""
+            ? [latitude, longitude].map(field => Math.round(Number(field.value) * 100))
+            : null;
+        }
         if (onPhone) {
           local = behavior;
           applyLocal();

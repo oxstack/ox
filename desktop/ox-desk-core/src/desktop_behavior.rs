@@ -38,6 +38,11 @@ pub struct Behavior {
     pub reduce_motion: bool,
     /// Show the weather from MET Norway on the header horizon.
     pub live_weather: bool,
+    /// Rounded latitude and longitude in hundredths of a degree. None uses the system timezone.
+    pub weather_coordinates: Option<[i16; 2]>,
+    pub automatic_titles: bool,
+    pub idle_minutes: u64,
+    pub terminal_worker_ceiling: crate::modes::Level,
     pub background_updates: bool,
     pub worker_approvals: WorkerApprovals,
     /// The mode a new Claude Code session starts in. `None` starts it the way
@@ -59,6 +64,10 @@ impl Default for Behavior {
             font_size: 16,
             reduce_motion: false,
             live_weather: true,
+            weather_coordinates: None,
+            automatic_titles: true,
+            idle_minutes: 30,
+            terminal_worker_ceiling: crate::modes::Level::Write,
             background_updates: true,
             worker_approvals: WorkerApprovals::Parent,
             claude_start: None,
@@ -125,6 +134,11 @@ pub fn write(expected: &str, next: Behavior) -> io::Result<Outcome> {
     write_at(&path()?, expected, next)
 }
 fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> {
+    if next.weather_coordinates.is_some_and(|[lat, lon]| {
+        !(-9000..=9000).contains(&lat) || !(-18000..=18000).contains(&lon)
+    }) {
+        return Err(io::Error::other("Invalid weather coordinates"));
+    }
     if !(12..=24).contains(&next.font_size) {
         return Err(io::Error::other("Font size must be between 12 and 24"));
     }

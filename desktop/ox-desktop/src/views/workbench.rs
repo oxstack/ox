@@ -15,6 +15,7 @@ use ox_desk_core::{
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 mod browser_preview;
+pub(crate) mod drafts;
 pub(super) mod empty;
 mod review;
 pub(super) mod thread_menu;
@@ -141,6 +142,8 @@ pub struct Workbench {
     pending_new: bool,
     pending_selection: Option<(ox_desk_core::store::ThreadRow, bool)>,
     pending_row_action: Option<(String, DeferredRowAction)>,
+    saved_drafts: Option<drafts::Saved>,
+    draft_save: Option<Task<()>>,
     pending_draft: Option<(String, Vec<ox_desk_core::mentions::ImageInput>)>,
     pub(super) store: Option<Store>,
     pub(super) launch_error: Option<String>,
@@ -270,6 +273,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let saved_drafts = drafts::Saved::new(&link, project.clone(), route.clone());
+        drafts::track(cx);
         let front = active.is_some();
         let first_frame = active.flatten();
         cx.observe_window_activation(window, |s, window, cx| {
@@ -339,6 +344,8 @@ impl Workbench {
             pending_new: false,
             pending_selection: None,
             pending_row_action: None,
+            saved_drafts,
+            draft_save: None,
             pending_draft: None,
             project,
             route,
@@ -410,6 +417,12 @@ impl Workbench {
                                 s.answer_fields.clear();
                                 s.focused_ask = None;
                                 s.transcript_views.clear();
+                            }
+                            if s.store.is_none()
+                                && let Some(saved) = &s.saved_drafts
+                                && let Err(error) = saved.restore(&mut store)
+                            {
+                                eprintln!("ox-desktop: could not restore composer drafts: {error}");
                             }
                             s.pending_command = None;
                             s.launch_error = None;
@@ -908,6 +921,7 @@ impl Workbench {
                 }
                 Err(err) => Some(err.to_string()),
             };
+            self.schedule_draft_save(cx);
             let _ = self.wake.try_send(());
             cx.notify();
         }

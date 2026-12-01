@@ -30,12 +30,14 @@ enum Request {
     /// A hosted gateway asks the host to own a worker. `start.parent` carries
     /// only the helper's own session hint and is never trusted as the parent.
     Launch {
+        token: String,
         scope: ox_desk_core::host_protocol::Scope,
         launch: String,
         start: ox_desk_core::origin::WorkerStart,
     },
     /// One of the parent agent's worker tools.
     Call {
+        token: String,
         scope: ox_desk_core::host_protocol::Scope,
         launch: String,
         parent: Option<String>,
@@ -44,6 +46,7 @@ enum Request {
     /// A hosted memory call reports its outcome on the same connection after
     /// receiving its turn binding. Terminal callers do not use this endpoint.
     MemoryReceipt {
+        token: String,
         scope: ox_desk_core::host_protocol::Scope,
         parent: Option<String>,
         lease: String,
@@ -186,11 +189,13 @@ fn serve(
             result?;
         }
         Request::Launch {
+            token,
             scope,
             launch,
             mut start,
         } => {
             let hint = Some(std::mem::take(&mut start.parent)).filter(|p| !p.is_empty());
+            let hint = ox_desk_core::helper_identity::verify(&token, &scope, hint.as_deref())?;
             let caller = Caller::Hosted {
                 scope,
                 hint,
@@ -199,11 +204,13 @@ fn serve(
             answer(&mut socket, &tx, caller, Gateway::Launch(start), 75)?;
         }
         Request::Call {
+            token,
             scope,
             launch,
             parent,
             call,
         } => {
+            let parent = ox_desk_core::helper_identity::verify(&token, &scope, parent.as_deref())?;
             let caller = Caller::Hosted {
                 scope,
                 hint: parent,
@@ -223,10 +230,12 @@ fn serve(
             }
         }
         Request::MemoryReceipt {
+            token,
             scope,
             parent,
             lease,
         } => {
+            let parent = ox_desk_core::helper_identity::verify(&token, &scope, parent.as_deref())?;
             if !groups.lock().unwrap().0.contains_key(&lease) {
                 return Ok(());
             }

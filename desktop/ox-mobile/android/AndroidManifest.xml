@@ -6,6 +6,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:extractNativeLibs="true"
         android:label="OX Mobile"
         android:theme="@android:style/Theme.Material.NoActionBar"

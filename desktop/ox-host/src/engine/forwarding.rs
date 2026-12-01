@@ -311,7 +311,8 @@ impl Engine {
         selector: &str,
     ) -> JobResult {
         start.validate()?;
-        let (project, parent, source, external) = self.worker_source(&caller)?;
+        let (project, parent, source, external) =
+            self.worker_source(&caller, start.mode_request())?;
         let rules = self.launch_rules(&caller, &project)?;
         let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
         let source = source.map(|s| max.map_or(s, |m| s.min(m)));
@@ -332,7 +333,7 @@ impl Engine {
             .ok_or_else(|| {
                 format!("Worker host {selector:?} is no longer paired. See list_ox_hosts.")
             })?;
-        let level = source.unwrap_or(crate::workers::TERMINAL_CEILING);
+        let level = source.unwrap_or_else(crate::workers::terminal_ceiling);
         let level = max.map_or(level, |m| level.min(m));
         if external && start.mode_request() == ModeRequest::Inherit {
             start.permission = Some(ModeRequest::Level(resolved.level));

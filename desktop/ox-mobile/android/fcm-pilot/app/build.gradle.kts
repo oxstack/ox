@@ -70,6 +70,7 @@ android {
             manifest.srcFile("../../AndroidManifest.xml")
             // The Firebase classes are pilot-only: the normal build compiles
             // android/java alone and therefore never sees them.
+            res.srcDir("../../res")
             java.srcDirs(gpuiJavaDir, "../../java", "../../fcm-pilot/java")
             jniLibs.srcDir(nativeLibsDir)
             assets.srcDir(assetsDir)

@@ -250,8 +250,7 @@ impl Call {
                 model,
                 preset,
             } => {
-                let mut params =
-                    json!({"cwd":project,"approvalPolicy":"on-request","approvalsReviewer":"user"});
+                let mut params = json!({"cwd":project});
                 apply_preset(&mut params, preset);
                 if let Some(m) = model {
                     params["model"] = m.into();

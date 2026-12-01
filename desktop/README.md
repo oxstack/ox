@@ -174,3 +174,17 @@ python3 desktop/tests/keyboard_window.py desktop/target/debug/ox-desktop "$(mise
 ```
 
 Append `--gtk-drop` to drag a PNG from a GTK 3 window into the composer. Install the Python GObject bindings for GTK 3 and build `ox-desk-probe` beside the GUI. If the probe lives elsewhere, use `--gtk-drop /path/to/ox-desk-probe`.
+
+
+### Stock client launch options
+
+On the host, set extra arguments or environment variables for hosted Codex and Claude sessions in `~/.config/ox/stock-clients.json` (or `$XDG_CONFIG_HOME/ox/stock-clients.json`). Each argument is a separate JSON string. For example:
+
+```json
+{
+  "codex": {"args": ["--profile", "work", "-c", "model_reasoning_effort=\"high\""]},
+  "claude": {"args": ["--add-dir", "/work/shared", "--mcp-config", "/home/me/mcp.json"], "env": {"EDITOR": "vim"}}
+}
+```
+
+Restart the hosted client to apply changes. OX reserves its session and billing environment. Claude workers retain their explicit launch contract.

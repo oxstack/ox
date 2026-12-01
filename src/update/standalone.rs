@@ -72,7 +72,7 @@ async fn prepare(cache: &Path) -> Result<Option<Staged>, RelayError> {
     Ok(Some(staged))
 }
 
-fn apply(cache: &Path, executable: &Path, staged: &Staged) -> Result<(), RelayError> {
+async fn apply(cache: &Path, executable: &Path, staged: &Staged) -> Result<(), RelayError> {
     let installation = Installation::lock(executable)?;
     let path = cache.join("download");
     let mut file = File::open(&path)?;
@@ -101,9 +101,9 @@ fn apply(cache: &Path, executable: &Path, staged: &Staged) -> Result<(), RelayEr
         fs::remove_file(cache.join("pending.json"))?;
         return Err(refused);
     }
-    replace_cli(&path, &installation)?;
+    let activated = replace_cli(&path, &installation, &staged.version).await;
     fs::remove_file(cache.join("pending.json"))?;
-    Ok(())
+    activated
 }
 
 pub(super) async fn command(
@@ -122,7 +122,7 @@ pub(super) async fn command(
     };
     match staged {
         Some(s) if action == "--apply" || action == "update" => {
-            apply(cache, executable, &s)?;
+            apply(cache, executable, &s).await?;
             println!(
                 "Installed ox {}. Restart running CLI sessions to use it.",
                 s.version
@@ -135,4 +135,35 @@ pub(super) async fn command(
         None => println!("ox {CURRENT} is up to date."),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn rejected_staged_binary_preserves_installation_and_clears_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("ox");
+        fs::write(&installed, b"old executable").unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        for broken in ["#!/bin/sh\nexit 1\n", "#!/bin/sh\necho ox 0.1.0\n"] {
+            let staged = Staged {
+                installed: CURRENT.into(),
+                version: "9.0.0".into(),
+                digest: hex::encode(digest::digest(&digest::SHA256, broken.as_bytes())),
+                size: broken.len() as u64,
+            };
+            fs::write(dir.path().join("download"), broken).unwrap();
+            fs::write(
+                dir.path().join("pending.json"),
+                serde_json::to_vec(&staged).unwrap(),
+            )
+            .unwrap();
+            assert!(apply(dir.path(), &installed, &staged).await.is_err());
+            assert_eq!(fs::read(&installed).unwrap(), b"old executable");
+            assert!(!dir.path().join("pending.json").exists());
+        }
+    }
 }
