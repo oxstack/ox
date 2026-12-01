@@ -2,6 +2,8 @@
 #import "Embedding.h"
 #include <stdio.h>
 
+extern void ox_ios_haptic(uint8_t kind);
+
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
     OXComposerSubmit,
@@ -65,6 +67,7 @@ static __weak OXComposer *composer;
 @implementation OXComposer {
     UIView *_topHairline;
     UITextView *_editor;
+    UIToolbar *_keyboardBar;
     UILabel *_placeholder;
     UIButton *_attach;
     UIButton *_send;
@@ -124,12 +127,17 @@ static __weak OXComposer *composer;
     _editor.layer.borderWidth = 1;
     _editor.textContainerInset = UIEdgeInsetsMake(10, 12, 10, 12);
     _editor.textContainer.lineFragmentPadding = 0;
-    _editorHeight = [_editor.heightAnchor constraintEqualToConstant:64];
+    _editorHeight = [_editor.heightAnchor constraintEqualToConstant:44];
     _editorHeight.priority = UILayoutPriorityDefaultHigh;
 
     // A Done bar above the keyboard hides it and keeps the draft; it never sends.
     UIToolbar *keyboardBar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
-    keyboardBar.barTintColor = OXCNav();
+    UIToolbarAppearance *barAppearance = [[UIToolbarAppearance alloc] init];
+    [barAppearance configureWithOpaqueBackground];
+    barAppearance.backgroundColor = OXCNav();
+    barAppearance.shadowColor = OXCLine();
+    keyboardBar.standardAppearance = barAppearance;
+    keyboardBar.compactAppearance = barAppearance;
     keyboardBar.tintColor = OXCAccent();
     UIBarButtonItem *keyboardSpace =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
@@ -142,6 +150,7 @@ static __weak OXComposer *composer;
     keyboardDone.accessibilityLabel = @"Hide keyboard";
     keyboardBar.items = @[keyboardSpace, keyboardDone];
     [keyboardBar sizeToFit];
+    _keyboardBar = keyboardBar;
     _editor.inputAccessoryView = keyboardBar;
 
     _placeholder = [[UILabel alloc] init];
@@ -149,7 +158,7 @@ static __weak OXComposer *composer;
     _placeholder.font = _editor.font;
     _placeholder.adjustsFontForContentSizeCategory = YES;
     _placeholder.textColor = OXCMuted();
-    _placeholder.alpha = 0.72;
+    _placeholder.lineBreakMode = NSLineBreakByTruncatingTail;
     _placeholder.translatesAutoresizingMaskIntoConstraints = NO;
     _placeholder.isAccessibilityElement = NO;
     [_editor addSubview:_placeholder];
@@ -226,7 +235,8 @@ static __weak OXComposer *composer;
     attachConfig.baseForegroundColor = OXCAccent();
     attachConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 10, 10, 10);
     UIImageSymbolConfiguration *symbolConfig =
-        [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+        [UIImageSymbolConfiguration configurationWithTextStyle:UIFontTextStyleBody
+                                                         scale:UIImageSymbolScaleMedium];
     UIImage *attachImage =
         [UIImage systemImageNamed:@"photo.badge.plus" withConfiguration:symbolConfig]
         ?: [UIImage systemImageNamed:@"plus" withConfiguration:symbolConfig];
@@ -276,7 +286,7 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *footerBottom = [_content.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor];
     NSLayoutConstraint *attachHeight = [_attach.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     NSLayoutConstraint *attachWidth = [_attach.widthAnchor constraintGreaterThanOrEqualToConstant:44];
-    NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    NSLayoutConstraint *sendHeight = [_send.heightAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *stopHeight = [_stop.heightAnchor constraintGreaterThanOrEqualToConstant:44];
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
@@ -294,6 +304,7 @@ static __weak OXComposer *composer;
         [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:10],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:12],
+        [_placeholder.trailingAnchor constraintLessThanOrEqualToAnchor:_editor.frameLayoutGuide.trailingAnchor constant:-12],
         attachHeight,
         attachWidth,
         sendHeight,
@@ -375,8 +386,9 @@ static __weak OXComposer *composer;
     CGFloat line = _editor.font.lineHeight;
     CGFloat padding = inset.top + inset.bottom;
     CGFloat ideal = ceil([_editor sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
+    CGFloat minHeight = MAX(44.0, ceil(line + padding));
     CGFloat maxHeight = ceil(5 * line + padding);
-    CGFloat height = MIN(maxHeight, MAX(ideal, ceil(2 * line + padding)));
+    CGFloat height = MIN(maxHeight, MAX(ideal, minHeight));
     if (_editorHeight.constant != height) {
         _editorHeight.constant = height;
     }
@@ -470,8 +482,19 @@ static __weak OXComposer *composer;
         _pendingSubmit != 0 || _editor.markedTextRange != nil || self.hidden ||
         !mentionCaret;
     _suggestionsScroll.hidden = hidden;
-    NSUInteger visible = MIN(_suggestions.count, (NSUInteger)4);
-    _suggestionsHeight.constant = hidden || visible == 0 ? 0 : visible * 50 - 6;
+    if (hidden || _suggestions.count == 0) {
+        _suggestionsHeight.constant = 0;
+        return;
+    }
+    CGFloat targetWidth = CGRectGetWidth(_suggestionsScroll.bounds);
+    if (targetWidth <= 0) {
+        targetWidth = MAX(240.0, CGRectGetWidth(self.bounds) - 24.0);
+    }
+    CGFloat fitted = [_suggestionsStack systemLayoutSizeFittingSize:CGSizeMake(targetWidth, UILayoutFittingCompressedSize.height)
+                                      withHorizontalFittingPriority:UILayoutPriorityRequired
+                                            verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
+    CGFloat maxHeight = 220.0;
+    _suggestionsHeight.constant = fitted > 0 ? MIN(ceil(fitted), maxHeight) : MIN(_suggestions.count, (NSUInteger)4) * 50 - 6;
 }
 
 - (void)useSuggestion:(UIButton *)sender {
@@ -511,6 +534,7 @@ static __weak OXComposer *composer;
         _editor.text = command;
         _editor.selectedRange = NSMakeRange(command.length, 0);
     }
+    ox_ios_haptic(0);
     [_editor becomeFirstResponder];
     [self updateActions];
     [self updateEditorHeight];
@@ -563,10 +587,13 @@ static __weak OXComposer *composer;
     _actions.hidden = !conversation;
     _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
-    UIButtonConfiguration *sendConfig = [_send.configuration copy];
-    if (sendConfig) {
-        sendConfig.title = running ? @"Steer" : @"Send";
-        _send.configuration = sendConfig;
+    NSString *expectedTitle = running ? @"Steer" : @"Send";
+    if (![_send.configuration.title isEqualToString:expectedTitle]) {
+        UIButtonConfiguration *sendConfig = [_send.configuration copy];
+        if (sendConfig) {
+            sendConfig.title = expectedTitle;
+            _send.configuration = sendConfig;
+        }
     }
     if (revision == _revision) {
         _suggestionsRevision = revision;
@@ -634,9 +661,7 @@ static __weak OXComposer *composer;
 
 - (void)send {
     if (_send.enabled && !_editor.markedTextRange) {
-        UIImpactFeedbackGenerator *haptic =
-            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-        [haptic impactOccurred];
+        ox_ios_haptic(0);
         NSString *text = _editor.text;
         // Begin the next draft now, even if the host's reply takes a moment.
         // The shared store restores the submitted text on failure.
@@ -648,9 +673,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)stop {
-    UIImpactFeedbackGenerator *haptic =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [haptic impactOccurred];
+    ox_ios_haptic(1);
     [self emit:OXComposerStop text:nil];
 }
 
@@ -658,9 +681,7 @@ static __weak OXComposer *composer;
     if (!_attach.enabled) {
         return;
     }
-    UIImpactFeedbackGenerator *haptic =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [haptic impactOccurred];
+    ox_ios_haptic(0);
     [_editor resignFirstResponder];
     [self emit:OXComposerAttach text:nil];
 }
@@ -672,14 +693,17 @@ static __weak OXComposer *composer;
     switch (style) {
         case 1:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
             _editor.keyboardAppearance = UIKeyboardAppearanceLight;
             break;
         case 2:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
             _editor.keyboardAppearance = UIKeyboardAppearanceDark;
             break;
         default:
             self.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+            _keyboardBar.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
             _editor.keyboardAppearance = UIKeyboardAppearanceDefault;
             break;
     }

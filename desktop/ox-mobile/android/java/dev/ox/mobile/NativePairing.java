@@ -214,6 +214,7 @@ public final class NativePairing {
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             TextView help = new TextView(activity);
             help.setText("Leave the code blank for an invitation link or an open pairing window.");
+            help.setPadding(0, padding / 3, 0, 0);
             fields.addView(help);
             ScrollView scroll = new ScrollView(activity);
             scroll.addView(fields);
@@ -253,7 +254,9 @@ public final class NativePairing {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(unused -> {
                 String address = host.getText().toString().trim();
                 if (address.isEmpty()) {
-                    host.setError("Enter a host address or paste an invitation link.");
+                    String message = "Enter a host address or paste an invitation link.";
+                    host.setError(message);
+                    host.announceForAccessibility(message);
                     host.requestFocus();
                     return;
                 }

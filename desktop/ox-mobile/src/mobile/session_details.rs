@@ -1,9 +1,12 @@
 //! Identity of the selected conversation from the already loaded host replica.
 
 use super::{Mobile, Screen, button, column, scroll};
-use crate::session_usage::Binding;
-use gpui::{Context, IntoElement, ParentElement as _, Styled as _, div};
-use gpui_component::{ActiveTheme as _, button::Button};
+use crate::{
+    arcade::{self, Palette, Tone},
+    session_usage::Binding,
+};
+use gpui::{Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, rgb};
+use gpui_component::button::Button;
 use ox_desk_core::codex::history::ThreadRow;
 
 fn row(app: &Mobile) -> Option<&ThreadRow> {
@@ -66,23 +69,59 @@ fn fields(app: &Mobile) -> Option<[(&'static str, String); 4]> {
 }
 
 pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = Palette::get(cx);
     let view = scroll("session-details");
     let Some(fields) = fields(app) else {
-        return view.child("This conversation is no longer open.");
+        return view.child(arcade::banner(
+            palette,
+            Tone::Muted,
+            "CLOSED",
+            "This conversation is no longer open.",
+            cx,
+        ));
     };
-    view.child(
-        column()
-            .flex_shrink_0()
-            .children(fields.map(|(label, value)| {
-                column()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label),
-                    )
-                    .child(div().child(value))
-            })),
-    )
+    let cartridge = app
+        .scope
+        .as_ref()
+        .map(|scope| arcade::cartridge_for_route(&scope.route))
+        .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
+    let [(_, title), (_, host), (_, project), (_, route)] = fields;
+    view.child(arcade::section_rule(palette, "CONVERSATION", cx))
+        .child(
+            arcade::card(palette)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(arcade::cartridge(palette, cartridge, true))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        ),
+                )
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .child(arcade::eyebrow(palette, Tone::Muted, "RUNTIME", cx))
+                        .child(div().text_sm().text_color(rgb(palette.fg)).child(route)),
+                )
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .child(arcade::eyebrow(palette, Tone::Muted, "HOST", cx))
+                        .child(div().text_sm().text_color(rgb(palette.fg)).child(host)),
+                )
+                .child(
+                    column()
+                        .gap(px(4.))
+                        .child(arcade::eyebrow(palette, Tone::Muted, "PROJECT", cx))
+                        .child(arcade::mono_well(palette, cx).child(project)),
+                ),
+        )
 }

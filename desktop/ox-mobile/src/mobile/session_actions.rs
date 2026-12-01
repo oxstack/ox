@@ -14,7 +14,7 @@ use gpui::{
     IntoElement, ParentElement as _, Styled as _, Subscription, Window, div, rgb,
 };
 use gpui_component::{
-    Disableable as _,
+    Disableable as _, Selectable as _,
     button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
 };
@@ -126,6 +126,9 @@ impl SessionActions {
     }
     pub(crate) fn feedback(&self) -> Option<&str> {
         self.feedback.as_deref()
+    }
+    pub(crate) fn clear_feedback(&mut self) {
+        self.feedback = None;
     }
     /// Leaving a screen closes the sheet and drops the last confirmation.
     pub(crate) fn navigate(&mut self) {
@@ -275,6 +278,7 @@ impl Mobile {
         let label = if open { "Close" } else { "Actions" };
         Some(
             button("session-actions", label)
+                .selected(open)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.toggle_session_actions(thread.clone(), window, cx);
                 }))
@@ -449,9 +453,12 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         if self.session_actions.thread() == Some(thread.as_str()) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.session_actions.close();
         } else {
             window.blur(cx);
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            self.conversation_tools_open = false;
             self.access_picker.close();
             // Only an opening thread is a request the replica can still
             // confirm; every other wait is resettable by looking again.
@@ -522,7 +529,9 @@ impl Mobile {
             },
             notice,
         );
-        if !self.action(Action::RenameThread(thread, name), window, cx) {
+        if self.action(Action::RenameThread(thread, name), window, cx) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+        } else {
             self.session_actions.cancel_pending();
         }
         cx.notify();
@@ -540,7 +549,9 @@ impl Mobile {
             },
             notice,
         );
-        if !self.action(Action::ForkThread(thread), window, cx) {
+        if self.action(Action::ForkThread(thread), window, cx) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+        } else {
             self.session_actions.cancel_pending();
         }
         cx.notify();
@@ -575,7 +586,9 @@ impl Mobile {
             },
             notice,
         );
-        if !self.action(Action::ArchiveThread(thread), window, cx) {
+        if self.action(Action::ArchiveThread(thread), window, cx) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        } else {
             self.session_actions.cancel_pending();
         }
         cx.notify();

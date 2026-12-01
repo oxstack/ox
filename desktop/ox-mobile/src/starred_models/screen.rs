@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
-    button::Button,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 use ox_desk_core::settings_protocol::{
@@ -192,7 +192,8 @@ impl StarredModels {
         cx: &mut Context<Self>,
     ) -> Button {
         let alias = alias.to_owned();
-        button((label, index), label)
+        let is_remove = matches!(edit, Some(OrderEdit::Remove));
+        let mut control = button((label, index), label)
             .accessibility_label(match label {
                 "Up" => format!("Move {alias} up"),
                 "Down" => format!("Move {alias} down"),
@@ -201,9 +202,18 @@ impl StarredModels {
             .disabled(disabled || edit.is_none())
             .on_click(cx.listener(move |view, _, _, cx| {
                 if let Some(edit) = edit {
+                    arcade::haptics::trigger(if matches!(edit, OrderEdit::Remove) {
+                        arcade::haptics::Haptic::Warning
+                    } else {
+                        arcade::haptics::Haptic::Light
+                    });
                     view.edit_order(index, &alias, edit, cx);
                 }
-            }))
+            }));
+        if is_remove {
+            control = control.danger();
+        }
+        control
     }
 }
 
@@ -377,6 +387,7 @@ impl Render for StarredModels {
                 .disabled(!can_edit)
                 .on_click(cx.listener(|view, _, window, cx| {
                     if let Some(request) = view.draft.as_ref().and_then(Draft::save_request) {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Success);
                         view.notice = None;
                         view.request(Job::Save, request, window, cx);
                     }
@@ -384,16 +395,21 @@ impl Render for StarredModels {
             );
         } else {
             footer = footer.child(
-                button(
-                    "reload-starred-models",
-                    if busy {
-                        "Loading…"
-                    } else {
-                        "Reload from host"
-                    },
+                arcade::primary_keycap(
+                    button(
+                        "reload-starred-models",
+                        if busy {
+                            "Loading…"
+                        } else {
+                            "Reload from host"
+                        },
+                    ),
+                    palette,
                 )
+                .w_full()
                 .disabled(busy)
                 .on_click(cx.listener(|view, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                     view.notice = None;
                     view.request(Job::Load, Request::ReadRows, window, cx);
                 })),

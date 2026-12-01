@@ -8,8 +8,11 @@ use crate::{
     mobile::{Mobile, button, scroll},
     move_destinations, move_status, remote,
 };
-use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Window, div};
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui::{
+    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use gpui_component::Disableable as _;
 use ox_desk_core::store::Connection;
 use std::io;
 
@@ -77,9 +80,16 @@ pub(crate) fn load(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobil
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let palette = crate::arcade::Palette::get(cx);
     let view = scroll("move-destinations");
     let Some(binding) = app.move_destinations.binding() else {
-        return view.child("Open Review destinations from a conversation.");
+        return view.child(crate::arcade::banner(
+            palette,
+            crate::arcade::Tone::Muted,
+            "DESTINATIONS",
+            "Open Review destinations from a conversation.",
+            cx,
+        ));
     };
     let current = binding.is_current(app.scope.as_ref(), app.owner(), &app.origin);
     let source = app
@@ -115,28 +125,31 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .and_then(|operation| move_status::read_operation(ready, marked, operation));
     let moving = scheduled.is_none() && move_destinations::move_in_flight(ready, marked);
 
-    let mut view = view
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("Destinations for {title} on {source}.")),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(move_destinations::MOVE_EFFECT),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(match running {
-                    Some(running) => move_destinations::running_note(running, &source),
-                    None => "Waiting for the source conversation to load.".into(),
-                }),
-        );
+    let mut view = view.child(
+        crate::arcade::card(palette)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(gpui::rgb(palette.muted))
+                    .child(format!("Destinations for {title} on {source}.")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(palette.fg))
+                    .child(move_destinations::MOVE_EFFECT),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(palette.muted))
+                    .child(match running {
+                        Some(running) => move_destinations::running_note(running, &source),
+                        None => "Waiting for the source conversation to load.".into(),
+                    }),
+            ),
+    );
     if scheduled.is_none() {
         view = view.child(
             button(
@@ -354,10 +367,7 @@ fn card(
     let (status, tone) = if destination.available() {
         ("AVAILABLE", crate::arcade::Tone::Success)
     } else {
-        (
-            destination.unavailable.unwrap_or("Unavailable"),
-            crate::arcade::Tone::Muted,
-        )
+        ("UNAVAILABLE", crate::arcade::Tone::Muted)
     };
     let mut card = crate::arcade::card(palette)
         .child(
@@ -369,11 +379,27 @@ fn card(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .truncate()
+                        .text_color(gpui::rgb(palette.fg))
                         .child(destination.name.clone()),
                 )
                 .child(crate::arcade::status_pill(palette, tone, status, cx)),
+        )
+        .when_some(
+            (!destination.available())
+                .then_some(destination.unavailable)
+                .flatten(),
+            |card, reason| {
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(palette.warning))
+                        .child(reason),
+                )
+            },
         )
         .child(
             div()

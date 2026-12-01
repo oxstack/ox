@@ -271,6 +271,9 @@ impl Render for AdvancedConfiguration {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(p.fg))
                                         .child(document.title.clone()),

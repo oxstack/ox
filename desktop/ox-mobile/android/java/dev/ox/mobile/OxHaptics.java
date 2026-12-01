@@ -30,7 +30,7 @@ public final class OxHaptics {
     private static int constantFor(int kind) {
         switch (kind) {
             case 0: // Light
-                return HapticFeedbackConstants.CLOCK_TICK;
+                return HapticFeedbackConstants.KEYBOARD_TAP;
             case 1: // Medium
                 return HapticFeedbackConstants.VIRTUAL_KEY;
             case 2: // Success
@@ -39,13 +39,14 @@ public final class OxHaptics {
                 }
                 return HapticFeedbackConstants.VIRTUAL_KEY;
             case 3: // Warning
+                return HapticFeedbackConstants.LONG_PRESS;
             case 4: // Error
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     return HapticFeedbackConstants.REJECT;
                 }
                 return HapticFeedbackConstants.LONG_PRESS;
             default:
-                return HapticFeedbackConstants.CLOCK_TICK;
+                return HapticFeedbackConstants.KEYBOARD_TAP;
         }
     }
 }

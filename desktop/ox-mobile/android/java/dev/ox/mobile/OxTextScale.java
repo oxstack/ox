@@ -1,5 +1,7 @@
 package dev.ox.mobile;
 
+import java.lang.ref.WeakReference;
+
 import android.app.Activity;
 import android.content.res.Configuration;
 import android.util.DisplayMetrics;
@@ -9,6 +11,8 @@ import android.view.ViewGroup;
 
 /** Applies Android's SP conversion and reports configuration changes to GPUI. */
 public final class OxTextScale {
+    private static WeakReference<View> current = new WeakReference<>(null);
+
     private OxTextScale() {}
 
     public static float baseSize(Activity activity) {
@@ -20,6 +24,10 @@ public final class OxTextScale {
     public static void watch(Activity activity) {
         activity.runOnUiThread(() -> {
             if (activity.isFinishing() || activity.isDestroyed()) return;
+            View previous = current.get();
+            if (previous != null && previous.getContext() == activity && previous.isAttachedToWindow()) {
+                return;
+            }
             View watcher = new View(activity) {
                 @Override
                 protected void onAttachedToWindow() {
@@ -34,6 +42,7 @@ public final class OxTextScale {
                 }
             };
             watcher.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            current = new WeakReference<>(watcher);
             activity.addContentView(watcher, new ViewGroup.LayoutParams(0, 0));
         });
     }

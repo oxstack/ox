@@ -5,10 +5,14 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.ImageFormat;
+import android.graphics.Insets;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -18,6 +22,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -25,10 +30,13 @@ import android.util.Size;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.window.OnBackInvokedDispatcher;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -59,6 +67,8 @@ public final class OXQrScannerActivity extends Activity
     private OXQrScanner.Request request;
     private TextureView preview;
     private TextView status;
+    private GradientDrawable statusBg;
+    private boolean announcedInvalid;
     private volatile HandlerThread cameraThread;
     private volatile Handler cameraHandler;
     private volatile CameraDevice camera;
@@ -88,6 +98,11 @@ public final class OXQrScannerActivity extends Activity
         }
         getWindow().setBackgroundDrawableResource(android.R.color.black);
         buildUi();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    () -> finishWith(OXQrScanner.RESULT_CANCELLED));
+        }
 
         if (!hasCameraPermission()) {
             if (state != null) {
@@ -100,37 +115,140 @@ public final class OXQrScannerActivity extends Activity
     }
 
     private void buildUi() {
+        final int hudBg = 0xE012131F;
+        final int panelBg = 0xF0222538;
+        final int lineStrong = 0xFF494C6C;
+        final int fgInk = 0xFFF0EFF8;
+        final int accent = 0xFFA6B9FF;
+
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
 
         preview = new TextureView(this);
+        preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         preview.setSurfaceTextureListener(this);
         root.addView(preview, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Crisp 4-corner OX Arcade viewfinder reticle matching iOS QRScanner.m.
+        View reticle = new ReticleView(this, accent, dp(26), dp(3));
+        reticle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(reticle, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        statusBg = new GradientDrawable();
+        statusBg.setColor(hudBg);
+        statusBg.setCornerRadius(dp(8));
+        statusBg.setStroke(dp(1), lineStrong);
+
         status = new TextView(this);
         status.setText("Point the camera at a pairing QR code from OX Desktop → Settings → Remote access or ox host pair.");
-        status.setTextColor(android.graphics.Color.WHITE);
-        status.setTextSize(16);
+        status.setTextColor(fgInk);
+        status.setTextSize(15);
         status.setGravity(Gravity.CENTER);
         status.setPadding(dp(16), dp(12), dp(16), dp(12));
-        status.setBackgroundColor(0xA6000000);
+        status.setBackground(statusBg);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         statusParams.gravity = Gravity.TOP;
         statusParams.setMargins(dp(16), dp(24), dp(16), 0);
         root.addView(status, statusParams);
 
+        GradientDrawable cancelBg = new GradientDrawable();
+        cancelBg.setColor(panelBg);
+        cancelBg.setCornerRadius(dp(6));
+        cancelBg.setStroke(dp(1), lineStrong);
+
         Button cancel = new Button(this);
         cancel.setText("Cancel");
-        cancel.setOnClickListener(view -> finishWith(OXQrScanner.RESULT_CANCELLED));
+        cancel.setAllCaps(false);
+        cancel.setTextColor(fgInk);
+        cancel.setTextSize(16);
+        cancel.setMinHeight(dp(48));
+        cancel.setMinimumHeight(dp(48));
+        cancel.setPadding(dp(28), dp(10), dp(28), dp(10));
+        cancel.setBackground(cancelBg);
+        cancel.setOnClickListener(view -> {
+            OxHaptics.trigger(this, 0);
+            finishWith(OXQrScanner.RESULT_CANCELLED);
+        });
         FrameLayout.LayoutParams cancelParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cancelParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         cancelParams.setMargins(0, 0, 0, dp(32));
         root.addView(cancel, cancelParams);
 
+        // Keep HUD overlays clear of status bar, camera cutout, and navigation bar.
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int topInset;
+            int bottomInset;
+            int leftInset;
+            int rightInset;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                topInset = bars.top;
+                bottomInset = bars.bottom;
+                leftInset = bars.left;
+                rightInset = bars.right;
+            } else {
+                topInset = insets.getSystemWindowInsetTop();
+                bottomInset = insets.getSystemWindowInsetBottom();
+                leftInset = insets.getSystemWindowInsetLeft();
+                rightInset = insets.getSystemWindowInsetRight();
+            }
+            FrameLayout.LayoutParams sp = (FrameLayout.LayoutParams) status.getLayoutParams();
+            sp.setMargins(dp(16) + leftInset, dp(16) + topInset, dp(16) + rightInset, 0);
+            status.setLayoutParams(sp);
+
+            FrameLayout.LayoutParams cp = (FrameLayout.LayoutParams) cancel.getLayoutParams();
+            cp.setMargins(leftInset, 0, rightInset, dp(24) + bottomInset);
+            cancel.setLayoutParams(cp);
+            return insets;
+        });
+
         setContentView(root);
+        root.requestApplyInsets();
+    }
+
+    private static final class ReticleView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float arm;
+        private final float thick;
+
+        ReticleView(Context context, int color, float arm, float thick) {
+            super(context);
+            this.arm = arm;
+            this.thick = thick;
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float side = Math.min(Math.min(w, h) * 0.56f, 232f * getResources().getDisplayMetrics().density);
+            float left = (w - side) * 0.5f;
+            float top = (h - side) * 0.5f;
+            float right = left + side;
+            float bottom = top + side;
+            // Top-left
+            canvas.drawRect(left, top, left + arm, top + thick, paint);
+            canvas.drawRect(left, top, left + thick, top + arm, paint);
+            // Top-right
+            canvas.drawRect(right - arm, top, right, top + thick, paint);
+            canvas.drawRect(right - thick, top, right, top + arm, paint);
+            // Bottom-left
+            canvas.drawRect(left, bottom - thick, left + arm, bottom, paint);
+            canvas.drawRect(left, bottom - arm, left + thick, bottom, paint);
+            // Bottom-right
+            canvas.drawRect(right - arm, bottom - thick, right, bottom, paint);
+            canvas.drawRect(right - thick, bottom - arm, right, bottom, paint);
+        }
     }
 
     private int dp(int value) {
@@ -401,10 +519,18 @@ public final class OXQrScannerActivity extends Activity
             runOnUiThread(() -> {
                 if (!finished.get() && !stopped && source == reader && status != null) {
                     status.setText("That code is for something else. Scan the pairing QR from OX Desktop or ox host pair.");
+                    if (statusBg != null) {
+                        statusBg.setStroke(dp(1), 0xFFF3BC80);
+                    }
+                    if (!announcedInvalid) {
+                        announcedInvalid = true;
+                        OxHaptics.trigger(this, 3);
+                    }
                 }
             });
             return;
         }
+        OxHaptics.trigger(this, 2);
         finishWith(OXQrScanner.RESULT_CODE, result);
     }
 
@@ -508,8 +634,17 @@ public final class OXQrScannerActivity extends Activity
                     (float) viewWidth / frameSize.getWidth());
             matrix.postScale(scale, scale, centerX, centerY);
             matrix.postRotate(90 * (rotation - 2), centerX, centerY);
-        } else if (rotation == Surface.ROTATION_180) {
-            matrix.postRotate(180, centerX, centerY);
+        } else {
+            // Center-crop (AspectFill) portrait camera buffer so 16:9 sensor frames
+            // never stretch vertically or horizontally on tall phones.
+            float bufAspect = (float) frameSize.getHeight() / (float) frameSize.getWidth();
+            float viewAspect = (float) viewWidth / (float) viewHeight;
+            float scaleX = viewAspect < bufAspect ? bufAspect / viewAspect : 1f;
+            float scaleY = viewAspect > bufAspect ? viewAspect / bufAspect : 1f;
+            matrix.setScale(scaleX, scaleY, centerX, centerY);
+            if (rotation == Surface.ROTATION_180) {
+                matrix.postRotate(180, centerX, centerY);
+            }
         }
         preview.setTransform(matrix);
     }

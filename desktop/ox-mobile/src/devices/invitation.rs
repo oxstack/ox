@@ -2,7 +2,10 @@ use super::{Mobile, button, column, section};
 use crate::{
     arcade::{self, Palette, Tone},
     device_invitation::{Owner, PairingCode},
+    turn_review,
 };
+#[cfg(target_os = "android")]
+use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
 };
@@ -118,10 +121,12 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
     {
         let minutes = remaining.as_millis().div_ceil(60_000);
         let expiry = if minutes <= 1 {
-            "Expires within a minute".into()
+            "< 1 MIN".into()
         } else {
-            format!("Expires within {minutes} minutes")
+            format!("{minutes} MIN LEFT")
         };
+        let copy_code = code.code.clone();
+        let copy_address = code.address.clone();
         return view.child(
             arcade::card(p)
                 .border_color(rgb(p.accent))
@@ -145,6 +150,36 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     arcade::mono_well(p, cx)
                         .child(format!("Host address: {}", code.address))
                         .child(format!("Pairing code: {}", code.code)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("copy-pairing-code", "Copy code").on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    copy_to_clipboard(
+                                        app,
+                                        &copy_code,
+                                        "Copied pairing code.",
+                                        "Could not copy pairing code.",
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(button("copy-pairing-address", "Copy address").on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                copy_to_clipboard(
+                                    app,
+                                    &copy_address,
+                                    "Copied host address.",
+                                    "Could not copy host address.",
+                                    cx,
+                                );
+                            }),
+                        )),
                 ),
         );
     }
@@ -174,4 +209,26 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
         );
     }
     view.child(card)
+}
+
+fn copy_to_clipboard(
+    app: &mut Mobile,
+    text: &str,
+    copied_notice: &'static str,
+    failed_notice: &'static str,
+    cx: &mut Context<Mobile>,
+) {
+    let ok = turn_review::write_clipboard(text);
+    #[cfg(target_os = "android")]
+    if ok {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+    }
+    if ok {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        app.notice = Some(copied_notice.into());
+    } else {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        app.notice = Some(failed_notice.into());
+    }
+    cx.notify();
 }

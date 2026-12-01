@@ -2,6 +2,8 @@
 
 #import <AVFoundation/AVFoundation.h>
 
+extern void ox_ios_haptic(uint8_t kind);
+
 @interface OXQRCodeScannerViewController () <AVCaptureMetadataOutputObjectsDelegate>
 @end
 
@@ -10,11 +12,17 @@
     AVCaptureSession *_session;
     AVCaptureVideoPreviewLayer *_preview;
     AVCaptureMetadataOutput *_output;
+    UIView *_statusCard;
     UILabel *_status;
     dispatch_queue_t _sessionQueue;
     BOOL _finished;
+    BOOL _announcedInvalid;
     int _failure;
     NSString *_failureMessage;
+}
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return UIStatusBarStyleLightContent;
 }
 
 - (instancetype)initWithCallback:(OXQRCodeScanCallback)callback {
@@ -117,6 +125,7 @@
     statusCard.layer.cornerRadius = 8;
     statusCard.layer.borderWidth = 1;
     statusCard.layer.borderColor = lineStrong.CGColor;
+    _statusCard = statusCard;
     [self.view addSubview:statusCard];
 
     _status = [[UILabel alloc] init];
@@ -144,11 +153,21 @@
     [self.view addSubview:cancel];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    UILayoutGuide *reticleArea = [[UILayoutGuide alloc] init];
+    [self.view addLayoutGuide:reticleArea];
+    NSLayoutConstraint *preferredWidth = [reticle.widthAnchor constraintEqualToConstant:232];
+    preferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [reticle.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-        [reticle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:-56],
-        [reticle.widthAnchor constraintEqualToConstant:232],
-        [reticle.heightAnchor constraintEqualToConstant:232],
+        [reticleArea.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [reticleArea.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [reticleArea.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [reticleArea.bottomAnchor constraintEqualToAnchor:statusCard.topAnchor constant:-16],
+        [reticle.centerXAnchor constraintEqualToAnchor:reticleArea.centerXAnchor],
+        [reticle.centerYAnchor constraintEqualToAnchor:reticleArea.centerYAnchor],
+        preferredWidth,
+        [reticle.widthAnchor constraintLessThanOrEqualToAnchor:reticleArea.widthAnchor],
+        [reticle.heightAnchor constraintLessThanOrEqualToAnchor:reticleArea.heightAnchor],
+        [reticle.widthAnchor constraintEqualToAnchor:reticle.heightAnchor],
         [statusCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
         [statusCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
         [statusCard.bottomAnchor constraintEqualToAnchor:cancel.topAnchor constant:-16],
@@ -242,13 +261,22 @@
             [self showInvalidCode];
             continue;
         }
+        ox_ios_haptic(2);
         [self finishWithResult:OXQRCodeScanResultCode payload:payload];
         return;
     }
 }
 
 - (void)showInvalidCode {
-    _status.text = @"That code is for something else. Scan the pairing QR from OX Desktop or ox host pair.";
+    NSString *message = @"That code is for something else. Scan the pairing QR from OX Desktop or ox host pair.";
+    _status.text = message;
+    UIColor *warning = [UIColor colorWithRed:0xf3 / 255.0 green:0xbc / 255.0 blue:0x80 / 255.0 alpha:1.0];
+    _statusCard.layer.borderColor = warning.CGColor;
+    if (!_announcedInvalid) {
+        _announcedInvalid = YES;
+        ox_ios_haptic(3);
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+    }
 }
 
 - (void)failWithResult:(int)result message:(NSString *)message {
