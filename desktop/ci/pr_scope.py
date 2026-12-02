@@ -13,7 +13,8 @@ def lanes(paths, full_ci):
         "desktop/tests/host_service.py", ".github/workflows/desktop.yml",
     )
     window_tests = (
-        "desktop/gate.toml", "desktop/ci/linux-deps.sh", "desktop/ci/apt_archives.py", "desktop/ci/test_apt_archives.py",
+        "desktop/gate.toml", "desktop/ci/linux-deps.sh", "desktop/ci/apt-update.sh",
+        "desktop/ci/apt_archives.py", "desktop/ci/test_apt_archives.py",
         "desktop/ci/browser-runtime.sh",
         "desktop/ci/*protocol.sh", "desktop/ci/test-bin.sh", "desktop/ci/wayland-smoke.sh",
         "desktop/ox-desk-probe/*", "desktop/tests/*_window.py", "desktop/tests/packaged-window*",
