@@ -175,16 +175,20 @@ impl Drop for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::{
+        fd::OwnedFd,
+        unix::net::{UnixListener, UnixStream},
+    };
 
     #[test]
     fn initialized_process_closes_with_stderr_inherited_by_a_detached_child() {
         const HELPER: &str = "OX_TEST_CLAUDE_DETACHED_STDERR_HELPER";
         const INITIALIZED: &str = "stock-client-ready";
-        if std::env::var_os(HELPER).is_some() {
-            let mut detached = Command::new("sleep")
-                .arg("4")
+        if let Some(socket) = std::env::var_os(HELPER) {
+            let release = UnixStream::connect(socket).unwrap();
+            let mut detached = Command::new("cat")
                 .process_group(0)
-                .stdin(Stdio::null())
+                .stdin(Stdio::from(OwnedFd::from(release)))
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
@@ -193,13 +197,16 @@ mod tests {
             return;
         }
 
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("release");
+        let listener = UnixListener::bind(&socket).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.args([
             "--exact",
             "links::claude::process::tests::initialized_process_closes_with_stderr_inherited_by_a_detached_child",
             "--nocapture",
         ]);
-        child.env(HELPER, "1");
+        child.env(HELPER, socket);
         let ready = Arc::new(AtomicBool::new(false));
         let initialized = ready.clone();
         let (seen, observed) = mpsc::channel();
@@ -223,12 +230,19 @@ mod tests {
         )
         .unwrap();
 
-        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Fixture startup is outside the close assertion. EOF drops the frame
+        // sender if the helper exits before reporting readiness.
+        observed
+            .recv()
+            .expect("fixture exited before initialization");
+        let (release, _) = listener.accept().unwrap();
         drop(process);
         let (reason, needs_login) = closed
             .recv_timeout(Duration::from_secs(2))
             .expect("Closing an initialized runtime must not wait for a detached stderr writer");
         assert_eq!(reason, CLOSED_BY_DESKTOP);
         assert!(!needs_login);
+        // The detached writer cannot exit until the test closes its stdin.
+        drop(release);
     }
 }
