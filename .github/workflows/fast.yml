@@ -70,7 +70,8 @@ jobs:
   workbench:
     name: Fast Linux workbench check
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    # A cold Ubuntu snapshot install can take 19 minutes before the Rust checks start.
+    timeout-minutes: 35
     env:
       CARGO_BUILD_JOBS: '3'
       CARGO_TARGET_DIR: desktop/target
@@ -84,7 +85,19 @@ jobs:
           path: desktop/target/debug
           key: ox-desktop-check-arm64-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
           restore-keys: ox-desktop-check-arm64-rust1.100-
+      # The desktop package job saves these archives. linux-deps.sh stages
+      # only files whose size and SHA-256 match APT's current install plan.
+      - id: apt-image
+        run: echo "version=${ImageVersion}-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore downloaded Ubuntu package archives
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ox-package-debs/*.deb
+          key: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-${{ hashFiles('desktop/ci/linux-deps.sh', 'desktop/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
+          restore-keys: ox-apt-v1-ubuntu-24.04-arm-${{ runner.arch }}-
       - name: Install toolchain and runtime
+        env:
+          OX_CACHE_PACKAGE_DEBS: "1"
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy --no-self-update
           rustup default 1.100.0
