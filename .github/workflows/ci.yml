@@ -1091,12 +1091,7 @@ jobs:
           done <<< "${releases}"
           gh release create "${staging}" --repo "${repo}" --draft --prerelease \
             --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"
-          staged_id="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq ".[] | select(.draft and .tag_name == \"${staging}\") | .id")"
-          if [[ ! "${staged_id}" =~ ^[0-9]+$ ]]; then
-            echo "::error::could not find the staged draft release ${staging}"
-            exit 1
-          fi
+          staged_id="$(desktop/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
 
           # The swap: three quick API calls. If it stops half-way, the staged
           # draft is cleaned up and the swap is redone by the next run or by
