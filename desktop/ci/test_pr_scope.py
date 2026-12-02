@@ -1,10 +1,15 @@
 import unittest
 
-from pr_scope import lanes
+from pr_scope import documentation_only, lanes
 
 
 class PullRequestLanes(unittest.TestCase):
-    def test_docs_only_still_use_the_fast_lane(self):
+    def test_docs_classification_requires_a_complete_nonempty_docs_diff(self):
+        self.assertTrue(documentation_only(["README.md", "desktop/ox-mobile/README.md", "docs/desktop/keys.md"]))
+        for paths in ([], ["src/main.rs", "docs/README.md"], ["desktop/packaging/macos-download.md"]):
+            self.assertFalse(documentation_only(paths))
+
+    def test_root_readme_selects_no_platform_lanes(self):
         flags = lanes(["README.md"], False)
         self.assertFalse(any(flags.values()))
 

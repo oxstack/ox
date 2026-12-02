@@ -88,7 +88,7 @@ For maintainers. Both publishing jobs depend on the baseline stock-client checks
   patch raised by one, then `-dev.` and the workflow run number. With no
   stable release it is `0.0.1-dev.N`.
 
-Scoped PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The `full-ci` label adds all release targets and unsigned package checks. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
+Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The `full-ci` label adds all release targets and unsigned package checks. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
 the `dev` tag, or immutable releases, would make the dev job fail at its swap
 step.
 

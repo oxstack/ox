@@ -34,7 +34,7 @@ decides.
 
 ## How a change reaches users
 
-1. **Every push to a pull request** runs the scoped fast checks, about 5
+1. **Documentation-only PRs and queue candidates** check local links, heading anchors and the Rust shortcut reference. A nested README qualifies. The explicit `full-ci` PR override still runs its broad matrix. Other PR pushes run the scoped fast checks, about 5
    minutes. `desktop/ci/pr_scope.py` picks extra lanes from the files changed;
    changes to the desktop packaging workflow or package inputs add desktop packages, which take a
    quarter of an hour or more.
@@ -48,7 +48,7 @@ decides.
    are never cancelled: a merge during a build waits for it, and several
    merges while one build runs are built together afterwards. A push builds
    and publishes nothing when everything since the released commit is
-   under `docs/`, root Markdown, or `desktop/README.md` and CI can confirm the complete change list.
+   Markdown under `docs/`, root Markdown, or a nested README and CI can confirm the complete change list.
 5. **A `vMAJOR.MINOR.PATCH` tag on a commit from `main`** publishes a stable release. Only the maintainer creates tags.
 
 ## Rules for agents
