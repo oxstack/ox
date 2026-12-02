@@ -14,6 +14,8 @@ and Apple HIG / Reduce Motion rules on every screen and native surface.
 
 For pairing and first use, go to [Try a live conversation](#try-a-live-conversation). For a build, choose [Android](#run-on-android), [iOS Simulator](#run-in-xcodes-ios-simulator) or [internal TestFlight](#internal-testflight-setup).
 
+Read the [iOS privacy policy](../../docs/ios-privacy-policy.md) for how pairing, conversations and optional notifications use your data.
+
 ## Approval push bridge
 
 `src/push` and `PushBridge.m` are the private iOS adapter for approval
