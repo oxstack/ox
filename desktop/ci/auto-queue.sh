@@ -44,6 +44,7 @@ reviewer='chatgpt-codex-connector'
 # commit the merge request is bound to.
 decision=''
 head=''
+head_ref=''
 node=''
 request=''
 comments=''
@@ -58,6 +59,7 @@ decide() {
     if [ "$(jq -r '.head.repo.full_name' <<< "${pr}")" != "${repo}" ]; then decision="skip: from another repository"; return; fi
     node="$(jq -r .node_id <<< "${pr}")"
     head="$(jq -r '.head.sha' <<< "${pr}")"
+    head_ref="$(jq -r '.head.ref' <<< "${pr}")"
     if [ "$(jq -r '.draft' <<< "${pr}")" != false ]; then decision="hold: draft"; return; fi
     # The reviewer keeps one summary comment with its state as escaped JSON.
     if ! comments="$(gh api --paginate "repos/${repo}/issues/${number}/comments" \
@@ -164,10 +166,14 @@ required_checks_passed() {
     run=$(jq -er 'select(all(.[]; .bucket == "pass" or .bucket == "skipping"))
         | [.[] | select(.name == "OX merge check" and .bucket == "pass")]
         | select(length == 1) | .[0].link | capture("/actions/runs/(?<id>[0-9]+)/jobs?/").id' <<< "${checks}") || return 1
-    gh api "repos/${repo}/actions/runs/${run}" |
-        jq -e --arg head "${head}" --arg repo "${repo}" '.event == "pull_request" and
+    # The required check can still point to a green preflight while its
+    # replacement runs on the same commit. Only the latest PR run can admit it.
+    gh api --method GET "repos/${repo}/actions/workflows/ci.yml/runs" \
+        -f event=pull_request -f head_sha="${head}" -f branch="${head_ref}" -F per_page=1 |
+        jq -e --arg run "${run}" --arg head "${head}" --arg repo "${repo}" \
+            '.workflow_runs[0] | (.id | tostring) == $run and .event == "pull_request" and
             .head_sha == $head and .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml"
-            and .conclusion == "success"' >/dev/null
+            and .status == "completed" and .conclusion == "success"' >/dev/null
 }
 if [[ "${decision}" == queue:* ]] && [ -z "${removed}" ]; then
     if required_checks_passed; then
@@ -210,6 +216,7 @@ elif [ "${intent}" = yes ]; then
         *"finding"*) status="**Not in line to merge:** ${decision#hold: }. Fix or answer each one, resolve its thread, then comment \`@codex review\`." ;;
         "hold: could not read"*) status="**Not in line to merge:** the merge check ${decision#hold: }. See the failed Auto queue run." ;;
         *"/queue "*) status="**Awaiting merge consent.** ${decision#hold: }." ;;
+        *"waiting for required checks"*) status="**Not in line to merge yet:** ${decision#hold: }. CI completion updates this comment." ;;
         hold:*) status="**Not in line to merge yet:** ${decision#hold: }. Nothing to do; this updates when Codex has answered." ;;
     esac
 fi

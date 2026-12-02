@@ -89,9 +89,15 @@ For maintainers. Both publishing jobs depend on the baseline stock-client checks
   patch raised by one, then `-dev.` and the workflow run number. With no
   stable release it is `0.0.1-dev.N`.
 
-Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The optional `full-ci` label adds all release targets and unsigned package checks. To request a merge, the maintainer comments `/queue <full-head-sha>` on the PR. The existing scoped run and exact-head reviews must pass. Code merge candidates always run that matrix. Use `python3 desktop/ci/queue_timing.py RUN_ID` on a completed merge-group CI run to distinguish time waiting to start from execution and total queue residence. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
+Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The optional `full-ci` label adds all release targets and unsigned package checks. To request a merge, the maintainer comments `/queue <full-head-sha>` on the PR. The existing scoped run and exact-head reviews must pass. Code merge candidates always run that matrix. Use `python3 desktop/ci/queue_timing.py RUN_ID` on a completed merge-group CI run to distinguish time waiting to start from execution and total queue residence. On main the rolling dev release and TestFlight each cover outstanding commits to their own inputs. Ordinary docs affect neither channel. A tag-protection rule or ruleset that covers
 the `dev` tag, or immutable releases, would make the dev job fail at its swap
 step.
+
+## Checking delivery
+
+The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. CI records the rejection against the exact receipt and a later main run can submit a replacement for the outstanding iOS change. Pending, unavailable and not-yet-visible results are checked again against the existing upload.
+
+The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel.
 
 ## Live smoke checks
 

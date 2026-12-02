@@ -43,12 +43,13 @@ decides.
 3. **The merge queue** tests the full unsigned matrix for code on top of current `main`, including the release asset list, and
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
-4. **`main`** builds, signs with Developer ID, notarizes and publishes the
-   rolling `dev` release, about 50 minutes. Its builds run one at a time and
-   are never cancelled: a merge during a build waits for it, and several
-   merges while one build runs are built together afterwards. A push builds
-   and publishes nothing when everything since the released commit is
-   Markdown under `docs/`, root Markdown, or a nested README and CI can confirm the complete change list.
+4. **On main**, each channel delivers outstanding changes to its inputs.
+   `delivered/dev` advances after a verified public installation. An iPhone
+   submission advances `delivered/testflight` only after App Store Connect
+   reports VALID. A CLI-only change creates no TestFlight obligation. Shared
+   protocol changes count toward both. The hourly workflow rechecks pending
+   uploads and reports outstanding relevant merges over two hours old.
+   [Checking delivery](docs/verification.md#checking-delivery)
 5. **A `vMAJOR.MINOR.PATCH` tag on a commit from `main`** publishes a stable release. Only the maintainer creates tags.
 
 ## Rules for agents
@@ -164,8 +165,10 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
 
 3. Check the admission comment on each PR. The command preserves the
    running CI job. Admission waits for the exact head's code and security
-   reviews, resolved blocking findings, and passing `OX merge check`. In
-   the queue, each integrated code candidate runs the full unsigned matrix.
+   reviews, resolved blocking findings, and a passing `OX merge check` from
+   the latest PR CI run. If you remove `full-ci`, admission waits for the
+   replacement scoped run. Each integrated code candidate then runs the full
+   unsigned matrix in the queue.
    GitHub can land multiple passing entries together. Build concurrency and
    the maximum entries per merge are separate settings. [Effective rules for main](https://api.github.com/repos/oxstack/ox/rules/branches/main)
 4. If a candidate fails, open the failed job in its merge-group run.
