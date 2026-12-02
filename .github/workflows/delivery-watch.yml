@@ -36,7 +36,8 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          export APPLE_KEY_FILE="$(mktemp)"
+          APPLE_KEY_FILE="$(mktemp)"
+          export APPLE_KEY_FILE
           trap 'rm -f "$APPLE_KEY_FILE"' EXIT
           printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_KEY_FILE"
           unset APPLE_API_KEY_P8
