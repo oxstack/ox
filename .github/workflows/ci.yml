@@ -7,11 +7,11 @@ name: CI
 # A separate native matrix then builds the locked release binary on Linux
 # x86_64/ARM64 and macOS Intel/Apple silicon, runs it, and uploads one `ox`
 # archive, native updater binary, and checksums per platform. The matrix uses
-# the read-only token. On a pull request it builds Linux x86_64 only; the
-# other three platforms build for main, tags and manual runs, which are the
-# release builds. fmt, clippy, unit tests and the installer lint
-# run in the fast lane (fast.yml). Only the two publication jobs can write
-# Releases:
+# a read-only token. A scoped code PR builds the Linux x86_64 CLI. A full-ci
+# PR or code merge candidate builds all four. Main builds the release targets
+# when dev has outstanding changes. Stable tags and manual main runs also
+# build all four. fmt, clippy, unit tests and installer lint run in fast.yml.
+# The two release publication jobs write GitHub Releases.
 #   - release builds of main replace the rolling pre-release tagged `dev`, whose
 #     version is the latest stable release plus one patch, `-dev.<run number>`;
 #   - a pushed tag vMAJOR.MINOR.PATCH publishes that stable release.
@@ -153,13 +153,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           FULL: ${{ steps.scope.outputs.full }}
         run: |
-          # Pull requests build Linux x86_64 only, unless they carry the full-ci
-          # label, which asks for main's four platforms. GitHub's macOS arm64 pool
-          # is capacity-limited: twice in one day a PR job was never given a
-          # runner and was cancelled after 15 minutes ("not acquired by Runner
-          # of type hosted"), which turned the PR red for nothing. macOS builds
-          # run for main, tags and manual runs, and the nightly OX Desktop run
-          # builds the same ox binary on macos-26 inside its package.
+          # Scoped PRs build the CLI on Linux x86_64. The
+          # scope planner sets FULL for code candidates and explicit full-ci PRs.
+          # The release job below skips docs and main pushes without dev work.
           if { [ "${EVENT}" = pull_request ] || [ "${EVENT}" = merge_group ]; } && [ "${FULL}" != true ]; then
             echo 'platforms=[{"platform":"linux-x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","file_type":"x86-64","macos_deployment_target":""}]' >> "${GITHUB_OUTPUT}"
           else
@@ -983,7 +979,7 @@ jobs:
 
   publish-dev:
     name: Publish the rolling dev pre-release
-    # Every push to main, and a manual run on main to repair a missing release.
+    # Publish outstanding dev work on main. A manual main run can repair a release.
     if: >-
       github.ref == 'refs/heads/main' && needs.version.outputs.dev_due != 'false' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

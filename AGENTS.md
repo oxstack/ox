@@ -39,7 +39,7 @@ decides.
    changes to the desktop packaging workflow or package inputs add desktop packages, which take a
    quarter of an hour or more.
 2. **The `full-ci` label** runs the legs `main` builds: four release binaries,
-   three native test legs, four desktop packages. About 25 minutes.
+   three native test legs, four desktop packages, and unsigned mobile checks.
 3. **The merge queue** tests the full unsigned matrix for code on top of current `main`, including the release asset list, and
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
@@ -47,8 +47,9 @@ decides.
    `delivered/dev` advances after a verified public installation. An iPhone
    submission advances `delivered/testflight` only after App Store Connect
    reports VALID. A CLI-only change creates no TestFlight obligation. Shared
-   protocol changes count toward both. The hourly Check delivery age workflow
-   rechecks pending uploads and reports outstanding relevant merges over two hours old.
+   protocol changes count toward both. The hourly workflow rechecks pending
+   uploads and reports outstanding relevant merges over two hours old.
+   [Checking delivery](docs/verification.md#checking-delivery)
 5. **A `vMAJOR.MINOR.PATCH` tag on a commit from `main`** publishes a stable release. Only the maintainer creates tags.
 
 ## Rules for agents
@@ -81,9 +82,7 @@ decides.
 
 ## Waiting for CI and reviews
 
-Waiting costs nothing; looking costs tokens every time. A `full-ci` run takes
-about 25 minutes, so a look every two minutes is a dozen turns that each say
-"still running".
+Watch the run through completion. A full matrix can take over 50 minutes.
 
 Not this, repeated:
 
@@ -99,9 +98,8 @@ gh pr checks 40 --watch --fail-fast --interval 60
 
 - **Wait with one blocking command.** It returns when the run ends and fails
   if the run failed. For a single run, use
-  `gh run watch <run-id> --exit-status --interval 60`. Start it in the
-  background, or with a timeout longer than the run: 5 minutes scoped, 20 with
-  desktop packages, 30 for `full-ci`, 50 for `main`'s release.
+  `gh run watch <run-id> --exit-status --interval 60`. Run the watcher in
+  the background if your shell session has a shorter time limit.
 - **If your harness delivers pull request events, end your turn.** A failed
   check, a review or a comment wakes you. Do not also poll.
 - **While you wait, do not push to that branch.** Start the next task on its

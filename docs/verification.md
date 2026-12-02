@@ -92,6 +92,12 @@ Documentation-only PR and queue runs check local Markdown links, anchors and sho
 the `dev` tag, or immutable releases, would make the dev job fail at its swap
 step.
 
+## Checking delivery
+
+The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. Processing, unavailable and not-yet-visible results are checked again against the existing upload.
+
+The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel. After fixing a rejected build, a relevant push or a manual main CI run can submit a replacement.
+
 ## Live smoke checks
 
 The Linux ARM64 build returned a short, exact reply through both gateway
@@ -350,10 +356,3 @@ request fixtures were 2,248 B and 2,469 B. Direct Chat Completions and Anthropic
 requests were 1,974 B and 1,692 B. The Responses, Chat Completions and Anthropic SSE
 fixtures were 3,184 B, 1,695 B and 1,433 B. The mock held the eight streams for 1,500 ms.
 [Benchmark fixtures](../tests/fixtures/benchmark)
-
-
-## Checking delivery
-
-The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. Processing, unavailable and not-yet-visible results are checked again against the existing upload.
-
-The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel. After fixing a rejected build, a relevant push or a manual main CI run can submit a replacement.
