@@ -1,6 +1,6 @@
 """Drive an interactive Antigravity handoff through the real OX session host.
 
-Usage: python3 desktop/tests/host_antigravity_session.py OX_HOST OX [LINUX_AGY]
+Usage: python3 app/tests/host_antigravity_session.py OX_HOST OX [LINUX_AGY]
 The optional official binary exercises the signed-out service in an isolated home.
 """
 from contextlib import closing

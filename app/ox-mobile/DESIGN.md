@@ -1,7 +1,7 @@
 # OX Mobile Design System (OX Arcade)
 
-Every screen and native surface in `desktop/ox-mobile` follows the **OX Arcade**
-design system shared with OX Desktop (`desktop/ox-desktop/src/appearance.rs`,
+Every screen and native surface in `app/ox-mobile` follows the **OX Arcade**
+design system shared with OX Desktop (`app/ox-desktop/src/appearance.rs`,
 `docs/design/polish-plan.md`).
 
 **Core principle:** *The cabinet is pixel, the screen is clean.*
@@ -11,7 +11,7 @@ and highly legible at every text size.
 
 ## 1. Never hard-code ad hoc styles — use `crate::arcade`
 
-All GPUI views in `desktop/ox-mobile/src/` should read `let palette = crate::arcade::Palette::get(cx);`
+All GPUI views in `app/ox-mobile/src/` should read `let palette = crate::arcade::Palette::get(cx);`
 and build surfaces with the shared primitives in `src/arcade.rs`:
 
 | Primitive | When to use |

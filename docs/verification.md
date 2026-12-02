@@ -124,7 +124,7 @@ The official Linux x86_64 Antigravity CLI 1.5.19 advertised its stdio server wit
 The host fixture exercises a Claude Code plan handoff, mode selection, permission replies, cancellation, and history replay over ACP. Pass the Linux Antigravity CLI as the third argument to exercise the real signed-out launch through `ox-host` as well.
 
 ```sh
-python3 desktop/tests/host_antigravity_session.py /path/to/ox-host /path/to/ox /path/to/agy
+python3 app/tests/host_antigravity_session.py /path/to/ox-host /path/to/ox /path/to/agy
 ```
 
 ### Antigravity review tool

@@ -2,7 +2,7 @@
 # Re-sign a packaged macOS archive with Developer ID, notarize it, staple the
 # ticket and write the updater ZIP and the Finder disk image with checksums.
 #
-# Usage: desktop/ci/macos-notarize.sh INPUT_ZIP INPUT_DMG OUTPUT_DIR
+# Usage: app/ci/macos-notarize.sh INPUT_ZIP INPUT_DMG OUTPUT_DIR
 #   OX_CODESIGN_IDENTITY, OX_CODESIGN_KEYCHAIN, OX_SIGNING_TEAM: from macos-keychain.sh
 #   APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID: App Store Connect API key (macos-release.sh)
 set -eu

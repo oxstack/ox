@@ -3,10 +3,10 @@
 set -euo pipefail
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-floor=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))["claude"]["minimum_version"])')
+floor=$(python3 -c 'import tomllib; print(tomllib.load(open("app/gate.toml", "rb"))["claude"]["minimum_version"])')
 latest=$(npm view @anthropic-ai/claude-code@latest version)
 ox=$(realpath "${1:?pass the path to the built OX helper}")
-OX_CLAUDE_WORKBENCH_TEST_BIN=$(desktop/ci/test-bin.sh ox-desktop --release -p ox-desktop)
+OX_CLAUDE_WORKBENCH_TEST_BIN=$(app/ci/test-bin.sh ox-desktop --release -p ox-desktop)
 export OX_CLAUDE_WORKBENCH_TEST_BIN
 platform=$(node -p '`${process.platform}-${process.arch}`')
 install_claude() {
@@ -27,11 +27,11 @@ for version in "${versions[@]}"; do
     echo "Verifying $actual"
     # claude_subcommands, claude_mcp_meta and the host session fixtures run
     # in the fast lane (fast.yml); this job keeps what needs the packaged build.
-    python3 desktop/tests/claude_stock_session.py "$ox" "$binary"
+    python3 app/tests/claude_stock_session.py "$ox" "$binary"
 done
 
-title_test=$(desktop/ci/test-bin.sh ox_desk_core --release -p ox-desk-core --lib)
-codex_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))["codex"]["minimum_version"])')
+title_test=$(app/ci/test-bin.sh ox_desk_core --release -p ox-desk-core --lib)
+codex_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("app/gate.toml", "rb"))["codex"]["minimum_version"])')
 codex_latest=$(npm view @openai/codex@latest version)
 for track in floor latest; do
     if [[ "$track" == floor ]]; then
@@ -51,6 +51,6 @@ for track in floor latest; do
         echo "Expected codex-cli $codex for the title fixture, got $actual" >&2
         exit 1
     fi
-    python3 desktop/tests/stock_titles.py "$title_test" "$ox" \
+    python3 app/tests/stock_titles.py "$title_test" "$ox" \
         "$stage/titles/node_modules/.bin/codex" "$stage/titles/node_modules/.bin/claude"
 done

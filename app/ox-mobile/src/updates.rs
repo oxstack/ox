@@ -1,7 +1,7 @@
 //! Host update controls for the phone.
 //!
 //! The screen reads and changes the same signed `host_update` settings action
-//! as the web settings page (`desktop/ox-host-web/assets/settings.js`). The
+//! as the web settings page (`app/ox-host-web/assets/settings.js`). The
 //! phone never downloads or replaces anything itself: the host decides whether
 //! it is managed, when it is idle enough to update, and how to switch the
 //! installed package. Every reply is the host's own `Status`, so what the

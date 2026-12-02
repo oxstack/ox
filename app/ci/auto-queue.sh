@@ -1,7 +1,7 @@
 #!/bin/bash
 # Decide whether a pull request may merge by itself, and tell GitHub.
 #
-# Usage: desktop/ci/auto-queue.sh PULL_NUMBER
+# Usage: app/ci/auto-queue.sh PULL_NUMBER
 #   GH_TOKEN, GITHUB_REPOSITORY  as in a workflow
 #   MAINTAINER                   login whose pull requests may be queued
 #   AUTO_QUEUE_DRY_RUN=1         print the decision, change nothing

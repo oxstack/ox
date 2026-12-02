@@ -4,11 +4,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/verify-ios-live-activity-device.yml
-      - desktop/ox-mobile/build.sh
-      - desktop/ox-mobile/build-testflight.sh
-      - desktop/ox-mobile/ios_provisioning.py
-      - desktop/ox-mobile/sign-testflight.sh
-      - desktop/ox-mobile/live-activity/**
+      - app/ox-mobile/build.sh
+      - app/ox-mobile/build-testflight.sh
+      - app/ox-mobile/ios_provisioning.py
+      - app/ox-mobile/sign-testflight.sh
+      - app/ox-mobile/live-activity/**
 
 permissions:
   contents: read
@@ -35,8 +35,8 @@ jobs:
           set -euo pipefail
           export CARGO_TARGET_DIR="$RUNNER_TEMP/ox-ios-live-activity"
           xcrun --sdk iphoneos --show-sdk-version
-          desktop/ox-mobile/live-activity/scripts/check.sh
-          desktop/ox-mobile/build-testflight.sh "$RUNNER_TEMP/unsigned-iphone-live-activity.zip"
+          app/ox-mobile/live-activity/scripts/check.sh
+          app/ox-mobile/build-testflight.sh "$RUNNER_TEMP/unsigned-iphone-live-activity.zip"
           app="$CARGO_TARGET_DIR/aarch64-apple-ios/live-activity/OXGPUIProbe.app"
           widget="$app/PlugIns/OXLiveActivityWidget.appex"
           for executable in "$app/OXGPUIProbe" "$widget/OXLiveActivityWidget"; do
@@ -49,7 +49,7 @@ jobs:
               exit 1
             fi
           done
-          desktop/ox-mobile/live-activity/scripts/check-app-binary.sh "$app/OXGPUIProbe"
+          app/ox-mobile/live-activity/scripts/check-app-binary.sh "$app/OXGPUIProbe"
           plutil -lint "$app/Info.plist" "$widget/Info.plist"
           test ! -e "$app/embedded.mobileprovision"
           test ! -e "$widget/embedded.mobileprovision"

@@ -10,7 +10,7 @@ No Swift toolchain found.
 
 This prototype imports ActivityKit, WidgetKit and SwiftUI, which are Swift
 modules in the iPhoneOS SDK. The Linux Clang + xtool-linker path used by
-desktop/ox-mobile/build.sh cannot compile it. Install a Swift toolchain and an
+app/ox-mobile/build.sh cannot compile it. Install a Swift toolchain and an
 xtool Darwin SDK, or build the package on macOS with Xcode.
 EOF
   exit 1

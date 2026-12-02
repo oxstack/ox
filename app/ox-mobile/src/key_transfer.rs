@@ -1,8 +1,8 @@
 //! Key transfer review and explicit send for OX Mobile's Settings screen.
 //!
 //! The wire contract is the host's signed settings actions in
-//! `desktop/ox-host-web/src/key_transfer.rs`, used the same way the browser
-//! settings page uses them (`desktop/ox-host-web/assets/settings.js`).
+//! `app/ox-host-web/src/key_transfer.rs`, used the same way the browser
+//! settings page uses them (`app/ox-host-web/assets/settings.js`).
 //!
 //! The projection is deliberately narrow. A destination keeps the name and
 //! origin shown to the user and the opaque id sent back to select it. A review

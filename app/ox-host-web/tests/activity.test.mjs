@@ -19,7 +19,7 @@ test("activity line reports the latest tool action even between completed tool c
       detail: {
         item: {
           CommandExecution: {
-            command: "/bin/bash -lc 'rg -n catalog desktop/ox-host-web/assets/app.js'",
+            command: "/bin/bash -lc 'rg -n catalog app/ox-host-web/assets/app.js'",
             status: "completed",
           },
         },
@@ -29,7 +29,7 @@ test("activity line reports the latest tool action even between completed tool c
   assert.equal(sceneFor(items, true, false), "thinking");
   assert.equal(
     detailFor(items, true, false),
-    "rg -n catalog desktop/ox-host-web/assets/app.js",
+    "rg -n catalog app/ox-host-web/assets/app.js",
   );
   assert.equal(LABELS.thinking, "Thinking");
 });
@@ -45,7 +45,7 @@ test("activity line reports file changes and live shell commands", () => {
         item: {
           FileChange: {
             status: "inProgress",
-            changes: [{ path: "desktop/ox-host-web/assets/settings.js", diff: "+1\n" }],
+            changes: [{ path: "app/ox-host-web/assets/settings.js", diff: "+1\n" }],
           },
         },
       },
@@ -54,6 +54,6 @@ test("activity line reports file changes and live shell commands", () => {
   assert.equal(sceneFor(items, true, false), "building");
   assert.equal(
     detailFor(items, true, false),
-    "desktop/ox-host-web/assets/settings.js",
+    "app/ox-host-web/assets/settings.js",
   );
 });

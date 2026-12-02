@@ -1,6 +1,6 @@
 """Run the real stock OpenCode child through the private OX launch protocol.
 
-python3 desktop/tests/opencode_host_bootstrap.py /path/to/opencode /path/to/ox
+python3 app/tests/opencode_host_bootstrap.py /path/to/opencode /path/to/ox
 """
 
 import argparse

@@ -120,7 +120,7 @@ simulator archive contains no reference to those symbols.
 
 ## App preview control
 
-`desktop/ox-mobile/src/mobile.rs` shows one control in an open conversation
+`app/ox-mobile/src/mobile.rs` shows one control in an open conversation
 when the build enables `live-activity`. Tapping **Show lock-screen status**
 creates one in-memory track for that host, project, route and thread. Tapping
 it again, leaving the conversation, pairing another host or changing the scope
@@ -154,7 +154,7 @@ The fixture app has no host connection. It can start, update and end the
 activity, or run the full cycle automatically:
 
 ```sh
-cd desktop/ox-mobile/live-activity
+cd app/ox-mobile/live-activity
 XTOOL=/path/to/xtool ./scripts/build-fixture.sh
 ```
 
@@ -166,7 +166,7 @@ without a host. The in-app buttons exercise the same bridge.
 ## Platform-neutral checks
 
 ```sh
-desktop/ox-mobile/live-activity/scripts/check.sh
+app/ox-mobile/live-activity/scripts/check.sh
 ```
 
 These platform-neutral tests check the generic payload fixture, the stored
@@ -182,7 +182,7 @@ checked exactly for the simulator and the device platform, from synthetic app
 metadata, so the derived identifier and versions, the WidgetKit extension point
 and `NSSupportsLiveActivities` are fixed for both packages. They are contract
 checks, not a Swift compile or a device test. The Rust preview's pure state
-machine has unit tests in `desktop/ox-mobile/src/live_activity.rs`, run by
+machine has unit tests in `app/ox-mobile/src/live_activity.rs`, run by
 `cargo test`; the dispatcher's runtime ordering is covered by
 `Tests/OXSessionLiveActivityTests`, which needs a Swift toolchain.
 
@@ -224,12 +224,12 @@ On an Xcode host with the Rust simulator target installed, run this from the
 repository root.
 
 ```sh
-OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios-sim
 ```
 
 The app and its ad-hoc signed extension are under
 `target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app` relative to
-`desktop/ox-mobile`. If set, `CARGO_TARGET_DIR` replaces `target`. The
+`app/ox-mobile`. If set, `CARGO_TARGET_DIR` replaces `target`. The
 separate output leaves the standard simulator and TestFlight bundles available.
 The simulator app bundles the widget and links the app-side bridge and C shim
 into `OXGPUIProbe`. The standard app binary contains neither.
@@ -238,11 +238,11 @@ A test-only check reads the symbols of both binaries with `nm`; build the
 standard simulator app first, then the opt-in one:
 
 ```sh
-desktop/ox-mobile/build.sh aarch64-apple-ios-sim
-OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
-desktop/ox-mobile/live-activity/scripts/check-app-binary.sh \
-  desktop/ox-mobile/target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app/OXGPUIProbe \
-  desktop/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app/OXGPUIProbe
+app/ox-mobile/build.sh aarch64-apple-ios-sim
+OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios-sim
+app/ox-mobile/live-activity/scripts/check-app-binary.sh \
+  app/ox-mobile/target/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app/OXGPUIProbe \
+  app/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app/OXGPUIProbe
 ```
 
 In this build, open a conversation and tap **Show lock-screen status** to start
@@ -256,13 +256,13 @@ links neither the shim nor the Rust feature and has no control.
 The same opt-in path also builds the extension for the iPhone arm64 device:
 
 ```sh
-OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios
+OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios
 ```
 
 It uses the selected SDK (`xcrun --sdk iphoneos`) and the device triple without
 the simulator suffix (`arm64-apple-ios17.0`) for every Swift compile and link,
 and writes `target/aarch64-apple-ios/live-activity/OXGPUIProbe.app` relative to
-`desktop/ox-mobile` (or under `CARGO_TARGET_DIR`). The Swift modules and static
+`app/ox-mobile` (or under `CARGO_TARGET_DIR`). The Swift modules and static
 libraries live in that target's own `live-activity/modules`, so a device build
 never reuses a simulator archive, and the standard device bundle
 `target/aarch64-apple-ios/OXGPUIProbe.app` that `build-testflight.sh` archives

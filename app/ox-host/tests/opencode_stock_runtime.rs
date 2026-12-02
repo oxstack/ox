@@ -1,4 +1,4 @@
-//! Opt-in end-to-end test driven by desktop/tests/opencode_host_runtime.py.
+//! Opt-in end-to-end test driven by app/tests/opencode_host_runtime.py.
 use ox_host::opencode::{
     Decision, Error, Event, Events, Owner, Profile,
     runtime::{Phase, RouteRuntime, Snapshot},

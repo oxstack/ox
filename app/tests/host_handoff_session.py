@@ -12,7 +12,7 @@ Code and a local Messages API:
   receives an omitted source item in full;
 - reading a session outside its handoff chain is refused.
 
-Usage: python3 desktop/tests/host_handoff_session.py /path/to/ox-host /path/to/ox /path/to/claude
+Usage: python3 app/tests/host_handoff_session.py /path/to/ox-host /path/to/ox /path/to/claude
 """
 from contextlib import ExitStack
 import json

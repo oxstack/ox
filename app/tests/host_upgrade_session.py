@@ -14,7 +14,7 @@ Messages API, the fixture:
 - holds a second turn past `--timeout 2` and checks that restart reports one
   interrupted turn and the new host shows the session as interrupted.
 
-Usage: python3 desktop/tests/host_upgrade_session.py /path/to/ox-host /path/to/ox /path/to/claude
+Usage: python3 app/tests/host_upgrade_session.py /path/to/ox-host /path/to/ox /path/to/claude
 """
 from contextlib import ExitStack
 import json

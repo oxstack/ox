@@ -1,13 +1,13 @@
 #!/bin/sh
 # Install stock Codex and Claude Code for one release track into a prefix.
-#   baseline: the floors in desktop/gate.toml
+#   baseline: the floors in app/gate.toml
 #   latest:   the current npm releases
-# Usage: desktop/ci/stock-clients.sh baseline|latest PREFIX
+# Usage: app/ci/stock-clients.sh baseline|latest PREFIX
 set -eu
 track=${1:?baseline or latest}
 prefix=${2:?install prefix}
 floor() {
-    python3 -c 'import sys, tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))[sys.argv[1]]["minimum_version"])' "$1"
+    python3 -c 'import sys, tomllib; print(tomllib.load(open("app/gate.toml", "rb"))[sys.argv[1]]["minimum_version"])' "$1"
 }
 case "$track" in
     baseline) codex=$(floor codex); claude=$(floor claude) ;;

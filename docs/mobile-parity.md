@@ -13,9 +13,9 @@ review decisions and the capabilities in the repository. The original
 table was unavailable in the spike branch, issue threads and prerequisite
 PRs. Map its rows here if the handoff becomes available.
 
-- The browser phone client lives in `desktop/ox-host-web/assets`.
+- The browser phone client lives in `app/ox-host-web/assets`.
 - The native client and its shared transport are wired through
-  `desktop/ox-mobile`.
+  `app/ox-mobile`.
 
 The gates below track device verification and release evidence.
 
@@ -41,7 +41,7 @@ memory, 6 advanced configuration.
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
 | P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows Tailscale and host-start guidance (#160). Android has opt-in native accessible pairing controls (#142). |
-| P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `desktop/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
+| P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `app/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
 | P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `present` - **Host settings** offers reviewed ChatGPT device-code sign-in (#110), Claude Code sign-in (#120), and Antigravity sign-in (#188). Antigravity opens the complete OAuth URL reported by the host. The host reports ChatGPT and Claude account status. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial`. **Host settings → Providers** adds a custom endpoint with a static model and leaves discovery off. Compatible signed host presets prefill the draft (#246). **Add static model** adds another model to a saved provider (#229). The display name and context window can be edited (#211). **Test connection** contacts the saved endpoint at the displayed registry revision (#225, #292). Hosts distinguish unset input types from private and custom values (#241). Static models can choose provider default, text only, or text and images on compatible hosts (#250). **Model catalog** displays the saved endpoint for review before an explicit discovery request (#278, #285). The phone can remove one saved static model (#276) or a saved provider and its static models (#281). The combined flow passed in an Android emulator. Physical-device verification remains open. |
 | P5 | Add, rotate and remove API keys, and see whether one is configured. `settings.js` `credentials()`. | native · 1 | `partial` - **Provider API keys** shows which supported provider keys are configured and accepts a new value in a masked native prompt (#104). The phone can remove a saved host key after confirmation (#158). Environment-provided credentials are managed on the host. |

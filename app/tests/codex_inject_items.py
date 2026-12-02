@@ -8,7 +8,7 @@ them after the environment context and before the new request, and keep them
 in the rollout so they are still model-visible after thread/resume. They are
 not listed by thread/read, so OX renders the handoff marker itself.
 
-Usage: python3 desktop/tests/codex_inject_items.py /path/to/codex
+Usage: python3 app/tests/codex_inject_items.py /path/to/codex
 
 A local HTTP server plays the Responses provider and records each request's
 input. The fixture fails if any of the behaviours above changes.

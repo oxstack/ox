@@ -3,13 +3,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
-out="$root/desktop/dist"
-build="${CARGO_TARGET_DIR:-$root/desktop/target}"
+out="$root/app/dist"
+build="${CARGO_TARGET_DIR:-$root/app/target}"
 export CARGO_TARGET_DIR="$build"
 # Arguments go to this one build. CI passes "-p ox-desk-probe" so the probe
 # links the ox-desk-core the package ships; built on its own, cargo resolves
 # the shared crates' features differently and compiles ox-desk-core again.
-cargo build --release --locked --manifest-path desktop/Cargo.toml -p ox-desktop -p ox-host "$@"
+cargo build --release --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host "$@"
 cargo build --release --locked --bin ox
 mkdir -p "$out"
 stage=$(mktemp -d)
@@ -33,23 +33,23 @@ case "$(uname -s)" in
                 suffix=''
                 if [ "$scale" -eq 2 ]; then suffix='@2x'; fi
                 pixels=$((size * scale))
-                sips -s format png -z "$pixels" "$pixels" desktop/packaging/ox-desktop.png \
+                sips -s format png -z "$pixels" "$pixels" app/packaging/ox-desktop.png \
                     --out "$iconset/icon_${size}x${size}$suffix.png" >/dev/null
             done
         done
         iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/OX.icns"
-        cp desktop/packaging/Info.plist "$bundle/Contents/"
+        cp app/packaging/Info.plist "$bundle/Contents/"
         cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$bundle/Contents/MacOS/"
         plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$bundle/Contents/Info.plist"
         plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$bundle/Contents/Info.plist"
         plutil -lint "$bundle/Contents/Info.plist"
-        desktop/ci/macos-sign.sh "$bundle"
+        app/ci/macos-sign.sh "$bundle"
         ditto -c -k --keepParent "$bundle" "$out/ox-desktop-macos-$arch.zip"
         ;;
     Linux)
         mkdir "$stage/ox-desktop"
         cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$stage/ox-desktop/"
-        cp desktop/packaging/dev.ox.desktop.desktop desktop/packaging/ox-desktop.png "$stage/ox-desktop/"
+        cp app/packaging/dev.ox.desktop.desktop app/packaging/ox-desktop.png "$stage/ox-desktop/"
         (cd "$stage/ox-desktop" && ldd ./ox-desktop && ldd ./ox-host && ldd ./ox) > "$stage/linked"
         if grep -q 'not found' "$stage/linked"; then cat "$stage/linked" >&2; exit 1; fi
         awk '/=>/ {print $1}' "$stage/linked" | LC_ALL=C sort -u > "$stage/ox-desktop/shared-libraries.txt"

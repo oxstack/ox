@@ -326,7 +326,7 @@ id = "claude-sonnet-5"
                            stdin=subprocess.DEVNULL, timeout=HOLD_SECONDS + 180, check=True)
             if host_bin := os.environ.get("OX_TEST_HOST_BIN"):
                 from contextlib import closing
-                sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2] / "desktop" / "tests"))
+                sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2] / "app" / "tests"))
                 from host_fixture import session_host
                 from host_codex_interrupt import ready
                 from host_stock_session import Client

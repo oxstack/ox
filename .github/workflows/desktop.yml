@@ -63,7 +63,7 @@ env:
   OX_BUILD_VERSION: ${{ inputs.build_version || '' }}
   CARGO_INCREMENTAL: '0'
   CARGO_BUILD_JOBS: '3'
-  CARGO_TARGET_DIR: desktop/target
+  CARGO_TARGET_DIR: app/target
   CARGO_PROFILE_RELEASE_STRIP: symbols
 jobs:
   package:
@@ -89,12 +89,12 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/release
-            !desktop/target/release/incremental
-            !desktop/target/release/ox
-            !desktop/target/release/ox-desktop
-            !desktop/target/release/ox-host
-          key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('desktop/Cargo.lock', 'Cargo.lock') }}
+            app/target/release
+            !app/target/release/incremental
+            !app/target/release/ox
+            !app/target/release/ox-desktop
+            !app/target/release/ox-host
+          key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             ox-desktop-v1-${{ matrix.runner }}-rust1.100-
       - name: Install Rust
@@ -105,7 +105,7 @@ jobs:
         id: apt-image
         if: runner.os == 'Linux'
         run: |
-          python3 -m unittest discover -s desktop/ci -p test_apt_archives.py
+          python3 -m unittest discover -s app/ci -p test_apt_archives.py
           echo "version=${ImageVersion}-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Restore downloaded Ubuntu package archives
         id: apt-cache
@@ -113,13 +113,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ox-package-debs/*.deb
-          key: ox-apt-v1-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('desktop/ci/linux-deps.sh', 'desktop/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
+          key: ox-apt-v1-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('app/ci/linux-deps.sh', 'app/ci/apt_archives.py', '.github/workflows/desktop.yml') }}-${{ steps.apt-image.outputs.version }}
           restore-keys: ox-apt-v1-${{ matrix.runner }}-${{ runner.arch }}-
       - name: Install Linux development libraries
         if: runner.os == 'Linux'
         env:
           OX_CACHE_PACKAGE_DEBS: '1'
-        run: desktop/ci/linux-deps.sh bubblewrap imagemagick tesseract-ocr fonts-dejavu-core sway grim wtype wl-clipboard fcitx5 fcitx5-chinese-addons dbus-daemon python3-dbus python3-gi
+        run: app/ci/linux-deps.sh bubblewrap imagemagick tesseract-ocr fonts-dejavu-core sway grim wtype wl-clipboard fcitx5 fcitx5-chinese-addons dbus-daemon python3-dbus python3-gi
       - name: Save current Ubuntu archives for subsequent builds
         if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -138,18 +138,18 @@ jobs:
       # This job compiles three times and no more: every test of the workspace
       # (here), what ships together with the probe tools (package.sh), and the
       # ox relay, which is a separate workspace. The scripts below take their
-      # test executables from OX_TEST_ARTIFACTS (desktop/ci/test-bin.sh)
+      # test executables from OX_TEST_ARTIFACTS (app/ci/test-bin.sh)
       # instead of asking cargo for one package at a time, which resolves
       # features differently and compiled the same crates again.
       - name: Build every desktop test once
         run: |
-          cargo test --workspace --locked --release --manifest-path desktop/Cargo.toml --no-run \
+          cargo test --workspace --locked --release --manifest-path app/Cargo.toml --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/desktop-tests.json"
           echo "OX_TEST_ARTIFACTS=$RUNNER_TEMP/desktop-tests.json" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked --release --manifest-path desktop/Cargo.toml
+      - run: cargo test --workspace --locked --release --manifest-path app/Cargo.toml
       # The shipped binaries are a build of their own: the test build above
       # turns on test-only features (ox-host-web's fixture transport).
-      - run: desktop/package.sh -p ox-desk-probe
+      - run: app/package.sh -p ox-desk-probe
       - name: Build and verify the macOS drag-to-install image
         if: runner.os == 'macOS'
         run: |
@@ -164,23 +164,23 @@ jobs:
           python3 -m venv "$work/venv"
           "$work/venv/bin/pip" install dmgbuild==2.0.0 ds_store==1.3.4 mac_alias==2.2.4
           archive="ox-desktop-macos-$(uname -m)"
-          ditto -x -k "desktop/dist/$archive.zip" "$work/app"
-          "$work/venv/bin/dmgbuild" -s desktop/packaging/dmg-settings.py \
-            -D "app=$work/app/OX Desktop.app" -D "background=$PWD/desktop/packaging/dmg-background.png" \
-            'OX Desktop' "desktop/dist/$archive.dmg"
-          desktop/ci/macos-dmg.sh "desktop/dist/$archive.dmg"
-          (cd desktop/dist && shasum -a 256 "$archive.dmg" > "$archive.dmg.sha256")
+          ditto -x -k "app/dist/$archive.zip" "$work/app"
+          "$work/venv/bin/dmgbuild" -s app/packaging/dmg-settings.py \
+            -D "app=$work/app/OX Desktop.app" -D "background=$PWD/app/packaging/dmg-background.png" \
+            'OX Desktop' "app/dist/$archive.dmg"
+          app/ci/macos-dmg.sh "app/dist/$archive.dmg"
+          (cd app/dist && shasum -a 256 "$archive.dmg" > "$archive.dmg.sha256")
       - name: Exercise gateway service lifecycle with the packaged host
-        run: python3 desktop/tests/host_service.py desktop/target/release/ox desktop/target/release/ox-host
+        run: python3 app/tests/host_service.py app/target/release/ox app/target/release/ox-host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ox-desktop-${{ matrix.runner }}
-          path: desktop/dist/ox-desktop-*
+          path: app/dist/ox-desktop-*
           if-no-files-found: error
           compression-level: 0
       - name: Package matching performance tools
         id: probe
-        run: tar -czf "$RUNNER_TEMP/desktop-probe.tar.gz" -C desktop/target/release ox-desk-probe fake-app-server fake-claude
+        run: tar -czf "$RUNNER_TEMP/desktop-probe.tar.gz" -C app/target/release ox-desk-probe fake-app-server fake-claude
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: probe-${{ matrix.runner }}
@@ -201,20 +201,20 @@ jobs:
       - name: Verify the workbench against floor and current stock Codex
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
-        run: desktop/ci/protocol.sh
+          OX_TEST_OX_BIN: ${{ github.workspace }}/app/target/release/ox
+        run: app/ci/protocol.sh
       - name: Exercise Claude subscription and relay sessions in the stock CLI and workbench
-        run: desktop/ci/claude-protocol.sh desktop/target/release/ox
+        run: app/ci/claude-protocol.sh app/target/release/ox
       - name: Open the packaged Linux app on X11
         if: runner.os == 'Linux'
-        run: xvfb-run -a desktop/tests/packaged-window.sh desktop/dist/*.tar.gz
+        run: xvfb-run -a app/tests/packaged-window.sh app/dist/*.tar.gz
       - name: Prepare isolated Linux window tests
         id: window-tests
         if: runner.os == 'Linux' && !cancelled() && steps.probe.outcome == 'success'
         run: |
           verification=$(mktemp -d)
-          tar -xzf desktop/dist/*.tar.gz -C "$verification"
-          claude_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))["claude"]["minimum_version"])')
+          tar -xzf app/dist/*.tar.gz -C "$verification"
+          claude_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("app/gate.toml", "rb"))["claude"]["minimum_version"])')
           npm install --prefix "$verification" --no-audit --no-fund "@openai/codex@latest" "@anthropic-ai/claude-code@$claude_floor"
           echo "dir=$verification" >> "$GITHUB_OUTPUT"
       - name: Exercise the packaged local terminal and Tailscale permission recovery
@@ -222,12 +222,12 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
       - name: Prepare matched headless Chromium and ChromeDriver
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         id: browser
-        run: desktop/ci/browser-runtime.sh
+        run: app/ci/browser-runtime.sh
       - name: Exercise the mobile PWA and signed native desktop client
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
@@ -236,37 +236,37 @@ jobs:
         run: |
           export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
           export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
-          desktop/ox-host-web/tests/check.sh
+          app/ox-host-web/tests/check.sh
       - name: Exercise desktop continuity through the packaged host
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/host_continuity_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/host_continuity_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/claude"
       - name: Exercise concurrent stock sessions in the packaged Linux window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/concurrent_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/concurrent_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
       - name: Exercise Codex and Claude together in the packaged Linux workbench
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/mixed_runtime_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/mixed_runtime_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex" "$FIXTURE/node_modules/.bin/claude" \
             --failure-image "$RUNNER_TEMP/mixed-runtime-window.png"
-          xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/native_catalog_window.py \
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 app/tests/native_catalog_window.py \
             "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex" "$FIXTURE/node_modules/.bin/claude" \
             --failure-image "$RUNNER_TEMP/native-catalog-window.png"
       - name: Exercise keyboard and IME in the packaged Wayland window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
-        run: python3 desktop/tests/keyboard_window.py "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
+        run: python3 app/tests/keyboard_window.py "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/codex"
       - name: Measure packaged rendering, interaction and secure entry
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
@@ -274,7 +274,7 @@ jobs:
         run: |
           # The simulated disconnect must reach the normal recovery screen for an installed CLI.
           export PATH="$FIXTURE/node_modules/.bin:$PATH"
-          xvfb-run -a -s '-screen 0 1280x900x24' desktop/target/release/ox-desk-probe gate \
+          xvfb-run -a -s '-screen 0 1280x900x24' app/target/release/ox-desk-probe gate \
             --app "$FIXTURE/ox-desktop/ox-desktop" --ox "$FIXTURE/ox-desktop/ox" \
             --scenarios G4,G6,G7,G8,G9,G10,G11,G12,reconnect,navigation,layout,remote-access --out "$RUNNER_TEMP/desktop-gate.json"
       - name: Measure packaged restored-thread launch milestones
@@ -282,7 +282,7 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          xvfb-run -a -s '-screen 0 1280x900x24' desktop/target/release/ox-desk-probe gate \
+          xvfb-run -a -s '-screen 0 1280x900x24' app/target/release/ox-desk-probe gate \
             --app "$FIXTURE/ox-desktop/ox-desktop" --ox "$FIXTURE/ox-desktop/ox" \
             --scenarios restore-thread --restore-samples 1 --out "$RUNNER_TEMP/restore-thread.json"
       - name: Measure packaged Claude sessions on native Linux Wayland
@@ -290,8 +290,8 @@ jobs:
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
-          dbus-run-session -- desktop/ci/wayland-smoke.sh --run \
-            desktop/target/release/ox-desk-probe gate --wayland --scenarios claude \
+          dbus-run-session -- app/ci/wayland-smoke.sh --run \
+            app/target/release/ox-desk-probe gate --wayland --scenarios claude \
             --app "$FIXTURE/ox-desktop/ox-desktop" --ox "$FIXTURE/ox-desktop/ox" \
             --out "$RUNNER_TEMP/claude-gate.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -315,10 +315,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           verification=$(mktemp -d)
-          env HOME="$verification" OX_INSTALL_DIR="$verification/bin" OX_INSTALL_BASE_URL="file://$PWD/desktop/dist" sh install.sh --desktop
+          env HOME="$verification" OX_INSTALL_DIR="$verification/bin" OX_INSTALL_BASE_URL="file://$PWD/app/dist" sh install.sh --desktop
           codesign --verify --strict --deep "$verification/Applications/OX Desktop.app"
           set -o pipefail
-          swift desktop/tests/packaged-window.swift "$verification/Applications/OX Desktop.app" | tee "$RUNNER_TEMP/mac-window.log"
+          swift app/tests/packaged-window.swift "$verification/Applications/OX Desktop.app" | tee "$RUNNER_TEMP/mac-window.log"
           if grep -q 'mapped its project window' "$RUNNER_TEMP/mac-window.log"; then
             echo 'visible=true' >> "$GITHUB_OUTPUT"
           else
@@ -333,8 +333,8 @@ jobs:
         env:
           PACKAGED_GUI: ${{ steps.mac-window.outputs.binary }}
         run: |
-          swiftc desktop/tests/gate-key.swift -o "$RUNNER_TEMP/gate-key"
-          desktop/target/release/ox-desk-probe gate --scenarios G14 --app "$PACKAGED_GUI" \
+          swiftc app/tests/gate-key.swift -o "$RUNNER_TEMP/gate-key"
+          app/target/release/ox-desk-probe gate --scenarios G14 --app "$PACKAGED_GUI" \
             --mac-key-driver "$RUNNER_TEMP/gate-key" --out "$RUNNER_TEMP/desktop-gate.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'macOS' && !cancelled()
@@ -355,11 +355,11 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
-            desktop/target/release
-            !desktop/target/release/incremental
-            !desktop/target/release/ox
-            !desktop/target/release/ox-desktop
-            !desktop/target/release/ox-host
+            app/target/release
+            !app/target/release/incremental
+            !app/target/release/ox
+            !app/target/release/ox-desktop
+            !app/target/release/ox-host
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
   sign-macos:
@@ -386,7 +386,7 @@ jobs:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
-        run: desktop/ci/macos-keychain.sh
+        run: app/ci/macos-keychain.sh
       - name: Sign, notarize and staple each architecture
         id: sign
         env:
@@ -406,7 +406,7 @@ jobs:
             esac
             image="${archive%.zip}.dmg"
             (cd "${archive%/*}" && shasum -a 256 --check "${archive##*/}.sha256" "${image##*/}.sha256")
-            desktop/ci/macos-notarize.sh "$archive" "$image" "$RUNNER_TEMP/signed/$runner"
+            app/ci/macos-notarize.sh "$archive" "$image" "$RUNNER_TEMP/signed/$runner"
             echo "${runner}=true" >> "$GITHUB_OUTPUT"
             found=$((found + 1))
           done < <(find "$RUNNER_TEMP/packaged" -name 'ox-desktop-macos-*.zip' | sort)
@@ -466,4 +466,4 @@ jobs:
         run: echo "::notice title=Clean-account install skipped::package (${{ matrix.runner }}) produced no package; see that job."
       - name: Install, restart, crash, upgrade and uninstall as a new account
         if: steps.package.outcome == 'success'
-        run: sh desktop/tests/host_clean_account.sh "$RUNNER_TEMP/dist"
+        run: sh app/tests/host_clean_account.sh "$RUNNER_TEMP/dist"

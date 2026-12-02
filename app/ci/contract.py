@@ -34,9 +34,9 @@ def dependency_names(manifest, package):
     return {packages[p] for p in seen}
 
 
-for manifest, package in [("Cargo.toml", "ox"), ("desktop/Cargo.toml", "ox-desk-core"),
-                          ("desktop/Cargo.toml", "ox-desk-probe"),
-                          *(("desktop/Cargo.toml", name) for name in ("ox-host", "ox-host-service", "ox-host-web", "ox-host-protocol", "ox-pty"))]:
+for manifest, package in [("Cargo.toml", "ox"), ("app/Cargo.toml", "ox-desk-core"),
+                          ("app/Cargo.toml", "ox-desk-probe"),
+                          *(("app/Cargo.toml", name) for name in ("ox-host", "ox-host-service", "ox-host-web", "ox-host-protocol", "ox-pty"))]:
     gpui = sorted(n for n in dependency_names(manifest, package) if n.startswith("gpui"))
     if gpui:
         raise SystemExit(f"{package} unexpectedly depends on {gpui}")
@@ -48,7 +48,7 @@ if any(p.startswith(("ox-host", "ox-desk", "ox-pty")) for p in gateway):
 # Resolve just the small admin client. Workspace-wide cargo metadata unifies it
 # with the daemon's separate server feature and would falsely include the web stack.
 web_client = subprocess.check_output([
-    "cargo", "tree", "--locked", "--manifest-path", str(repo / "desktop/ox-host-web/Cargo.toml"),
+    "cargo", "tree", "--locked", "--manifest-path", str(repo / "app/ox-host-web/Cargo.toml"),
     "-p", "ox-host-web", "--no-default-features", "-e", "normal", "--prefix", "none", "-f", "{p}",
 ], text=True)
 if re.search(r"^(?:axum|tokio|web-push-native|ox-desk-core) v", web_client, re.M):
@@ -57,8 +57,8 @@ if re.search(r"^(?:axum|tokio|web-push-native|ox-desk-core) v", web_client, re.M
 parser = argparse.ArgumentParser()
 parser.add_argument("--final", action="store_true")
 final = parser.parse_args().final
-desktop = repo / "desktop"
-metadata = metadata_for("desktop/Cargo.toml")
+desktop = repo / "app"
+metadata = metadata_for("app/Cargo.toml")
 assert Path(metadata["workspace_root"]) == desktop and (desktop / "Cargo.lock").is_file()
 app_manifest = tomllib.loads((desktop / "ox-desktop/Cargo.toml").read_text())
 obsolete = {"tokio", "async-channel", "anyhow"} & app_manifest["dependencies"].keys()

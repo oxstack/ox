@@ -9,7 +9,7 @@
 # runner's own logged-in user with a brand-new, empty home directory. That is
 # how a real Mac user installs OX: from a logged-in desktop session.
 #
-# Usage: desktop/tests/host_clean_account.sh DIST_DIR
+# Usage: app/tests/host_clean_account.sh DIST_DIR
 #   DIST_DIR holds the packaged ox-desktop-* archive and its .sha256.
 #
 # Checks:

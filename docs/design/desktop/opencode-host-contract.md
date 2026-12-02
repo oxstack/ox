@@ -5,7 +5,7 @@ The hosted implementation uses the HTTP session API in stock OpenCode. The initi
 ## Initial contract verification
 
 ```sh
-python3 desktop/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
+python3 app/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
 ```
 
 The fixture starts the real OpenCode server and passes an OX alias through the Rust gateway to a temporary Messages provider. It uses isolated Git repositories, local authentication, and synthetic credentials. Run a fixed CI reference alongside the upstream stable release and record the supplied version.
@@ -29,7 +29,7 @@ The stock binary also advertises ACP. In the tested 1.19.6 implementation, ACP l
 The adapter lives in the host package and reuses its existing blocking HTTP transport and OX's shared bounded SSE parser. It prepares separate cache, config, data, and state directories for each canonical owner. It takes the loopback address and authentication secret from the caller that started the child. Before accepting requests, it checks the health, status and permission responses, confirms the server requires authentication, and compares the native project, config and state paths with the owner's profile.
 
 ```sh
-cargo test --locked --manifest-path desktop/Cargo.toml -p ox-host --lib
+cargo test --locked --manifest-path app/Cargo.toml -p ox-host --lib
 ```
 
 The unit tests exercise authenticated routes against a bounded loopback fixture. They cover owner partitioning, wrong-owner rejection, prompt model binding, history cursors, scoped SSE, and the cancellation fence after an ambiguous error. The stock fixture separately verifies the wire contract and reported paths on Linux.
@@ -41,7 +41,7 @@ The unit tests exercise authenticated routes against a bounded loopback fixture.
 The helper reports the actual loopback listener and fresh Basic password over a private inherited Unix socket. The adapter attests the project and profile and verifies the API responses it needs. Closing the control peer asks OpenCode to dispose its instances, including tracked tool processes in separate groups. The final fallback reaps the helper's private group. The route controller reconciles ownership and cancellation state across host restarts.
 
 ```sh
-python3 desktop/tests/opencode_host_bootstrap.py /path/to/opencode /path/to/ox
+python3 app/tests/opencode_host_bootstrap.py /path/to/opencode /path/to/ox
 ```
 
 The Linux fixture occupies OpenCode's default TCP port, verifies the selected profile and authentication, rejects a duplicate launch, and checks the approved Bash process for inherited provider credentials. It then closes the owner socket with an active detached tool and verifies all three processes exit. A helper or stock process killed before it can dispose its instances is a separate abrupt-failure case. The local enrollment and device rollout are covered in the [route controller design](opencode-host-runtime.md).

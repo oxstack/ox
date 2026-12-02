@@ -1,7 +1,7 @@
 """Verify the stock OpenCode server contract used by a future OX hosted adapter.
 
 Run with an installed stock binary and a built OX gateway.
-python3 desktop/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
+python3 app/tests/opencode_host_contract.py /path/to/opencode /path/to/ox
 """
 
 import argparse

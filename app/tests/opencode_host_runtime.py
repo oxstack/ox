@@ -1,7 +1,7 @@
 """Verify the host-owned controller with stock OpenCode and a local fixture.
 
-Build `cargo test --manifest-path desktop/Cargo.toml -p ox-host --test opencode_stock_runtime --no-run`.
-Run `python3 desktop/tests/opencode_host_runtime.py STOCK OX TEST_BINARY` with its reported executable.
+Build `cargo test --manifest-path app/Cargo.toml -p ox-host --test opencode_stock_runtime --no-run`.
+Run `python3 app/tests/opencode_host_runtime.py STOCK OX TEST_BINARY` with its reported executable.
 """
 
 import argparse

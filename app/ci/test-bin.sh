@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the path of one test executable of the desktop workspace.
-#   Usage: desktop/ci/test-bin.sh TARGET CARGO-ARGS...
+#   Usage: app/ci/test-bin.sh TARGET CARGO-ARGS...
 # TARGET is cargo's name for the target: an integration test
 # (contract_protocol), a library (ox_host_web) or a binary (ox-desktop).
 #
@@ -22,7 +22,7 @@ pick() {
 if [[ -n "${OX_TEST_ARTIFACTS:-}" ]]; then
     executable=$(pick < "$OX_TEST_ARTIFACTS")
 else
-    executable=$(cargo test --no-run --locked --manifest-path "$root/desktop/Cargo.toml" \
+    executable=$(cargo test --no-run --locked --manifest-path "$root/app/Cargo.toml" \
         --message-format=json-render-diagnostics "$@" | pick)
 fi
 # Exactly one path: no answer, or two targets of one name, both fail here.

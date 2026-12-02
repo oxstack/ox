@@ -19,7 +19,7 @@ in the stock client's journal were not rewritten (prefix check).
 
 To add a case: write `def case_x(ctx)` and add a row to CASES.
 
-Usage: python3 desktop/tests/host_interruptions.py /path/to/ox-host /path/to/ox /path/to/claude [case ...]
+Usage: python3 app/tests/host_interruptions.py /path/to/ox-host /path/to/ox /path/to/claude [case ...]
 """
 from contextlib import ExitStack
 import base64

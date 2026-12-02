@@ -1,5 +1,5 @@
 // The activity line: what the agent is doing, as a tiny pixel scene and plain words.
-// Mirrors desktop/ox-desktop/src/activity/scene.rs: same triggers, labels and sprites.
+// Mirrors app/ox-desktop/src/activity/scene.rs: same triggers, labels and sprites.
 // One timer, at most 8 fps, and none while the page is hidden or motion is reduced.
 
 export const LABELS = {

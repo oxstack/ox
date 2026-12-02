@@ -13,7 +13,7 @@ die() {
     exit 1
 }
 
-mobile=desktop/ox-mobile
+mobile=app/ox-mobile
 pilot="$mobile/android/fcm-pilot"
 
 for script in "$mobile/build-android.sh" "$mobile/build-android-fcm.sh" "$mobile/check-android-fcm.sh"; do

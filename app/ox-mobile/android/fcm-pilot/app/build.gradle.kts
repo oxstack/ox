@@ -11,7 +11,7 @@ plugins {
 
 fun requiredProperty(name: String): String =
     providers.gradleProperty(name).orNull
-        ?: throw GradleException("missing -P$name; run desktop/ox-mobile/build-android-fcm.sh")
+        ?: throw GradleException("missing -P$name; run app/ox-mobile/build-android-fcm.sh")
 
 val abi = requiredProperty("ox.abi")
 val nativeLibsDir = requiredProperty("ox.jniLibsDir")

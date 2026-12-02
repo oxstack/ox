@@ -6,7 +6,7 @@ from the `_meta.threadId` of each tools/call. Codex 0.171.0 sets it in
 fixture checks the installed binary. Without it the host refuses every parent
 call on a route with several running sessions.
 
-Usage: python3 desktop/tests/codex_thread_meta.py /path/to/codex
+Usage: python3 app/tests/codex_thread_meta.py /path/to/codex
 
 One HTTP server plays both the Responses provider and a streamable-HTTP MCP
 server. The provider asks the model to call mcp__capture__probe once per

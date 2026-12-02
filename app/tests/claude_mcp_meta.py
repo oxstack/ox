@@ -12,7 +12,7 @@ host-owned worker the launch starts. After the terminal exits,
 `ox claude --resume <uuid>` reclaims those workers. This fixture checks the
 two stock behaviours that design relies on.
 
-Usage: python3 desktop/tests/claude_mcp_meta.py /path/to/claude
+Usage: python3 app/tests/claude_mcp_meta.py /path/to/claude
 
 One HTTP server plays both the Messages API and a streamable-HTTP MCP server.
 The provider asks the model to call mcp__capture__probe once. The fixture

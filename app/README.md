@@ -144,7 +144,7 @@ Install stock Codex or Claude Code for each route you intend to use. A desktop l
 To install a checked workflow artifact locally, download and unzip the GitHub artifact for your platform. From this checkout, point the installer at the directory containing the Linux tarball or macOS ZIP and its sibling `.sha256` file.
 
 ```sh
-OX_INSTALL_BASE_URL="file://$PWD/desktop/dist" sh install.sh --desktop
+OX_INSTALL_BASE_URL="file://$PWD/app/dist" sh install.sh --desktop
 ox desktop ~/Work/my-project
 ```
 
@@ -153,32 +153,32 @@ ox desktop ~/Work/my-project
 Install Rust 1.100 or later. On macOS, install Xcode and the Metal toolchain. On Linux, install the native development libraries listed in the [desktop workflow](../.github/workflows/desktop.yml). From the repository root:
 
 ```sh
-desktop/package.sh
+app/package.sh
 ```
 
-The host-native archive appears in `desktop/dist`. To run a development build, build the app, host and gateway in the same target directory:
+The host-native archive appears in `app/dist`. To run a development build, build the app, host and gateway in the same target directory:
 
 ```sh
-cargo build --locked --bin ox --target-dir desktop/target
-cargo build --locked --manifest-path desktop/Cargo.toml -p ox-host -p ox-desktop
-./desktop/target/debug/ox desktop .
+cargo build --locked --bin ox --target-dir app/target
+cargo build --locked --manifest-path app/Cargo.toml -p ox-host -p ox-desktop
+./app/target/debug/ox desktop .
 ```
 
-Run desktop tests with `cargo test --workspace --locked --manifest-path desktop/Cargo.toml`.
+Run desktop tests with `cargo test --workspace --locked --manifest-path app/Cargo.toml`.
 
 The desktop workflow attaches the matching performance probe alongside each application package. Use the probe from the same commit to reproduce the [performance measurements](../docs/design/desktop/gate-report.md). The [stock Codex checks](../docs/design/desktop/codex-notes.md) cover billing-route isolation, worker directories, approvals and session recovery.
 
 To run the stock-client integration tests, point the fixture at your built OX and installed Codex binaries. For a mise installation, use `mise which codex` to resolve the binary outside the test home. The fixture runs in temporary homes and sends inference requests to local test servers.
 
 ```sh
-OX_TEST_OX_BIN="$PWD/desktop/target/debug/ox" CODEOX_TEST_CODEX_BIN="$(command -v codex)" \
-  cargo test --locked --manifest-path desktop/Cargo.toml views::workbench::tests::stock_session -- --ignored --exact
+OX_TEST_OX_BIN="$PWD/app/target/debug/ox" CODEOX_TEST_CODEX_BIN="$(command -v codex)" \
+  cargo test --locked --manifest-path app/Cargo.toml views::workbench::tests::stock_session -- --ignored --exact
 ```
 
 On Linux, `keyboard_window.py` starts a private Sway compositor, D-Bus session and fcitx5 Pinyin input method. It exercises the packaged GUI against stock Codex and a loopback provider. Install Sway, wtype, wl-clipboard, fcitx5 with Pinyin, D-Bus, busctl and the Vulkan driver used by GPUI.
 
 ```sh
-python3 desktop/tests/keyboard_window.py desktop/target/debug/ox-desktop "$(mise which codex)"
+python3 app/tests/keyboard_window.py app/target/debug/ox-desktop "$(mise which codex)"
 ```
 
 Append `--gtk-drop` to drag a PNG from a GTK 3 window into the composer. Install the Python GObject bindings for GTK 3 and build `ox-desk-probe` beside the GUI. If the probe lives elsewhere, use `--gtk-drop /path/to/ox-desk-probe`.

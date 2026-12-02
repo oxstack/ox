@@ -2,7 +2,7 @@
 # Sign the standalone macOS `ox` release binary with Developer ID, notarize it
 # and rebuild its archives and checksums.
 #
-# Usage: desktop/ci/macos-sign-cli.sh INPUT_DIR VERSION TARGET OUTPUT_DIR
+# Usage: app/ci/macos-sign-cli.sh INPUT_DIR VERSION TARGET OUTPUT_DIR
 #   INPUT_DIR holds the release job's ox-VERSION-TARGET executable.
 #   OX_CODESIGN_IDENTITY, OX_CODESIGN_KEYCHAIN, OX_SIGNING_TEAM: from macos-keychain.sh
 #

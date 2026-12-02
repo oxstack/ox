@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sign "OX Desktop.app" from the inside out with the hardened runtime.
 #
-# Usage: desktop/ci/macos-sign.sh BUNDLE
+# Usage: app/ci/macos-sign.sh BUNDLE
 #   OX_CODESIGN_IDENTITY  identity to sign with; unset or "-" signs ad hoc
 #   OX_CODESIGN_KEYCHAIN  keychain that holds the identity (optional)
 #

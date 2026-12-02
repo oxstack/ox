@@ -5,7 +5,7 @@ This record follows the implementation slices in order. For current packaging an
 The prototype keeps just the generic phase and optional start time in the
 Live Activity state.
 
-- Eleven contract tests passed with `desktop/ox-mobile/live-activity/scripts/check.sh`.
+- Eleven contract tests passed with `app/ox-mobile/live-activity/scripts/check.sh`.
   A synthetic test field named `prompt` caused the state contract test to fail.
 - Five Swift model tests passed on Linux with Swift 6.4.4-dev and
   `swift test --build-system native --jobs 3`. The model tests cover encoded
@@ -41,7 +41,7 @@ session preview below adds the Rust one.
 
 Checked on this Linux host:
 
-- `bash -n desktop/ox-mobile/build.sh` and `sh -n` on the new symbol checker.
+- `bash -n app/ox-mobile/build.sh` and `sh -n` on the new symbol checker.
 - All 23 contract tests pass. Four of them inspect the opt-in `build.sh`
   wiring and prove the default link takes no bridge inputs; two run the symbol
   checker on C binaries; the stale/bridge/widget/plist checks are unchanged.
@@ -74,7 +74,7 @@ Checked on this Linux host:
   copied before dispatch, that the C functions only submit to the dispatcher,
   that the dispatcher keeps one pending request and awaits each handler call,
   and that its request cases mirror start/update/end.
-- `bash -n desktop/ox-mobile/build.sh` still parses. The opt-in glob
+- `bash -n app/ox-mobile/build.sh` still parses. The opt-in glob
   `Sources/OXSessionLiveActivity/*.swift` picks up the new dispatcher file, so
   `build.sh` needs no change.
 
@@ -84,11 +84,11 @@ compiled. Recommended checks on a host with Swift:
 
 ```sh
 # Platform-neutral dispatcher ordering tests (Linux Swift or macOS).
-cd desktop/ox-mobile/live-activity
+cd app/ox-mobile/live-activity
 swift test --build-system native --jobs 3
 
 # Apple type-check and link of the shim against the existing bridge.
-OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios-sim
 ```
 
 The second command compiles `OXSessionActivity`, `OXSessionLiveActivity`
@@ -99,7 +99,7 @@ concurrency checking and the `@_cdecl` signatures on Apple Swift.
 ## Session preview call site (this slice)
 
 The opt-in simulator build now passes `--features live-activity` to the Rust
-`ox-mobile` build. `desktop/ox-mobile/src/live_activity.rs` is the only call
+`ox-mobile` build. `app/ox-mobile/src/live_activity.rs` is the only call
 site: the conversation screen has an explicit in-memory control, the phase
 comes from the replica's active turn or a matching pending ask, and only
 `running`/`needs_approval` plus a start time cross the C header. Leaving the

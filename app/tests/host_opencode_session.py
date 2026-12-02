@@ -1,7 +1,7 @@
 """Exercise a host-owned OpenCode session through the authenticated OX socket.
 
 Run with stock OpenCode, a built OX gateway, and a built OX session host.
-python3 desktop/tests/host_opencode_session.py STOCK OX OX_HOST
+python3 app/tests/host_opencode_session.py STOCK OX OX_HOST
 """
 
 import argparse

@@ -270,7 +270,7 @@ session and respects inherited worker limits and the host’s starting policy.
 [`live-activity/`](live-activity/) is a private WidgetKit/ActivityKit
 prototype for a generic lock-screen and Dynamic Island status view. The default
 build and TestFlight package omit the prototype. On a Darwin
-simulator, `OX_LIVE_ACTIVITY=1 desktop/ox-mobile/build.sh aarch64-apple-ios-sim`
+simulator, `OX_LIVE_ACTIVITY=1 app/ox-mobile/build.sh aarch64-apple-ios-sim`
 builds an app bundle with the extension in a separate output directory and
 links the app-side ActivityKit bridge and its C shim into the app binary. That
 build also enables the Rust `live-activity` Cargo feature, which adds one
@@ -308,9 +308,9 @@ from the OX checkout root:
 rustup target add x86_64-linux-android
 export ANDROID_HOME=/absolute/path/to/android-sdk
 export JAVA_HOME=/absolute/path/to/jdk
-desktop/ox-mobile/build-android.sh x86_64-linux-android
+app/ox-mobile/build-android.sh x86_64-linux-android
 "$ANDROID_HOME/platform-tools/adb" install -r \
-  desktop/ox-mobile/target/x86_64-linux-android/OXMobile-debug.apk
+  app/ox-mobile/target/x86_64-linux-android/OXMobile-debug.apk
 "$ANDROID_HOME/platform-tools/adb" shell am start \
   -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity
 ```
@@ -343,7 +343,7 @@ to an integer greater than the previous release's code when building locally.
 
 ```sh
 OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
-  desktop/ox-mobile/build-android.sh aarch64-linux-android --unsigned
+  app/ox-mobile/build-android.sh aarch64-linux-android --unsigned
 ```
 
 On the signing machine, set `OX_ANDROID_SIGNING_KEYSTORE`,
@@ -356,8 +356,8 @@ The signing machine uses an installed Android SDK Build Tools set that supports
 APK signing and 16 KiB alignment.
 
 ```sh
-desktop/ox-mobile/sign-android-apk.sh \
-  desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.apk OXMobile.apk
+app/ox-mobile/sign-android-apk.sh \
+  app/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.apk OXMobile.apk
 ```
 
 The signer verifies that the APK is non-debuggable, checks 16 KiB alignment,
@@ -384,12 +384,12 @@ part of the checkout or git; pass it by absolute path from outside the repo:
 
 ```sh
 export OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json
-desktop/ox-mobile/build-android-fcm.sh x86_64-linux-android
+app/ox-mobile/build-android-fcm.sh x86_64-linux-android
 ```
 
 The script first rebuilds the normal APK with `build-android.sh`, so the
 no-config path still has to work, then assembles
-`desktop/ox-mobile/target/x86_64-linux-android/OXMobile-fcm-debug.apk`. It
+`app/ox-mobile/target/x86_64-linux-android/OXMobile-fcm-debug.apk`. It
 keeps package `dev.ox.mobile`, the camera and QR activities, minSdk 28,
 targetSdk 36, the keyboard inset adapter,
 `extractNativeLibs`, the 16 KiB zip/ELF alignment and the emoji assets. Only
@@ -400,10 +400,10 @@ as the standard APK:
 
 ```sh
 OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
-  desktop/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
+  app/ox-mobile/build-android-fcm.sh aarch64-linux-android --unsigned
 ```
 
-This writes `desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.apk`
+This writes `app/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.apk`
 with the release Rust library and the same Firebase manifest as the debug
 pilot. Pass that APK to `sign-android-apk.sh` on the separate signing machine.
 The Firebase client JSON is bundled as app configuration. Keep the release
@@ -418,7 +418,7 @@ Android Gradle Plugin 8.13.2, `google-services` 4.4.4 and
 `FirebaseMessaging.register()`/`unregister()` and
 `FirebaseMessagingService.onRegistered(String)`; the 24.1.2 and 25.0.0
 artifacts expose only `getToken()`/`onNewToken()`. Caches live under
-`desktop/ox-mobile/target/`, not `/tmp`. A relative
+`app/ox-mobile/target/`, not `/tmp`. A relative
 `OX_ANDROID_FCM_CACHE` or `OX_ANDROID_FCM_GRADLE_USER_HOME` is created and
 resolved to one absolute directory before Gradle, `TMPDIR` or
 `GRADLE_OPTS` see it, the way `build-android.sh` resolves `CARGO_TARGET_DIR`.
@@ -574,7 +574,7 @@ launching it does not register with Firebase. The Settings opt-in above is the
 only caller of `register()`: it does so explicitly after the user allows
 notifications. No Firebase network request runs during the build or the checks.
 
-`desktop/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
+`app/ox-mobile/check-android-fcm.sh` runs without network or the SDK. It
 rejects checked-in project JSON, service-account keys and signing keys, checks
 the pinned versions, verifies the explicit adapter activation and the
 unchanged no-config build, and verifies with synthetic fixtures that the guard
@@ -599,10 +599,10 @@ Run from the OX checkout root.
 rustup target add aarch64-apple-ios
 export SDKROOT=/absolute/path/to/iPhoneOS27.1.sdk
 export OX_SPIKE_DARWIN_LINKER=/absolute/path/to/toolset/bin/ld64.lld
-desktop/ox-mobile/build.sh aarch64-apple-ios
+app/ox-mobile/build.sh aarch64-apple-ios
 
-probe_app="$PWD/desktop/ox-mobile/target/aarch64-apple-ios/OXGPUIProbe.app"
-ipa="$PWD/desktop/ox-mobile/target/OXGPUIProbe-vphone.ipa"
+probe_app="$PWD/app/ox-mobile/target/aarch64-apple-ios/OXGPUIProbe.app"
+ipa="$PWD/app/ox-mobile/target/OXGPUIProbe-vphone.ipa"
 stage="$(mktemp -d)"
 mkdir "$stage/Payload"
 cp -R "$probe_app" "$stage/Payload/"
@@ -626,8 +626,8 @@ checkout root.
 
 ```sh
 rustup target add aarch64-apple-ios-sim
-desktop/ox-mobile/build.sh aarch64-apple-ios-sim
-xcrun simctl install booted desktop/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app
+app/ox-mobile/build.sh aarch64-apple-ios-sim
+xcrun simctl install booted app/ox-mobile/target/aarch64-apple-ios-sim/OXGPUIProbe.app
 xcrun simctl launch booted com.example.ox.gpui-probe
 ```
 

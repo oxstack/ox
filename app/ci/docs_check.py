@@ -58,7 +58,7 @@ def check(root):
                 if url.scheme or url.netloc:
                     continue
                 # publish-dev substitutes the release download URL in this template.
-                if path == root / "desktop/packaging/macos-download.md" and url.path.startswith("RELEASE_DOWNLOAD/"):
+                if path == root / "app/packaging/macos-download.md" and url.path.startswith("RELEASE_DOWNLOAD/"):
                     continue
                 target = (path.parent / unquote(url.path)).resolve() if url.path else path
                 if not target.exists() or (url.fragment and target in anchors and unquote(url.fragment) not in anchors[target]):

@@ -7,7 +7,7 @@ stdin, collects every root command and alias from its Commands section, and
 fails if any is missing from that list. Hidden commands do not appear in the
 help and may stay in the list.
 
-Usage: claude --help | python3 desktop/tests/claude_subcommands.py src/clients.rs
+Usage: claude --help | python3 app/tests/claude_subcommands.py src/clients.rs
 """
 import re
 import sys
