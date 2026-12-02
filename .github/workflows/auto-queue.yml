@@ -25,8 +25,8 @@ jobs:
     name: Queue when green and reviewed
     # Only the maintainer's own pull requests from this repository get past
     # this line, so a pull request from a fork never starts a job that names
-    # the token. Comments matter only on a pull request and only from the
-    # reviewer, whose summary comment changes when a review starts and ends.
+    # the token. Re-evaluate reviewer summaries and the maintainer's queue
+    # command when those PR comments change.
     if: >-
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.pull_requests[0].number &&
