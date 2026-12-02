@@ -48,9 +48,6 @@ jobs:
     # A cold build and simulator install can consume the old 20-minute budget
     # before the app reaches the smoke checks.
     timeout-minutes: 30
-    env:
-      # TEMPORARY for the stacker PR: line tables so crash reports name the frames.
-      CARGO_PROFILE_IOS_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

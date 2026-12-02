@@ -100,8 +100,12 @@ check_launch() {
 # screen that does not fit the stack.
 failed=()
 collect_crash_reports() {
-  local mode="$1" report
-  sleep 2
+  local mode="$1" report _attempt
+  # ReportCrash can take several seconds to write the report.
+  for _attempt in {1..20}; do
+    find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null | grep -q . && break
+    sleep 1
+  done
   while IFS= read -r report; do
     mkdir -p "$artifacts/crash-reports/$mode"
     mv "$report" "$artifacts/crash-reports/$mode/"
