@@ -103,6 +103,8 @@ use scroll_rows::mobile_list;
 mod alignment_test;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
 mod scroll_test;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+mod stack_stress;
 mod worker_launch;
 
 use memory_view::ProjectMemoryState;
@@ -377,6 +379,8 @@ pub(crate) struct Mobile {
     screen: Screen,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     settings_test: bool,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    stack_stress: bool,
     /// This phone's choice, applied to the GPUI theme and the native surfaces.
     appearance: Appearance,
     appearance_back: Screen,
@@ -877,6 +881,8 @@ impl Mobile {
             screen: Screen::Pair,
             #[cfg(all(target_os = "ios", target_abi = "sim"))]
             settings_test: false,
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            stack_stress: false,
             appearance,
             appearance_back: Screen::Pair,
             text_size,
@@ -1115,6 +1121,13 @@ impl Mobile {
         if std::env::args_os().any(|arg| arg == "--settings-test") {
             app.screen = Screen::Projects;
             app.settings_test = true;
+            return app;
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if stack_stress::requested() {
+            // Projects needs no host, so the body draws straight away.
+            app.screen = Screen::Projects;
+            app.stack_stress = true;
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -5156,6 +5169,12 @@ impl Render for Mobile {
                 .provider_keys
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+        };
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let body = if self.stack_stress {
+            stack_stress::render(cx)
+        } else {
+            body
         };
         #[cfg(target_os = "android")]
         let insets = {

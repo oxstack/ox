@@ -5,13 +5,21 @@ app="${1:?Provide the simulator app bundle}"
 artifacts="${2:?Provide an absolute directory for launch logs}"
 mkdir -p "$artifacts"
 bundle="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")"
-# LC_MAIN must request the 1008 KiB stack used by the device in the Settings
-# crash report. Keep this in force for every screen checked below.
+# LC_MAIN must request half the iPhone's 1008 KiB main-thread stack (see
+# build.sh), so every screen below passes with a 2x margin. OX_IOS_SIM_STACK
+# overrides the expected size together with the build.
+stack_size=$((${OX_IOS_SIM_STACK:-0x80000}))
 xcrun otool -l "$app/OXGPUIProbe" > "$artifacts/load-commands.txt"
-if ! awk '$1 == "stacksize" && $2 == 1032192 { found = 1 } END { exit !found }' "$artifacts/load-commands.txt"; then
-  echo 'The simulator executable must use a 1008 KiB main-thread stack.' >&2
+if ! awk -v want="$stack_size" '$1 == "stacksize" && $2 == want { found = 1 } END { exit !found }' "$artifacts/load-commands.txt"; then
+  echo "The simulator executable must use a $((stack_size / 1024)) KiB main-thread stack." >&2
   exit 1
 fi
+printf 'Simulator main-thread stack: %d KiB\n' "$((stack_size / 1024))"
+# Crash reports of the simulator app land in the Mac's own report directory.
+reports="$HOME/Library/Logs/DiagnosticReports"
+mkdir -p "$reports"
+started_at="$artifacts/.started"
+touch "$started_at"
 # Give each check a fresh, unpaired phone. The runner's default device set
 # can contain stale iPhone/Watch pairs that abort simctl before app launch.
 device_set="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ox-ios-device-set.XXXXXX")"
@@ -82,9 +90,23 @@ check_launch() {
   "${simctl[@]}" io "$device" screenshot --display=1 "$artifacts/$mode.png"
   if ! kill -0 "$pid" 2>/dev/null || ! launch_ready "$mode" "$marker" "$stderr"; then
     cat "$stderr" >&2
-    echo "OX Mobile did not complete the $mode launch check." >&2
-    exit 1
+    echo "::error::OX Mobile did not complete the $mode launch check." >&2
+    failed+=("$mode")
+    collect_crash_reports "$mode"
   fi
+}
+
+# Keep checking the other screens after a failure, so one run shows every
+# screen that does not fit the stack.
+failed=()
+collect_crash_reports() {
+  local mode="$1" report
+  sleep 2
+  while IFS= read -r report; do
+    mkdir -p "$artifacts/crash-reports/$mode"
+    mv "$report" "$artifacts/crash-reports/$mode/"
+    printf 'Saved crash report %s\n' "$artifacts/crash-reports/$mode/${report##*/}" >&2
+  done < <(find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null)
 }
 
 check_launch launch 'OX Mobile scene active'
@@ -99,4 +121,9 @@ check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects'
 check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
 check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
 check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
-echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, presented the approval notice, and verified OX Arcade gallery screens.'
+check_launch stack-stress 'OX Mobile stack stress drew' --stack-stress
+if ((${#failed[@]})); then
+  echo "OX Mobile failed these launch checks: ${failed[*]}" >&2
+  exit 1
+fi
+echo 'OX Mobile reached pairing, checked Keychain, laid out the native editor, opened Settings, presented the approval notice, verified OX Arcade gallery screens, and drew a 1,000-level tree within the stack margin.'
