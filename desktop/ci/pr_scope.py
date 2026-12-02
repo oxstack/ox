@@ -7,14 +7,17 @@ from pathlib import Path
 
 
 def documentation_only(paths):
+    guides = {"desktop/ox-mobile/DESIGN.md", "desktop/ox-mobile/Verification.txt",
+              "desktop/ox-mobile/live-activity/VERIFICATION.md", "mobile-push-relay/CONTAINER.md",
+              "mobile-push-relay/RUNNING.md"}
     return bool(paths) and all(
-        path.endswith(".md") and ("/" not in path or path.startswith("docs/") or path.endswith("/README.md"))
+        path in guides or (path.endswith(".md") and ("/" not in path or path.startswith("docs/") or path.endswith("/README.md")))
         for path in paths
     )
 
 
-def changed_paths(base):
-    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"])
+def changed_paths(base, head="HEAD"):
+    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head, "--"])
     return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
@@ -75,6 +78,43 @@ def lanes(paths, full_ci):
     return {"native": full_ci or touched(native_tests), "packages": packages,
             "mac_package": mac_package, "focused": focused, "full": full_ci,
             "mobile": full_ci or touched(mobile)}
+
+
+def delivery_channels(paths):
+    """Distribution inputs, independent of which validation matrix was requested."""
+    channels = set()
+    for path in paths:
+        if documentation_only([path]):
+            continue
+        if path.startswith("desktop/ox-mobile/"):
+            relative = path.removeprefix("desktop/ox-mobile/")
+            android_only = ("android/*", "src/android_*.rs", "src/native_pairing.rs", "src/native_transcript.rs",
+                            "src/qr_decode.rs", "*android*.sh", "gradle-release.py", "tests/android_*")
+            if not any(fnmatchcase(relative, pattern) for pattern in android_only):
+                channels.add("testflight")
+        elif path == ".github/workflows/mobile.yml":
+            channels.add("testflight")
+        elif lanes([path], False)["mobile"] or path in ("desktop/ci/delivery.py", ".github/workflows/delivery-watch.yml"):
+            channels.update(("dev", "testflight"))
+        elif path.startswith(("src/", "tests/", "examples/", "desktop/ox-desktop/", "desktop/ox-host/",
+                              "desktop/ox-desk-probe/", "desktop/ci/", "desktop/tests/", "desktop/packaging/")) or path in (
+                                  "install.sh", "desktop/package.sh", "desktop/gate.toml"):
+            channels.add("dev")
+        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/")):
+            continue  # Independently deployed services.
+        else:
+            channels.update(("dev", "testflight"))
+    return channels
+
+
+def android_input(path):
+    if documentation_only([path]) or not lanes([path], False)["mobile"]:
+        return False
+    ios_only = ("desktop/ox-mobile/*.m", "desktop/ox-mobile/*.h", "desktop/ox-mobile/*.plist",
+                "desktop/ox-mobile/live-activity/*", "desktop/ox-mobile/*testflight*",
+                "desktop/ox-mobile/check-ios-launch.sh", "desktop/ox-mobile/ios_provisioning.py",
+                "desktop/ox-mobile/src/ios_*.rs")
+    return not any(fnmatchcase(path, pattern) for pattern in ios_only)
 
 
 def validation_scope(paths, event, full_ci):

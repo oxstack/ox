@@ -54,6 +54,9 @@ env:
 jobs:
   version:
     name: Resolve the build version
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -67,7 +70,10 @@ jobs:
       focused: ${{ steps.scope.outputs.focused }}
       full: ${{ steps.scope.outputs.full }}
       mobile: ${{ steps.scope.outputs.mobile }}
-      docs_only: ${{ steps.scope.outputs.docs_only || steps.docs.outputs.docs_only }}
+      docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
+      dev_due: ${{ steps.delivery.outputs.dev_due }}
+      testflight_due: ${{ steps.delivery.outputs.testflight_due }}
+      android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
       REF: ${{ github.ref }}
@@ -77,7 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
           persist-credentials: false
       - name: Select tests for the proposed merge commit
         id: scope
@@ -89,22 +95,12 @@ jobs:
         run: |
           if [ -n "${SCOPE_BASE}" ]; then git fetch --no-tags --depth=1 origin "${SCOPE_BASE}"; fi
           python3 desktop/ci/pr_scope.py
-      # When everything since the released commit is documentation, the
-      # binaries would be the same, so this push builds and publishes nothing.
-      # The comparison starts at the released commit, not at the push before
-      # this one: a push cancels the build of the push before it, so code that
-      # was merged but never published must still be released by this run.
-      - name: Detect a documentation-only push to main
-        id: docs
+      - name: Select outstanding deliveries on main
+        id: delivery
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          set -euo pipefail
-          docs_only=false
-          released="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/dev" --jq .object.sha 2>/dev/null || true)"
-          if [ -n "${released}" ] && git fetch --no-tags --depth=1 origin "${released}"; then
-            docs_only="$(SCOPE_BASE="${released}" PYTHONPATH=desktop/ci python3 -c 'import os; from pr_scope import changed_paths, documentation_only; print(str(documentation_only(changed_paths(os.environ["SCOPE_BASE"]))).lower())')"
-          fi
-          echo "docs_only=${docs_only}" >> "${GITHUB_OUTPUT}"
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 desktop/ci/delivery.py plan --before "$BEFORE"
       # A guard against a mistaken tag, not a security boundary: who may create
       # v* tags is set by the repository's tag ruleset.
       - name: Require a release tag to point at a commit on main
@@ -508,7 +504,7 @@ jobs:
           cargo test --locked --offline --test shared_gateway -- --ignored --nocapture
 
   release:
-    if: github.event_name != 'schedule' && needs.version.outputs.docs_only != 'true'
+    if: github.event_name != 'schedule' && needs.version.outputs.docs_only != 'true' && needs.version.outputs.dev_due != 'false'
     needs: version
     name: Release binaries (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -881,7 +877,7 @@ jobs:
     name: Build matching desktop packages
     needs: version
     if: >-
-      needs.version.outputs.docs_only != 'true' && (
+      needs.version.outputs.docs_only != 'true' && needs.version.outputs.dev_due != 'false' && (
       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       needs.version.outputs.packages == 'true')
@@ -900,11 +896,30 @@ jobs:
     name: Check and deliver OX Mobile
     needs: version
     if: >-
-      needs.version.outputs.mobile == 'true' ||
-      (github.ref == 'refs/heads/main' && needs.version.outputs.docs_only != 'true' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+      needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
+      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
+    with:
+      build_android: ${{ needs.version.outputs.android != 'false' }}
+      build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
+      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+
+  testflight-position:
+    name: Record confirmed TestFlight delivery
+    needs: mobile
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.mobile.outputs.processing == 'VALID' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 desktop/ci/delivery.py advance testflight "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # The publish jobs run for the first time on main or a tag. This runs their
   # asset check on full-ci PRs and integrated code candidates, which build the
@@ -970,7 +985,7 @@ jobs:
     name: Publish the rolling dev pre-release
     # Every push to main, and a manual run on main to repair a missing release.
     if: >-
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/main' && needs.version.outputs.dev_due != 'false' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [version, fast, verify, release, start-signed-cli, desktop-release, native]
     runs-on: ubuntu-24.04
@@ -990,6 +1005,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Replace the dev pre-release
@@ -1125,6 +1141,10 @@ jobs:
             sleep 10
           done
           test "${installed}" = "ox ${VERSION}"
+
+      - name: Record the publicly installed dev version
+        if: steps.publish.outputs.published == 'true'
+        run: python3 desktop/ci/delivery.py advance dev "$GITHUB_SHA"
 
   publish:
     name: Publish a tagged release

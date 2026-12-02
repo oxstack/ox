@@ -43,12 +43,12 @@ decides.
 3. **The merge queue** tests the full unsigned matrix for code on top of current `main`, including the release asset list, and
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
-4. **`main`** builds, signs with Developer ID, notarizes and publishes the
-   rolling `dev` release, about 50 minutes. Its builds run one at a time and
-   are never cancelled: a merge during a build waits for it, and several
-   merges while one build runs are built together afterwards. A push builds
-   and publishes nothing when everything since the released commit is
-   Markdown under `docs/`, root Markdown, or a nested README and CI can confirm the complete change list.
+4. **On main**, each channel delivers outstanding changes to its inputs.
+   `delivered/dev` advances after a verified public installation. An iPhone
+   submission advances `delivered/testflight` only after App Store Connect
+   reports VALID. A CLI-only change creates no TestFlight obligation. Shared
+   protocol changes count toward both. The hourly Check delivery age workflow
+   rechecks pending uploads and reports outstanding relevant merges over two hours old.
 5. **A `vMAJOR.MINOR.PATCH` tag on a commit from `main`** publishes a stable release. Only the maintainer creates tags.
 
 ## Rules for agents

@@ -38,6 +38,19 @@ def der_integer(raw):
 
 
 class TestFlightProcessingTests(unittest.TestCase):
+    def test_machine_result_distinguishes_pending_valid_and_rejected(self):
+        for state in ("NOT_VISIBLE", "PROCESSING", "VALID", "FAILED", "INVALID"):
+            output = StringIO()
+            with (
+                self.subTest(state=state),
+                redirect_stdout(output),
+                patch.object(processing.sys, "argv", ["check", "--json", "--build", "20.1", "key", "id", "issuer"]),
+                patch.object(processing, "check", return_value=("20.1", state, None)),
+            ):
+                self.assertEqual(processing.main(), int(state in {"INVALID", "FAILED"}))
+                self.assertEqual(json.loads(output.getvalue()), {"number": "20.1", "state": state})
+
+
     def test_scoped_token_uses_raw_es256_signature(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "key.p8"
