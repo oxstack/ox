@@ -1081,8 +1081,15 @@ jobs:
           # prone part, and a draft is invisible, so the public dev release is
           # untouched until every asset is in place.
           staging="dev-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          releases="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq '.[] | [.id, .draft, .tag_name] | @tsv')"
+          # Ordering by creation includes drafts that have no publication date.
+          releases="$(gh api --paginate graphql -f owner="${repo%/*}" -f name="${repo#*/}" \
+            -f query='query($owner:String!,$name:String!,$endCursor:String){
+              repository(owner:$owner,name:$name){
+                releases(first:100,after:$endCursor,orderBy:{field:CREATED_AT,direction:DESC}){
+                  nodes{databaseId isDraft tagName} pageInfo{hasNextPage endCursor}
+                }
+              }
+            }' --jq '.data.repository.releases.nodes[] | [.databaseId, .isDraft, .tagName] | @tsv')"
           # Remove drafts left behind by a failed or cancelled earlier run.
           while IFS=$'\t' read -r id draft tag; do
             if [ "${draft}" = "true" ] && [[ "${tag}" == dev-staging-* ]]; then

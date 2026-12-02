@@ -57,13 +57,8 @@ decides.
 - **Push per finished step, not per edit.** Each push cancels the run before
   it and starts the review over. Fix everything one review found in one push,
   and wait for the review of that push before the next.
-- **Request admission with a fresh maintainer comment containing `/queue <full-head-sha>`.**
-  Obtain the SHA with `gh pr view NUMBER --json headRefOid --jq .headRefOid`.
-  The comment can arrive during scoped CI. The auto-queue workflow waits for
-  that head's required checks, code and security reviews and resolved blocking
-  findings. After a new push or queue removal, send a fresh command when ready.
-  Use `full-ci` for an optional diagnostic matrix. Adding or removing a label
-  restarts PR CI. The queue command leaves the running workflow alone.
+- **Request admission for the exact PR head.** See [Merging changes from multiple agents](#merging-changes-from-multiple-agents)
+  for the command, preflight checks and queue recovery.
 - **Do not merge, enqueue, tag or change repository settings** unless the
   maintainer asked for that action.
 - **A red check is yours until you have shown otherwise.** Read the log. If the
@@ -145,6 +140,42 @@ So, before you call work finished:
   resolved with your side.
 - Say in the description which commit of `main` you checked against.
 
+## Merging changes from multiple agents
+
+Open independent PRs against `main`. Each can enter the queue as soon as
+the maintainer authorizes its merge. GitHub builds each candidate on the
+current base and the PRs ahead of it. With A, B and C in line, CI can test
+A, A+B and A+B+C concurrently. The reviewed branches keep their original
+heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
+
+1. Open the PR ready for review and push its final changes. Ordinary code
+   uses scoped PR checks. Documentation uses the link and shortcut checks.
+   For CI, packaging, toolchain or shared cross-platform changes, consider
+   adding `full-ci` early and waiting for its full unsigned matrix. Adding
+   or removing a label starts a replacement PR run.
+2. From the checked-out PR branch, use the maintainer account to post a
+   single-line command. Automatic admission handles that account's PRs from
+   branches in this repository. You can request several independent PRs
+   while their scoped checks run.
+
+   ```sh
+   head_sha=$(gh pr view --json headRefOid --jq .headRefOid) &&
+     gh pr comment --body "/queue $head_sha"
+   ```
+
+3. Check the admission comment on each PR. The command preserves the
+   running CI job. Admission waits for the exact head's code and security
+   reviews, resolved blocking findings, and passing `OX merge check`. In
+   the queue, each integrated code candidate runs the full unsigned matrix.
+   GitHub can land multiple passing entries together. Build concurrency and
+   the maximum entries per merge are separate settings. [Effective rules for main](https://api.github.com/repos/oxstack/ox/rules/branches/main)
+4. If a candidate fails, open the failed job in its merge-group run.
+   Compare the failure with the PR run to see whether it came from the PR
+   itself or its interaction with earlier changes. GitHub rebuilds affected
+   candidates on the surviving base. A new push or an explicit queue
+   removal expires the old request. After resolving the cause, post a fresh
+   command for the current head. [Queue timing and verification](docs/verification.md#how-releases-are-published)
+
 ## Stacked pull requests
 
 Splitting a large change into pull requests that build on each other is fine,
@@ -222,6 +253,7 @@ you call it done.
   on macOS Intel, none on macOS ARM or Linux. Keep that end open until the
   program has exited and the output is drained
   (`tests/fixtures/setup_selector.py`).
+- **An explicit model prewarms its HTTPS connection even with discovery disabled.** Keep external provider DNS out of terminal fixtures and allow their loopback servers. A slow lookup can hold the CLI open after the client exits.
 - **A test loop that reacts to every event must act once.** The desktop
   lists an approval until the host has taken the answer. A loop that answers
   "whenever an approval is listed" answers twice if any event arrives in
