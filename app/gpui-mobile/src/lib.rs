@@ -65,6 +65,11 @@
 //! # }
 //! ```
 
+// OX: vendored upstream code is kept as written. These are the lints the
+// workspace `clippy -D warnings` run reports for it on the Linux host; see
+// UPSTREAM.md.
+#![allow(clippy::needless_return, clippy::unnecessary_sort_by)]
+
 // ── Re-export the gpui crate so consumers can access types through us ────────
 
 pub use gpui;

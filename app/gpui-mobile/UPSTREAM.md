@@ -42,3 +42,4 @@ Keep this list current. Each entry names what changed and why.
   `src/ios/platform_view.rs` (those views now stay empty).
 - The `platform_view` module example is marked `ignore`; it names a factory
   type that only exists in prose.
+- `src/lib.rs` allows `clippy::needless_return` and `clippy::unnecessary_sort_by`, the two lints the workspace clippy run reports, instead of rewriting upstream code.
