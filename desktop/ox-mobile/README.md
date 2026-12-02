@@ -746,3 +746,5 @@ to a specific reason it stays on the host or desktop. It also lists the
 production gates that are still unverified.
 
 See the [documentation index](../../docs/README.md).
+
+[Invalid reference for CI rehearsal](README.md#absent-rollout-fixture-heading)
