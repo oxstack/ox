@@ -6,6 +6,18 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 
+def documentation_only(paths):
+    return bool(paths) and all(
+        path.endswith(".md") and ("/" not in path or path.startswith("docs/") or path.endswith("/README.md"))
+        for path in paths
+    )
+
+
+def changed_paths(base):
+    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"])
+    return [os.fsdecode(path) for path in raw.split(b"\0") if path]
+
+
 def lanes(paths, full_ci):
     packaging = (
         "install.sh", "src/update.rs", "src/update/*", "src/managed_install.rs", "desktop/package.sh", "desktop/packaging/*",
@@ -66,10 +78,11 @@ def lanes(paths, full_ci):
 
 
 if __name__ == "__main__":
-    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z",
-                                   os.environ.get("SCOPE_BASE") or "HEAD^1", "HEAD", "--"])
-    paths = [os.fsdecode(p) for p in raw.split(b"\0") if p]
-    flags = lanes(paths, os.environ.get("FULL_CI") == "true")
+    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
+    full = os.environ.get("FULL_CI") == "true"
+    docs_only = documentation_only(paths) and not full
+    flags = lanes([] if docs_only else paths, full)
+    flags["docs_only"] = docs_only
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in flags.items():
             print(f"{key}={json.dumps(value)}", file=out)
