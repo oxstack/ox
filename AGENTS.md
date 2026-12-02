@@ -252,6 +252,7 @@ you call it done.
   on macOS Intel, none on macOS ARM or Linux. Keep that end open until the
   program has exited and the output is drained
   (`tests/fixtures/setup_selector.py`).
+- **An explicit model prewarms its HTTPS connection even with discovery disabled.** Keep external provider DNS out of terminal fixtures and allow their loopback servers. A slow lookup can hold the CLI open after the client exits.
 - **A test loop that reacts to every event must act once.** The desktop
   lists an approval until the host has taken the answer. A loop that answers
   "whenever an approval is listed" answers twice if any event arrives in
