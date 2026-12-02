@@ -88,7 +88,7 @@ For maintainers. Both publishing jobs depend on the baseline stock-client checks
   patch raised by one, then `-dev.` and the workflow run number. With no
   stable release it is `0.0.1-dev.N`.
 
-Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The `full-ci` label adds all release targets and unsigned package checks. Code merge candidates always run that matrix. Use `python3 desktop/ci/queue_timing.py RUN_ID` on a completed merge-group CI run to distinguish time waiting to start from execution and total queue residence. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
+Documentation-only PR and queue runs check local Markdown links, anchors and shortcut parity. Scoped code PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The optional `full-ci` label adds all release targets and unsigned package checks. To request a merge, the maintainer comments `/queue <full-head-sha>` on the PR. The existing scoped run and exact-head reviews must pass. Code merge candidates always run that matrix. Use `python3 desktop/ci/queue_timing.py RUN_ID` on a completed merge-group CI run to distinguish time waiting to start from execution and total queue residence. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
 the `dev` tag, or immutable releases, would make the dev job fail at its swap
 step.
 

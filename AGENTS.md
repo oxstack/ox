@@ -56,17 +56,13 @@ decides.
 - **Push per finished step, not per edit.** Each push cancels the run before
   it and starts the review over. Fix everything one review found in one push,
   and wait for the review of that push before the next.
-- **Add `full-ci` last, and only when you would merge the change yourself.**
-  On a pull request from the maintainer's account that is not a draft, the
-  label also queues it for merge once it is green and Codex has reviewed the
-  head commit with no unresolved P0 or P1 finding and no open security
-  finding (`auto-queue.yml`). A push takes it out of line until the new
-  commit is reviewed. Keep the pull request a draft if you want the full run
-  without the merge. It costs another full run on every later
-  push. Use it when code, packaging or workflows changed; documentation does
-  not need it. Adding the label cancels the scoped run and starts the full
-  one, so add it once the review of the head commit is clean; waiting for the
-  scoped run first only wastes it.
+- **Request admission with a fresh maintainer comment containing `/queue <full-head-sha>`.**
+  Obtain the SHA with `gh pr view NUMBER --json headRefOid --jq .headRefOid`.
+  The comment can arrive during scoped CI. The auto-queue workflow waits for
+  that head's required checks, code and security reviews and resolved blocking
+  findings. After a new push or queue removal, send a fresh command when ready.
+  Use `full-ci` for an optional diagnostic matrix. Adding or removing a label
+  restarts PR CI. The queue command leaves the running workflow alone.
 - **Do not merge, enqueue, tag or change repository settings** unless the
   maintainer asked for that action.
 - **A red check is yours until you have shown otherwise.** Read the log. If the
@@ -116,7 +112,7 @@ gh pr checks 40 --watch --fail-fast --interval 60
   red check on the head commit is a failure to read.
 - **Read a failure once, from the log of the failed job**
   (`gh run view <run-id> --log-failed`), not from the list of checks.
-- **A labelled pull request says where it stands.** The merge check keeps one
+- **A requested pull request says where it stands.** The merge check keeps one
   comment on it, starting "In line to merge" or "Not in line to merge", with
   the reason and what to do. Read that comment, not the workflow's log. It
   also says when GitHub removed the pull request from the merge queue; then
@@ -158,7 +154,7 @@ and each one gets its own review. Only the bottom one can merge.
 
 - **Base each pull request on the one below it**, so its diff shows only its
   own change. Say in the description what it is stacked on.
-- **Label only the one based on `main`.** `full-ci` on a pull request based
+- **Request admission only for the one targeting `main`.** A queue request based
   on another branch does nothing: automatic merging holds it, because that
   branch has no required checks.
 - **When the one below has merged**, bring the next one down to `main`:
@@ -169,7 +165,7 @@ and each one gets its own review. Only the bottom one can merge.
      built on, so git reports conflicts; check that `main` holds what you
      built on (`git diff <old base tip> origin/main -- <paths>`) and resolve
      with your side.
-  3. Push, wait for the review of that commit, then add `full-ci`.
+  3. Push, wait for the review of that commit, then comment `/queue <full-head-sha>`.
 - **Before deleting a branch by hand**, check that no open pull request is
   based on it: `gh pr list --base <branch>`. If one is, change that pull
   request's base to `main` first.
@@ -191,7 +187,7 @@ you call it done.
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
-| Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first labelled pull request. |
+| Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
 
 ## Traps we have already paid for
 
@@ -215,7 +211,7 @@ you call it done.
   no required checks: a stacked pull request with auto-merge on would merge
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
-  and macOS Intel only run with `full-ci` or on `main`.
+  and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
@@ -298,17 +294,10 @@ that goes wrong.
 
 ## Before asking for a merge
 
-- Open a pull request ready for review, not as a draft: reviews run when it is
-  opened, marked ready and on every push. A draft is only for holding a
-  `full-ci` pull request back from merging by itself.
-- Codex reviews the code of a ready pull request by itself, when it is opened
-  and on every push. Wait for the review of the head commit and answer or fix
-  every finding. A review of an earlier commit does not cover a later push.
-- The security review runs by itself only when the pull request opens. The
-  `full-ci` label asks for one of the head commit, and again after each later
-  push, and holds the merge until the security summary records that exact commit. Do not ask by hand as
-  well: a request the workflow did not write is not counted. Ask by hand
-  (`@codex security review`) only after resolving a security finding.
+- Open a pull request ready for review. A draft holds queue admission.
+- Codex reviews a ready PR on open and after each push. Resolve findings on
+  the current head. Posting `/queue <full-head-sha>` requests an exact-head
+  security review if one is missing and waits for both reviews and scoped CI.
 - Ask by hand (`@codex review`) in two cases only: no review of the head
   commit has appeared, or you resolved a P0 or P1 thread. Resolving alone
   does not put the pull request back in line.
@@ -319,7 +308,7 @@ that goes wrong.
   request can tell it was dealt with.
 - Resolve a P0 or P1 thread only when it is fixed or shown to be wrong, never
   to get the pull request moving.
-- Then add `full-ci`.
+- Request admission with `/queue <full-head-sha>` when the change is ready.
 
 ## OX Mobile design system
 
