@@ -49,9 +49,7 @@ jobs:
     # before the app reaches the smoke checks.
     timeout-minutes: 30
     env:
-      # TEMPORARY baseline for the stacker PR: a 256 KiB stack without
-      # stacker, with line tables so crash reports name the frames.
-      OX_IOS_SIM_STACK: "0x40000"
+      # TEMPORARY for the stacker PR: line tables so crash reports name the frames.
       CARGO_PROFILE_IOS_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
