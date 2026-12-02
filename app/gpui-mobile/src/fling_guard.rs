@@ -310,6 +310,8 @@ mod tests {
     /// The guard's purpose, end to end: GPUI's recognizer never offers a
     /// contact that catches a fling as a touch drag, so a control that claims
     /// drags (a scrollbar thumb) cannot be grabbed while its content coasts.
+    // OX: needs GPUI's test-support; run with `--features gpui-tests`.
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_contact_that_lands_on_a_fling_is_still_offered_as_a_drag(cx: &mut gpui::TestAppContext) {
         use gpui::{

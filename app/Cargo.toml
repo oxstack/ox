@@ -1,5 +1,5 @@
 [workspace]
-members = ["ox-desktop", "ox-desk-core", "ox-desk-probe", "ox-host", "ox-host-protocol", "ox-host-service", "ox-host-web", "ox-pty", "ox-memory", "ox-mobile"]
+members = ["ox-desktop", "ox-desk-core", "ox-desk-probe", "ox-host", "ox-host-protocol", "ox-host-service", "ox-host-web", "ox-pty", "ox-memory", "ox-mobile", "gpui-mobile"]
 default-members = ["ox-desktop"]
 resolver = "3"
 
@@ -7,7 +7,10 @@ resolver = "3"
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["profiler"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
 gpui-component = { version = "=0.10.0", features = ["tree-sitter-bash", "tree-sitter-rust", "tree-sitter-python"] }
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
+# Vendored from upstream; see gpui-mobile/UPSTREAM.md. The crate keeps its own
+# exact gpui-pre requirement with default features off, so it never inherits
+# the desktop's features and fails to resolve if the versions diverge.
+gpui-mobile = { path = "gpui-mobile", default-features = false }
 
 [profile.dev]
 debug = 0

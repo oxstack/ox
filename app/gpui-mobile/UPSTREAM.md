@@ -26,4 +26,9 @@ pull request, then update the base revision above and the list below.
 
 Keep this list current. Each entry names what changed and why.
 
-- None yet.
+- `Cargo.toml`: removed `[profile.*]` (workspace members ignore them) and
+  `.cargo/config.toml` (`build-android.sh` sets `RUST_FONTCONFIG_DLOPEN=on`).
+- `Cargo.toml`: the `gpui-pre` dev-dependency with `test-support` became the
+  opt-in feature `gpui-tests`, and `fling_guard`'s one GPUI-context test is
+  behind it. Otherwise `cargo test --workspace` would turn on GPUI's
+  test-support for the whole workspace.

@@ -48,6 +48,9 @@ calendar = []
 deeplink = []
 microphone = []
 media_session = []
+# OX: opt-in so workspace test runs do not turn on GPUI's test-support for
+# every crate. `cargo test -p gpui-mobile --features gpui-tests`.
+gpui-tests = ["gpui/test-support"]
 
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -115,20 +118,3 @@ gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12" }
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash = "2"
 uuid       = { version = "1", features = ["v5"] }
-
-# ── dev ──────────────────────────────────────────────────────────────────────
-
-[dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["test-support"] }
-
-# ── profiles ─────────────────────────────────────────────────────────────────
-
-[profile.release]
-opt-level     = 3
-lto           = "thin"
-codegen-units = 1
-strip         = true
-
-[profile.dev]
-opt-level = 0
-debug     = true
