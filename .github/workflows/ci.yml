@@ -1058,8 +1058,15 @@ jobs:
           # prone part, and a draft is invisible, so the public dev release is
           # untouched until every asset is in place.
           staging="dev-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          releases="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq '.[] | [.id, .draft, .tag_name] | @tsv')"
+          # Ordering by creation includes drafts that have no publication date.
+          releases="$(gh api --paginate graphql -f owner="${repo%/*}" -f name="${repo#*/}" \
+            -f query='query($owner:String!,$name:String!,$endCursor:String){
+              repository(owner:$owner,name:$name){
+                releases(first:100,after:$endCursor,orderBy:{field:CREATED_AT,direction:DESC}){
+                  nodes{databaseId isDraft tagName} pageInfo{hasNextPage endCursor}
+                }
+              }
+            }' --jq '.data.repository.releases.nodes[] | [.databaseId, .isDraft, .tagName] | @tsv')"
           # Remove drafts left behind by a failed or cancelled earlier run.
           while IFS=$'\t' read -r id draft tag; do
             if [ "${draft}" = "true" ] && [[ "${tag}" == dev-staging-* ]]; then
@@ -1068,12 +1075,7 @@ jobs:
           done <<< "${releases}"
           gh release create "${staging}" --repo "${repo}" --draft --prerelease \
             --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"
-          staged_id="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq ".[] | select(.draft and .tag_name == \"${staging}\") | .id")"
-          if [[ ! "${staged_id}" =~ ^[0-9]+$ ]]; then
-            echo "::error::could not find the staged draft release ${staging}"
-            exit 1
-          fi
+          staged_id="$(desktop/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
 
           # The swap: three quick API calls. If it stops half-way, the staged
           # draft is cleaned up and the swap is redone by the next run or by

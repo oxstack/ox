@@ -76,8 +76,9 @@ and installs its own archive with `install.sh` twice (fresh, then upgrade). See
 For maintainers. Both publishing jobs depend on the baseline stock-client checks, four platform builds, native and desktop checks and signed CLI verification. Latest-client results are advisory on release builds.
 
 - **Dev.** A successful release build of `main` replaces the pre-release tagged `dev`. CI
-  uploads the new files to a hidden draft first and then swaps it in, so the
-  previous dev build stays downloadable until the new one is complete. The job
+  uploads the new files to a hidden draft, checks its source commit and asset
+  count by the exact staging tag, and then swaps it in. The previous dev build
+  stays downloadable until the new one is complete. The job
   then installs the published build with `sh install.sh --dev` and checks its
   version. If a dev publish fails, use **Run workflow** on `main` to publish
   again. A re-run of an older commit does not replace a newer dev build.
