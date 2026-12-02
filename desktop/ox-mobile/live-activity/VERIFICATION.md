@@ -1,5 +1,7 @@
 # Live Activity verification
 
+This record follows the implementation slices in order. For current packaging and device checks, see the [Live Activity guide](README.md#testflight-and-device-verification) and [mobile verification gates](../../../docs/mobile-parity.md#production-verification).
+
 The prototype keeps just the generic phase and optional start time in the
 Live Activity state.
 

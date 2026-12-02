@@ -29,6 +29,9 @@ and prints the [source build](#build-from-source) command.
 
 | Installer option | Effect |
 | --- | --- |
+| `--allow-unsigned` | On macOS, allow a build without the OX release identity to replace a signed installation. `OX_ALLOW_UNSIGNED=1` has the same effect. |
+| `--desktop` | Install the native workbench with its matching host and CLI. |
+| `--host` | Install the headless session host and CLI with idle updates. |
 | `--stable` | Install the latest stable release. This is the default. |
 | `--dev` | Install the dev pre-release. Pass it as `… \| sh -s -- --dev`. |
 | `OX_CHANNEL=stable` or `OX_CHANNEL=dev` | Same as the flags. A flag wins over the variable. |
@@ -40,18 +43,16 @@ and prints the [source build](#build-from-source) command.
 
 | Channel | Source | Version | Fixed download URL |
 | --- | --- | --- | --- |
-| stable | A pushed tag `vX.Y.Z` | `X.Y.Z` | `https://github.com/oxstack/ox/releases/latest/download/ox-<target>.tar.gz` |
-| dev | Every commit on `main` | `X.Y.(Z+1)-dev.N` | `https://github.com/oxstack/ox/releases/download/dev/ox-<target>.tar.gz` |
+| stable | A pushed tag `vX.Y.Z` on a commit from `main` | `X.Y.Z` | `https://github.com/oxstack/ox/releases/latest/download/ox-<target>.tar.gz` |
+| dev | Release builds of `main` | `X.Y.(Z+1)-dev.N` | `https://github.com/oxstack/ox/releases/download/dev/ox-<target>.tar.gz` |
 
-**No stable release has been tagged yet.** Until one is, the dev pre-release is
-the only download. Run without a channel, the installer says
+Before the first stable release, running the installer without a channel prints
 `No stable ox release is published yet. Installing the dev build instead.` and
 continues. With an explicit `--stable` it stops and asks you to run it again
 with `--dev`.
 
 The dev channel is a single GitHub pre-release tagged `dev`. CI replaces it
-after every commit on `main` passes the stock-client checks and the four
-platform builds, so the tag always points at the newest such commit. Its
+after a successful release build of `main`. CI skips a dev release when it confirms only documentation under the paths in its docs-only check changed since the published build. [Release workflow](../.github/workflows/ci.yml) Its
 version is the highest stable version with the patch number raised by one,
 then `-dev.` and the CI run number. With no stable release that is
 `0.0.1-dev.N`. A dev version always sorts below the stable release it leads
@@ -125,8 +126,7 @@ missing on PATH, run `export PATH="$HOME/.local/bin:$PATH"` in Bash or Zsh and
 add the same line to `~/.bashrc` or `~/.zshrc` for future terminals. Run
 `ox --version`, then `ox setup`.
 
-Each CI run on a pull request also keeps its four `ox-<target>` builds as
-workflow artifacts. Sign in to GitHub to download one from the run page.
+A scoped pull-request run keeps the Linux x86-64 CLI build as a workflow artifact. A pull request labelled `full-ci` builds all four targets. Sign in to GitHub to download one from the run page.
 [GitHub Actions builds](https://github.com/oxstack/ox/actions/workflows/ci.yml)
 
 ### Build from source
@@ -731,7 +731,7 @@ and start a new session.
   provider continuation data scoped to its original route. Switch only when you intend
   to send the thread context to the new provider.
 - **Claude subscription in Claude Code.** Run `ox login claude` to open Claude Code's
-  sign-in, then `ox claude --native` to launch with its own settings. Use a Claude
+  sign-in, then `ox claude --native` to launch with its own settings. With a saved Claude sign-in and no OX API provider, stock arguments also work directly, for example `ox claude --model sonnet -p "Review this plan"`. Use a Claude
   environment free of gateway and API overrides for subscription sessions.
   [Claude Code authentication](https://code.claude.com/docs/en/authentication)
 - **Claude Code relay sessions** use the relay profile's project history. From the same project use
@@ -805,8 +805,7 @@ the worker keeps running after you close the terminal, its approvals reach
 your desktop and paired phone, and a resumed parent can still read its status.
 The parent agent can answer its workers' questions with `answer_ox_worker`. It
 can also approve their actions when its own mode runs without asking you (Auto,
-Auto-review or YOLO), except for read-only workers. Mode changes and YOLO
-always ask you. To answer every worker request yourself, choose **I answer**
+Auto-review or YOLO), except for read-only workers. Explicit YOLO requests use a stored grant or go to the operator. To answer every worker request yourself, choose **I answer**
 under Settings › Accounts › Agents › Worker requests. A read-only Claude worker
 that finishes its plan reports back without waiting for anyone.
 The status includes the stock client's session ID when available.
@@ -828,9 +827,7 @@ for Codex. Only the launch that started a worker, or a later resume of its
 session, controls it; another `ox` in the same project does not. Otherwise
 use OX Desktop or a paired phone.
 
-A host-owned worker's approvals and questions wait for a person in OX Desktop
-or on a paired phone, never for the main agent. `ox_worker_status` then
-reports `waiting_for_operator` with where to answer. To keep terminal workers
+For a host-owned worker, `ox_worker_status` lists pending requests, where to answer and whether the parent may answer each one. Secret questions, lasting permission grants and YOLO acceptance go to the operator. To keep terminal workers
 inside the launch, with approvals denied as before, add this to `codeox.toml`:
 
 ```toml
@@ -852,14 +849,14 @@ There is no global switch. Only list projects whose agents you would let run
 without permission prompts. Their YOLO workers and handoffs then start without
 asking, and the session ledger records the project grant as what allowed them.
 
-With the session host running, workers start in the main session's own
+For a hosted parent session, agent-launched workers inherit the parent’s verified
 permission mode, mapped to the worker's runtime (Codex Read only ↔ Claude Plan,
 Workspace ↔ Accept edits, Auto-review ↔ Auto, YOLO ↔ bypass permissions).
 The main agent can lower it with `start_ox_worker`'s `permission_mode`
 (`read`, `write`, `classifier` or `yolo`) and can never raise it. A worker that inherits an active YOLO or bypass parent starts without a second confirmation. Explicit YOLO requests use a stored grant or ask on OX Desktop or a paired phone. Without a host, workers start with read access, and write access
 when you tell the main agent a worker may edit files. Claude read workers use
 Plan mode with the host and `dontAsk` with only read tools in a standalone
-launch. Classifier and YOLO require the session host.
+launch. Classifier and YOLO require the session host. A terminal parent using a running host defaults to read and may request up to the **Terminal worker permission ceiling** in Desktop settings (write by default).
 
 Write workers can edit files and run shell commands. Codex uses its Workspace
 sandbox. For Claude Code, OX pre-approves Bash and enables Claude Code’s own
@@ -868,12 +865,11 @@ in on macOS and needs `bwrap` and `socat` on Linux. If those dependencies are
 missing, OX shows a warning and Claude Code can run Bash unsandboxed with the
 worker’s OS permissions. Codex read workers use the Read only sandbox.
 
-Give concurrent writers separate working directories by starting their parent
-sessions there. The main session and its built-in subagents use your subscription.
+Give concurrent writers separate working directories. Pass `checkout` to `start_ox_worker` for an existing directory. With a bounded parent, the resolved path must be inside its workspace. The main session and its built-in subagents use your subscription.
 A worker can use a configured API model or the target host’s subscription.
 Choose **ChatGPT subscription** for Codex or **Claude subscription** for Claude Code.
 
-In an OX Codex or Claude session, ask **“Ask Neon 4 to review this design and bring back its two biggest concerns.”** The parent finds the host account’s Gemini 4 Neon choices with `list_ox_models` and passes the selected model ID, question and relevant excerpts to `ask_ox_antigravity`. The official CLI runs one headless turn in a temporary directory using the host’s Antigravity account. Its answer returns to the current thread. Reviews use strict tool permissions by default so a review of supplied text cannot edit files or send data through a tool. To let reviews use your saved Antigravity tool permissions, set `OX_ANTIGRAVITY_REVIEW_PERMISSIONS=host` in the environment that starts OX. You can name a specific effort, such as “Neon High”. Run `agy models` on the host to check availability and `agy acp --login` to sign in. For an ongoing design conversation, choose **Continue in… → Antigravity**. [Google’s headless CLI reference](https://antigravity.google/docs/cli/headless/) · [Google’s Antigravity terms, §6](https://antigravity.google/terms)
+For a second opinion from the host’s Google account, follow the [Antigravity design review guide](#ask-antigravity-for-a-design-review).
 
 For a second opinion on a piece of text using an API alias, ask for `delegate_to_ox_model`.
 That tool makes one model request with a 90-second timeout. For development,
@@ -1100,13 +1096,21 @@ On the phone, use **Continue in…** in the session menu. The new session receiv
 
 #### Antigravity
 
-Install the official Antigravity CLI 1.5.15 or later on the OX host. Use 1.5.19 or later when available. Run `agy acp --login` on that host to sign in with Google. Choose **Antigravity** when starting a session or continuing a plan. For example, `/handoff antigravity --mode plan Review this approach` opens the new session in Plan mode. Use **Accept edits** when you want Antigravity to apply edits without asking about each one.
+Install the official Antigravity CLI on the OX host and check that `agy acp --help` lists the ACP server options. Run `agy acp --login` on that host to sign in with Google. Choose **Antigravity** when starting a session or continuing a plan. For example, `/handoff antigravity --mode plan Review this approach` opens the new session in Plan mode. Use **Accept edits** when you want Antigravity to apply edits without asking about each one.
 
 OX launches `agy acp` over standard input and output for interactive sessions on your Google account. Antigravity handles sign-in, model availability and conversation history. OX indexes sessions it starts so you can reopen them from the sidebar, then reads their conversation through ACP. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/)
 
 Choose **YOLO** before starting a session or handoff to launch with Antigravity's `--dangerously-skip-permissions` option. It auto-approves tool permission requests for that process. Antigravity's implementation-plan review still applies when running in Plan mode. [Antigravity ACP flags](https://antigravity.google/docs/ide/extensions/acp/#flags)
 
 On a new session's first turn, OX includes its sender context and eligible pinned OX memory when the CLI advertises ACP embedded context. OX applies its existing project, host and size limits. Antigravity's Google account route can receive at most `private` memory. Antigravity manages its own conversation history alongside this attached context. [ACP prompt content](https://agentclientprotocol.com/protocol/prompt-turn)
+
+### Ask Antigravity for a design review
+
+In an OX Codex or Claude session, ask **“Have Antigravity review this design.”** You can name a model available to your Google account. The agent sends your question and selected excerpts to the host’s Antigravity CLI and brings its answer back to this conversation. A subscription-only session can use this without an API provider. For account setup, see [Antigravity](#antigravity).
+
+For agents, `list_ox_models` returns the host account’s choices in `antigravity_models`. Filter by the requested name if one was supplied, then pass the exact returned `model` and the review brief as `task` to `ask_ox_antigravity`. Report an unavailable model or failed review to the user. To inspect the account’s choices directly, run `agy models` on the host.
+
+OX requests Antigravity’s strict tool permissions by default. To use the host account’s saved tool permissions, set `OX_ANTIGRAVITY_REVIEW_PERMISSIONS=host` in the environment that launches OX. [Headless CLI reference](https://antigravity.google/docs/cli/headless/) · [Google’s Antigravity terms, §6](https://antigravity.google/terms)
 
 ### Upgrade from the original single-provider relay
 

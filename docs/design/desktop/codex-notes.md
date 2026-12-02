@@ -1,6 +1,6 @@
 # Stock Codex runtime checks
 
-The current compatibility floor is stock Codex 0.171.0, also the standalone OX CI floor. At the start of the migration the latest stable was 0.172.0. Both binaries generated their experimental schemas locally and passed the method and field checks in `contract_protocol.rs`. Both passed the existing desktop loopback cases for native billing, API billing, wrong authentication, legacy providers, approval, denial, interruption, subagents and OX workers. The desktop workflow checks the floor and current release against the same contract.
+The compatibility baseline for these checks was stock Codex 0.171.0. At the start of the migration the latest stable was 0.172.0. Both binaries generated their experimental schemas locally and passed the method and field checks in `contract_protocol.rs`. Both passed the existing desktop loopback cases for native billing, API billing, wrong authentication, legacy providers, approval, denial, interruption, subagents and OX workers. The desktop workflow checks the floor and current release against the same contract.
 
 ## Project and billing isolation
 

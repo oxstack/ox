@@ -389,7 +389,7 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
             println!("{USAGE}");
             println!("Update the managed desktop package or standalone CLI.");
             println!("A stable build follows stable releases. A dev build follows the dev");
-            println!("pre-release that is rebuilt from every commit on main.");
+            println!("pre-release published from successful release builds of main.");
             println!("  --stage    Download and verify an update without applying it");
             println!("  --apply    Apply the staged update offline");
             println!("  --status --json    Show installed and staged versions offline");

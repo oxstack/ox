@@ -1,7 +1,7 @@
 # Working on OX
 
 Read this before changing anything. It is the same for every agent and every
-person. `CLAUDE.md` only points here.
+person. `CLAUDE.md` only points here. Use the [documentation index](docs/README.md) to find the guide, implementation and verification entry point for your change.
 
 ## What OX is, and what follows from it
 
@@ -36,7 +36,7 @@ decides.
 
 1. **Every push to a pull request** runs the scoped fast checks, about 5
    minutes. `desktop/ci/pr_scope.py` picks extra lanes from the files changed;
-   a change to workflows or packaging adds desktop packages, which take a
+   changes to the desktop packaging workflow or package inputs add desktop packages, which take a
    quarter of an hour or more.
 2. **The `full-ci` label** runs the legs `main` builds: four release binaries,
    three native test legs, four desktop packages. About 25 minutes.
@@ -48,8 +48,8 @@ decides.
    are never cancelled: a merge during a build waits for it, and several
    merges while one build runs are built together afterwards. A push builds
    and publishes nothing when everything since the released commit is
-   documentation.
-5. **A `v*` tag** publishes a stable release. Only the maintainer creates tags.
+   under `docs/`, root Markdown, or `desktop/README.md` and CI can confirm the complete change list.
+5. **A `vMAJOR.MINOR.PATCH` tag on a commit from `main`** publishes a stable release. Only the maintainer creates tags.
 
 ## Rules for agents
 
@@ -186,7 +186,7 @@ you call it done.
 | --- | --- | --- |
 | Developer ID signing and notarization | `sign-cli` in `ci.yml`, `sign-macos` in `desktop.yml`, `desktop/ci/macos-*.sh` | Manual OX Desktop run with `sign` on a ref the `apple-release` environment admits. Ask the maintainer to admit the branch for that run. |
 | TestFlight | `upload` in `mobile.yml` | Pull requests build the unsigned app and run the simulator. Verify signing and upload in the first run on `main`. |
-| The release asset list | `desktop/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Signing itself still runs only on `main`. |
+| The release asset list | `desktop/ci/release-assets.sh`, used by both publish jobs | `full-ci` runs it on the pull request's unsigned artifacts (job `release-assets`). Release signing runs on `main` and stable tags. |
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |

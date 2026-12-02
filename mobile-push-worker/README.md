@@ -1,6 +1,6 @@
 # OX Mobile push worker
 
-A stateless Cloudflare Worker that signs approval alerts for APNs. It is the
+A stateless Cloudflare Worker that sends approval, question and session alerts through APNs. It is the
 hosted counterpart of the self-operated [`mobile-push-relay`](../mobile-push-relay):
 that one keeps registrations in SQLite and gives each host a credential; this
 one keeps nothing about a host or a phone.

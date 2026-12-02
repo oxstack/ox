@@ -115,11 +115,9 @@ notification watcher runs even when the browser has no push subscription. It
 looks for the first enrollment, and for a change to the setting made outside
 the host process, every 30 seconds. Each new live approval or
 question ask is turned into one alert per durable, active enrollment whose
-device is still a live paired phone. The alert carries only the relay
-installation id, an opaque reference derived from the exact ask token and a
+device is still a live paired phone. For a credentialed relay, the alert carries the installation id, an opaque reference derived from the exact ask token and a
 short expiry (two minutes, or the relay client's shorter bound). A title,
-prompt, path, thread name, bearer credential or provider routing token never
-reaches the enqueue request.
+prompt, path, thread name or provider routing token stays out of the credentialed relay’s enqueue body. Its bearer credential authenticates the HTTP request.
 
 Each alert follows the phone's own notification preferences, the same ones
 Web Push uses: the master switch and the approval and question choices. A
@@ -129,13 +127,11 @@ With the stateless worker the host also sends a finished or failed session,
 and a reached goal in place of the finished alert for a phone that asked for
 goal alerts. The body names the kind (`question`, `finished`, `goal_reached`,
 `failed`; an approval leaves it out) and the worker shows its own fixed words
-for it. The reference of a session event is a digest of the thread and the
-feed position, used only to tell alerts apart, and the alert lives up to ten
-minutes. A relay with a credential has copy for approvals only and is sent
+for it. A session alert has a random reference and lives up to ten minutes. The host keeps a bounded, in-memory mapping to the recipient, route and thread for a signed lookup. The current APNs worker includes a reference in the phone payload only for an approval or question. A relay with a credential has copy for approvals only and is sent
 asks only.
 
 The host reads the enrollment again immediately before each enqueue, so a
-rotation, local revocation or removed pairing in between stops that send. The
+rotation, local revocation or removed pairing in between stops that send. For an approval or question, the
 reference is deterministic, so a repeated `(installation, reference)` is the
 relay's existing delivery rather than a second alert. There are no retries: an
 error, a full bounded queue or an answered ask drops that alert. A reconnect

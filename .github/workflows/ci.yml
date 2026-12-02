@@ -12,7 +12,7 @@ name: CI
 # release builds. fmt, clippy, unit tests and the installer lint
 # run in the fast lane (fast.yml). Only the two publication jobs can write
 # Releases:
-#   - every push to main replaces the rolling pre-release tagged `dev`, whose
+#   - release builds of main replace the rolling pre-release tagged `dev`, whose
 #     version is the latest stable release plus one patch, `-dev.<run number>`;
 #   - a pushed tag vMAJOR.MINOR.PATCH publishes that stable release.
 on:
@@ -1010,10 +1010,10 @@ jobs:
 
           notes="${RUNNER_TEMP}/dev-notes.md"
           {
-            echo "Development build of ox, rebuilt from every commit on \`main\`."
+            echo "Development build of ox from \`main\`."
             echo
             echo "> [!WARNING]"
-            echo "> This is a moving pre-release. Its files are replaced on every push to \`main\` and it can break. Use the latest stable release unless you want to test unreleased changes."
+            echo "> This is a moving pre-release. Its files are replaced after a successful release build of \`main\` and it can break. Use the latest stable release unless you want to test unreleased changes."
             echo
             echo "- Version: \`${VERSION}\`"
             echo "- Commit: ${GITHUB_SHA}"

@@ -12,13 +12,14 @@ UI changes follow the OX Arcade design system in [DESIGN.md](DESIGN.md)
 (`src/arcade.rs`). Use the shared `arcade::*` primitives, semantic tones,
 and Apple HIG / Reduce Motion rules on every screen and native surface.
 
+For pairing and first use, go to [Try a live conversation](#try-a-live-conversation). For a build, choose [Android](#run-on-android), [iOS Simulator](#run-in-xcodes-ios-simulator) or [internal TestFlight](#internal-testflight-setup).
+
 ## Approval push bridge
 
 `src/push` and `PushBridge.m` are the private iOS adapter for approval
 alerts. The app installs the UserNotifications delegate at launch, but
 requests no authorization and no APNs token until a Rust caller calls
-`push::request_authorization`, `push::read_authorization_status` or
-`push::register_for_remote_notifications`. The caller drains typed
+`push::request_authorization` or `push::register_for_remote_notifications`, respectively. `push::read_authorization_status` reads the existing decision. The caller drains typed
 authorization, registration, token-rotation and tap events with
 `push::drain_events`, or just approval taps with `push::drain_taps`.
 
@@ -133,12 +134,10 @@ prompt on Android are system dialogs and keep the system's behaviour.
    invitation link, or enter the host address and pairing code. Accept a
    pending request on the host if you used a window.
 3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
-   folder the host makes, on the route you last used, or tap a project and
-   pick a runtime route. Open a conversation or start a new one, and verify
+   folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. **New thread with…** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
 4. Steer a running turn, stop it, and answer a host approval or question.
-   Try reconnecting after the phone goes offline. The same Rust store
-   carries unconfirmed drafts over a reconnect without resending them.
+   If the connection drops, the app tries to reopen the session. An unstable connection can settle at **Reconnect**. Runtime errors and sign-in prompts stay visible. The store carries unconfirmed drafts over a reconnect without resending them.
    Text typed in a conversation composer is also kept in app-private
    storage across a relaunch. It is scoped to the current pairing, project,
    runtime route and thread, restored only as a draft, and cleared when the
@@ -652,8 +651,7 @@ in issue #89.
   Check safe areas, rotation, dark mode, VoiceOver, and large Dynamic Type.
 
 Repeat the live conversation checklist with the same session open on desktop.
-Terminal access, push, background approvals, and settings other than paired
-devices are outside this first remote-session build.
+For terminal and notification checks, use [Open a terminal](#open-a-terminal) and the [push setup](#approval-push-bridge).
 
 ## Internal TestFlight setup
 

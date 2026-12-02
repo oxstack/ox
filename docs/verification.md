@@ -73,24 +73,22 @@ and installs its own archive with `install.sh` twice (fresh, then upgrade). See
 
 ### How releases are published
 
-For maintainers. Both publishing jobs run only after both stock-client tracks
-and all four platform builds pass.
+For maintainers. Both publishing jobs depend on the baseline stock-client checks, four platform builds, native and desktop checks and signed CLI verification. Latest-client results are advisory on release builds.
 
-- **Dev.** Every push to `main` replaces the pre-release tagged `dev`. CI
+- **Dev.** A successful release build of `main` replaces the pre-release tagged `dev`. CI
   uploads the new files to a hidden draft first and then swaps it in, so the
   previous dev build stays downloadable until the new one is complete. The job
   then installs the published build with `sh install.sh --dev` and checks its
   version. If a dev publish fails, use **Run workflow** on `main` to publish
   again. A re-run of an older commit does not replace a newer dev build.
-- **Stable.** Pushing a tag `vX.Y.Z` publishes that release and marks it as
+- **Stable.** Pushing a tag `vX.Y.Z` on a commit from `main` publishes that release and marks it as
   the latest. The tag sets the version the binaries report. `Cargo.toml` does
   not need to match it.
 - **Version numbers.** A dev build is the highest stable version with the
   patch raised by one, then `-dev.` and the workflow run number. With no
   stable release it is `0.0.1-dev.N`.
 
-Pull-request runs build and test the same binaries and keep them as workflow
-artifacts. They publish nothing. A tag-protection rule or ruleset that covers
+Scoped PRs build the Linux x86-64 CLI and run the additional lanes selected for the change. The `full-ci` label adds all release targets and unsigned package checks. CI skips a dev build when the changes since the published commit qualify as documentation only. They publish nothing. A tag-protection rule or ruleset that covers
 the `dev` tag, or immutable releases, would make the dev job fail at its swap
 step.
 
@@ -129,6 +127,16 @@ The host fixture exercises a Claude Code plan handoff, mode selection, permissio
 python3 desktop/tests/host_antigravity_session.py /path/to/ox-host /path/to/ox /path/to/agy
 ```
 
+### Antigravity review tool
+
+From the repository root, run the launch-scoped MCP fixture:
+
+```sh
+cargo test --locked --test launcher_search a_subscription_session_can_consult_the_hosts_named_antigravity_model -- --exact
+```
+
+Executable fixtures exercise Codex and Claude subscription launches without an API provider, catalog filtering, a multiline brief, strict and host permissions, the answer and an unavailable-model error. To check live Google-account access, follow the [design review walkthrough](configuration.md#ask-antigravity-for-a-design-review) with a model listed by the host’s own `agy models`.
+
 ### Standalone OpenCode
 
 Run the local provider fixture against the candidate OX binary and the installed
@@ -161,7 +169,7 @@ runs the same coding, tool, search, resume and auth scenarios against two inputs
   branch. Both tracks record the installed versions in the job summary.
   Use **Run workflow** to check for a new upstream release on demand.
 
-A fixture that fails against a new client turns that job red. Check the Actions
+Latest-client failures block the scheduled run. On PRs and release builds, the latest track is advisory and the baseline is required. Check the Actions
 logs for the failing scenario and client version. To reproduce with your installed
 client, pass the installed executable to the corresponding fixture. The tests
 exercise the behavior of the supplied binary.

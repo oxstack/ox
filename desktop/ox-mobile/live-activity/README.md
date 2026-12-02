@@ -1,9 +1,7 @@
 # OX Live Activity prototype (experimental)
 
 This is a narrow, app-local iPhone Live Activity for one running OX session.
-It is an opt-in prototype: the default `desktop/ox-mobile/build.sh` build,
-`build-testflight.sh`, the mobile workflow and production signing do not build
-it. Only `OX_LIVE_ACTIVITY=1` does, into its own output directory.
+Set `OX_LIVE_ACTIVITY=1` for an opt-in simulator or arm64 device build on a Darwin host with Xcode. The default package omits the widget. The internal TestFlight pilot can package and sign it through the [mobile workflow](../../../.github/workflows/mobile.yml).
 
 In the opt-in simulator build, an open conversation has one explicit **Show
 lock-screen status** control. It tracks only that conversation, is never saved,
@@ -196,43 +194,14 @@ prototype needs a Swift toolchain and a Darwin Swift SDK for its widget.
 On Xcode 27, the Apple Swift compiler type-checked the app bridge and widget
 against the iPhone SDK. [Verification](VERIFICATION.md)
 
-## What release integration needs
+## TestFlight and device verification
 
-1. **A Swift build target.** The opt-in path compiles these sources for the
-   simulator and for the arm64 device and produces `OXLiveActivityWidget.appex`
-   under `PlugIns/`. The device package is unsigned and is not a release build;
-   production (device or TestFlight) packaging still needs a signed
-   Swift/Xcode step. The default `build.sh` and the release paths remain
-   unchanged.
-2. **Bundle metadata.** The app needs `NSSupportsLiveActivities`; the
-   extension needs `NSExtensionPointIdentifier =
-   com.apple.widgetkit-extension` and a bundle identifier prefixed by the app
-   identifier. The fixture files show both.
-3. **Signing.** The extension is a separate App ID and needs its own
-   provisioning profile, signed with the same identity as the app. TestFlight
-   and App Store profiles must include it. Do not change production signing
-   until the extension builds and runs on a device. The unsigned arm64 package
-   above is not that step.
-4. **Real app state.** The opt-in simulator build maps the replica's active
-   turn and matching pending ask to `OXSessionActivityPhase` in
-   `src/live_activity.rs` and calls start, update or end only when the absolute
-   state changes. A production build still needs the Swift/Xcode or xtool step
-   above. Do not pass prompts, titles, host data, commands, tokens or any
-   identifier across this boundary.
-5. **Device verification.** Check the lock screen and expanded, compact and
-   minimal Dynamic Island presentations; activities disabled in Settings; a
-   restart that adopts the existing activity; multiple activities; the ended
-   dismissal; dark mode and large text. A simulator or TestFlight run is still
-   needed after the code compiles. The Rust preview has been type-checked for
-   the iOS target but the opt-in simulator link and the on-device behavior have
-   not been run from this Linux host.
+The opted-in build embeds `OXLiveActivityWidget.appex` under `PlugIns/`. The protected signing job checks the selected package, signs the extension with its own provisioning profile and signs the containing app with the same distribution identity. See [internal TestFlight setup](../README.md#internal-testflight-setup) for the repository variable, bundle identifiers and required profiles.
+
+On a signed device, check lock-screen and Dynamic Island presentations, disabled activities, restart, stale state, dismissal, dark mode and large text. The [mobile verification gates](../../../docs/mobile-parity.md#production-verification) record simulator and unsigned device-package evidence and identify the outstanding physical-device checks.
 
 ## Known limits
 
-- The Swift sources and Swift tests have not been compiled or run on this
-  Linux host.
-- The unsigned device package has not been linked or inspected beyond the
-  plist contract checks; it cannot be installed or uploaded as it is.
 - One activity at a time is assumed. The bridge updates the first activity of
   this type and ends any others.
 - There is no push-to-start, no remote update, no action and no tap-through.
@@ -307,6 +276,4 @@ app-derived identifier and versions, the WidgetKit extension point and
 built binaries, not an installable or TestFlight build: production signing
 still needs an identity and a profile for both App IDs.
 
-Device link and on-device behavior have not been run from this Linux host. The
-Swift driver invocation, the static library autolink needs and the resulting
-arm64 Mach-O still need one run on an Apple host.
+For the arm64 package check and physical-device status, see [G7 in the mobile verification record](../../../docs/mobile-parity.md#production-verification).
