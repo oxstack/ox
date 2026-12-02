@@ -34,6 +34,7 @@ More
   ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode]
   ox --version
 
+Guides, source locations and verification commands: https://github.com/oxstack/ox/blob/main/docs/README.md
 Providers live in codeox.toml in your Codex home; ox doctor prints the path.
 API sessions use a separate ox client profile, so your own Codex and Claude Code
 settings and history stay untouched.";
@@ -269,7 +270,7 @@ Install or update ox on macOS and Linux
 
 The installer picks the build for this machine, verifies its SHA-256
 checksum and installs it as ~/.local/bin/ox. To install the development
-build made from every commit on main, end the command with: sh -s -- --dev
+build from the rolling main release, end the command with: sh -s -- --dev
 
 Run ox update --check to look for a newer release.
 Run ox update to install the matching desktop suite or standalone CLI.

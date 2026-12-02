@@ -14,8 +14,8 @@ Run this before tagging a release. CI covers most of it. The manual section cove
 | Upgrade mid-turn | turn keeps running during the drain, new turns refused with the reason, new host under a new epoch, client reconnects, session idle and continues | `desktop/tests/host_upgrade_session.py`, Claude floor and latest |
 | Host crash | SIGKILL mid-approval: new epoch, approval retired, session interrupted, stale answer refused, no native child left | `desktop/tests/host_stock_session.py` |
 | Restart retirements | YOLO requests declined, unstarted handoffs failed, reasons name the update | `ox-host` `durable` and `handover` unit tests |
-| Remote rules | loopback bind, identity only via Serve, invitation and pairing expiry, revocation, Funnel refused, push payloads | `ox-host-web` and `ox-desktop` unit tests, listed in [tailnet-check.md](tailnet-check.md) |
-| Diagnostics | doctor fails on a stopped host, Serve off, Funnel, a stock client below its floor | `ox-host` `doctor` unit tests |
+| Remote rules | loopback bind, identity only via Serve, invitation and pairing expiry, revocation, Funnel refused, push payloads | `ox-host-web` unit tests, listed in [tailnet-check.md](tailnet-check.md) |
+| Diagnostics | doctor fails on a stopped host, a broken configured Serve mapping or Funnel, and warns for a stock client below its tested baseline | `ox-host` `doctor` unit tests |
 
 The required **OX merge check** runs on GitHub’s proposed merge commit. The fast lane targets ten minutes on a warm cache. The check also waits for the native, focused application, or packaged tests selected for that change.
 
@@ -74,4 +74,4 @@ Write the result of each line as pass, fail (with what happened) or skipped (wit
 1. Merge to `main` and wait for `CI` (which calls the four-leg `OX Desktop` build) to publish the dev release.
 2. Write the release notes in `docs/releases/vX.Y.Z.md`: what changed for users, upgrade notes, known issues with their issue numbers.
 3. Tag: `git tag -a vX.Y.Z -m "OX vX.Y.Z" && git push origin vX.Y.Z`. The tag runs `CI`, which builds all four CLI and desktop legs, including macos-26-intel, and publishes the release.
-4. Paste the notes into the GitHub release, then install with the plain installer command on a clean machine and run `ox host doctor`.
+4. Check that the published GitHub release contains the tag’s notes. CI includes the matching file from the tagged commit. Install with the plain installer command on a clean machine and run `ox host doctor`.

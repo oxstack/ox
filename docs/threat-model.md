@@ -115,7 +115,7 @@ install code that is not ours.
 ### What is reachable from where
 
 - The relay, gateway and host web server bind their TCP listeners to loopback.
-  Tailscale Serve targets a Unix socket inside the host’s 0700 state directory.
+  Tailscale Serve targets a Unix socket in an owner-private directory. The host uses its state directory when the socket path fits, or a private per-user directory under `/tmp` for long paths.
   Existing TCP mappings migrate on startup or through Remote access when
   Tailscale needs sudo. The legacy mapping requires migration to protect a stopped host.
 - The host web server is published only through Tailscale Serve. OX refuses
@@ -221,8 +221,7 @@ alerts on.
 ### The release pipeline
 
 - The signing certificate and the App Store Connect key are in the
-  `apple-release` environment. Only the two signing jobs enter it, and those
-  jobs run no third-party code.
+  `apple-release` environment. CLI signing, desktop signing, mobile signing/upload and the read-only TestFlight status workflow enter it.
 - Which branches and tags may enter that environment, and who may create `v*`
   tags, are repository settings.
 - Merging by itself uses `AUTO_QUEUE_TOKEN`, a token of the maintainer. Only

@@ -121,10 +121,9 @@ The table covers the standalone CLI. On a managed desktop installation, `ox upda
 | Channel | What it is | Version looks like | Install | Stay current |
 | --- | --- | --- | --- | --- |
 | **stable** | Tagged releases, `vX.Y.Z` | `0.1.0` | `curl … \| sh` | `ox update` |
-| **dev** | One pre-release, rebuilt from every commit on `main` | `0.0.1-dev.42` | `curl … \| sh -s -- --dev` | `ox update` |
+| **dev** | Rolling pre-release from successful release builds of `main` | `0.0.1-dev.42` | `curl … \| sh -s -- --dev` | `ox update` |
 
-- **No stable release has been tagged yet.** Today the dev pre-release is the
-  only download. The plain install command notices that and installs it.
+- **Before the first stable release**, the plain install command falls back to the dev pre-release.
 - **Dev versions** are the latest stable version plus one patch, followed by
   `-dev.` and the CI run number. With no stable release that is `0.0.1-dev.N`.
   Every dev version sorts below the stable release it leads up to.

@@ -29,7 +29,7 @@ On a fresh install, OX Desktop opens the Codex route. If Codex is unavailable an
 
 ## Open your first session
 
-Install the stock CLI for the routes you want to use. The supported floors are Codex 0.171.0 and Claude Code 2.1.331. Open an existing thread from the sidebar, or choose **New session** and send a prompt with Enter.
+Install the stock CLI for the routes you want to use. Desktop tests Codex and Claude Code against the versions in [gate.toml](gate.toml). An older reported version produces a warning during initialization. Features depend on the protocol the installed client supplies. Open an existing thread from the sidebar, or choose **New session** and send a prompt with Enter.
 
 Open a project and choose a runtime and billing route in the header. Codex can use your ChatGPT subscription, Claude Code can use your Claude subscription, and either runtime can use an OX API alias. Each alias uses its configured provider account. The sidebar lists saved Codex and Claude conversations across projects and billing routes. Open **Commands → Refresh sessions** to pick up conversations created in a terminal while Desktop is open. Switching projects keeps running turns and approvals attached to their originating project. Select a session to resume its thread in the original profile.
 
@@ -54,7 +54,7 @@ The phone and desktop show live sessions across projects. The phone groups conse
 
 When OX Desktop is in the background, a session alert names the host. Click it to open the thread on that host. Open **Settings → Notifications** to choose alerts for approvals, questions, finished turns, completed Codex goals and failures. If you enable both turn and goal alerts, a turn that completes a goal sends one goal alert. The switches apply to this computer. Turn on **Include thread titles** if you want them in OS notifications. On Wayland, clicking an alert selects the thread, and the compositor determines whether to switch to the OX workspace.
 
-On the phone, **Sessions → ••• → Settings** opens the host’s **Accounts**, **Starred models**, **Providers & models**, **API keys**, **Web search**, and **Advanced configuration**. Each save checks the revision you edited. A conflict leaves your changes in the form. Credential fields accept a replacement key and show whether a key is configured. **Phone appearance & input** and **Desktop appearance & input** let you choose which device to change. In **New session**, use **Browse laptop folders** to start in another project. The OX Mobile app lists the host's defined projects on **Home** instead, with **New thread**, **New project** and the recent threads outside every project; see `desktop/ox-mobile/README.md`. Run `ox help settings` for the same map from the CLI.
+On the phone, **Sessions → ••• → Settings** opens the host’s **Accounts**, **Starred models**, **Providers & models**, **API keys**, **Web search**, and **Advanced configuration**. Each save checks the revision you edited. A conflict leaves your changes in the form. Credential fields accept a replacement key and show whether a key is configured. **Phone appearance & input** and **Desktop appearance & input** let you choose which device to change. In **New session**, use **Browse laptop folders** to start in another project. The OX Mobile app lists the host's defined projects on **Home** instead, with **New thread**, **New project** and the recent threads outside every project; see the [native mobile guide](ox-mobile/README.md#home-and-projects). Run `ox help settings` for the same map from the CLI.
 
 **Terminal access is per device.** On the laptop, open **Settings → Remote access**, find the paired phone and select **Allow terminal access**. On the phone, choose **Sessions → ••• → Host terminal** or open **••• → Project terminal** in a session. Review the program and folder, then tap **Run**. Commands are visible as you type. When the terminal switches off echo for a password prompt, OX masks the field. **Show** and **Hide** change the display on your phone for that prompt. Input goes directly to the terminal and stays out of agent transcripts. Closing the terminal, revoking the phone, or choosing **Disable terminal access** on the laptop closes that terminal session. Existing and newly paired devices start with terminal access off.
 
@@ -94,17 +94,23 @@ The composer, command palette, and ordinary Settings text fields support native 
 
 ## Claude Code sessions
 
-Select **Claude subscription** or **Claude Code · OX API** to start a conversation. The workbench uses stock Claude Code 2.1.331 or newer. Each open Claude session has its own process. Send during a turn to steer it, use **Stop** to interrupt it, and use the request badge to answer a background approval. Expand a parent session to read its subagent activity. **Thread actions → Fork thread** opens an independent session on the same billing route.
+Select **Claude subscription** or **Claude Code · OX API** to start a conversation. The workbench uses the installed Claude Code stream controls. Each open Claude session has its own process. Send during a turn to steer it, use **Stop** to interrupt it, and use the request badge to answer a background approval. Expand a parent session to read its subagent activity. **Thread actions → Fork thread** opens an independent session on the same billing route.
 
-The permission menu offers Claude’s Default, Auto, Plan, Accept edits, and **YOLO · bypass permissions** modes. Default follows your permission rules and asks when approval is needed. Auto lets Claude review eligible actions. If your configuration disallows Auto, the picker shows the reason and keeps the previous mode. Choose YOLO in the composer to skip tool approvals for that Claude session. The flame lights when Claude confirms bypass mode and stays static with reduced motion. A new draft, a resumed session and a fork each start in Claude’s default permission mode.
+The permission menu offers Claude’s Default, Auto, Plan, Accept edits, and **YOLO · bypass permissions** modes. Default follows your permission rules and asks when approval is needed. Auto lets Claude review eligible actions. If your configuration disallows Auto, the picker shows the reason and keeps the previous mode. Choose YOLO in the composer to skip tool approvals for that Claude session. The flame lights when Claude confirms bypass mode and stays static with reduced motion. Check the confirmed permission mode in the composer. The host can apply a saved starting mode to new sessions.
 
 Type `/` for commands available from the installed client. Claude Code supplies its built-in commands and project skills when the session starts. For example, use `/goal` or `/effort` when your installed version advertises them. Choose a model beside the message box or type `/model sonnet`. Model changes on the current subscription or within the same configured API provider keep the conversation and session ID. Use `/terminal` to continue an idle session in the stock terminal, on the same route and in the same directory. OX reads stock’s session journals to display history. It stores API alias associations in its own desktop state directory. When an older journal has no recorded alias, select its original alias to resume.
 
 ## Antigravity sessions
 
-Install the official Antigravity CLI 1.5.15 or later on the host and sign in with `agy acp --login`. Select **Antigravity** in the route picker to start a session on your Google account. The composer uses the models and modes reported by Antigravity. Choose **YOLO** before launch to use Antigravity's process-wide approval bypass. Use **Stop** to cancel a turn and the request badge to answer an approval. Select a saved session in the sidebar to load its history through ACP. [Antigravity CLI setup](https://antigravity.google/docs/cli/acp/)
+Install the official Antigravity CLI with ACP support on the host and sign in with `agy acp --login`. Select **Antigravity** in the route picker to start a session on your Google account. The composer uses the models and modes reported by Antigravity. Choose **YOLO** before launch to use Antigravity's process-wide approval bypass. Use **Stop** to cancel a turn and the request badge to answer an approval. Select a saved session in the sidebar to load its history through ACP. [Antigravity CLI setup](https://antigravity.google/docs/cli/acp/)
 
 To continue a Codex or Claude Code plan, choose **Continue in… → Antigravity** or send `/handoff antigravity --mode plan Review this approach`. OX carries the latest visible plan with the selected source messages. The source and target are linked in the sidebar. [Handoff details](../docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
+
+For advice in the current Codex or Claude thread, see [one-turn Antigravity reviews](../docs/configuration.md#ask-antigravity-for-a-design-review).
+
+## Local OpenCode sessions
+
+In a trusted project on the computer running OX Desktop, open **Agent → Run with → OpenCode** and choose a configured OX API model. The host checks the installed OpenCode server before accepting a prompt. Paired devices use the other hosted runtimes. [Hosted OpenCode route and checks](../docs/design/desktop/opencode-host-runtime.md)
 
 ## Codex commands
 
@@ -114,7 +120,7 @@ Use `/terminal` to open the stock CLI’s complete live command menu. For a comm
 
 ## Work with a conversation
 
-Native session names appear in the sidebar. For a new conversation without a native name, Desktop requests a short title from the same model through its current billing route. The opening message supplies the title prompt and the extra request uses that route’s allowance. To name an older unnamed conversation, open it and choose **Thread actions → Generate title**. Existing sessions are indexed without model calls.
+Native session names appear in the sidebar. With automatic titles enabled, Desktop requests a short title for a new unnamed conversation from the same model through its current billing route. The opening message supplies the title prompt and the extra request uses that route’s allowance. To name an older unnamed conversation, open it and choose **Thread actions → Generate title**. Existing sessions are indexed without model calls.
 
 Use **Thread actions** to rename, fork, archive, or search a conversation. A fork opens as a separate thread in the same project and billing route. Archive asks for confirmation. The changes pane groups patches by file and shows the plan for the selected turn. Use its copy actions to take a single patch or the full diff.
 

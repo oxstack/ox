@@ -19,9 +19,9 @@ OX Desktop opens on the project folder you pass. If launched from the applicatio
 
 | You have | Install the CLI | Then |
 | --- | --- | --- |
-| ChatGPT plan | `npm install -g @openai/codex@latest` (Codex 0.171.0 or later; the same command upgrades it) | `codex login`, or **Sign in** in the app |
-| Claude plan | `curl -fsSL https://claude.ai/install.sh \| bash` (Claude Code 2.1.331 or later; `claude update` upgrades it) | `claude`, then `/login`, or **Sign in** in the app |
-| Google account | [Antigravity CLI](https://antigravity.google/docs/cli/) 1.5.15 or later | `agy acp --login`, or **Sign in** in the app |
+| ChatGPT plan | `npm install -g @openai/codex@latest` (the same command upgrades it) | `codex login`, or **Sign in** in the app |
+| Claude plan | `curl -fsSL https://claude.ai/install.sh \| bash` (`claude update` upgrades it) | `claude`, then `/login`, or **Sign in** in the app |
+| Google account | [Antigravity CLI](https://antigravity.google/docs/cli/) with ACP support | `agy acp --login`, or **Sign in** in the app |
 | Any model through an API key | Codex or Claude Code | `ox setup` (Anthropic, OpenAI, OpenRouter or a local server), then pick the model in OX |
 
 The first-run card can install or update Codex and links to setup for Claude Code and Antigravity. You can switch to an installed runtime or add an API provider.
@@ -46,11 +46,11 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 - **The relay (`ox`).** One small binary between the stock clients and your model provider. Add a provider key once and both clients get the same models, picker and web search. Any model in either client: a Claude model in Codex, a GPT model in Claude Code, OpenRouter or a self-hosted model in both. [Relay and CLI](docs/relay.md)
 - **OX Desktop (`ox-desktop`).** A native Linux and macOS workbench for Codex, Claude Code and Antigravity sessions across projects and billing routes. [Desktop guide](desktop/README.md)
 - **The session host (`ox-host`).** A per-user background process that owns every session, its approvals and its workers. Closing the desktop does not stop a turn. It starts on demand, or at login with `ox host install`. [Host design](docs/design/desktop/host-notes.md)
-- **The phone.** A web app served by the host over your private Tailscale network. Pair it with a QR code, then follow turns, answer approvals and questions, start sessions and get notifications. Nothing is exposed to the internet: OX refuses Tailscale Funnel.
+- **The phone.** Use the host’s browser app over your private Tailscale network or pair the [native OX Mobile client for iPhone and Android](desktop/ox-mobile/README.md). Pair it with a QR code, then follow turns, answer approvals and questions, start sessions and get notifications. Nothing is exposed to the internet: OX refuses Tailscale Funnel.
 - **Workers.** A session can start a background Codex goal, Claude Code workflow or plain session as a separate job, on an API model or a subscription. Workers appear under their parent on both screens. Without the session host, workers start read-only unless the main agent asks for write, and classifier or YOLO workers are refused.
-- **Design reviews.** Ask a Codex or Claude session “Ask Neon 4 to review this design.” OX sends the selected context to the official Antigravity CLI on your host and brings its advice back to the same thread. [Account setup](docs/configuration.md#antigravity)
+- **Design reviews.** Ask a Codex or Claude session “Ask Neon 4 to review this design.” OX sends the selected context to the official Antigravity CLI on your host and brings its advice back to the same thread. [Design review setup and tool calls](docs/configuration.md#ask-antigravity-for-a-design-review)
 - **Handoffs.** Continue a conversation in another runtime, billing route, model or paired host. Use **Continue in…** to choose where it goes, or type `/handoff antigravity --mode plan Review this approach`. The new session receives selected messages and the latest visible plan. [Handoff setup](docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
-- **One mode model.** Every permission preset maps to one of four levels: read (Codex Read only, Claude Plan), write (Workspace, Accept edits), classifier (Auto-review, Auto) and YOLO (YOLO, bypass permissions). Workers start at their source's level or lower. A handoff with no chosen mode starts in the mode you saved for new sessions of its runtime, else at its source's level. Agents can lower a child's mode but never raise it. An agent-launched worker inherits a verified YOLO parent without another prompt. Explicit YOLO requests and handoffs use the operator confirmation or a stored grant. [Mode model](docs/design/desktop/host-notes.md#permission-modes-for-workers-and-handoffs)
+- **One mode model.** Every permission preset maps to one of four levels: read (Codex Read only, Claude Plan), write (Workspace, Accept edits), classifier (Auto-review, Auto) and YOLO (YOLO, bypass permissions). Agent-launched workers inherit the verified source level or request a lower one. The operator can choose a different level. A handoff with no chosen mode starts in the mode you saved for new sessions of its runtime, else at its source's level. Agents can lower a child's mode but never raise it. An agent-launched worker inherits a verified YOLO parent without another prompt. Explicit YOLO requests and handoffs use the operator confirmation or a stored grant. [Mode model](docs/design/desktop/host-notes.md#permission-modes-for-workers-and-handoffs)
 
 ### Pair a phone
 
@@ -102,18 +102,9 @@ To remove the login service, run `ox host uninstall`. It keeps your sessions and
 | Provider, key or model errors | `ox doctor`, then the [relay troubleshooting table](docs/relay.md#troubleshooting). |
 | "The running OX session host speaks protocol …" | `ox host restart`. The desktop and host versions differ. |
 | The phone says the host is restarting for an update | Wait a few seconds and send again. |
-| `codex` or `claude` is below OX's floor | Update the stock client; `ox host doctor` prints the command. |
+| Host doctor warns that Codex or Claude predates the tested baseline | Use the upgrade command in the warning if the client lacks a feature you need. |
 | Remote access fails or port 8443 is taken in Tailscale | Run `ox host pair --port <port>` (or enter another HTTPS port in **Settings → Remote access**). If doctor reports Funnel, run `tailscale funnel --https=8443 off`. |
 
 ## Documentation
 
-| Topic | Page |
-| --- | --- |
-| Relay, CLI, speed, release channels | [docs/relay.md](docs/relay.md) |
-| Providers, models, search, API workers, install options | [docs/configuration.md](docs/configuration.md) |
-| Desktop features, keyboard, building from source | [desktop/README.md](desktop/README.md) |
-| Phone parity and PWA retirement checklist | [docs/mobile-parity.md](docs/mobile-parity.md) |
-| Session host, workers, handoffs, modes, remote access | [docs/design/desktop/host-notes.md](docs/design/desktop/host-notes.md) |
-| Home-server gateway for other machines | [docs/shared-gateway.md](docs/shared-gateway.md) |
-| Supported clients and API boundaries | [docs/compatibility.md](docs/compatibility.md) |
-| How releases are checked | [docs/verification.md](docs/verification.md), [release checklist](docs/design/desktop/release-checklist.md), [real-tailnet check](docs/design/desktop/tailnet-check.md) |
+[Find a guide by task, its implementation and its tests](docs/README.md). For providers and billing, start with [configuration](docs/configuration.md). For sessions, start with the [desktop guide](desktop/README.md) or the [native mobile guide](desktop/ox-mobile/README.md).

@@ -4,13 +4,13 @@ The automated tests cover the remote access rules in [OX session host](host-note
 
 ## Automated coverage
 
-Each rule has one automated test. Run them with `cargo test --manifest-path desktop/Cargo.toml --workspace` or `cargo nextest run`.
+From the repository root, run these checks with `cargo test --manifest-path desktop/Cargo.toml --workspace` or `cargo nextest run --manifest-path desktop/Cargo.toml --workspace`.
 
-1. Loopback-only listener: `ox-host-web` `server::tests::listener_binds_loopback_whatever_the_configured_port`
+1. Private Serve socket: `server::tests::serve_reaches_the_http_router_through_an_owner_private_socket`. Loopback-only TCP listener: `ox-host-web` `server::tests::listener_binds_loopback_whatever_the_configured_port`
 2. Identity headers only via Serve: `ox-host-web` `server::tests::identity_headers_count_only_on_the_serve_path_and_never_alone` (with `server::tests::serve_identity_from_a_non_loopback_peer_or_foreign_origin_is_rejected`)
 3. Invitation and pairing expiry: `ox-host-web` `state::tests::pairing_invitations_and_unused_pairings_expire_on_a_pinned_clock`
 4. Revocation cuts the live socket: `ox-host-web` `server::tests::revoking_a_device_closes_its_live_socket_immediately`
-5. Funnel refused: `ox-desktop` `platform::remote::tests::funnel_in_serve_status_fixture_refuses_remote_access` (fixture `desktop/ox-desktop/tests/fixtures/serve-status.json`)
+5. Funnel refused: `ox-host-web` `access::tests::funnel_in_serve_status_fixture_refuses_remote_access` (fixture `desktop/ox-desktop/tests/fixtures/serve-status.json`)
 6. Push payloads hold only thread, title and kind: `ox-host-web` `push::tests::push_payloads_carry_only_scoped_thread_title_and_kind`
 
 ## Prerequisites
@@ -19,7 +19,7 @@ Each rule has one automated test. Run them with `cargo test --manifest-path desk
 - Tailscale is signed in on the host and the phone, under the same user. MagicDNS and HTTPS certificates are enabled for the tailnet.
 - A second tailnet machine (a laptop is fine) for requests from another node.
 - A way to reach the host from outside the tailnet: the phone on cellular with Tailscale turned off works.
-- Remote access is enabled in OX Desktop, Settings, Remote access, and the phone is paired and has notifications turned on.
+- Remote access is enabled in OX Desktop, Settings, Remote access, and the phone’s browser app is paired and has Web Push notifications turned on.
 
 Below, `HOST` is the host's MagicDNS name, for example `work.tail1234.ts.net`, and `TSIP` is its tailnet IPv4 address from `tailscale ip -4`. By default, OX uses HTTPS port 8443 on the tailnet and port 48162 on loopback (`ox host pair --port <port> --listen-port <port>` overrides them when a port is already taken).
 
@@ -41,7 +41,7 @@ lsof -nP -iTCP:48162 -sTCP:LISTEN              # macOS
 tailscale serve status
 ```
 
-Expected: one listener on `127.0.0.1:48162`. Nothing on `0.0.0.0`, `[::]` or `TSIP`. Serve status shows `https://HOST:8443` proxying to `http://127.0.0.1:48162`.
+Expected: on a fresh setup, the TCP listener binds to `127.0.0.1:48162`. Serve status shows `https://HOST:8443` proxying to `unix:<private-directory>/serve-48162.sock`. Copy that target from `tailscale serve status --json` for the Funnel check. A restored mapping can use its socket even when another process occupies the old TCP port.
 
 From the second tailnet machine:
 
@@ -87,10 +87,10 @@ Expected: within about a second, without touching the phone, the session stops u
 
 ## 5. Funnel is refused
 
-On the host, publish the OX port through Funnel:
+Set `SERVE_TARGET` to the Unix target recorded above. On the test host, publish that target through Funnel:
 
 ```sh
-tailscale funnel --bg --https=8443 http://127.0.0.1:48162
+tailscale funnel --bg --https=8443 "$SERVE_TARGET"
 tailscale serve status --json        # shows "AllowFunnel": {"HOST:8443": true}
 ```
 
