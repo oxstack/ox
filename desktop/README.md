@@ -102,9 +102,9 @@ Type `/` for commands available from the installed client. Claude Code supplies 
 
 ## Antigravity sessions
 
-Install the official Antigravity CLI with ACP support on the host and sign in with `agy acp --login`. Select **Antigravity** in the route picker to start a session on your Google account. The composer uses the models and modes reported by Antigravity. Choose **YOLO** before launch to use Antigravity's process-wide approval bypass. Use **Stop** to cancel a turn and the request badge to answer an approval. Select a saved session in the sidebar to load its history through ACP. [Antigravity CLI setup](https://antigravity.google/docs/cli/acp/)
+Sign in to your Google account on the host, then choose **Antigravity** in the route picker. The composer uses the models and modes reported by Antigravity. Choose **YOLO** before launch to use Antigravity's process-wide approval bypass. Use **Stop** to cancel a turn and the request badge to answer an approval. Select a saved session in the sidebar to load its history through ACP. [Antigravity host setup](../docs/configuration.md#antigravity)
 
-To continue a Codex or Claude Code plan, choose **Continue in… → Antigravity** or send `/handoff antigravity --mode plan Review this approach`. OX carries the latest visible plan with the selected source messages. The source and target are linked in the sidebar. [Handoff details](../docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
+To continue a Codex or Claude Code plan, choose **Continue in… → Antigravity**. OX carries the latest visible plan with the selected source messages. The source and target are linked in the sidebar. [Handoff details](../docs/configuration.md#continue-a-session-in-another-runtime-route-or-model)
 
 For advice in the current Codex or Claude thread, see [one-turn Antigravity reviews](../docs/configuration.md#ask-antigravity-for-a-design-review).
 

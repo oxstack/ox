@@ -1106,11 +1106,9 @@ On a new session's first turn, OX includes its sender context and eligible pinne
 
 ### Ask Antigravity for a design review
 
-Open an OX-launched Codex or Claude Code session and ask **“Ask Neon 4 to review this design and bring back its two biggest concerns.”** The review uses the Google account signed in on the machine running the parent’s OX gateway. Install the official `agy` on that process’s `PATH`, sign in with `agy acp --login` and check the account’s choices with `agy models`. A subscription-only terminal launch (`ox codex --chatgpt` or `ox claude --native`) can consult Antigravity without configuring an API provider.
+In an OX Codex or Claude session, ask **“Have Antigravity review this design.”** You can name a model available to your Google account. The agent sends your question and selected excerpts to the host’s Antigravity CLI and brings its answer back to this conversation. A subscription-only session can use this without an API provider. For account setup, see [Antigravity](#antigravity).
 
-1. Call `list_ox_models` with a query such as `{"query":"Neon 4"}`. Choose the exact `model` from a matching `antigravity_models` row. If the catalog reports `antigravity_models_error` or lacks the requested model, report that to the user before choosing another.
-2. Call `ask_ox_antigravity` with that `model` and a `task` containing the question and selected excerpts (up to 96 KiB). Include the text to review. OX runs one headless turn in a fresh temporary directory with a 90-second timeout.
-3. Summarize the returned `answer` in the originating thread. A failed request returns a tool error. For an ongoing conversation in a new session, use [Continue in… → Antigravity](#continue-a-session-in-another-runtime-route-or-model).
+For agents, `list_ox_models` returns the host account’s choices in `antigravity_models`. Filter by the requested name if one was supplied, then pass the exact returned `model` and the review brief as `task` to `ask_ox_antigravity`. Report an unavailable model or failed review to the user. To inspect the account’s choices directly, run `agy models` on the host.
 
 OX requests Antigravity’s strict tool permissions by default. To use the host account’s saved tool permissions, set `OX_ANTIGRAVITY_REVIEW_PERMISSIONS=host` in the environment that launches OX. [Headless CLI reference](https://antigravity.google/docs/cli/headless/) · [Google’s Antigravity terms, §6](https://antigravity.google/terms)
 
