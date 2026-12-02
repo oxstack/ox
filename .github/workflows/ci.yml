@@ -57,6 +57,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: read
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -902,20 +903,30 @@ jobs:
       deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
 
   testflight-position:
-    name: Record confirmed TestFlight delivery
+    name: Record TestFlight processing result
     needs: mobile
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.mobile.outputs.processing == 'VALID' }}
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      contains(fromJSON('["VALID","INVALID","FAILED"]'), needs.mobile.outputs.processing)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 desktop/ci/delivery.py advance testflight "$GITHUB_SHA"
+        if: needs.mobile.outputs.processing == 'VALID'
+      - run: python3 desktop/ci/delivery.py reject "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+        if: needs.mobile.outputs.processing == 'INVALID' || needs.mobile.outputs.processing == 'FAILED'
         env:
-          GH_TOKEN: ${{ github.token }}
+          RECEIPT_ID: ${{ needs.mobile.outputs.receipt_id }}
+          STATE: ${{ needs.mobile.outputs.processing }}
 
   # The publish jobs run for the first time on main or a tag. This runs their
   # asset check on full-ci PRs and integrated code candidates, which build the

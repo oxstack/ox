@@ -16,6 +16,9 @@ on:
       processing:
         description: App Store Connect processing state for the exact uploaded build
         value: ${{ jobs.upload.outputs.processing }}
+      receipt_id:
+        description: Artifact ID of the submitted build number
+        value: ${{ jobs.upload.outputs.receipt_id }}
 
 permissions:
   contents: read
@@ -311,6 +314,7 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     outputs:
       processing: ${{ steps.processing.outputs.state }}
+      receipt_id: ${{ steps.receipt.outputs.artifact-id }}
     # Use the macOS 15 keychain that signed the previous delivery successfully.
     runs-on: macos-15
     timeout-minutes: 30
@@ -360,6 +364,7 @@ jobs:
           fi
           python3 desktop/ox-mobile/check-testflight-processing.py --number-from-ipa "$RUNNER_TEMP/OXMobile.ipa" > "$RUNNER_TEMP/build-number.txt"
       - name: Retain the exact submitted build for later status checks
+        id: receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ox-testflight-submission

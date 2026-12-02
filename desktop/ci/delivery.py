@@ -1,14 +1,14 @@
 """Plan distribution from verified channel positions and advance confirmed deliveries."""
 import argparse
+import io
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime
-from pathlib import Path
+from zipfile import ZipFile
 
 from pr_scope import android_input, changed_paths, delivery_channels
 
@@ -76,6 +76,14 @@ def advance(channel, head):
     raise RuntimeError(f"concurrent updates to {ref} exhausted the retry")
 
 
+def mark_rejected(repo, sha, receipt_id, state):
+    # Re-running CI on the same SHA creates a new artifact ID for the new upload.
+    subprocess.run(["gh", "api", "--silent", "--method", "POST", f"repos/{repo}/statuses/{sha}",
+                    "-f", "state=failure", "-f", f"context=delivery/testflight/{receipt_id}",
+                    "-f", f"description=App Store Connect reported {state}",
+                    "-f", f"target_url=https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"], check=True)
+
+
 def submissions(repo, position, head):
     """Return trusted CI receipts in main history order, newest first."""
     if position and ancestor(head, position):
@@ -86,10 +94,12 @@ def submissions(repo, position, head):
         return []
     lines = subprocess.check_output(["gh", "api", "--paginate",
         f"repos/{repo}/actions/artifacts?name={RECEIPT}&per_page=100",
-        "--jq", ".artifacts[] | select(.expired == false) | .workflow_run | @json"], text=True)
+        "--jq", ".artifacts[] | select(.expired == false) | {id, workflow_run} | @json"], text=True)
     receipts = []
+    rejections = {}
     for line in lines.splitlines():
-        run = json.loads(line)
+        artifact = json.loads(line)
+        run = artifact["workflow_run"]
         if (run["head_branch"] != "main" or run["head_sha"] not in rank
                 or run["head_repository_id"] != run["repository_id"]):
             continue
@@ -97,7 +107,13 @@ def submissions(repo, position, head):
         if (trusted["event"] in ("push", "workflow_dispatch") and trusted["path"] == ".github/workflows/ci.yml"
                 and trusted["head_branch"] == "main" and trusted["head_sha"] == run["head_sha"]
                 and trusted["head_repository"]["full_name"] == repo):
-            receipts.append((run["head_sha"], run["id"]))
+            sha = run["head_sha"]
+            if sha not in rejections:
+                statuses = subprocess.check_output(["gh", "api", "--paginate", f"repos/{repo}/commits/{sha}/statuses?per_page=100",
+                    "--jq", '.[] | select(.state == "failure") | .context'], text=True)
+                rejections[sha] = set(statuses.splitlines())
+            if f"delivery/testflight/{artifact['id']}" not in rejections[sha]:
+                receipts.append((sha, run["id"], artifact["id"]))
     return sorted(receipts, key=lambda r: (rank[r[0]], -r[1]))
 
 
@@ -149,28 +165,34 @@ def check_age(repo, head):
     return int(stale)
 
 
+def submitted_build_number(repo, receipt_id):
+    # gh follows a temporary signed storage URL. Keep it out of error logs.
+    raw = subprocess.check_output(["gh", "api", f"repos/{repo}/actions/artifacts/{receipt_id}/zip"], stderr=subprocess.DEVNULL)
+    with ZipFile(io.BytesIO(raw)) as archive:
+        number = archive.read("build-number.txt").decode("ascii").strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", number):
+        raise ValueError("Invalid uploaded build number")
+    return number
+
+
 def recheck(repo, head):
     pending = submissions(repo, remote_position("testflight"), head)
     failed = False
-    for sha, run in pending:
-        with tempfile.TemporaryDirectory() as directory:
-            subprocess.run(["gh", "run", "download", str(run), "--repo", repo, "--name", RECEIPT,
-                            "--dir", directory], check=True)
-            number = (Path(directory) / "build-number.txt").read_text().strip()
-            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", number):
-                raise ValueError("Invalid uploaded build number")
-            args = [sys.executable, "desktop/ox-mobile/check-testflight-processing.py", "--json", "--build",
-                    number, os.environ["APPLE_KEY_FILE"], os.environ["APPLE_API_KEY_ID"], os.environ["APPLE_API_ISSUER_ID"]]
-            check = subprocess.run(args, capture_output=True, text=True)
-            state = json.loads(check.stdout)["state"]
-            print(f"TestFlight build {number} for {sha}: {state}")
-            if state == "VALID" and check.returncode == 0:
-                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                    print(f"verified_sha={sha}", file=out)
-                break
-            if state in ("INVALID", "FAILED"):
-                failed = True
-                print(f"::error::TestFlight {state} for build {number} at {sha}")
+    for sha, _, receipt_id in pending:
+        number = submitted_build_number(repo, receipt_id)
+        args = [sys.executable, "desktop/ox-mobile/check-testflight-processing.py", "--json", "--build",
+                number, os.environ["APPLE_KEY_FILE"], os.environ["APPLE_API_KEY_ID"], os.environ["APPLE_API_ISSUER_ID"]]
+        check = subprocess.run(args, capture_output=True, text=True)
+        state = json.loads(check.stdout)["state"]
+        print(f"TestFlight build {number} for {sha}: {state}")
+        if state == "VALID" and check.returncode == 0:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                print(f"verified_sha={sha}", file=out)
+            break
+        if state in ("INVALID", "FAILED"):
+            failed = True
+            print(f"::error::TestFlight {state} for build {number} at {sha}")
+            mark_rejected(repo, sha, receipt_id, state)
     return int(failed)
 
 
@@ -183,9 +205,15 @@ if __name__ == "__main__":
     tag = commands.add_parser("advance")
     tag.add_argument("channel", choices=CHANNELS)
     tag.add_argument("sha")
+    reject = commands.add_parser("reject")
+    reject.add_argument("sha")
+    reject.add_argument("receipt_id", type=int)
+    reject.add_argument("state", choices=("INVALID", "FAILED"))
     args = parser.parse_args()
     if args.command == "advance":
         advance(args.channel, args.sha)
+    elif args.command == "reject":
+        mark_rejected(os.environ["GITHUB_REPOSITORY"], args.sha, args.receipt_id, args.state)
     elif args.command == "age":
         sys.exit(check_age(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD")))
     elif args.command == "recheck":

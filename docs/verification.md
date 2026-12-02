@@ -94,9 +94,9 @@ step.
 
 ## Checking delivery
 
-The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. Processing, unavailable and not-yet-visible results are checked again against the existing upload.
+The lightweight tags `delivered/dev` and `delivered/testflight` identify the latest main commit confirmed for each channel. Dev confirmation includes installing the public build. TestFlight confirmation requires Apple’s VALID processing state for the uploaded OX Mobile build number. FAILED and INVALID fail delivery. CI records the rejection against the exact receipt and a later main run can submit a replacement for the outstanding iOS change. Pending, unavailable and not-yet-visible results are checked again against the existing upload.
 
-The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel. After fixing a rejected build, a relevant push or a manual main CI run can submit a replacement.
+The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel.
 
 ## Live smoke checks
 

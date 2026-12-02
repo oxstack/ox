@@ -13,6 +13,10 @@ jobs:
   processing:
     name: Recheck submitted TestFlight builds
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: apple-release

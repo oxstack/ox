@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import delivery
 from pr_scope import android_input, delivery_channels
@@ -97,23 +98,51 @@ class DeliveryPositions(unittest.TestCase):
     def test_submitted_build_avoids_reupload_while_docs_do_not_close_the_alert(self):
         delivery.advance("dev", self.shared)
         delivery.advance("testflight", self.initial)
-        with patch.object(delivery, "submissions", return_value=[(self.shared, 1)]):
+        with patch.object(delivery, "submissions", return_value=[(self.shared, 1, 101)]):
             self.assertFalse(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
         with patch.object(delivery, "submissions", return_value=[]):
             self.assertTrue(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
 
+    def test_rejected_receipt_allows_rebuild_and_replacement_on_same_sha_suppresses_it(self):
+        delivery.advance("dev", self.shared)
+        delivery.advance("testflight", self.initial)
+        run = {"id": 1, "head_branch": "main", "head_sha": self.shared, "repository_id": 9, "head_repository_id": 9}
+        receipts = [{"id": 101, "workflow_run": run}]
+        check_output = subprocess.check_output
+        def read(cmd, **kwargs):
+            if cmd[0] != "gh":
+                return check_output(cmd, **kwargs)
+            if any("/actions/artifacts?" in arg for arg in cmd):
+                return "\n".join(json.dumps(r) for r in receipts)
+            if any("/actions/runs/1" in arg for arg in cmd):
+                return json.dumps({**run, "event": "push", "path": ".github/workflows/ci.yml", "head_repository": {"full_name": "o/r"}})
+            if any("/statuses?" in arg for arg in cmd):
+                return "delivery/testflight/101\n"
+            self.fail(f"Unexpected gh call {cmd}")
+        with patch.object(subprocess, "check_output", side_effect=read):
+            self.assertTrue(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
+            receipts.append({"id": 102, "workflow_run": run})
+            self.assertFalse(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
+        self.assertEqual(delivery.remote_position("testflight"), self.initial)
+
     def test_only_confirmed_builds_expose_a_sha_to_the_tag_writer(self):
         receipt = self.checkout / "outputs"
         env = {"GITHUB_OUTPUT": str(receipt), "APPLE_KEY_FILE": "fixture", "APPLE_API_KEY_ID": "id", "APPLE_API_ISSUER_ID": "issuer"}
-        def run(cmd, **kwargs):
-            if cmd[0] == "gh":
-                (Path(cmd[-1]) / "build-number.txt").write_text("20.1")
-                return
-            return subprocess.CompletedProcess(cmd, int(state in {"FAILED", "INVALID"}), json.dumps({"state": state}))
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr("build-number.txt", "20.1")
         for state in ("PROCESSING", "NOT_VISIBLE", "UNAVAILABLE", "INVALID", "FAILED", "VALID"):
             with self.subTest(state=state):
                 receipt.write_text("")
-                with patch.dict(os.environ, env), patch.object(delivery, "remote_position", return_value=self.initial), \
-                     patch.object(delivery, "submissions", return_value=[(self.shared, 1)]), patch.object(subprocess, "run", side_effect=run):
+                response = subprocess.CompletedProcess([], int(state in {"FAILED", "INVALID"}), json.dumps({"state": state}))
+                with (patch.dict(os.environ, env), patch.object(delivery, "remote_position", return_value=self.initial),
+                      patch.object(delivery, "submissions", return_value=[(self.shared, 1, 101)]),
+                      patch.object(subprocess, "check_output", return_value=archive.getvalue()) as download,
+                      patch.object(subprocess, "run", return_value=response), patch.object(delivery, "mark_rejected") as rejected):
                     self.assertEqual(delivery.recheck("o/r", self.docs), int(state in {"INVALID", "FAILED"}))
+                download.assert_called_once_with(["gh", "api", "repos/o/r/actions/artifacts/101/zip"], stderr=subprocess.DEVNULL)
+                if state in {"INVALID", "FAILED"}:
+                    rejected.assert_called_once_with("o/r", self.shared, 101, state)
+                else:
+                    rejected.assert_not_called()
                 self.assertEqual(receipt.read_text(), f"verified_sha={self.shared}\n" if state == "VALID" else "")
