@@ -482,7 +482,6 @@ pub extern "C" fn gpui_ios_handle_open_url(url_ptr: *mut c_void) {
     };
 
     log::info!("GPUI iOS: Received deep link: {}", url_string);
-
 }
 
 // ── App callback storage ─────────────────────────────────────────────────────
