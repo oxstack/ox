@@ -744,3 +744,5 @@ this preference after verifying the device owner.
 capability to a native screen and its place in the headless-first order, or
 to a specific reason it stays on the host or desktop. It also lists the
 production gates that are still unverified.
+
+See the [documentation index](../../docs/README.md).
