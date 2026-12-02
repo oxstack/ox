@@ -11,7 +11,7 @@ repository = "https://github.com/itsbalamurali/gpui-mobile"
 homepage = "https://github.com/itsbalamurali/gpui-mobile"
 keywords = ["gui", "mobile", "ios", "android", "gpui"]
 categories = ["gui", "os"]
-readme = "README.md"
+readme = "UPSTREAM.md"
 
 [features]
 # OX vendors only the packages it uses; see UPSTREAM.md.

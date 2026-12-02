@@ -43,6 +43,14 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertTrue(lanes([path], False)["mobile"])
         self.assertFalse(lanes(["app/ox-desktop/src/main.rs"], False)["mobile"])
 
+    def test_vendored_gpui_mobile_selects_mobile_and_native_checks(self):
+        for path in ("app/gpui-mobile/src/ios/window.rs", "app/gpui-mobile/src/android/jni.rs",
+                     "app/gpui-mobile/Cargo.toml",
+                     "app/gpui-mobile/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiClipboard.java"):
+            with self.subTest(path=path):
+                self.assertTrue(lanes([path], False)["mobile"])
+        self.assertTrue(lanes(["app/gpui-mobile/src/lib.rs"], False)["native"])
+
     def test_shared_packaging_selects_both_platforms(self):
         for path in ("app/package.sh", "app/packaging/Info.plist", "install.sh",
                      "src/update.rs", "src/update/desktop.rs", "src/managed_install.rs",

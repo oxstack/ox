@@ -36,7 +36,7 @@ def lanes(paths, full_ci):
     build_inputs = (
         "Cargo.*", "build.rs", ".cargo/*", "rust-toolchain*", "app/Cargo.*",
         "app/build.rs", "app/.cargo/*", "app/rust-toolchain*",
-        "app/ox-*/Cargo.toml", "app/ox-*/build.rs",
+        "app/ox-*/Cargo.toml", "app/ox-*/build.rs", "app/gpui-mobile/Cargo.toml",
     )
     # ox-desktop and the browser's real server share these local build inputs.
     shared = (*build_inputs, "app/ox-desk-core/src/*", "app/ox-pty/src/*", "app/ox-memory/src/*",
@@ -49,9 +49,9 @@ def lanes(paths, full_ci):
     # The phone settings tests launch the ox CLI against a temporary configuration.
     browser = (*shared, "app/ox-host/*", "app/ox-host-web/*", "src/*", "app/ci/browser-runtime.sh")
     mobile = (*shared, "app/ox-host-web/src/*", "app/ox-host-protocol/*",
-              "app/ox-mobile/*", "app/packaging/ox-desktop.png", ".github/workflows/mobile.yml")
+              "app/ox-mobile/*", "app/gpui-mobile/*", "app/packaging/ox-desktop.png", ".github/workflows/mobile.yml")
     native_tests = (
-        *build_inputs, "src/*.rs", "tests/*.rs", "app/ox-*/*.rs",
+        *build_inputs, "src/*.rs", "tests/*.rs", "app/ox-*/*.rs", "app/gpui-mobile/*.rs",
         "app/ox-*/tests/*", "app/tests/*",
         "app/ci/*", ".github/workflows/*",
     )

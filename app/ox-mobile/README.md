@@ -8,6 +8,13 @@ client. Mobile owns its touch layout and platform credential storage.
 The phone subscribes to existing host sessions and starts conversations
 on the host without shipping the host service or PTY implementation.
 
+The iOS and Android platform layer (UIKit and Android hosts, keyboard,
+system chrome, clipboard and URL launching) is a vendored copy of
+[gpui-mobile](https://github.com/itsbalamurali/gpui-mobile) in
+[`../gpui-mobile`](../gpui-mobile). Change it in the same pull request as the
+app, and record each local change and the upstream base revision in
+[UPSTREAM.md](../gpui-mobile/UPSTREAM.md).
+
 UI changes follow the OX Arcade design system in [DESIGN.md](DESIGN.md)
 (`src/arcade.rs`). Use the shared `arcade::*` primitives, semantic tones,
 and Apple HIG / Reduce Motion rules on every screen and native surface.

@@ -33,7 +33,8 @@ Keep this list current. Each entry names what changed and why.
   behind it. Otherwise `cargo test --workspace` would turn on GPUI's
   test-support for the whole workspace.
 - Trimmed to what OX uses: deleted `src/components/`, `TODO.md`,
-  `PACKAGES-TO-IMPL.md`, `LICENSE-GPL`, `LICENSE-AGPL`, and every package
+  `PACKAGES-TO-IMPL.md`, `README.md` (it described the full upstream crate),
+  `LICENSE-GPL`, `LICENSE-AGPL`, and every package
   under `src/packages/` except `clipboard` and `url_launcher` with their Cargo
   features. `license` in `Cargo.toml` is `Apache-2.0`.
 - Removed the hooks into deleted packages: the deep-link forwarding in
