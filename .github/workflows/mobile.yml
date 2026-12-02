@@ -27,7 +27,7 @@ jobs:
       - name: Select the TestFlight package
         id: package_mode
         env:
-          LIVE_ACTIVITY: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.OX_IOS_TESTFLIGHT_LIVE_ACTIVITY == '1' && '1' || '0' }}
+          LIVE_ACTIVITY: ${{ (github.event_name == 'merge_group' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) && vars.OX_IOS_TESTFLIGHT_LIVE_ACTIVITY == '1' && '1' || '0' }}
         run: printf 'live_activity=%s\n' "$LIVE_ACTIVITY" >> "$GITHUB_OUTPUT"
       - name: Build the app and compile the icon
         env:

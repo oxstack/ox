@@ -77,12 +77,17 @@ def lanes(paths, full_ci):
             "mobile": full_ci or touched(mobile)}
 
 
-if __name__ == "__main__":
-    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
-    full = os.environ.get("FULL_CI") == "true"
-    docs_only = documentation_only(paths) and not full
+def validation_scope(paths, event, full_ci):
+    docs_only = documentation_only(paths) and not full_ci
+    full = full_ci or (event == "merge_group" and not docs_only)
     flags = lanes([] if docs_only else paths, full)
     flags["docs_only"] = docs_only
+    return flags
+
+
+if __name__ == "__main__":
+    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
+    flags = validation_scope(paths, os.environ["GITHUB_EVENT_NAME"], os.environ.get("FULL_CI") == "true")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in flags.items():
             print(f"{key}={json.dumps(value)}", file=out)

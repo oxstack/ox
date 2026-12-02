@@ -21,8 +21,8 @@ on:
     tags: ["v*"]
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
-  # The merge queue tests main plus the queued pull requests with the same
-  # lanes a pull request gets, so a branch need not be brought up to date by
+  # The merge queue tests the full unsigned release matrix for integrated code
+  # and the docs lane for guides. A branch need not be brought up to date by
   # hand. `OX merge check` is the one required status for both.
   merge_group:
   workflow_dispatch:
@@ -907,7 +907,7 @@ jobs:
     secrets: inherit
 
   # The publish jobs run for the first time on main or a tag. This runs their
-  # asset check on the artifacts of a full-ci pull request, which builds the
+  # asset check on full-ci PRs and integrated code candidates, which build the
   # same four platforms, so a renamed artifact or file is caught before merge.
   # It downloads and reads; it holds the read-only token and publishes nothing.
   release-assets:

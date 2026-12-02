@@ -40,7 +40,7 @@ decides.
    quarter of an hour or more.
 2. **The `full-ci` label** runs the legs `main` builds: four release binaries,
    three native test legs, four desktop packages. About 25 minutes.
-3. **The merge queue** tests the pull request on top of current `main` and
+3. **The merge queue** tests the full unsigned matrix for code on top of current `main`, including the release asset list, and
    merges it. A branch does not have to be current with `main`, so do not
    update one just to catch up.
 4. **`main`** builds, signs with Developer ID, notarizes and publishes the
