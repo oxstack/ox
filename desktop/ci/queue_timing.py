@@ -20,14 +20,16 @@ def report(repo, run_id):
     if run["event"] != "merge_group" or not head or run["status"] != "completed":
         raise SystemExit("Supply a completed merge-group run ID.")
     owner, name = repo.split("/")
-    query = """query($owner:String!, $name:String!, $number:Int!) {
-      repository(owner:$owner,name:$name) {pullRequest(number:$number) {
+    query = """query($owner:String!, $name:String!, $number:Int!, $sha:GitObjectID!) {
+      repository(owner:$owner,name:$name) {object(oid:$sha){... on Commit {committedDate}}
+        pullRequest(number:$number) {
         timelineItems(last:100,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,MERGED_EVENT]) {
           nodes {__typename ... on AddedToMergeQueueEvent {createdAt} ... on RemovedFromMergeQueueEvent {createdAt reason}
             ... on MergedEvent {createdAt}} } } } }"""
     number = head[1]
-    entries = api("graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
-                  "-F", f"number={number}")["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+    result = api("graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
+                 "-F", f"number={number}", "-f", f"sha={run['head_sha']}")["data"]["repository"]
+    entries = result["pullRequest"]["timelineItems"]["nodes"]
     created = timestamp(run["created_at"])
     admissions = [timestamp(e["createdAt"]) for e in entries
                   if e["__typename"] == "AddedToMergeQueueEvent" and timestamp(e["createdAt"]) <= created]
@@ -36,8 +38,11 @@ def report(repo, run_id):
     admitted = max(admissions)
     departures = [e for e in entries if e["__typename"] != "AddedToMergeQueueEvent" and timestamp(e["createdAt"]) >= admitted]
     print(f"PR #{number} / candidate {run['head_sha']} / {run['conclusion']}")
-    print("Enqueue to candidate creation:", created - admitted)
-    print("Candidate to CI verdict:", timestamp(run["updated_at"]) - created)
+    print("Enqueue to CI run creation:", created - admitted)
+    commit = result["object"]
+    if commit and admitted <= timestamp(commit["committedDate"]) <= created:
+        print("Candidate commit to CI run creation:", created - timestamp(commit["committedDate"]))
+    print("CI run creation to verdict:", timestamp(run["updated_at"]) - created)
     if departures:
         departed = min(timestamp(e["createdAt"]) for e in departures)
         first = [e for e in departures if timestamp(e["createdAt"]) == departed]
