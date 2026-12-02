@@ -145,28 +145,8 @@ impl IosPlatformView {
         let black_color: *mut AnyObject = msg_send![class!(UIColor), blackColor];
         let _: () = msg_send![view, setBackgroundColor: black_color];
 
-        // If a player_id is provided, try to get the AVPlayer and create AVPlayerLayer
-        #[cfg(not(feature = "video_player"))]
+        // OX: the video_player package is not vendored, so the view stays empty.
         let _ = params;
-        #[cfg(feature = "video_player")]
-        if let Some(player_id_str) = params.creation_params.get("player_id") {
-            if let Ok(player_id) = player_id_str.parse::<u32>() {
-                // Get AVPlayer from the video_player package's PLAYERS map
-                if let Some(player_ptr) = crate::packages::video_player::ios_get_player(player_id) {
-                    let player_layer: *mut AnyObject =
-                        msg_send![class!(AVPlayerLayer), playerLayerWithPlayer: player_ptr];
-                    if !player_layer.is_null() {
-                        let _: () = msg_send![player_layer, setFrame: frame];
-                        // Set video gravity to aspect fit
-                        let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspect");
-                        let _: () = msg_send![player_layer, setVideoGravity: gravity];
-                        let _: () = msg_send![gravity, release];
-                        let view_layer: *mut AnyObject = msg_send![view, layer];
-                        let _: () = msg_send![view_layer, addSublayer: player_layer];
-                    }
-                }
-            }
-        }
 
         Ok(view)
     }
@@ -242,27 +222,8 @@ impl IosPlatformView {
         let black_color: *mut AnyObject = msg_send![class!(UIColor), blackColor];
         let _: () = msg_send![view, setBackgroundColor: black_color];
 
-        // If a session_id is provided, try to get the AVCaptureSession and create preview layer
-        #[cfg(not(feature = "camera"))]
+        // OX: the camera package is not vendored, so the view stays empty.
         let _ = params;
-        #[cfg(feature = "camera")]
-        if let Some(session_id_str) = params.creation_params.get("session_id") {
-            if let Ok(session_id) = session_id_str.parse::<usize>() {
-                if let Some(session_ptr) = crate::packages::camera::ios_get_session(session_id) {
-                    let layer: *mut AnyObject =
-                        msg_send![class!(AVCaptureVideoPreviewLayer), alloc];
-                    let layer: *mut AnyObject = msg_send![layer, initWithSession: session_ptr];
-                    if !layer.is_null() {
-                        let _: () = msg_send![layer, setFrame: frame];
-                        let gravity = Self::make_nsstring("AVLayerVideoGravityResizeAspectFill");
-                        let _: () = msg_send![layer, setVideoGravity: gravity];
-                        let _: () = msg_send![gravity, release];
-                        let view_layer: *mut AnyObject = msg_send![view, layer];
-                        let _: () = msg_send![view_layer, addSublayer: layer];
-                    }
-                }
-            }
-        }
 
         Ok(view)
     }

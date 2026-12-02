@@ -3,7 +3,9 @@ name = "gpui-mobile"
 version = "0.1.0"
 edition = "2021"
 authors = ["Balamurali Pandranki <balamurali@live.com>"]
-license = "GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0"
+# Upstream offers GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0; OX uses
+# it under Apache-2.0.
+license = "Apache-2.0"
 description = "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)"
 repository = "https://github.com/itsbalamurali/gpui-mobile"
 homepage = "https://github.com/itsbalamurali/gpui-mobile"
@@ -12,42 +14,10 @@ categories = ["gui", "os"]
 readme = "README.md"
 
 [features]
-default = ["url_launcher", "shared_preferences", "path_provider",
-           "package_info", "device_info", "connectivity", "network_info", "vibration",
-           "battery", "share", "sensors", "webview", "file_selector", "image_picker", "camera",
-           "permission_handler", "notifications", "location", "audio", "video_player",
-           "clipboard", "local_auth", "in_app_review", "contacts", "maps_launcher",
-           "calendar", "deeplink", "microphone", "maps", "media_session"]
+# OX vendors only the packages it uses; see UPSTREAM.md.
+default = ["url_launcher", "clipboard"]
 url_launcher = []
-shared_preferences = []
-path_provider = []
-package_info = []
-device_info = []
-connectivity = []
-network_info = []
-vibration = []
-battery = []
-share = []
-sensors = []
-webview = []
-file_selector = []
-image_picker = []
-camera = []
-permission_handler = []
-notifications = []
-location = []
-audio = []
-video_player = []
 clipboard = []
-local_auth = []
-in_app_review = []
-contacts = []
-maps_launcher = []
-maps = []
-calendar = []
-deeplink = []
-microphone = []
-media_session = []
 # OX: opt-in so workspace test runs do not turn on GPUI's test-support for
 # every crate. `cargo test -p gpui-mobile --features gpui-tests`.
 gpui-tests = ["gpui/test-support"]

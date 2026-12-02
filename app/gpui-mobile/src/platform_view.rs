@@ -24,7 +24,7 @@
 //!
 //! ## Usage
 //!
-//! ```rust,no_run
+//! ```rust,ignore
 //! use gpui_mobile::platform_view::{PlatformViewRegistry, PlatformViewParams};
 //!
 //! // Register a factory (typically in package init)

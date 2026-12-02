@@ -32,3 +32,13 @@ Keep this list current. Each entry names what changed and why.
   opt-in feature `gpui-tests`, and `fling_guard`'s one GPUI-context test is
   behind it. Otherwise `cargo test --workspace` would turn on GPUI's
   test-support for the whole workspace.
+- Trimmed to what OX uses: deleted `src/components/`, `TODO.md`,
+  `PACKAGES-TO-IMPL.md`, `LICENSE-GPL`, `LICENSE-AGPL`, and every package
+  under `src/packages/` except `clipboard` and `url_launcher` with their Cargo
+  features. `license` in `Cargo.toml` is `Apache-2.0`.
+- Removed the hooks into deleted packages: the deep-link forwarding in
+  `src/android/jni.rs` and `src/ios/ffi.rs`, the `GpuiMediaSession` JNI entry
+  points in `src/android/jni.rs`, and the AVPlayer and camera preview layers in
+  `src/ios/platform_view.rs` (those views now stay empty).
+- The `platform_view` module example is marked `ignore`; it names a factory
+  type that only exists in prose.
