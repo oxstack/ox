@@ -165,8 +165,10 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
 
 3. Check the admission comment on each PR. The command preserves the
    running CI job. Admission waits for the exact head's code and security
-   reviews, resolved blocking findings, and passing `OX merge check`. In
-   the queue, each integrated code candidate runs the full unsigned matrix.
+   reviews, resolved blocking findings, and a passing `OX merge check` from
+   the latest PR CI run. If you remove `full-ci`, admission waits for the
+   replacement scoped run. Each integrated code candidate then runs the full
+   unsigned matrix in the queue.
    GitHub can land multiple passing entries together. Build concurrency and
    the maximum entries per merge are separate settings. [Effective rules for main](https://api.github.com/repos/oxstack/ox/rules/branches/main)
 4. If a candidate fails, open the failed job in its merge-group run.
