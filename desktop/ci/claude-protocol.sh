@@ -8,13 +8,13 @@ latest=$(npm view @anthropic-ai/claude-code@latest version)
 ox=$(realpath "${1:?pass the path to the built OX helper}")
 OX_CLAUDE_WORKBENCH_TEST_BIN=$(desktop/ci/test-bin.sh ox-desktop --release -p ox-desktop)
 export OX_CLAUDE_WORKBENCH_TEST_BIN
-claude_platform=$(node -p '`${process.platform}-${process.arch}`')
+platform=$(node -p '`${process.platform}-${process.arch}`')
 install_claude() {
     local prefix=$1 version=$2
     shift 2
     # An optional dependency failure leaves an executable wrapper without its native binary.
-    npm install --prefix "$prefix" --no-audit --no-fund "$@" \
-        "@anthropic-ai/claude-code@$version" "@anthropic-ai/claude-code-$claude_platform@$version"
+    npm install --prefer-offline --prefix "$prefix" --no-audit --no-fund "$@" \
+        "@anthropic-ai/claude-code@$version" "@anthropic-ai/claude-code-$platform@$version"
 }
 versions=("$floor")
 if [ "$latest" != "$floor" ]; then versions+=("$latest"); fi
@@ -42,7 +42,15 @@ for track in floor latest; do
         codex=$codex_latest
         if [[ "$cc" == "$floor" && "$codex" == "$codex_floor" ]]; then break; fi
     fi
-    install_claude "$stage/titles" "$cc" "@openai/codex@$codex"
+    # Codex publishes the native executable as an npm alias. Require it so
+    # a partial install fails here instead of returning an empty title.
+    install_claude "$stage/titles" "$cc" "@openai/codex@$codex" \
+        "@openai/codex-$platform@npm:@openai/codex@$codex-$platform"
+    actual=$("$stage/titles/node_modules/.bin/codex" --version)
+    if [[ "$actual" != "codex-cli $codex" ]]; then
+        echo "Expected codex-cli $codex for the title fixture, got $actual" >&2
+        exit 1
+    fi
     python3 desktop/tests/stock_titles.py "$title_test" "$ox" \
         "$stage/titles/node_modules/.bin/codex" "$stage/titles/node_modules/.bin/claude"
 done
