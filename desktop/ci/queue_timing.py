@@ -23,7 +23,7 @@ def report(repo, run_id):
     query = """query($owner:String!, $name:String!, $number:Int!) {
       repository(owner:$owner,name:$name) {pullRequest(number:$number) {
         timelineItems(last:100,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,MERGED_EVENT]) {
-          nodes {__typename ... on AddedToMergeQueueEvent {createdAt} ... on RemovedFromMergeQueueEvent {createdAt}
+          nodes {__typename ... on AddedToMergeQueueEvent {createdAt} ... on RemovedFromMergeQueueEvent {createdAt reason}
             ... on MergedEvent {createdAt}} } } } }"""
     number = head[1]
     entries = api("graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
@@ -40,8 +40,12 @@ def report(repo, run_id):
     print("Candidate to CI verdict:", timestamp(run["updated_at"]) - created)
     if departures:
         departed = min(timestamp(e["createdAt"]) for e in departures)
-        outcome = "merged" if any(e["__typename"] == "MergedEvent" and timestamp(e["createdAt"]) == departed
-                                  for e in departures) else "removed"
+        first = [e for e in departures if timestamp(e["createdAt"]) == departed]
+        reason = next((e["reason"] for e in first if e.get("reason")), None)
+        if reason == "merged" or any(e["__typename"] == "MergedEvent" for e in first):
+            outcome = "merged"
+        else:
+            outcome = f"removed, {reason}" if reason else "removed"
         print(f"Total residence ({outcome}):", departed - admitted)
     endpoint = f"repos/{repo}/actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs?per_page=100"
     lines = subprocess.check_output(["gh", "api", "--paginate", endpoint, "--jq", ".jobs[] | @json"], text=True)
