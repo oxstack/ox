@@ -253,7 +253,7 @@ if $bundle; then
         final="$out/OXMobile-fcm-unsigned.aab"
         staging="$staging-bundle-fcm"
     else
-        OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target" --unsigned
+        OX_ANDROID_FCM_ADAPTER=0 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target" --unsigned
         final="$out/OXMobile-unsigned.aab"
         staging="$staging-bundle"
     fi

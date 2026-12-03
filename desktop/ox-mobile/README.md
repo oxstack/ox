@@ -380,8 +380,9 @@ alignment. Keep the signing key for future updates.
 The Gradle pilot project can also produce an unsigned ARM64 App Bundle (`.aab`)
 for Google Play internal testing. It reuses `build-android.sh` for the release
 Rust library and the same staging and Gradle project as the APKs, and runs
-Gradle's `bundleRelease` task. No signing key is read or configured; the upload
-key and Play App Signing stay with the release process.
+Gradle's `bundleRelease` task. Sign the bundle with the Play upload key
+before uploading it. Google Play App Signing signs the APKs it serves to
+testers. [Play App Signing](https://developer.android.com/studio/publish/app-signing)
 
 Build the standard bundle, which keeps Firebase out of the plugin, dependency,
 manifest overlay and Java source set:
@@ -424,9 +425,9 @@ non-Firebase manifest, and `bundletool validate`. Without that variable, run
 validates the bundle on upload. The existing APK debug, release and
 `--validate-config` paths are unchanged.
 
-An `.aab` is not installed directly. Upload it to the Play Console, or use
-Google's bundletool locally to generate device APKs for a test. The standard
-release APK commands above remain the direct-install path.
+Upload the signed bundle to the Play Console internal testing track. To test
+locally, use bundletool to generate installable APKs.
+[Play internal testing](https://support.google.com/googleplay/android-developer/answer/9845334)
 
 ## Opt-in Android Firebase pilot
 
