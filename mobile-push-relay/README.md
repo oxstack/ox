@@ -119,8 +119,9 @@ no approval reference. APNs never receives a session kind. A typed kind for an
 APNs registration is `422 {"error":"kind_unavailable"}` before a delivery or
 an enqueue slot is created. `GET /v1/capabilities` reports whether this
 deployment can carry a session alert at all ([Capabilities](#capabilities));
-the host does not read it yet. This server slice does not change the host's
-enrollment, opt-in or capability surfaces.
+the host reads it before a typed session alert and sends nothing when it is
+`0`. This server slice does not change the host's enrollment or opt-in
+surfaces.
 
 ## Durable event storage
 

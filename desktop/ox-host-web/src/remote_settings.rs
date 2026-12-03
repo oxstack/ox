@@ -243,9 +243,13 @@ pub(super) async fn settings(
             let data = match op {
                 DeviceAction::HostUpdate { .. } => None,
                 DeviceAction::PushPreferences { change } => Some(json!(
-                    state
-                        .push_preferences(&id, *change)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    state.push_preferences(&id, *change).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            DENY
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    })?
                 )),
                 DeviceAction::HostModePolicy { set, before } => {
                     let policy = match (set, before) {

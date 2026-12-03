@@ -128,7 +128,16 @@ and a reached goal in place of the finished alert for a phone that asked for
 goal alerts. The body names the kind (`question`, `finished`, `goal_reached`,
 `failed`; an approval leaves it out) and the worker shows its own fixed words
 for it. A session alert has a random reference and lives up to ten minutes. The host keeps a bounded, in-memory mapping to the recipient, route and thread for a signed lookup. The current APNs worker includes a reference in the phone payload only for an approval or question. A relay with a credential has copy for approvals only and is sent
-asks only.
+asks only, unless the enrollment is FCM and the phone opted in as described
+next.
+
+A relay with a credential carries a typed finished, failed or goal alert only
+for an active, confirmed FCM enrollment whose phone set the explicit
+`fcm_session_alerts` opt-in. The host asks the relay for
+`GET /v1/capabilities` before the typed enqueue and sends nothing when the
+deployment does not advertise it; it never falls back to the ordinary
+approval body. A durable APNs enrollment, a phone without the opt-in, and an
+unsupported relay get no session alert.
 
 The host reads the enrollment again immediately before each enqueue, so a
 rotation, local revocation or removed pairing in between stops that send. For an approval or question, the
@@ -200,3 +209,11 @@ the installation ID `AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`, the hint is
 provider token rotation and changes when a completed revocation is followed
 by a new enrollment. The phone can use it as an enrollment selector. Approval
 lookup and decisions still use the authenticated pairing and the live ask.
+
+The existing signed `push_preferences` request keeps the per-event choices and
+adds one opt-in for typed session alerts on a durable FCM relay. A paired
+phone sends `{"action":"push_preferences","change":{"event":"fcm_session_alerts","value":true}}`;
+the value defaults to false, is stored with that phone's other push
+preferences, and only a phone pairing may write it. The finished, failed and
+goal choices still decide which typed alert that phone gets, and the master
+switch still silences every kind.

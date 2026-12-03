@@ -1,7 +1,7 @@
 pub(crate) use crate::serve::origin;
 use crate::{
     admin::{Device, DeviceClass, Pairing, Reply},
-    push::{Event, PreferenceEdit, PreferenceState, Preferences, Subscription},
+    push::{Event, Preference, PreferenceEdit, PreferenceState, Preferences, Subscription},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use p256::{
@@ -1088,6 +1088,14 @@ impl State {
         if !self.alive(id) {
             return Err(io::Error::other("Device expired"));
         }
+        if change.is_some_and(|change| change.event == Preference::FcmSessionAlerts)
+            && self.device_class(id) != Some(DeviceClass::Phone)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The session alert opt-in is for a paired phone",
+            ));
+        }
         let registration = &self.disk.devices[id];
         let subscribed = registration.push.is_some();
         let mut preferences = registration.push_preferences;
@@ -1110,6 +1118,14 @@ impl State {
             .devices
             .get(id)
             .is_some_and(|registration| registration.push_preferences.allows(event))
+    }
+    /// Whether a phone explicitly opted in to typed session alerts on a
+    /// durable FCM relay. The per-event switch is checked separately.
+    pub(crate) fn allows_fcm_session_alerts(&self, id: &str) -> bool {
+        self.disk
+            .devices
+            .get(id)
+            .is_some_and(|registration| registration.push_preferences.fcm_session_alerts())
     }
     pub fn subscriptions(&self) -> Vec<(String, Subscription)> {
         self.disk

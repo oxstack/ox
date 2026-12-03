@@ -593,6 +593,31 @@ impl SessionNotification {
             registration_version,
         })
     }
+
+    /// The durable FCM installation this alert is addressed to.
+    pub fn installation_id(&self) -> &InstallationId {
+        &self.installation_id
+    }
+
+    /// The canonical `s1_` reference the phone uses for its exact lookup.
+    pub fn event_ref(&self) -> &SessionRef {
+        &self.event_ref
+    }
+
+    /// The relay-clock epoch milliseconds after which this alert is stale.
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
+    /// The fixed copy this alert asks the relay to render.
+    pub fn kind(&self) -> SessionKind {
+        self.kind
+    }
+
+    /// The confirmed host generation carried with the enqueue.
+    pub fn registration_version(&self) -> u64 {
+        self.registration_version
+    }
 }
 
 impl fmt::Debug for SessionNotification {

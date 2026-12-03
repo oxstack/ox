@@ -152,6 +152,7 @@ pub(crate) struct Service {
 pub(crate) struct ActiveDelivery {
     pub(crate) device: String,
     pub(crate) installation_id: InstallationId,
+    pub(crate) provider: Provider,
     pub(crate) generation: u64,
 }
 
@@ -310,6 +311,7 @@ impl Service {
                     Some(ActiveDelivery {
                         device: device.as_str().to_owned(),
                         installation_id: delivery.installation_id().clone(),
+                        provider: delivery.provider(),
                         generation: delivery.generation(),
                     })
                 })
