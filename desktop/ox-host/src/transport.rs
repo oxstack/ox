@@ -344,6 +344,7 @@ mod tests {
                             detail: serde_json::Value::Null,
                         }],
                         detail: serde_json::Value::Null,
+                        ..Default::default()
                     },
                 )]
                 .into(),

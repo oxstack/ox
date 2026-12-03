@@ -994,6 +994,7 @@ mod tests {
         let timeline = Timeline {
             items: vec![user("t1", "u1"), user("t2", "u2")],
             detail: json!({"ready": true}),
+            ..Default::default()
         };
         let origin: serde_json::Value = serde_json::from_str(
             &r#"{"relation":"handoff","parent":{"project":"/p","scope":null,"session":"s","runtime":"claude"},

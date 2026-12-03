@@ -73,8 +73,36 @@ fn item_view(k: &ItemKey, e: &Entry) -> TimelineItem {
     }
 }
 fn timeline_detail(t: &Transcript, prior: Option<&History>) -> Value {
+    let mut detail = timeline_detail_without_reviews(t, prior);
+    detail["reviews"] = json!(t.reviews);
+    detail
+}
+/// Everything in the detail but the reviews, which hold every loaded turn's diffs.
+fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> Value {
     let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
-    json!({"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":t.reviews,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
+    json!({"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
+}
+/// The current detail, and whether it differs from the one in `previous`. Reviews
+/// that `previous` was already built from are moved across instead of being
+/// serialized and compared again: a streamed reply changes nothing in them.
+fn next_timeline_detail(
+    t: &Transcript,
+    prior: Option<&History>,
+    previous: &mut Timeline,
+) -> (Value, bool) {
+    let stamp = t.reviews.stamp();
+    if previous.synced.reviews == 0 || previous.synced.reviews != stamp {
+        // A new stamp says the reviews may have changed, not that they did.
+        previous.synced.reviews = stamp;
+        let detail = timeline_detail(t, prior);
+        let changed = detail != previous.detail;
+        return (detail, changed);
+    }
+    let mut detail = timeline_detail_without_reviews(t, prior);
+    let reviews = previous.detail["reviews"].take();
+    let changed = detail != previous.detail;
+    detail["reviews"] = reviews;
+    (detail, changed)
 }
 fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
     Timeline {
@@ -84,7 +112,120 @@ fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
             .chain(keys(t).filter_map(|k| t.entry(k).map(|e| item_view(k, e))))
             .collect(),
         detail: timeline_detail(t, prior),
+        synced: Synced {
+            reviews: t.reviews.stamp(),
+            items: t.items_stamp(),
+        },
     }
+}
+/// Bring the host's copy `old` of one item up to `entry`, whose revision differs,
+/// and say what a client needs for the same: the text added to a reply, what a
+/// command printed, or else the item.
+fn update_item(
+    thread: &str,
+    old: &mut TimelineItem,
+    k: &ItemKey,
+    entry: &Entry,
+    out: &mut Vec<Change>,
+    items: &mut Vec<TimelineItem>,
+) {
+    let (suffix, target) = if let Item::AgentMessage { text, is_update } = &entry.item
+        && old.role == "assistant"
+        && old.detail["update"] == *is_update
+        && let Some(suffix) = text.strip_prefix(&old.text)
+    {
+        (suffix, AppendTarget::Reply)
+    } else if let Some(suffix) = printed_since(old, entry) {
+        if let Value::String(output) = &mut old.detail["item"][COMMAND][AGGREGATED_OUTPUT] {
+            output.push_str(suffix);
+        }
+        (suffix, AppendTarget::Output)
+    } else {
+        let item = item_view(k, entry);
+        *old = item.clone();
+        items.push(item);
+        return;
+    };
+    old.text.push_str(suffix);
+    old.revision = entry.revision;
+    out.push(Change::Append {
+        thread: thread.to_owned(),
+        turn: k.turn.clone(),
+        id: k.item.clone(),
+        text: suffix.to_owned(),
+        revision: entry.revision,
+        target,
+    });
+}
+/// Where a tool row's detail keeps a command and, inside it, what it printed.
+const COMMAND: &str = "CommandExecution";
+const AGGREGATED_OUTPUT: &str = "aggregated_output";
+/// What a running command printed since `old` was sent, when that is all that
+/// changed in it. A build log grows by a line at a time; sending the item again
+/// for each line costs the whole log each time.
+fn printed_since<'a>(old: &TimelineItem, entry: &'a Entry) -> Option<&'a str> {
+    let Item::CommandExecution {
+        cwd,
+        command,
+        status,
+        aggregated_output: Some(output),
+        exit_code,
+    } = &entry.item
+    else {
+        return None;
+    };
+    let sent = &old.detail["item"][COMMAND];
+    let before = sent[AGGREGATED_OUTPUT].as_str()?;
+    let same = old.role == "tool"
+        && old.text.len() == command.len() + 1 + before.len()
+        && old.text.starts_with(command.as_str())
+        && old.detail["status"] == *status
+        && old.detail["exit"] == json!(exit_code)
+        && old.detail["output"] == entry.output
+        && sent["cwd"] == json!(cwd)
+        && sent["command"] == *command;
+    if !same {
+        return None;
+    }
+    if Transcript::only_printed_since(entry, old.revision) {
+        // Comparing megabytes of a build log on every line it prints is the cost
+        // this avoids. The end of what was sent is still checked.
+        let rest = output.get(before.len()..)?;
+        let end = before.len().saturating_sub(64);
+        if output.as_bytes()[end..before.len()] == before.as_bytes()[end..] {
+            return Some(rest);
+        }
+    }
+    output.strip_prefix(before)
+}
+/// The items of `t` that come before `sent`, when `sent` is exactly the end of
+/// what `t` now holds. Empty when nothing was put in front, or when the rest
+/// differs and the comparison below has to decide.
+fn earlier_items(t: &Transcript, sent: &[TimelineItem]) -> Vec<TimelineItem> {
+    let Some(first) = sent.first() else {
+        return Vec::new();
+    };
+    if keys(t)
+        .next()
+        .is_none_or(|k| k.turn == first.turn && k.item == first.id)
+    {
+        return Vec::new();
+    }
+    let now: Vec<_> = keys(t).filter(|k| t.entry(k).is_some()).collect();
+    let Some(added) = now.len().checked_sub(sent.len()).filter(|added| *added > 0) else {
+        return Vec::new();
+    };
+    if !now[added..]
+        .iter()
+        .zip(sent)
+        .all(|(k, old)| k.turn == old.turn && k.item == old.id)
+    {
+        return Vec::new();
+    }
+    now[..added]
+        .iter()
+        .filter_map(|k| t.entry(k).map(|e| item_view(k, e)))
+        .collect()
 }
 // Send the same top-level completions the desktop composer displays. Individual
 // sessions can have a different command inventory, particularly Claude skills.
@@ -465,10 +606,13 @@ impl Store {
                         thread: id.clone(),
                         timeline: current,
                     });
+                } else {
+                    previous.synced = current.synced;
                 }
+                t.items_read();
                 continue;
             }
-            let detail = timeline_detail(t, prior);
+            let (detail, detail_changed) = next_timeline_detail(t, prior, previous);
             if previous.detail["last_finished"] != detail["last_finished"]
                 && !detail["last_finished"].is_null()
             {
@@ -504,16 +648,62 @@ impl Store {
                     ));
                 }
             }
-            if detail != previous.detail {
-                previous.detail = detail.clone();
+            previous.detail = detail;
+            if detail_changed {
                 out.push(Change::TimelineState {
                     thread: id.clone(),
-                    detail,
+                    detail: previous.detail.clone(),
                 });
             }
-            let mut count = prior.map_or(0, |history| history.items.len());
-            let mut reset = false;
+            let prior_items = prior.map_or(0, |history| history.items.len());
             let mut items = Vec::new();
+            let listed = t
+                .items_changed_since(previous.synced.items)
+                .filter(|_| previous.items.len() >= prior_items);
+            previous.synced.items = t.items_stamp();
+            t.items_read();
+            if let Some(changed) = listed {
+                // Only these changed, or were added at the end. A streamed reply
+                // touches its own item, which is at or near the end.
+                for k in &changed {
+                    let Some(entry) = t.entry(k) else {
+                        continue;
+                    };
+                    match previous.items[prior_items..]
+                        .iter_mut()
+                        .rfind(|old| old.turn == k.turn && old.id == k.item)
+                    {
+                        Some(old) if old.revision != entry.revision => {
+                            update_item(id, old, k, entry, &mut out, &mut items)
+                        }
+                        Some(_) => (),
+                        None => {
+                            let item = item_view(k, entry);
+                            previous.items.push(item.clone());
+                            items.push(item);
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    out.push(Change::Items {
+                        thread: id.clone(),
+                        items,
+                    });
+                }
+                continue;
+            }
+            let mut count = prior_items;
+            let mut reset = false;
+            // A page of earlier history puts new items in front of the ones already
+            // sent. Send that page alone; the items after it are compared below.
+            let earlier = earlier_items(t, &previous.items[count.min(previous.items.len())..]);
+            if !earlier.is_empty() {
+                previous.items.splice(count..count, earlier.iter().cloned());
+                out.push(Change::Earlier {
+                    thread: id.clone(),
+                    items: earlier,
+                });
+            }
             for k in keys(t) {
                 let Some(entry) = t.entry(k) else {
                     continue;
@@ -524,25 +714,7 @@ impl Store {
                         break;
                     }
                     Some(old) if old.revision != entry.revision => {
-                        if let Item::AgentMessage { text, is_update } = &entry.item
-                            && old.role == "assistant"
-                            && old.detail["update"] == *is_update
-                            && let Some(suffix) = text.strip_prefix(&old.text)
-                        {
-                            old.text.push_str(suffix);
-                            old.revision = entry.revision;
-                            out.push(Change::Append {
-                                thread: id.clone(),
-                                turn: k.turn.clone(),
-                                id: k.item.clone(),
-                                text: suffix.to_owned(),
-                                revision: entry.revision,
-                            });
-                        } else {
-                            let item = item_view(k, entry);
-                            *old = item.clone();
-                            items.push(item);
-                        }
+                        update_item(id, old, k, entry, &mut out, &mut items)
                     }
                     Some(_) => (),
                     None => {
@@ -786,6 +958,371 @@ mod session_change_tests {
                 .capabilities
                 .iter()
                 .any(|cap| cap == "move_session")
+        );
+    }
+
+    fn lead_store() -> (Store, Scope) {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.catalog.insert(
+            serde_json::from_value(json!({
+                "id":"lead","cwd":scope.project,"modelProvider":"openai","name":"Project lead",
+            }))
+            .unwrap(),
+        );
+        let transcript = store.transcripts.entry("lead".into()).or_default();
+        transcript.ready = true;
+        transcript.verified = true;
+        (store, scope)
+    }
+    fn project_lead(store: &mut Store, state: &mut ScopeState) -> Vec<Change> {
+        let mut changed = Changed::default();
+        changed.transcript("lead");
+        store
+            .host_project_rows(&changed, state, |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+    /// The rows and items a client shows after the host's changes, in order.
+    fn shown(t: &Transcript) -> Vec<(usize, String, String, String, String)> {
+        (0..t.len())
+            .flat_map(|row| {
+                let keys: Vec<_> = match t.row(row).unwrap() {
+                    Row::Message(key) => vec![key.clone()],
+                    Row::Tools(group) => group.iter().cloned().collect(),
+                };
+                keys.into_iter().map(move |key| (row, key))
+            })
+            .map(|(row, key)| {
+                let entry = t.entry(&key).unwrap();
+                (
+                    row,
+                    key.turn,
+                    key.item,
+                    serde_json::to_string(&entry.item).unwrap(),
+                    entry.output.clone(),
+                )
+            })
+            .collect()
+    }
+    fn command(output: Option<&str>, status: &str) -> Item {
+        Item::CommandExecution {
+            cwd: Some("/test".into()),
+            command: "make".into(),
+            status: status.into(),
+            aggregated_output: output.map(str::to_owned),
+            exit_code: None,
+        }
+    }
+
+    #[test]
+    fn a_running_command_sends_only_what_it_printed() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let print = |store: &mut Store, text: &str| {
+            store.transcripts.get_mut("lead").unwrap().observe_delta(
+                "turn".into(),
+                "build".into(),
+                DeltaTarget::Command,
+                text.into(),
+            )
+        };
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "build".into(),
+            command(None, "inProgress"),
+            false,
+            None,
+        );
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        // The first line turns "no output" into output: the item itself changes.
+        print(&mut store, "one\n");
+        let first = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(first.as_slice(), [Change::Items { .. }]),
+            "{first:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, first);
+        print(&mut store, "two\n");
+        print(&mut store, "three\n");
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Output, .. }] if text == "two\nthree\n"),
+            "{changes:?}"
+        );
+        // An older client is sent the item, complete.
+        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
+        assert!(
+            matches!(older.as_slice(), [Change::Items { items, .. }] if items[0].text == "make\none\ntwo\nthree\n"),
+            "{older:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+        assert_eq!(state.transcripts["lead"], timeline(host, None));
+        // Anything but more output sends the item: here the command finishes.
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "build".into(),
+            command(Some("one\ntwo\nthree\n"), "completed"),
+            true,
+            None,
+        );
+        let done = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(done.as_slice(), [Change::Items { .. }]),
+            "{done:?}"
+        );
+    }
+
+    /// Every way a thread grows or changes, projected after each step. The host's
+    /// copy and a client's must equal the thread whether the projection looked at
+    /// the listed items only or compared them all.
+    #[test]
+    fn projecting_only_the_changed_items_gives_the_same_as_comparing_them_all() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        let mut check = |store: &mut Store, state: &mut ScopeState, step: &str| {
+            let changes = project_lead(store, state);
+            crate::store::replica::tests_support::apply(&mut client, changes.clone());
+            let host = store.transcripts.get("lead").unwrap();
+            assert_eq!(shown(&client), shown(host), "{step}");
+            assert_eq!(state.transcripts["lead"], timeline(host, None), "{step}");
+            assert!(project_lead(store, state).is_empty(), "{step}");
+            // What changed in the items; a new turn also changes the detail.
+            changes
+                .into_iter()
+                .filter(|change| !matches!(change, Change::TimelineState { .. }))
+                .collect::<Vec<_>>()
+        };
+        fn t(store: &mut Store) -> &mut Transcript {
+            store.transcripts.get_mut("lead").unwrap()
+        }
+        t(&mut store).observe_item("a".into(), "ask".into(), say("first"), true, None);
+        check(&mut store, &mut state, "the first item");
+        // From here the host knows what it last compared.
+        for step in 0..3 {
+            t(&mut store).observe_delta(
+                "a".into(),
+                "reply".into(),
+                DeltaTarget::Agent,
+                format!("word {step} "),
+            );
+            let changes = check(&mut store, &mut state, "a streamed reply");
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            assert_eq!(
+                matches!(changes[0], Change::Append { .. }),
+                step > 0,
+                "{changes:?}"
+            );
+        }
+        // Tools join one row; an earlier item changes while a later one is added.
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-1".into(),
+            command(None, "inProgress"),
+            false,
+            None,
+        );
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-2".into(),
+            command(Some("x"), "completed"),
+            true,
+            None,
+        );
+        t(&mut store).observe_item("a".into(), "ask".into(), say("edited"), true, None);
+        t(&mut store).observe_item(
+            "a".into(),
+            "tool-1".into(),
+            command(Some("done"), "completed"),
+            true,
+            None,
+        );
+        let changes = check(&mut store, &mut state, "tools and an edit");
+        let [Change::Items { items, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["tool-1", "tool-2", "ask"]
+        );
+        // More items than are listed: everything is compared, and nothing is lost.
+        for n in 0..200 {
+            t(&mut store).observe_item("b".into(), format!("m{n}"), say("x"), true, None);
+        }
+        let changes = check(&mut store, &mut state, "many items");
+        assert!(
+            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 200),
+            "{changes:?}"
+        );
+        // An earlier page, then a reply: listed changes resume after it.
+        t(&mut store).prepend_host_item(
+            ItemKey {
+                turn: "0".into(),
+                item: "old".into(),
+            },
+            say("older"),
+            None,
+            0,
+        );
+        t(&mut store).observe_delta(
+            "b".into(),
+            "m199".into(),
+            DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = check(&mut store, &mut state, "an earlier page");
+        assert!(
+            matches!(
+                changes.as_slice(),
+                [Change::Earlier { .. }, Change::Append { .. }]
+            ),
+            "{changes:?}"
+        );
+        t(&mut store).observe_delta(
+            "b".into(),
+            "m199".into(),
+            DeltaTarget::Agent,
+            " again".into(),
+        );
+        let changes = check(&mut store, &mut state, "a reply after the page");
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " again"),
+            "{changes:?}"
+        );
+        // A state that was not the one last compared is compared in full.
+        let mut other = store.host_snapshot(&scope);
+        t(&mut store).observe_item("c".into(), "late".into(), say("late"), true, None);
+        check(&mut store, &mut state, "the first state");
+        let changes = project_lead(&mut store, &mut other);
+        assert!(
+            matches!(changes.last(), Some(Change::Items { items, .. }) if items.len() == 1),
+            "{changes:?}"
+        );
+        assert_eq!(other.transcripts["lead"], state.transcripts["lead"]);
+    }
+
+    #[test]
+    fn an_earlier_page_sends_only_its_items_and_a_client_shows_the_same_rows() {
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.observe_item(
+            "b".into(),
+            "tool-2".into(),
+            command(Some("x"), "completed"),
+            true,
+            None,
+        );
+        t.observe_item("b".into(), "reply".into(), say("newest"), true, None);
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        // The page ends with a tool of the same turn as the oldest row held.
+        let key = |turn: &str, item: &str| ItemKey {
+            turn: turn.into(),
+            item: item.into(),
+        };
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.prepend_host_item(key("b", "tool-1"), command(Some("w"), "completed"), None, 0);
+        t.prepend_host_item(key("a", "reply"), say("older"), None, 0);
+        t.prepend_host_item(key("a", "tool"), command(Some("v"), "completed"), None, 0);
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::Earlier { items, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["tool", "reply", "tool-1"]
+        );
+        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
+        assert!(
+            matches!(older.as_slice(), [Change::Transcript { timeline, .. }] if timeline.items.len() == 5),
+            "{older:?}"
+        );
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+        assert_eq!(client.len(), 4);
+        assert_eq!(client.prepended(), 2);
+        // The same rows as a client that opens the thread now.
+        let fresh = crate::store::replica::tests_support::client(&state, "lead");
+        assert_eq!(shown(&client), shown(&fresh));
+        assert_eq!(state.transcripts["lead"], timeline(host, None));
+        assert!(project_lead(&mut store, &mut state).is_empty());
+    }
+
+    #[test]
+    fn a_streamed_reply_does_not_send_the_reviews_again_and_a_changed_diff_does() {
+        use crate::transcript::DeltaTarget;
+        let (mut store, scope) = lead_store();
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n";
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.reviews.turn("turn", false).diff(diff.into());
+        t.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            "First".into(),
+        );
+        let mut state = store.host_snapshot(&scope);
+        let sent = state.transcripts["lead"].detail["reviews"].clone();
+        assert!(sent.to_string().contains("diff --git"));
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.observe_delta(
+            "turn".into(),
+            "reply".into(),
+            DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { .. }]),
+            "{changes:?}"
+        );
+        assert_eq!(state.transcripts["lead"].detail["reviews"], sent);
+        // Touching a turn without changing it sends nothing either.
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .reviews
+            .turn("turn", false);
+        assert!(project_lead(&mut store, &mut state).is_empty());
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.reviews.turn("turn", false).diff(diff.replace("+b", "+c"));
+        let changes = project_lead(&mut store, &mut state);
+        let [Change::TimelineState { detail, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert!(detail["reviews"].to_string().contains("+c"));
+        assert_eq!(state.transcripts["lead"].detail, *detail);
+        assert_eq!(
+            state.transcripts["lead"].detail,
+            timeline_detail(store.transcripts.get("lead").unwrap(), None)
         );
     }
 

@@ -343,6 +343,7 @@ mod tests {
                     detail: json!({}),
                 }],
                 detail: json!({"secret": "Secret transcript detail"}),
+                ..Default::default()
             },
         );
         serve(
