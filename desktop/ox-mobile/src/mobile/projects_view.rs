@@ -907,6 +907,21 @@ impl Mobile {
                         ),
                     ),
             )
+            .when(self.client.is_some(), |card| {
+                card.child(
+                    row().child(
+                        button("paste-session-link", "Paste session link")
+                            .flex_1()
+                            .disabled(self.busy)
+                            .accessibility_label(
+                                "Read the clipboard and open a session link for this paired host",
+                            )
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.paste_session_link(window, cx)
+                            })),
+                    ),
+                )
+            })
     }
 
     fn project_card(

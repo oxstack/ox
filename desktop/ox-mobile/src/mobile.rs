@@ -76,6 +76,7 @@ use crate::{
     file_change,
     preferences::EnterKey,
     reconnect::Recovery,
+    session_link,
 };
 
 #[cfg(target_os = "ios")]
@@ -211,7 +212,7 @@ enum SessionOpen {
     },
 }
 
-const INVITATION_OPEN_NOTE: &str = "Paired with this host, but that conversation could not be opened. It may have moved or closed. You can open it from Activity.";
+const OPEN_SESSION_NOTE: &str = "That conversation could not be opened. It may have moved or closed. You can open it from Activity.";
 
 #[derive(Clone)]
 struct MoveSource {
@@ -557,9 +558,9 @@ pub(crate) struct Mobile {
     /// displayed.
     damaged_pairing: Option<remote::DamagedPairing>,
     pub(crate) notice: Option<String>,
-    /// Pairing succeeded but the invited conversation could not be opened.
-    /// Kept separate from a host error because nothing about the pairing failed.
-    invitation_note: Option<String>,
+    /// A pairing invitation or pasted session link could not open a conversation.
+    /// Kept separate from a host error because the host and its pairing are fine.
+    open_note: Option<String>,
     /// A new pairing's conversation target, consumed after the directory read.
     invitation_pending: crate::pairing_open::Pending,
     invitation_opening: bool,
@@ -1015,7 +1016,7 @@ impl Mobile {
             unreadable_storage: false,
             damaged_pairing: None,
             notice: None,
-            invitation_note: None,
+            open_note: None,
             invitation_pending: Default::default(),
             invitation_opening: false,
             request: None,
@@ -2346,7 +2347,7 @@ impl Mobile {
         self.navigation_locked = true;
         self.error = None;
         self.notice = None;
-        self.invitation_note = None;
+        self.open_note = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2522,6 +2523,7 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.open_note = None;
         let epoch = self.pairing_epoch;
         let pairing = client.local_pairing_id().to_owned();
         let resolving_origin = origin.clone();
@@ -2556,13 +2558,65 @@ impl Mobile {
                         cx,
                     ),
                     Err(_) => {
-                        app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
                         cx.notify();
                     }
                 }
             });
         }));
         cx.notify();
+    }
+
+    /// Read a session link from the clipboard after the user asked to paste it.
+    ///
+    /// The clipboard is never read at any other point. A link for another host
+    /// is reported without switching hosts, because the person must select
+    /// that paired host first; the resolution path is the same one a pairing
+    /// invitation uses once its directory read has finished.
+    fn paste_session_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        // A new attempt replaces whatever the previous one reported.
+        self.open_note = None;
+        let Some(text) = Self::read_clipboard(cx) else {
+            self.open_note = Some("The clipboard has no text to open.".into());
+            cx.notify();
+            return;
+        };
+        match session_link::classify(&text, &self.origin) {
+            session_link::Paste::Current(link) => {
+                self.open_invitation(link.target.as_str().to_owned(), link.origin, window, cx);
+            }
+            session_link::Paste::OtherHost(origin) => {
+                self.open_note = Some(format!(
+                    "That session link is for {origin}. Select that paired host in Hosts first, then paste it again."
+                ));
+                cx.notify();
+            }
+            session_link::Paste::Invalid => {
+                self.open_note = Some(
+                    "That is not a session link. Copy the link shown for a session on its host, then paste it again."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The user-triggered clipboard read for [`Self::paste_session_link`].
+    fn read_clipboard(cx: &mut Context<Self>) -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            // GPUI's Android store is in-process; the package reads the system
+            // clipboard a link was copied to.
+            gpui_mobile::packages::clipboard::get_text().ok().flatten()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        }
     }
 
     fn adopt_host(
@@ -2617,7 +2671,7 @@ impl Mobile {
         self.clear_move_offer();
         self.key_transfer.reset();
         self.cancel_invitation_open();
-        self.invitation_note = None;
+        self.open_note = None;
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
@@ -3136,7 +3190,7 @@ impl Mobile {
                             app.catalog.clear_pending();
                         }
                         if invitation.is_some() {
-                            app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                            app.open_note = Some(OPEN_SESSION_NOTE.into());
                             cx.notify();
                             return;
                         }
@@ -3305,7 +3359,7 @@ impl Mobile {
                     };
                 let invitation_snapshot = if invitation.is_some() {
                     let Ok(first) = incoming.try_recv() else {
-                        app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
                         cx.notify();
                         return;
                     };
@@ -5524,22 +5578,28 @@ impl Render for Mobile {
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
                     })
-                    .when_some(self.invitation_note.as_ref(), |root, note| {
+                    .when_some(self.open_note.as_ref(), |root, note| {
                         root.child(
-                            arcade::banner(palette, Tone::Warning, "PAIRED", note.clone(), cx)
-                                .child(
-                                    div().flex().items_center().pr(px(8.)).child(
-                                        button("dismiss-invitation-note", "Dismiss")
-                                            .ghost()
-                                            .on_click(cx.listener(|app, _, _, cx| {
-                                                arcade::haptics::trigger(
-                                                    arcade::haptics::Haptic::Light,
-                                                );
-                                                app.invitation_note = None;
-                                                cx.notify();
-                                            })),
-                                    ),
+                            arcade::banner(
+                                palette,
+                                Tone::Warning,
+                                "OPEN SESSION",
+                                note.clone(),
+                                cx,
+                            )
+                            .child(
+                                div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-open-session-note", "Dismiss")
+                                        .ghost()
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.open_note = None;
+                                            cx.notify();
+                                        })),
                                 ),
+                            ),
                         )
                     })
                     .when_some(
