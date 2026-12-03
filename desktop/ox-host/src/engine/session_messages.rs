@@ -6,6 +6,7 @@ const RECENT: usize = 256;
 const PER_PAIR: usize = 4;
 const PER_MINUTE: usize = 64;
 const PENDING_PER_SESSION: usize = 8;
+const UNLIMITED_RATE_ENV: &str = "OX_ALLOW_UNLIMITED_SESSION_MESSAGE_RATE";
 
 impl Engine {
     fn messageable_sessions(&self) -> impl Iterator<Item = (&Scope, &Live, String)> {
@@ -91,18 +92,22 @@ impl Engine {
             .messages
             .iter()
             .filter(|m| now.saturating_sub(m.sent_at) < 60);
-        if recent.clone().count() >= PER_MINUTE
-            || recent
-                .filter(|m| {
-                    (m.from == from && m.to == to)
-                        || (m.from.as_ref() == Some(&to) && from.as_ref() == Some(&m.to))
-                })
-                .count()
-                >= PER_PAIR
+        // Automatically woken peers can start paid turns repeatedly. Successful
+        // calls have already incurred their provider charges when the user stops
+        // a loop. The host owner may explicitly allow an unlimited send rate.
+        if std::env::var_os(UNLIMITED_RATE_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
+            && (recent.clone().count() >= PER_MINUTE
+                || recent
+                    .filter(|m| {
+                        (m.from == from && m.to == to)
+                            || (m.from.as_ref() == Some(&to) && from.as_ref() == Some(&m.to))
+                    })
+                    .count()
+                    >= PER_PAIR)
         {
-            return Err(
-                "The session message rate limit was reached. Try again in a minute.".into(),
-            );
+            return Err(format!(
+                "The session message rate limit was reached. Try again in a minute. The host owner can set {UNLIMITED_RATE_ENV}=1 to disable the rate limit."
+            ));
         }
         if outbox.pending.iter().filter(|n| n.peer).count() >= RECENT
             || outbox
