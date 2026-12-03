@@ -59,7 +59,6 @@ const NOTIFICATIONS: &str = "/v1/notifications";
 const CAPABILITIES: &str = "/v1/capabilities";
 const PUSH: &str = "/v2/push";
 const SESSION_REF_PREFIX: &str = "s1_";
-const SESSION_ALERTS: &[u8] = br#"{"sessionAlerts":1}"#;
 
 /// Trusted host configuration: one canonical HTTPS origin and, for a
 /// self-operated relay, one bearer credential, supplied explicitly by the
@@ -359,7 +358,7 @@ impl SessionRef {
     pub fn new(value: &str) -> Result<Self, Invalid> {
         value
             .strip_prefix(SESSION_REF_PREFIX)
-            .is_some_and(is_canonical_base64url_32)
+            .is_some_and(crate::approval_ref::is_ref)
             .then(|| Self(value.to_owned()))
             .ok_or(Invalid::SessionRef)
     }
@@ -577,7 +576,7 @@ impl SessionNotification {
         kind: SessionKind,
         registration_version: u64,
     ) -> Result<Self, Invalid> {
-        if !is_canonical_base64url_32(&installation_id.0) {
+        if !crate::approval_ref::is_ref(&installation_id.0) {
             return Err(Invalid::SessionInstallationId);
         }
         if !(1..=MAX_SAFE_INTEGER).contains(&expires_at) {
@@ -593,26 +592,6 @@ impl SessionNotification {
             kind,
             registration_version,
         })
-    }
-
-    pub fn installation_id(&self) -> &InstallationId {
-        &self.installation_id
-    }
-
-    pub fn event_ref(&self) -> &SessionRef {
-        &self.event_ref
-    }
-
-    pub fn expires_at(&self) -> i64 {
-        self.expires_at
-    }
-
-    pub fn kind(&self) -> SessionKind {
-        self.kind
-    }
-
-    pub fn registration_version(&self) -> u64 {
-        self.registration_version
     }
 }
 
@@ -864,20 +843,7 @@ impl Client {
             registration_version: notification.registration_version,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
-        match self
-            .exchange(
-                Method::POST,
-                NOTIFICATIONS,
-                body,
-                reqwest::StatusCode::ACCEPTED,
-                None,
-            )
-            .await?
-        {
-            Status::Queued => Ok(QueueStatus::Queued),
-            Status::Duplicate => Ok(QueueStatus::Duplicate),
-            _ => Err(Error::UnexpectedResponse),
-        }
+        self.enqueue(body).await
     }
 
     /// `GET /v1/capabilities`, then `POST /v1/notifications` with a typed
@@ -910,6 +876,10 @@ impl Client {
             registration_version: notification.registration_version,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
+        self.enqueue(body).await
+    }
+
+    async fn enqueue(&self, body: Vec<u8>) -> Result<QueueStatus, Error> {
         match self
             .exchange(
                 Method::POST,
@@ -942,6 +912,12 @@ impl Client {
     }
 
     async fn require_session_alerts(&self) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Capabilities {
+            session_alerts: u8,
+        }
+
         let response = self.send(Method::GET, CAPABILITIES, Vec::new()).await?;
         let status = response.status().as_u16();
         if status != 200 {
@@ -951,9 +927,11 @@ impl Client {
                 code => Error::UnexpectedStatus(code),
             });
         }
-        (bounded_body(response).await? == SESSION_ALERTS)
-            .then_some(())
-            .ok_or(Error::SessionAlertsUnavailable)
+        let body = bounded_body(response).await?;
+        match serde_json::from_slice::<Capabilities>(&body) {
+            Ok(Capabilities { session_alerts: 1 }) => Ok(()),
+            _ => Err(Error::SessionAlertsUnavailable),
+        }
     }
 
     /// `POST /v2/push` at a stateless worker. One answer per alert: the
@@ -1199,13 +1177,6 @@ fn retry_after(value: &str) -> Option<Duration> {
     (1..=MAX_RETRY_AFTER.as_secs())
         .contains(&seconds)
         .then(|| Duration::from_secs(seconds))
-}
-
-fn is_canonical_base64url_32(value: &str) -> bool {
-    value.len() == 43
-        && URL_SAFE_NO_PAD
-            .decode(value)
-            .is_ok_and(|decoded| decoded.len() == 32 && URL_SAFE_NO_PAD.encode(&decoded) == value)
 }
 
 /// Read at most [`MAX_RESPONSE_BYTES`], refusing a larger declared length

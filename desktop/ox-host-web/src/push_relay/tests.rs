@@ -487,7 +487,7 @@ fn records(dir: &Path) -> Vec<Value> {
 }
 
 fn capability_enabled() -> Value {
-    json!({"status": 200, "raw": "{\"sessionAlerts\":1}"})
+    json!({"status": 200, "body": {"sessionAlerts": 1}})
 }
 
 #[tokio::test]
@@ -581,7 +581,7 @@ async fn typed_send_fails_closed_without_the_exact_capability_body() {
             Error::SessionAlertsUnavailable,
         ),
         (
-            json!({"status": 200, "raw": "{\"sessionAlerts\": 1}"}),
+            json!({"status": 200, "raw": "{\"sessionAlerts\":1,\"sessionAlerts\":1}"}),
             Error::SessionAlertsUnavailable,
         ),
         (
