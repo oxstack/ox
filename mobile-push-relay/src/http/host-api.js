@@ -28,6 +28,7 @@ const REGISTRATION_FIELDS = new Set([
   'installationId',
   'provider',
   'routingToken',
+  'approvalActions',
   'version',
   'operationExpiresAt',
 ]);
@@ -59,7 +60,8 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  * The endpoints are:
  *
  * - `PUT /v1/registrations`   `{ installationId, provider, routingToken,
- *                               version?, operationExpiresAt? }`
+ *                               version?, operationExpiresAt?,
+ *                               approvalActions? }`
  * - `DELETE /v1/registrations` `{ installationId, version?,
  *                                operationExpiresAt? }`
  * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }` with
@@ -75,6 +77,12 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  * loss is always the fixed `409 {"error":"stale"}` and a full fence set is
  * `429 {"error":"fence_capacity"}`, with `Retry-After` only when a revoke
  * fence will actually age out.
+ *
+ * An optional boolean `approvalActions` records that the installation can
+ * render an approval's action buttons. Omitted or `false` is the legacy alert;
+ * `true` needs the ordering envelope, the `fcm` provider and a canonical
+ * 32-byte base64url installation id, or the request is `400
+ * {"error":"bad_request"}`. The capability never appears in a response.
  *
  * The OX host pairs and authenticates the phone locally. It alone decides when
  * an installation is registered or revoked; this API has no phone-facing
@@ -254,8 +262,12 @@ async function register(store, hostId, input, providers) {
     return { status: 422, body: { error: 'provider_unavailable' } };
   }
   const routingToken = readString(input.routingToken);
+  const approvalActions = input.approvalActions === undefined
+    ? undefined
+    : readBoolean(input.approvalActions, 'approvalActions');
   const envelope = readVersionEnvelope(input);
   const request = { hostId, installationId, provider, routingToken };
+  if (approvalActions !== undefined) request.approvalActions = approvalActions;
   if (envelope) Object.assign(request, envelope);
   await store.registerInstallation(request);
   const body = { status: 'registered' };
@@ -562,6 +574,11 @@ function rejectUnknown(input, allowed) {
 
 function readString(value) {
   if (typeof value !== 'string') throw new InvalidInputError('field');
+  return value;
+}
+
+function readBoolean(value, field) {
+  if (typeof value !== 'boolean') throw new InvalidInputError(field);
   return value;
 }
 

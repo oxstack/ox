@@ -24,6 +24,7 @@ import {
 import {
   MIGRATION_1_TO_2_SQL,
   MIGRATION_2_TO_3_SQL,
+  MIGRATION_3_TO_4_SQL,
   SCHEMA_SQL,
   SCHEMA_VERSION,
 } from './schema.js';
@@ -57,6 +58,7 @@ const REGISTRATION_FIELDS = new Set([
   'installationId',
   'provider',
   'routingToken',
+  'approvalActions',
   'version',
   'operationExpiresAt',
 ]);
@@ -81,14 +83,14 @@ const LEASE_FIELDS = new Set(['leaseId']);
 
 const SELECT_REGISTRATION = `
 SELECT registration_id, host_id, installation_id, provider, routing_token,
-       generation, state, ordered, created_at, updated_at
+       generation, state, ordered, approval_actions, created_at, updated_at
 FROM registrations
 WHERE registration_id = ?
 `;
 
 const FIND_REGISTRATION = `
 SELECT registration_id, host_id, installation_id, provider, routing_token,
-       generation, state, ordered, created_at, updated_at
+       generation, state, ordered, approval_actions, created_at, updated_at
 FROM registrations
 WHERE host_id = ? AND installation_id = ?
 `;
@@ -232,7 +234,22 @@ export class SqliteRelayStore extends RelayStore {
     const installationId = readOpaqueId(input.installationId, 'installationId');
     const provider = readProvider(input.provider);
     const routingToken = readRoutingToken(input.routingToken);
+    const approvalActions = readApprovalActions(input.approvalActions);
     const envelope = readVersionEnvelope(input);
+    if (approvalActions) {
+      // The capability lets the phone render action buttons from the alert.
+      // Only a versioned FCM registration has the ordering and the canonical
+      // installation id the dispatcher needs to build that payload, so any
+      // other request would store a capability that can never be honoured.
+      if (
+        !envelope ||
+        provider !== Provider.FCM ||
+        !isCanonicalBase64Url32(installationId)
+      ) {
+        throw new InvalidInputError('approvalActions');
+      }
+    }
+    const approvalActionsValue = approvalActions ? 1 : 0;
     this.#ensureOpen();
 
     return this.#transaction(() => {
@@ -259,7 +276,8 @@ export class SqliteRelayStore extends RelayStore {
               existing.state !== 'active' ||
               existing.ordered !== 1 ||
               existing.provider !== provider ||
-              existing.routing_token !== routingToken
+              existing.routing_token !== routingToken ||
+              existing.approval_actions !== approvalActionsValue
             ) {
               throw new StaleOperationError();
             }
@@ -296,8 +314,8 @@ export class SqliteRelayStore extends RelayStore {
           .prepare(
             `INSERT INTO registrations
                (registration_id, host_id, installation_id, provider, routing_token,
-                generation, state, ordered, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)`,
+                generation, state, ordered, approval_actions, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?)`,
           )
           .run(
             registrationId,
@@ -306,6 +324,7 @@ export class SqliteRelayStore extends RelayStore {
             provider,
             routingToken,
             ordered,
+            approvalActionsValue,
             now,
             now,
           );
@@ -328,7 +347,8 @@ export class SqliteRelayStore extends RelayStore {
       if (
         existing.state === 'active' &&
         existing.provider === provider &&
-        existing.routing_token === routingToken
+        existing.routing_token === routingToken &&
+        existing.approval_actions === approvalActionsValue
       ) {
         const result = {
           created: false,
@@ -346,13 +366,15 @@ export class SqliteRelayStore extends RelayStore {
       }
 
       // A token change, a provider change or reactivation starts a generation.
+      // A changed approval-actions capability does too: a downgrade must not
+      // deliver a queued alert that the new capability no longer describes.
       // The old generation's queued work can never be sent with the old token.
       const generation = existing.generation + 1;
       this.#db
         .prepare(
           `UPDATE registrations
            SET provider = ?, routing_token = ?, generation = ?, state = 'active',
-               ordered = ?, updated_at = ?
+               ordered = ?, approval_actions = ?, updated_at = ?
            WHERE registration_id = ?`,
         )
         .run(
@@ -360,6 +382,7 @@ export class SqliteRelayStore extends RelayStore {
           routingToken,
           generation,
           envelope ? 1 : existing.ordered,
+          approvalActionsValue,
           now,
           existing.registration_id,
         );
@@ -806,19 +829,30 @@ export class SqliteRelayStore extends RelayStore {
           return;
         }
         if (version === 1) {
-          // Known version 1: bring it through version 2 and then version 3.
+          // Known version 1: bring it through versions 2, 3 and 4.
           // Existing registrations and deliveries are not read, rewritten or
           // given an invented fence or kind, so an old relay keeps its exact
           // rows and every existing delivery stays a legacy approval.
           this.#db.exec(MIGRATION_1_TO_2_SQL);
           this.#db.exec(MIGRATION_2_TO_3_SQL);
+          this.#db.exec(MIGRATION_3_TO_4_SQL);
           this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
           return;
         }
         if (version === 2) {
-          // Only the delivery kind column is added. State, attempts, leases,
-          // next-attempt times, dedup keys and ordering fences are untouched.
+          // Only the delivery kind and approval-actions columns are added.
+          // State, attempts, leases, next-attempt times, dedup keys and
+          // ordering fences are untouched.
           this.#db.exec(MIGRATION_2_TO_3_SQL);
+          this.#db.exec(MIGRATION_3_TO_4_SQL);
+          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+          return;
+        }
+        if (version === 3) {
+          // Only the approval-actions column is added. Every existing
+          // registration keeps the legacy alert until a versioned request
+          // records the capability explicitly.
+          this.#db.exec(MIGRATION_3_TO_4_SQL);
           this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
           return;
         }
@@ -1160,6 +1194,7 @@ function registrationFrom(row) {
     provider: row.provider,
     generation: row.generation,
     state: row.state,
+    approvalActions: row.approval_actions === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -1214,6 +1249,16 @@ function readRoutingToken(value) {
   if (typeof value !== 'string' || !PROVIDER_TOKEN_PATTERN.test(value)) {
     throw new InvalidInputError('routingToken');
   }
+  return value;
+}
+
+/**
+ * The optional capability. Its absence is the legacy alert, so an old client
+ * that never sends the field keeps registering a phone without actions.
+ */
+function readApprovalActions(value) {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') throw new InvalidInputError('approvalActions');
   return value;
 }
 

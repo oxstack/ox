@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /**
  * The schema as shipped in version 1. A database that already has it is moved
@@ -123,7 +123,22 @@ ALTER TABLE deliveries
 
 export const SCHEMA_V2_SQL = `${SCHEMA_V1_SQL}\n${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;
 
-export const SCHEMA_SQL = `${SCHEMA_V2_SQL}\n${DELIVERY_KIND_COLUMN_SQL}`;
+export const SCHEMA_V3_SQL = `${SCHEMA_V2_SQL}\n${DELIVERY_KIND_COLUMN_SQL}`;
+
+/**
+ * The version-4 approval-actions capability on a registration. `0` means the
+ * installation renders the legacy approval alert, which is what every migrated
+ * row and every client that omits the field reads as. `1` is recorded only for
+ * a versioned FCM registration whose canonical installation id can carry the
+ * pairing hint the action buttons need.
+ */
+export const APPROVAL_ACTIONS_COLUMN_SQL = `
+ALTER TABLE registrations
+  ADD COLUMN approval_actions INTEGER NOT NULL DEFAULT 0
+    CHECK (approval_actions IN (0, 1));
+`;
+
+export const SCHEMA_SQL = `${SCHEMA_V3_SQL}\n${APPROVAL_ACTIONS_COLUMN_SQL}`;
 
 /**
  * Add the marker and the fence table without reading or rewriting any existing
@@ -138,3 +153,10 @@ export const MIGRATION_1_TO_2_SQL = `${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCE
  * state, attempt count, lease, next-attempt time or dedup key changes.
  */
 export const MIGRATION_2_TO_3_SQL = DELIVERY_KIND_COLUMN_SQL;
+
+/**
+ * Move a version-3 database to version 4 by adding the approval-actions
+ * capability. SQLite fills every existing registration with `0`, so a row
+ * registered by an older host keeps the legacy alert and no row is rewritten.
+ */
+export const MIGRATION_3_TO_4_SQL = APPROVAL_ACTIONS_COLUMN_SQL;
