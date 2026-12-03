@@ -1,20 +1,15 @@
 use super::{Mobile, Screen, button, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
-    keyboard_on_tap, route_picker,
+    conversation_options, keyboard_on_tap, route_picker,
 };
 use gpui::{
-    Context, ElementId, Focusable as _, FontWeight, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, Context, ElementId, Focusable as _, FontWeight, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    px, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
-use ox_desk_core::{
-    slash::Capabilities,
-    store::{
-        Connection, Store,
-        routes_thread::{Choice, Options},
-    },
-};
+use ox_desk_core::store::{Connection, Store, routes_thread::Choice};
 
 pub(super) use crate::session_usage::Binding;
 
@@ -31,12 +26,96 @@ fn editable(store: &Store, thread: &str) -> bool {
     store.has_capability(thread, "model_options") && !store.changing_options(thread)
 }
 
-fn current_model<'a>(options: &'a Options, schema: &'a Capabilities) -> &'a str {
-    if options.model.is_empty() {
-        &schema.model
-    } else {
-        &options.model
-    }
+fn option_rows(
+    p: Palette,
+    cx: &mut Context<Mobile>,
+    binding: &Binding,
+    model: &str,
+    prefix: &'static str,
+    rows: &[conversation_options::Row],
+    can_choose: bool,
+) -> Vec<AnyElement> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let selected = row.selected;
+            let label = row.label.clone();
+            let description = row.description.clone();
+            let choice = row.choice.clone();
+            let binding = binding.clone();
+            let model = model.to_owned();
+            let mut card =
+                arcade::tappable_card(ElementId::from(format!("{prefix}-{index}")), p, selected)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.fg))
+                                    .child(label),
+                            )
+                            .when(selected, |line| {
+                                line.child(arcade::status_pill(p, Tone::Accent, "CURRENT", cx))
+                            })
+                            .when(!selected && can_choose, |line| {
+                                line.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(rgb(p.muted))
+                                        .child(SharedString::from("›")),
+                                )
+                            }),
+                    )
+                    .when(!description.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(description),
+                        )
+                    });
+            if can_choose && !selected {
+                card = card.on_click(cx.listener(move |app, _, window, cx| {
+                    if app.screen != Screen::Model || app.model_open.as_ref() != Some(&binding) {
+                        return;
+                    }
+                    let Some(store) = store_for(app, &binding) else {
+                        return;
+                    };
+                    let thread = binding.thread();
+                    let schema = store.command_caps(Some(thread));
+                    let options = store.options(Some(thread));
+                    let current = conversation_options::current_model(&options, &schema);
+                    if editable(store, thread)
+                        && current == model.as_str()
+                        && conversation_options::advertised(&schema, current, &choice)
+                        && !conversation_options::selected(&options, &choice)
+                    {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.action(
+                            ox_desk_core::actions::Action::ModelOptions(
+                                Some(thread.to_owned()),
+                                choice.clone(),
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                }));
+            }
+            card.into_any_element()
+        })
+        .collect()
 }
 
 pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
@@ -61,7 +140,7 @@ pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
     }
     let schema = store.command_caps(Some(thread));
     let options = store.options(Some(thread));
-    let current = current_model(&options, &schema);
+    let current = conversation_options::current_model(&options, &schema);
     let display = (!current.is_empty()).then(|| schema.model_display(current));
     let label = route_picker::conversation_model_label(&scope.route, display.as_deref());
     Some(
@@ -95,7 +174,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
     let thread = binding.thread();
     let schema = store.command_caps(Some(thread));
     let options = store.options(Some(thread));
-    let current = current_model(&options, &schema);
+    let current = conversation_options::current_model(&options, &schema);
     let changing = store.changing_options(thread);
     let route = store.profile().route.clone();
     let cartridge = arcade::cartridge_for_route(&route);
@@ -125,7 +204,10 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         })
         .collect();
 
-    let view = view
+    let can_choose = editable(store, thread);
+    let effort_rows = conversation_options::efforts(&schema, current, &options);
+    let speed_rows = conversation_options::speeds(&schema, current, &options);
+    let mut view = view
         .child(
             arcade::card(p)
                 .child(
@@ -208,6 +290,40 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             ))
         });
 
+    view = view
+        .when(!effort_rows.is_empty(), |view| {
+            view.child(arcade::section_rule(
+                p,
+                format!("REASONING EFFORT · {}", effort_rows.len()),
+                cx,
+            ))
+            .children(option_rows(
+                p,
+                cx,
+                binding,
+                current,
+                "conversation-effort",
+                &effort_rows,
+                can_choose,
+            ))
+        })
+        .when(!speed_rows.is_empty(), |view| {
+            view.child(arcade::section_rule(
+                p,
+                format!("SPEED · {}", speed_rows.len()),
+                cx,
+            ))
+            .children(option_rows(
+                p,
+                cx,
+                binding,
+                current,
+                "conversation-speed",
+                &speed_rows,
+                can_choose,
+            ))
+        });
+
     if total_rows == 0 {
         return view.child(arcade::banner(
             p,
@@ -218,7 +334,6 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         ));
     }
 
-    let can_choose = editable(store, thread);
     view.child(arcade::section_rule(
         p,
         format!("AVAILABLE MODELS · {}", filtered.len()),
@@ -283,7 +398,10 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             if editable(store, thread)
                 && store.same_model_route(&model)
                 && schema.models.contains_key(&model)
-                && !schema.is_current_model(current_model(&options, &schema), &model)
+                && !schema.is_current_model(
+                    conversation_options::current_model(&options, &schema),
+                    &model,
+                )
             {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.action(
