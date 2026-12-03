@@ -3,13 +3,17 @@
 mod linux;
 use super::Workspace;
 use crate::{platform::HostLink, preferences::HostDirectory};
+use gpui::{App, AppContext as _, Context, Global, Window};
 #[cfg(not(target_os = "linux"))]
-use gpui::SystemNotification;
-use gpui::{App, Context, Global, Window};
-use ox_desk_core::host_protocol::{Cursor, NotificationKind, Scope};
+use gpui::{SystemNotification, SystemNotificationAction};
+use ox_desk_core::{
+    asks::LockScreenDecisions,
+    host_protocol::{ApprovalRef, Cursor, NotificationKind, Scope},
+};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,6 +35,8 @@ struct StoredSettings {
     failed: Option<bool>,
     goal: bool,
     titles: bool,
+    details: bool,
+    actions: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -43,6 +49,8 @@ pub(crate) struct Settings {
     failed: bool,
     pub goal: bool,
     pub titles: bool,
+    pub details: bool,
+    pub actions: bool,
 }
 impl From<StoredSettings> for Settings {
     fn from(saved: StoredSettings) -> Self {
@@ -56,6 +64,8 @@ impl From<StoredSettings> for Settings {
             failed: saved.failed.unwrap_or(true),
             goal: saved.goal,
             titles: saved.titles,
+            details: saved.details,
+            actions: saved.actions,
         }
     }
 }
@@ -82,6 +92,8 @@ impl From<Settings> for StoredSettings {
             failed: Some(settings.failed),
             goal: settings.goal,
             titles: settings.titles,
+            details: settings.details,
+            actions: settings.actions,
         }
     }
 }
@@ -126,10 +138,15 @@ impl Settings {
         let dir = ox_desk_core::desktop_behavior::directory()
             .ok_or_else(|| std::io::Error::other("Desktop settings directory unavailable"))?;
         crate::workspace_state::write_json(&dir.join("notifications.json"), &self)?;
-        let hide_titles = cx.default_global::<Self>().titles && !self.titles;
+        let previous = *cx.default_global::<Self>();
+        let hide_details = previous.details && !self.details;
+        let hide_titles = previous.titles && !self.titles;
+        let hide_actions = previous.actions && !self.actions;
         cx.set_global(self);
-        if !self.enabled || hide_titles {
+        if !self.enabled || hide_titles || hide_details {
             dismiss_where(cx, |_| true);
+        } else if hide_actions {
+            dismiss_where(cx, |target| target.reply.is_some());
         }
         Ok(())
     }
@@ -138,6 +155,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::runtime::RequestId;
 
     #[test]
     fn existing_desktop_alert_presets_keep_their_meaning() {
@@ -169,6 +187,280 @@ mod tests {
         assert!(!restored.enabled);
         assert!(!restored.selected(NotificationKind::Question));
         assert!(restored.selected(NotificationKind::Approval));
+    }
+
+    fn flags(settings: Settings) -> [bool; 9] {
+        [
+            settings.enabled,
+            settings.approval,
+            settings.question,
+            settings.finished,
+            settings.failed,
+            settings.goal,
+            settings.titles,
+            settings.details,
+            settings.actions,
+        ]
+    }
+
+    #[test]
+    fn every_saved_value_comes_back_exactly_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        for bits in 0..(1u16 << 9) {
+            let bit = |n: u16| bits & (1 << n) != 0;
+            let saved = Settings {
+                enabled: bit(0),
+                approval: bit(1),
+                question: bit(2),
+                finished: bit(3),
+                failed: bit(4),
+                goal: bit(5),
+                titles: bit(6),
+                details: bit(7),
+                actions: bit(8),
+            };
+            crate::workspace_state::write_json(&path, &saved).unwrap();
+            assert_eq!(flags(load_at(&path)), flags(saved), "bits {bits:09b}");
+        }
+    }
+
+    #[test]
+    fn files_written_before_details_and_actions_keep_their_meaning() {
+        let before: Settings = serde_json::from_str(
+            r#"{"events":"attention","enabled":true,"approval":true,"question":true,"finished":false,"failed":true,"goal":true,"titles":true}"#,
+        )
+        .unwrap();
+        assert!(before.enabled && before.goal && before.titles);
+        assert!(!before.details && !before.actions);
+        assert!(!before.selected(NotificationKind::Finished));
+        let oldest: Settings = serde_json::from_str(r#"{"events":"off"}"#).unwrap();
+        assert!(!oldest.enabled && !oldest.titles && !oldest.details && !oldest.actions);
+    }
+
+    #[test]
+    fn a_missing_settings_file_means_defaults_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        assert_eq!(flags(load_at(&path)), flags(Settings::default()));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_invalid_settings_file_is_kept_aside_before_defaults_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let written = br#"{"titles": tru"#;
+        std::fs::write(&path, written).unwrap();
+        assert_eq!(flags(load_at(&path)), flags(Settings::default()));
+        assert!(!path.exists(), "the next save must not overwrite the file");
+        let kept = dir.path().join("notifications.json.invalid");
+        assert_eq!(std::fs::read(kept).unwrap(), written);
+    }
+
+    #[test]
+    fn a_valid_settings_file_loads_what_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let saved = Settings {
+            details: true,
+            actions: true,
+            ..Settings::default()
+        };
+        crate::workspace_state::write_json(&path, &saved).unwrap();
+        assert_eq!(flags(load_at(&path)), flags(saved));
+        assert!(path.exists());
+    }
+
+    fn notice_with(approval: Option<ApprovalRef>) -> Notice {
+        Notice {
+            host_name: None,
+            cursor: Cursor {
+                epoch: "epoch".into(),
+                seq: 1,
+            },
+            scope: Scope {
+                project: "/a".into(),
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            },
+            thread: "thread".into(),
+            title: "Run".into(),
+            kind: NotificationKind::Approval,
+            goal_reached: false,
+            detail: String::new(),
+            approval,
+        }
+    }
+
+    /// Request `id` as the host asked it in ask generation `generation`: the reference
+    /// is the one the host derives from that generation's token.
+    fn approval_in(id: i64, generation: u8) -> ApprovalRef {
+        ApprovalRef {
+            id: RequestId::Number(id),
+            decisions: LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+            reference: ox_host_web::approval_ref::ask_ref(&format!("{generation:02x}").repeat(16))
+                .unwrap(),
+        }
+    }
+
+    fn approval(id: i64) -> ApprovalRef {
+        approval_in(id, id as u8)
+    }
+
+    #[test]
+    fn a_reply_is_taken_once_and_only_an_approval_with_a_pair_has_one() {
+        let pair = approval(7);
+        let mut notifications = Notifications::default();
+        let tag = notifications
+            .remember(&HostLink::Local, &notice_with(Some(pair.clone())))
+            .unwrap();
+        let (target, reply) = notifications.take_reply(&tag).unwrap();
+        assert_eq!(reply, pair);
+        assert_eq!(target.thread, "thread");
+        assert!(
+            notifications.take_reply(&tag).is_none(),
+            "a second click on the same alert answers nothing"
+        );
+        let plain = Notice {
+            thread: "other".into(),
+            ..notice_with(None)
+        };
+        let tag = notifications.remember(&HostLink::Local, &plain).unwrap();
+        assert!(notifications.take_reply(&tag).is_none());
+    }
+
+    #[test]
+    fn two_approvals_on_one_thread_get_their_own_alerts_and_the_second_supersedes_the_first() {
+        let scope = notice_with(None).scope;
+        let mut notifications = Notifications::default();
+        let first = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(1))))
+            .unwrap();
+        let second = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(2))))
+            .unwrap();
+        assert_ne!(first, second, "each request has its own alert");
+        let replies: Vec<_> = notifications
+            .targets
+            .iter()
+            .filter_map(|(_, _, t)| t.reply.as_ref().map(|r| r.id.clone()))
+            .collect();
+        assert_eq!(replies, [RequestId::Number(1), RequestId::Number(2)]);
+
+        let current = approval(2).reference;
+        let gone = notifications.supersede(&None, &scope, "thread", &current);
+        assert_eq!(gone, vec![first.clone()]);
+        assert!(notifications.take_reply(&first).is_none());
+        assert!(notifications.take_reply(&second).is_some());
+        assert!(
+            notifications
+                .supersede(&None, &scope, "thread", &current)
+                .is_empty(),
+            "the current request keeps its alert"
+        );
+    }
+
+    #[test]
+    fn a_request_id_asked_again_gets_its_own_alert_and_the_old_one_is_superseded() {
+        let scope = notice_with(None).scope;
+        let mut notifications = Notifications::default();
+        let old = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval_in(7, 1))))
+            .unwrap();
+        let replacement = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval_in(7, 2))))
+            .unwrap();
+        assert_ne!(old, replacement, "a new generation is a new alert");
+        let gone = notifications.supersede(&None, &scope, "thread", &approval_in(7, 2).reference);
+        assert_eq!(gone, vec![old.clone()]);
+        assert!(
+            notifications.take_reply(&old).is_none(),
+            "the old generation's buttons no longer answer anything"
+        );
+        assert_eq!(
+            notifications
+                .take_reply(&replacement)
+                .map(|(_, reply)| reply),
+            Some(approval_in(7, 2))
+        );
+    }
+
+    #[test]
+    fn an_approval_without_a_host_bound_reference_offers_no_reply() {
+        // "A" x 43 would be a canonical reference of 32 zero bytes, so use a short one.
+        for reference in ["", "not-a-reference", &"A".repeat(42)] {
+            let mut notifications = Notifications::default();
+            let unbound = ApprovalRef {
+                reference: reference.into(),
+                ..approval(7)
+            };
+            let tag = notifications
+                .remember(&HostLink::Local, &notice_with(Some(unbound)))
+                .unwrap();
+            assert!(
+                notifications.take_reply(&tag).is_none(),
+                "{reference:?} answered"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_forgets_only_approval_alerts_of_threads_no_longer_waiting() {
+        let scope = notice_with(None).scope;
+        let other_scope = Scope {
+            project: "/b".into(),
+            ..scope.clone()
+        };
+        let mut notifications = Notifications::default();
+        let answered = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(1))))
+            .unwrap();
+        let still_waiting = Notice {
+            thread: "kept".into(),
+            ..notice_with(Some(approval(2)))
+        };
+        let kept = notifications
+            .remember(&HostLink::Local, &still_waiting)
+            .unwrap();
+        let finished = Notice {
+            thread: "done".into(),
+            kind: NotificationKind::Finished,
+            ..notice_with(None)
+        };
+        let finished = notifications.remember(&HostLink::Local, &finished).unwrap();
+        let elsewhere = Notice {
+            scope: other_scope,
+            ..notice_with(Some(approval(3)))
+        };
+        let elsewhere = notifications
+            .remember(&HostLink::Local, &elsewhere)
+            .unwrap();
+        let waiting = HashSet::from(["kept".to_owned()]);
+
+        let gone = notifications.resolve(&None, &scope, &waiting);
+        assert_eq!(gone, vec![answered.clone()]);
+        assert!(notifications.take_reply(&answered).is_none());
+        assert!(notifications.take_reply(&kept).is_some());
+        let remaining: Vec<_> = notifications
+            .targets
+            .iter()
+            .map(|(tag, _, _)| tag.clone())
+            .collect();
+        assert_eq!(remaining, [kept, finished, elsewhere]);
+    }
+
+    #[test]
+    fn a_button_sends_only_its_own_exact_decision() {
+        let pair = LockScreenDecisions {
+            allow_once: 1,
+            deny: 0,
+        };
+        assert_eq!(answer_index(Button::Allow, pair), Some(1));
+        assert_eq!(answer_index(Button::Deny, pair), Some(0));
+        assert_eq!(answer_index(Button::Open, pair), None);
     }
 
     #[test]
@@ -206,12 +498,32 @@ pub(crate) struct Notice {
     pub title: String,
     pub kind: NotificationKind,
     pub goal_reached: bool,
+    /// One bounded line from the host; shown only when `Settings::details` is on.
+    pub detail: String,
+    /// The approval an alert's buttons answer, when the host proved its pair.
+    pub approval: Option<ApprovalRef>,
+}
+/// What the user chose on an alert: its body, or one of its two buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Button {
+    Open,
+    Allow,
+    Deny,
 }
 #[derive(Clone)]
 struct Target {
     host: Option<(String, String, String)>,
+    link: HostLink,
     scope: Scope,
     thread: String,
+    /// The approval the buttons answer. One click takes it, so it is sent once.
+    reply: Option<ApprovalRef>,
+}
+type Host = Option<(String, String, String)>;
+/// The paired host an alert belongs to, or None for this computer.
+fn host_of(link: &HostLink) -> Host {
+    link.remote()
+        .map(|h| (h.id.clone(), h.origin.clone(), h.pairing_id().to_owned()))
 }
 #[derive(Default)]
 struct Notifications {
@@ -224,11 +536,16 @@ impl Global for Notifications {}
 impl Notifications {
     /// Independent sidebar and fleet subscriptions can observe the same event.
     fn remember(&mut self, link: &HostLink, notice: &Notice) -> Option<String> {
-        let host = link
-            .remote()
-            .map(|h| (h.id.clone(), h.origin.clone(), h.pairing_id().to_owned()));
+        let host = host_of(link);
         let mut hash = DefaultHasher::new();
         (&host, &notice.scope, &notice.thread, notice.kind as u8).hash(&mut hash);
+        let approval = notice.bound_approval();
+        // An approval alert belongs to one ask generation: a request id that is asked
+        // again gets its own alert, because its reference differs.
+        if let Some(approval) = approval {
+            approval.id.hash(&mut hash);
+            approval.reference.hash(&mut hash);
+        }
         let tag = format!("ox-session-{:016x}", hash.finish());
         if let Some(index) = self.targets.iter().position(|(t, _, _)| t == &tag) {
             let (_, previous, _) = &self.targets[index];
@@ -250,15 +567,100 @@ impl Notifications {
             notice.cursor.clone(),
             Target {
                 host,
+                link: link.clone(),
                 scope: notice.scope.clone(),
                 thread: notice.thread.clone(),
+                reply: approval.cloned(),
             },
         ));
         Some(tag)
     }
+    /// The alert's target and its approval. Taking it leaves the target in
+    /// place, so a second click on the same alert finds nothing to answer.
+    fn take_reply(&mut self, tag: &str) -> Option<(Target, ApprovalRef)> {
+        let (_, _, target) = self.targets.iter_mut().find(|(key, _, _)| key == tag)?;
+        let reply = target.reply.take()?;
+        Some((target.clone(), reply))
+    }
+    /// Remove the alerts matching `remove` and return their tags, so the caller can close them.
+    fn drop_where(&mut self, remove: impl Fn(&Target) -> bool) -> Vec<String> {
+        let mut tags = Vec::new();
+        self.targets.retain(|(tag, _, target)| {
+            let drop = remove(target);
+            if drop {
+                tags.push(tag.clone());
+            }
+            !drop
+        });
+        tags
+    }
+    /// Forget the approval alerts of `thread` that show an ask generation other than
+    /// `current`, the reference of the approval that just arrived.
+    fn supersede(
+        &mut self,
+        host: &Host,
+        scope: &Scope,
+        thread: &str,
+        current: &str,
+    ) -> Vec<String> {
+        self.drop_where(|t| {
+            t.host == *host
+                && t.scope == *scope
+                && t.thread == thread
+                && t.reply.as_ref().is_some_and(|r| r.reference != current)
+        })
+    }
+    /// Forget the approval alerts of `host` and `scope` whose thread is not in `waiting`.
+    fn resolve(&mut self, host: &Host, scope: &Scope, waiting: &HashSet<String>) -> Vec<String> {
+        self.drop_where(|t| {
+            t.host == *host
+                && t.scope == *scope
+                && t.reply.is_some()
+                && !waiting.contains(&t.thread)
+        })
+    }
+}
+
+/// Dismiss the approval alerts of `link`'s host and `scope` whose thread the host
+/// no longer reports as waiting: the request was answered or withdrawn elsewhere.
+pub(crate) fn resolved(link: &HostLink, scope: &Scope, waiting: &HashSet<String>, cx: &mut App) {
+    let tags = cx
+        .default_global::<Notifications>()
+        .resolve(&host_of(link), scope, waiting);
+    close_tags(cx, tags);
+}
+
+/// The answer an alert button sends: the exact allow-once or deny index.
+pub(crate) fn answer_index(button: Button, decisions: LockScreenDecisions) -> Option<usize> {
+    match button {
+        Button::Allow => Some(decisions.allow_once),
+        Button::Deny => Some(decisions.deny),
+        Button::Open => None,
+    }
 }
 impl Notice {
+    /// The approval the alert's buttons answer. Only one that carries the host's
+    /// reference for a live ask generation qualifies; an empty or malformed reference
+    /// means no buttons and no reply.
+    fn bound_approval(&self) -> Option<&ApprovalRef> {
+        self.approval
+            .as_ref()
+            .filter(|approval| ox_host_web::approval_ref::is_ref(&approval.reference))
+    }
     pub(crate) fn show(&self, link: &HostLink, cx: &mut App) {
+        // A new approval makes the thread's earlier approval alerts stale, whether or not
+        // the window is active.
+        if self.kind == NotificationKind::Approval
+            && let Some(approval) = self.bound_approval()
+        {
+            let tags = cx.default_global::<Notifications>().supersede(
+                &host_of(link),
+                &self.scope,
+                &self.thread,
+                &approval.reference,
+            );
+            close_tags(cx, tags);
+        }
         let settings = *cx.default_global::<Settings>();
         let Some(event) = settings.headline(self.kind, self.goal_reached) else {
             return;
@@ -274,28 +676,58 @@ impl Notice {
             .as_deref()
             .or_else(|| link.remote().map(|h| h.name.as_str()))
             .unwrap_or("This computer");
-        let clean = |s: &str| {
+        let clean = |s: &str, limit: usize| {
             s.chars()
                 .filter(|c| !c.is_control())
-                .take(128)
+                .take(limit)
                 .collect::<String>()
         };
-        let body = if settings.titles {
-            clean(&self.title)
-        } else {
-            String::new()
-        };
-        let title = format!("{} · {event}", clean(host));
+        let mut lines = Vec::new();
+        if settings.titles {
+            lines.push(clean(&self.title, 128));
+        }
+        if settings.details {
+            lines.push(clean(&self.detail, 240));
+        }
+        lines.retain(|line| !line.is_empty());
+        let body = lines.join("\n");
+        let title = format!("{} · {event}", clean(host, 128));
+        // Only an approval bound to a live ask generation offers buttons.
+        let actions = settings.actions && self.bound_approval().is_some();
         #[cfg(target_os = "linux")]
         if let Some(sender) = &cx.default_global::<Notifications>().sender {
-            let _ = sender.send(linux::Command::Show { tag, title, body });
+            // An approval or question waits for an answer; a finished turn expires.
+            let persistent = matches!(
+                self.kind,
+                NotificationKind::Approval | NotificationKind::Question
+            );
+            let _ = sender.send(linux::Command::Show {
+                tag,
+                title,
+                body,
+                actions,
+                persistent,
+            });
         }
         #[cfg(not(target_os = "linux"))]
         cx.show_system_notification(SystemNotification {
             tag: tag.into(),
             title: title.into(),
             body: body.into(),
-            actions: vec![],
+            actions: if actions {
+                vec![
+                    SystemNotificationAction {
+                        id: "allow".into(),
+                        label: "Allow once".into(),
+                    },
+                    SystemNotificationAction {
+                        id: "deny".into(),
+                        label: "Deny".into(),
+                    },
+                ]
+            } else {
+                vec![]
+            },
         });
     }
 }
@@ -308,8 +740,18 @@ fn dismiss_where(cx: &mut App, remove: impl Fn(&Target) -> bool) {
         .map(|(tag, _, _)| tag.clone())
         .collect();
     state.targets.retain(|(_, _, target)| !remove(target));
+    close_tags(cx, tags);
+}
+/// Take one alert off the screen and forget its target.
+fn forget(cx: &mut App, tag: &str) {
+    cx.default_global::<Notifications>()
+        .targets
+        .retain(|(key, _, _)| key != tag);
+    close_tags(cx, vec![tag.to_owned()]);
+}
+fn close_tags(cx: &mut App, tags: Vec<String>) {
     #[cfg(target_os = "linux")]
-    if let Some(sender) = &state.sender {
+    if let Some(sender) = &cx.default_global::<Notifications>().sender {
         for tag in tags {
             let _ = sender.send(linux::Command::Close(tag));
         }
@@ -318,6 +760,15 @@ fn dismiss_where(cx: &mut App, remove: impl Fn(&Target) -> bool) {
     for tag in tags {
         cx.dismiss_system_notification(&tag);
     }
+}
+/// Whether the host an alert came from is still paired. A local alert has none to check.
+fn is_paired(host: &Option<(String, String, String)>, cx: &App) -> bool {
+    host.as_ref().is_none_or(|(id, origin, key)| {
+        cx.global::<HostDirectory>()
+            .0
+            .iter()
+            .any(|h| h.id == *id && h.origin == *origin && h.pairing_id() == key)
+    })
 }
 pub(super) fn remove_unpaired(cx: &mut App) {
     let peers = cx
@@ -331,10 +782,33 @@ pub(super) fn remove_unpaired(cx: &mut App) {
     });
 }
 pub(crate) fn init(cx: &mut App) {
-    cx.set_global(
-        crate::workspace_state::read_preference::<Settings>("notifications.json")
-            .unwrap_or_default(),
-    );
+    let settings = ox_desk_core::desktop_behavior::directory()
+        .map_or_else(Settings::default, |dir| {
+            load_at(&dir.join("notifications.json"))
+        });
+    cx.set_global(settings);
+}
+
+/// The settings saved at `path`. A missing file means the defaults. A file that
+/// exists but cannot be read or parsed is renamed to `<path>.invalid` before the
+/// defaults are used, so the next save cannot overwrite what the user wrote.
+fn load_at(path: &Path) -> Settings {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(settings) => return settings,
+            Err(_) => set_aside(path),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => set_aside(path),
+    }
+    Settings::default()
+}
+
+fn set_aside(path: &Path) {
+    let mut invalid = path.as_os_str().to_owned();
+    invalid.push(".invalid");
+    // Best effort: when the rename fails the file stays where it was.
+    let _ = std::fs::rename(path, invalid);
 }
 pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
     let workspace = cx.weak_entity();
@@ -388,17 +862,59 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
             });
         });
     };
+    // Open the conversation, or answer the alert's approval through its host.
+    // Any failure to answer opens the conversation, as a plain click does.
+    let activate = move |tag: &str, button: Button, cx: &mut App| {
+        if button == Button::Open {
+            return open(tag, cx);
+        }
+        // Taking the reply first means one click sends at most one answer.
+        let Some((target, reply)) = cx.default_global::<Notifications>().take_reply(tag) else {
+            return;
+        };
+        if !cx.default_global::<Settings>().actions || !is_paired(&target.host, cx) {
+            open(tag, cx);
+            return forget(cx, tag);
+        }
+        // The host's own snapshot of the request supplies the token and the index; the
+        // alert's reference says which ask generation it showed, so a replacement is refused.
+        let answer = cx.background_spawn(async move {
+            target
+                .link
+                .answer_ask(target.scope, &reply, &target.thread, button)
+        });
+        let open = open.clone();
+        let tag = tag.to_owned();
+        cx.spawn(async move |cx| {
+            let sent = answer.await.is_ok();
+            cx.update(|cx| {
+                if !sent {
+                    open(&tag, cx);
+                }
+                forget(cx, &tag);
+            });
+        })
+        .detach();
+    };
     #[cfg(target_os = "linux")]
     {
         let (clicked, events) = flume::unbounded();
         cx.default_global::<Notifications>().sender = Some(linux::start(clicked));
         cx.spawn(async move |_, cx| {
-            while let Ok(tag) = events.recv_async().await {
-                cx.update(|cx| open(&tag, cx));
+            while let Ok((tag, button)) = events.recv_async().await {
+                cx.update(|cx| activate(&tag, button, cx));
             }
         })
         .detach();
     }
     #[cfg(not(target_os = "linux"))]
-    cx.on_system_notification_response(move |response, cx| open(&response.tag, cx));
+    cx.on_system_notification_response(move |response, cx| {
+        let button = match response.action_id.as_deref() {
+            None => Button::Open,
+            Some("allow") => Button::Allow,
+            Some("deny") => Button::Deny,
+            Some(_) => return,
+        };
+        activate(&response.tag, button, cx)
+    });
 }
