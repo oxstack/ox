@@ -10,8 +10,8 @@ bodies never reach stdout, stderr or a command line.
 
 * the exact version code already on the track, with the expected version name,
   is reported as delivered and nothing is uploaded;
-* a code that is not higher than what the track already has is refused, so a
-  late retry cannot replace a newer build;
+* a code that is not higher than any code already used by the app is refused,
+  so a late retry cannot replace a newer build;
 * after committing, a second, independent read of the track must contain the
   exact version code and version name before the command exits successfully.
 
@@ -246,7 +246,10 @@ class Publisher:
         headers = {"Authorization": f"Bearer {self.token()}", "Accept": "application/json"}
         payload = None
         if upload is not None:
-            size = os.fstat(upload.fileno()).st_size
+            try:
+                size = os.fstat(upload.fileno()).st_size
+            except OSError as error:
+                raise PlayError("cannot read the app bundle") from error
             if not 0 < size <= MAX_UPLOAD:
                 raise PlayError("the app bundle size is not supported")
             headers["Content-Type"] = "application/octet-stream"
@@ -291,7 +294,7 @@ class Publisher:
         except PlayError as error:
             note(f"could not discard Play edit ({error})")
 
-    def releases(self, track, releases):
+    def releases(self, releases):
         if not isinstance(releases, list):
             raise PlayError("the Play API returned an unexpected track")
         result = []
@@ -322,7 +325,7 @@ class Publisher:
         document = self.call("GET", f"/{edit}/tracks/{track}")
         if document is None:
             return []
-        return self.releases(track, document.get("releases", []))
+        return self.releases(document.get("releases", []))
 
     def read_track(self, track):
         edit = self.create_edit()
@@ -348,7 +351,7 @@ class Publisher:
                 name = track.get("track")
                 if not isinstance(name, str) or not TRACK.fullmatch(name):
                     raise PlayError("the Play API returned an unexpected track name")
-                result[name] = self.releases(name, track.get("releases", []))
+                result[name] = self.releases(track.get("releases", []))
             return result
         finally:
             self.delete_edit(edit)

@@ -73,7 +73,7 @@ if [[ -n "${OX_ANDROID_SIGNING_KEY_PASSWORD:-}" ]]; then
 fi
 "$jarsigner" -keystore "$OX_ANDROID_SIGNING_KEYSTORE" \
     -storepass:env OX_ANDROID_SIGNING_STORE_PASSWORD "${key_password[@]}" \
-    -sigalg SHA256withRSA -digestalg SHA-256 \
+    -digestalg SHA-256 \
     -signedjar "$stage" "$input" "$OX_ANDROID_SIGNING_ALIAS"
 "$jarsigner" -verify -strict "$stage" >/dev/null
 

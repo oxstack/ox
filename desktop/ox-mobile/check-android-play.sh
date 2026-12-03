@@ -16,6 +16,7 @@ mobile=desktop/ox-mobile
 for script in "$mobile/play_bundle.py" "$mobile/sign-android-bundle.sh"; do
     [[ -f "$script" ]] || die "$script is missing"
 done
+[[ -x "$mobile/play_bundle.py" ]] || die "$mobile/play_bundle.py is not executable"
 [[ -x "$mobile/sign-android-bundle.sh" ]] || die "$mobile/sign-android-bundle.sh is not executable"
 bash -n "$mobile/sign-android-bundle.sh"
 python3 - "$mobile/play_bundle.py" "$mobile/tests/test_play_bundle.py" <<'PY'
