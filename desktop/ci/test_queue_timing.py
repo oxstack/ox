@@ -59,5 +59,30 @@ class QueueTiming(unittest.TestCase):
         next(j for j in jobs if j["name"] == "Release binaries (linux-x86_64)")["conclusion"] = "failure"
         self.assertEqual(timing.compare_scope(jobs, SCOPE)[0], "scoped not green")
 
+    def test_failures_are_named_by_job_and_first_failed_step(self):
+        def run(number, conclusion):
+            return {"head_branch": f"gh-readonly-queue/main/pr-{number}-{HEAD}", "conclusion": conclusion}
+        apt = dict(job("package (ubuntu-24.04-arm)", "failure"), steps=[
+            {"name": "Install Rust", "conclusion": "success"},
+            {"name": "Install Linux development libraries", "conclusion": "failure"},
+            {"name": "Later step", "conclusion": "failure"},
+        ])
+        gate = job("OX merge check", "failure")
+        samples = [
+            (run(7, "failure"), [apt, gate], None),
+            (run(7, "success"), [job("package (ubuntu-24.04-arm)")], None),
+            (run(8, "failure"), [dict(job("package (macos-26-intel)", "timed_out"), steps=[]), gate], None),
+            (run(9, "failure"), [], None),
+            ({"head_branch": "main", "conclusion": "success"}, [], None),
+        ]
+        runs_per_pr, failed, causes = timing.replacements(samples)
+        self.assertEqual(runs_per_pr, {2: 1, 1: 2})
+        self.assertEqual(failed, 3)
+        self.assertEqual(causes, {
+            "package (ubuntu-24.04-arm) / Install Linux development libraries": 1,
+            "package (macos-26-intel) / no failed step reported": 1,
+            "no failed job reported": 1,
+        })
+
     def test_percentiles_use_nearest_rank_and_convert_to_minutes(self):
         self.assertEqual(timing.minutes([60, 120, 300]), "2.0/5.0")

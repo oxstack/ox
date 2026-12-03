@@ -231,6 +231,29 @@ def run_sample(repo, run):
     return run, jobs, scope
 
 
+def failed_steps(jobs):
+    """Name each failed job with its first failed step. The gate only repeats them."""
+    names = []
+    for job in jobs:
+        if job["name"] == "OX merge check" or job.get("conclusion") not in FAILURES:
+            continue
+        step = next((step["name"] for step in job.get("steps") or [] if step.get("conclusion") in FAILURES), None)
+        names.append(f"{job['name']} / {step or 'no failed step reported'}")
+    return names
+
+
+def replacements(samples):
+    """Count candidate runs and failed runs, and how many runs each pull request needed."""
+    per_pr, failed, causes = Counter(), 0, Counter()
+    for run, jobs, _ in samples:
+        if (number := pr_number(run)) is not None:
+            per_pr[number] += 1
+        if run.get("conclusion") in FAILURES:
+            failed += 1
+            causes.update(failed_steps(jobs) or ["no failed job reported"])
+    return Counter(per_pr.values()), failed, causes
+
+
 def summarize(samples, events):
     durations = defaultdict(lambda: ([], []))
     to_ci, to_verdict = [], []
@@ -275,6 +298,13 @@ def summarize(samples, events):
     print(f"Queue admission -> CI creation p50/p90 min: {minutes(to_ci)} (n={len(to_ci)})")
     print(f"CI creation -> required verdict p50/p90 min: {minutes(to_verdict)} (n={len(to_verdict)})")
     print("Last substantive job before verdict:", dict(critical.most_common()))
+    runs_per_pr, failed, causes = replacements(samples)
+    # One failure rebuilds every candidate behind it, so a pull request can pay for several runs.
+    print("Candidate runs per pull request (runs: pull requests):", dict(sorted(runs_per_pr.items())))
+    print(f"Failed candidate runs: {failed} of {len(samples)}")
+    print("Failed job / first failed step | runs")
+    for cause, count in causes.most_common():
+        print(f"{cause} | {count}")
     print("Counterfactual verdicts:", dict(verdicts))
     print("Observed scope frequencies:", dict(workflow_classes))
     print("Scope | measured green pairs | median estimated minutes saved | sampled minutes saved")
