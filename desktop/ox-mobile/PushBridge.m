@@ -4,6 +4,8 @@
 
 static NSString *const OXApprovalContainerKey = @"ox";
 static NSString *const OXApprovalRefKey = @"approval_ref";
+static NSString *const OXSessionRefKey = @"session_ref";
+static NSString *const OXAlertKindKey = @"kind";
 static NSString *const OXPairingHintKey = @"pairing_hint";
 static const NSUInteger OXMaxSeenResponses = 16;
 
@@ -89,8 +91,7 @@ static const NSUInteger OXMaxSeenResponses = 16;
 }
 
 - (void)captureResponse:(UNNotificationResponse *)response {
-    // Only a tap that opens the app. Custom actions and a dismissal are not
-    // approval taps, and this bridge registers no custom actions.
+    // Only a tap that opens the app. This bridge registers no custom actions.
     if (![response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
         return;
     }
@@ -106,21 +107,32 @@ static const NSUInteger OXMaxSeenResponses = 16;
     if (![container isKindOfClass:NSDictionary.class]) {
         return;
     }
-    id value = ((NSDictionary *)container)[OXApprovalRefKey];
+    NSDictionary *alert = (NSDictionary *)container;
+    id approval = alert[OXApprovalRefKey];
+    id session = alert[OXSessionRefKey];
+    if (approval != nil && session != nil) {
+        return;
+    }
+    if (session != nil) {
+        id kind = alert[OXAlertKindKey];
+        if (![kind isEqual:@"finished"] && ![kind isEqual:@"failed"] && ![kind isEqual:@"goal_reached"]) {
+            return;
+        }
+    }
+    id value = session ?: approval;
     if (![value isKindOfClass:NSString.class]) {
         return;
     }
 
-    // Read only the approval reference and the optional routing hint. Rust
-    // distinguishes an absent hint from a field with a malformed value.
+    // Rust distinguishes absent and malformed hints for legacy approval alerts.
     NSData *bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
     if (bytes.length == 0 || bytes.length > 4096) {
         return;
     }
-    id hint = ((NSDictionary *)container)[OXPairingHintKey];
+    id hint = alert[OXPairingHintKey];
     NSData *hintBytes = [hint isKindOfClass:NSString.class] && [(NSString *)hint length] == 43
         ? [(NSString *)hint dataUsingEncoding:NSUTF8StringEncoding] : nil;
-    ox_ios_push_bridge_tap((const uint8_t *)bytes.bytes, (uintptr_t)bytes.length,
+    ox_ios_push_bridge_tap(session != nil, (const uint8_t *)bytes.bytes, (uintptr_t)bytes.length,
                           hint != nil, (const uint8_t *)hintBytes.bytes,
                           (uintptr_t)hintBytes.length);
 }
