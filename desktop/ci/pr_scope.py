@@ -26,6 +26,8 @@ def lanes(paths, full_ci):
         "install.sh", "src/update.rs", "src/update/*", "src/managed_install.rs", "desktop/package.sh", "desktop/packaging/*",
         "desktop/ci/release-assets.sh", "desktop/ci/macos-*.sh", "desktop/tests/host_clean_account.sh",
         "desktop/tests/host_service.py", ".github/workflows/desktop.yml",
+        # Every package runner installs stock clients through these.
+        "desktop/ci/npm.sh", ".github/actions/stock-client-downloads/*",
     )
     window_tests = (
         "desktop/gate.toml", "desktop/ci/linux-deps.sh", "desktop/ci/apt-update.sh",
