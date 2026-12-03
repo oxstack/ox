@@ -23,19 +23,6 @@ from tailnet_fixture import admin, wait
 ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
 
 
-def native_harness():
-    """The signed-client test binary recorded by the existing check.sh run."""
-    if override := os.environ.get("OX_TEST_HARNESS"):
-        return Path(override)
-    if fixture := os.environ.get("FIXTURE"):
-        recorded = Path(fixture) / "ox-host-web-test.path"
-        if recorded.is_file():
-            return Path(recorded.read_text().strip())
-    raise SystemExit(
-        "Pass --harness, set OX_TEST_HARNESS, or run desktop/ox-host-web/tests/check.sh with FIXTURE set"
-    )
-
-
 @contextmanager
 def desktop_window(gui, root, env, project, name):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
@@ -262,10 +249,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gui", type=Path)
     parser.add_argument("claude", type=Path)
-    parser.add_argument("--harness", type=Path)
+    parser.add_argument("--harness", type=Path, required=True)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
-    harness = (args.harness or native_harness()).resolve(strict=True)
+    harness = args.harness.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ox-phone-") as tmp:
         run(args.gui.resolve(strict=True), args.claude.resolve(strict=True), Path(tmp), harness,
             args.capture)

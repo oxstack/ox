@@ -4,11 +4,6 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 harness=$(desktop/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
-# The packaged continuity fixture runs later and reuses this exact binary
-# instead of compiling a second test in the release lane.
-if [[ -n "${FIXTURE:-}" ]]; then
-    printf '%s\n' "$harness" > "$FIXTURE/ox-host-web-test.path"
-fi
 # The unit tests, in the package directory, where cargo test runs them.
 (cd desktop/ox-host-web && "$harness")
 npx --yes --package typescript@5.9.3 tsc --noEmit --allowJs --checkJs --target es2023 \
