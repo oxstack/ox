@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { InvalidInputError, StoreError } from './errors.js';
 import { Status } from './outcome.js';
-import { Provider } from './store/relay-store.js';
+import { DeliveryKind, Provider } from './store/relay-store.js';
 import { isCanonicalBase64Url32, isSessionKind } from './values.js';
 
 const DEFAULT_BATCH_LIMIT = 10;
@@ -235,6 +235,13 @@ export class PushDispatcher {
       return result(deliveryId, DispatchStatus.SKIPPED, DispatchCode.NO_ADAPTER);
     }
 
+    const session = lease.kind !== undefined && lease.kind !== DeliveryKind.APPROVAL;
+    if (session && (lease.provider !== Provider.FCM || !isSessionKind(lease.kind))) {
+      return this.#settle(deliveryId, () =>
+        this.#store.failDelivery({ leaseId: lease.leaseId, retryable: false }),
+      );
+    }
+
     onSend();
     let outcome;
     try {
@@ -242,7 +249,6 @@ export class PushDispatcher {
       const pairingHint = isCanonicalBase64Url32(installationId)
         ? createHash('sha256').update(PAIRING_HINT_DOMAIN).update(installationId).digest('base64url')
         : undefined;
-      const session = lease.provider === Provider.FCM && isSessionKind(lease.kind);
       const base = {
         routingToken: lease.routingToken,
         expiresAt: lease.expiresAt,

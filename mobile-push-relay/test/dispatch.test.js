@@ -282,7 +282,7 @@ test('dispatches a legacy 43-character installation ID without a hint', async (t
   assert.deepEqual(apns.calls, [{ routingToken: TOKEN_A, approvalRef: ref, expiresAt: NOW + 60_000 }]);
 });
 
-test('never forwards a session kind to an APNs adapter', async (t) => {
+test('fails a misrouted typed session without contacting APNs', async (t) => {
   const { open } = workspace(t);
   const base = open();
   await register(base);
@@ -290,8 +290,8 @@ test('never forwards a session kind to an APNs adapter', async (t) => {
   await enqueue(base, ref);
   const [lease] = await base.claimDeliveries();
 
-  // The store refuses this combination. This store double proves the
-  // dispatcher itself keeps the APNs request on the legacy approval shape.
+  // SQLite never claims this combination. An inconsistent store must not
+  // turn a typed session into a legacy approval.
   const store = delegate(base, {
     async claimDeliveries() {
       return [{ ...lease, kind: DeliveryKind.FINISHED }];
@@ -301,10 +301,9 @@ test('never forwards a session kind to an APNs adapter', async (t) => {
   const dispatcher = new PushDispatcher({ store, adapters: { apns } });
 
   const result = await dispatcher.dispatchBatch();
-  assert.equal(result.delivered, 1);
-  assert.deepEqual(apns.calls, [
-    { routingToken: TOKEN_A, approvalRef: ref, expiresAt: NOW + 60_000 },
-  ]);
+  assert.equal(result.sent, 0);
+  assert.deepEqual(apns.calls, []);
+  assert.equal((await enqueue(base, ref)).delivery.state, DeliveryState.FAILED);
 });
 
 test('revalidates the lease before the send and skips a rotated registration', async (t) => {
