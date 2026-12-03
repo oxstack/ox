@@ -248,7 +248,7 @@ pub(crate) struct Pairing {
 
 pub(crate) fn pair(address: String, code: String) -> io::Result<Pairing> {
     let runtime = client::runtime()?;
-    let (credential, target) = if code.trim().is_empty() && !address.contains("#pair=") {
+    let (credential, target) = if code.trim().is_empty() && !address.contains('#') {
         (
             runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?,
             None,

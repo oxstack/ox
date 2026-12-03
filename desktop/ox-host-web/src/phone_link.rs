@@ -173,6 +173,20 @@ mod tests {
     use ox_desk_core::runtime::Route;
 
     #[test]
+    fn paired_session_fragment_accepts_both_orders() {
+        let scope = Scope {
+            project: "/fixture".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let target = session_target(&scope, "thread").unwrap();
+        let code = "0123456789AB";
+        let address = format!("https://studio.fixture.ts.net:8443/#thread={target}&pair={code}");
+        let invitation = parse_invitation(&address, "").unwrap();
+        assert_eq!(invitation.code, code);
+        assert_eq!(invitation.target.unwrap().as_str(), target);
+    }
+
+    #[test]
     fn invitation_carries_the_same_scoped_target_as_push() {
         let mut scope = Scope {
             project: "/payments".into(),
