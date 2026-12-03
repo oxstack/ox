@@ -91,6 +91,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/co
     android/java/dev/ox/mobile/OxKeyboardInset.java \
     android/java/dev/ox/mobile/OXImagePickerActivity.java \
     android/java/dev/ox/mobile/OXQrScanner.java android/java/dev/ox/mobile/OXQrScannerActivity.java \
+    android/java/dev/ox/mobile/OXDevicePrompt.java android/java/dev/ox/mobile/OXDevicePromptActivity.java \
     android/java/dev/ox/mobile/NativePairing.java android/java/dev/ox/mobile/NativeTranscript.java
 jar cf "$work/glue.jar" -C "$work/classes" .
 "$tools/d8" --lib "$android_jar" --min-api 28 --output "$work/dex" "$work/glue.jar"
