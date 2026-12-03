@@ -73,6 +73,7 @@ public final class OXApprovalIntents {
         } catch (ClassCastException wrongType) {
             return new String[0];
         }
+        if (intent.hasExtra(EXTRA_KIND) && kind == null) return new String[0];
         if (hasSession) return captureSession(activity, intent, session, kind);
 
         String reference = approval;
