@@ -36,6 +36,7 @@ def main(repo):
         "--jq", ".actions_caches[] | {id, key, ref} | @json",
     ], text=True)
     caches = [json.loads(line) for line in listing.splitlines()]
+    print(f"Listed {len(caches)} stock-client download caches.")
     for cache in expired(caches, datetime.now(timezone.utc).date()):
         result = subprocess.run(["gh", "api", "--method", "DELETE", f"repos/{repo}/actions/caches/{cache['id']}"],
                                 capture_output=True, text=True)
