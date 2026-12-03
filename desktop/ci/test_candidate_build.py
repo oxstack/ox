@@ -47,6 +47,20 @@ class CandidateBuild(unittest.TestCase):
         with patch.object(candidate, "git", return_value=""):
             self.assertIsNone(candidate.release_source("c3", "c3"))
 
+    def test_versions_order_by_number_not_by_text(self):
+        self.assertLess(candidate.order("0.0.1-dev.999"), candidate.order("0.0.1-dev.2143"))
+        # The case seen on 2026-12-03: main built 57c3fbd as dev.2145, the queue built its descendant as dev.2143.
+        self.assertLess(candidate.order("0.0.1-dev.2143"), candidate.order("0.0.1-dev.2145"))
+        self.assertLess(candidate.order("0.0.1-dev.2145"), candidate.order("0.0.2-dev.1"))
+
+    def test_the_published_version_comes_from_the_dev_release_assets(self):
+        # Names as gh api repos/oxstack/ox/releases/tags/dev returned them.
+        names = "install.sh\nox-0.0.1-dev.2060-x86_64-unknown-linux-gnu\nox-0.0.1-dev.2060-x86_64-unknown-linux-gnu.tar.gz\nox-x86_64-unknown-linux-gnu.tar.gz\n"
+        with patch("subprocess.check_output", return_value=names):
+            self.assertEqual(candidate.published_version(REPO), "0.0.1-dev.2060")
+        with patch("subprocess.check_output", return_value="install.sh\n"):
+            self.assertIsNone(candidate.published_version(REPO))
+
     def test_the_version_is_read_only_when_the_files_agree(self):
         with tempfile.TemporaryDirectory() as temporary:
             files = Path(temporary) / "ox-x86_64-unknown-linux-gnu"

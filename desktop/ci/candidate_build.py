@@ -53,6 +53,19 @@ def built_version(directory):
     return versions.pop() if len(versions) == 1 else None
 
 
+def order(version):
+    """Sort key the updater's comparison agrees with: 0.0.1-dev.2143 -> (0, 0, 1, 2143)."""
+    return tuple(int(part) for part in re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-dev\.(\d+)", version).groups())
+
+
+def published_version(repo):
+    """Read the version of the rolling dev pre-release from its Linux x86-64 asset, or None."""
+    names = subprocess.check_output(["gh", "api", f"repos/{repo}/releases/tags/dev", "--jq", ".assets[].name"],
+                                    text=True).split()
+    versions = {match[1] for name in names if (match := VERSION.fullmatch(name))}
+    return versions.pop() if len(versions) == 1 else None
+
+
 def observe(repo, head, directory):
     position = remote_position("dev")
     if not position:
@@ -77,7 +90,16 @@ def observe(repo, head, directory):
     if check.returncode:
         return f"{where}: version {version} fails the release asset list: {check.stderr.strip()[-300:]}"
     files = len(check.stdout.splitlines())
-    return f"REUSABLE {where}: version {version}, {files} release files match their checksums"
+    # Run numbers are shared by pull request, queue and main runs, so a queue build of a newer
+    # commit can carry a lower number than main's build of an older one. An installed dev build
+    # only takes a higher version: releasing a lower one would reach nobody.
+    published = published_version(repo)
+    if not published:
+        return f"{where}: complete as {version}, but the published dev version could not be read"
+    if order(version) <= order(published):
+        return (f"{where}: complete, but its version {version} does not advance the published {published}; "
+                "main's own build is needed")
+    return f"REUSABLE {where}: version {version} advances {published}, {files} release files match their checksums"
 
 
 if __name__ == "__main__":
