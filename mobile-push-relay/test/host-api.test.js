@@ -12,12 +12,12 @@ import {
   DEFAULT_MAX_NOTIFICATION_LIFETIME_MS,
   MAX_BODY_BYTES_CEILING,
 } from '../src/http/host-api.js';
-import { Provider } from '../src/store/relay-store.js';
+import { DeliveryKind, EnqueueStatus, Provider } from '../src/store/relay-store.js';
 import {
   MAX_OPERATION_LIFETIME_MS,
   SqliteRelayStore,
 } from '../src/store/sqlite-store.js';
-import { PAIRING_HINT } from './helpers.js';
+import { PAIRING_HINT, PAIRING_HINT_INSTALLATION } from './helpers.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOST_A = 'host-alpha';
@@ -29,6 +29,10 @@ const CONTENT_TYPE = 'application/json';
 
 function eventRef(label) {
   return `${label}-${'e'.repeat(20)}`;
+}
+
+function sessionRef(seed) {
+  return `s1_${Buffer.alloc(32, seed).toString('base64url')}`;
 }
 
 function authHeaders(credential, extra = {}) {
@@ -263,6 +267,118 @@ test('native enqueue accepts the current registration version only', async (t) =
   assert.equal(current.status, 202);
   assert.deepEqual(current.json, { status: 'queued' });
   assert.deepEqual((await notify(2)).json, { status: 'duplicate' });
+});
+
+test('queues typed FCM session kinds and leaves absence as approval', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 10 });
+  const { call } = await ws.start({ providers: ['fcm'] });
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+
+  const registered = await register({ call }, credential, registerBody({
+    installationId,
+    provider: Provider.FCM,
+    routingToken: `fcm:${'c'.repeat(40)}`,
+  }));
+  assert.equal(registered.status, 200);
+  assert.deepEqual(registered.json, { status: 'registered' });
+
+  const refs = new Map();
+  for (const kind of ['finished', 'failed', 'goal_reached']) {
+    const ref = sessionRef(kind.length);
+    refs.set(kind, ref);
+    const body = notifyBody({ installationId, eventRef: ref, kind });
+    const queued = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body,
+    });
+    assert.equal(queued.status, 202, kind);
+    assert.deepEqual(queued.json, { status: 'queued' });
+    const duplicate = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body,
+    });
+    assert.deepEqual(duplicate.json, { status: 'duplicate' });
+  }
+
+  // The legacy body has no kind field and still becomes an approval.
+  const approvalRef = eventRef('legacy-approval');
+  const approval = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: approvalRef }),
+  });
+  assert.equal(approval.status, 202);
+
+  const leases = await ws.store.claimDeliveries({ limit: 10 });
+  assert.equal(leases.length, 4);
+  const byRef = new Map(leases.map((lease) => [lease.eventRef, lease]));
+  for (const [kind, ref] of refs) {
+    assert.equal(byRef.get(ref).kind, kind);
+    assert.equal(byRef.get(ref).provider, Provider.FCM);
+  }
+  assert.equal(byRef.get(approvalRef).kind, DeliveryKind.APPROVAL);
+});
+
+test('refuses a typed session for an APNs installation without queueing it', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 1 });
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+  await register({ call }, credential, registerBody({ installationId }));
+
+  const refused = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: sessionRef(1), kind: 'finished' }),
+  });
+  assert.equal(refused.status, 422);
+  assert.deepEqual(refused.json, { error: 'kind_unavailable' });
+  assert.deepEqual(await ws.store.claimDeliveries(), []);
+
+  // The refusal did not consume the host's only enqueue slot.
+  const approval = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: eventRef('after-session') }),
+  });
+  assert.equal(approval.status, 202);
+  assert.deepEqual(approval.json, { status: 'queued' });
+});
+
+test('rejects unknown kinds and non-canonical session values before queueing', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 10 });
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+  const body = (overrides) => notifyBody({ installationId, ...overrides });
+
+  const bad = [
+    body({ kind: 'approval', eventRef: sessionRef(2) }),
+    body({ kind: 'question', eventRef: sessionRef(2) }),
+    body({ kind: 5, eventRef: sessionRef(2) }),
+    body({ kind: null, eventRef: sessionRef(2) }),
+    body({ kind: 'finished', eventRef: eventRef('not-a-session') }),
+    body({ kind: 'finished', installationId: INSTALLATION, eventRef: sessionRef(2) }),
+  ];
+  for (const payload of bad) {
+    const answer = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body: payload,
+    });
+    assert.equal(answer.status, 400, payload);
+    assert.deepEqual(answer.json, { error: 'bad_request' });
+  }
+  assert.deepEqual(await ws.store.claimDeliveries(), []);
 });
 
 test('registers, queues and deduplicates through the loopback handler', async (t) => {
