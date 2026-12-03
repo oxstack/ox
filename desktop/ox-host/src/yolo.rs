@@ -79,6 +79,7 @@ pub(crate) fn view(a: &Asking) -> AskView {
             "Decline".into(),
         ],
         questions: vec![],
+        lock_screen: None,
     }
 }
 
