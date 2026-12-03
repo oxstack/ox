@@ -325,12 +325,9 @@ impl Mobile {
                                             .text_color(rgb(p.fg))
                                             .child("Actions on alerts"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(p.muted))
-                                            .child("Allow or deny from the notification."),
-                                    ),
+                                    .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                        "Show Allow once and Deny on eligible approval alerts.",
+                                    )),
                             )
                             .child(
                                 Switch::new("ios-approval-actions")
