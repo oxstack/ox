@@ -265,18 +265,8 @@ def run():
         # Bring the same URLs back with the candidate files.
         server = serve(port, state)
         state["cutover"] = True
-        update = js_async(
-            """
-            const registration = await navigator.serviceWorker.getRegistration();
-            if (!registration) throw new Error("legacy registration missing");
-            try {
-              await registration.update();
-              return "updated";
-            } catch (error) {
-              return error.name + ": " + error.message;
-            }
-            """
-        )
+        command("POST", "/refresh", {})
+        wait(lambda: js(f"return document.title === {json.dumps(MIGRATION_TITLE)}"))
         keys = wait(
             lambda: (
                 lambda current: current
@@ -297,7 +287,7 @@ def run():
             """
         )
         assert kept == ["keep", "near"]
-        print(f"PASS same-URL worker update ({update}) removed only shell caches")
+        print("PASS normal navigation updated the worker and removed only shell caches")
 
         pairing = js_async(
             """
