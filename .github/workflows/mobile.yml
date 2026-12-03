@@ -38,8 +38,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test App Store Connect processing status
-        run: python3 -m unittest discover -s app/ox-mobile/tests -p test_testflight_processing.py
+      - name: Test the App Store Connect helpers
+        run: python3 -m unittest discover -s app/ox-mobile/tests -p 'test_testflight_*.py'
       - name: Install Rust for iPhone
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios
       - name: Select the TestFlight package
@@ -397,3 +397,22 @@ jobs:
             PROCESSING|NOT_VISIBLE|UNAVAILABLE) echo "::notice::The hourly job will recheck build $number." ;;
             *) echo "::error::Unexpected processing state"; exit 1 ;;
           esac
+      # Testers see this under What to Test. A failure here leaves the text
+      # empty and warns; it never holds back the build.
+      - name: Set What to Test
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          unset APPLE_API_KEY_P8
+          python3 app/ox-mobile/set-testflight-notes.py "$(cat "$RUNNER_TEMP/build-number.txt")" \
+            "$key" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID" app/ox-mobile/testflight-notes.txt \
+            "$(git log -1 --format=%s)" | tee -a "$GITHUB_STEP_SUMMARY"

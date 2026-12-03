@@ -71,7 +71,7 @@ def raw_signature(der):
     return result
 
 
-def token(key, key_id, issuer, route, query):
+def token(key, key_id, issuer, route, query, method="GET"):
     now = int(time.time())
     header = {"alg": "ES256", "kid": key_id, "typ": "JWT"}
     payload = {
@@ -81,7 +81,7 @@ def token(key, key_id, issuer, route, query):
         "aud": "appstoreconnect-v1",
         # App Store Connect matches filters and field selectors in the scope.
         # Pagination parameters such as limit are ignored.
-        "scope": [f"GET {route}?{urllib.parse.urlencode(query, safe='[],')}"],
+        "scope": [f"{method} {route}" + (f"?{urllib.parse.urlencode(query, safe='[],')}" if query else "")],
     }
     unsigned = b".".join(
         base64url(json.dumps(part, separators=(",", ":")).encode())
@@ -118,6 +118,29 @@ def get(route, query, bearer):
         if not isinstance(result, list):
             raise ValueError("Unexpected App Store Connect status reply")
         return result
+    finally:
+        connection.close()
+
+
+def send(method, route, body, bearer):
+    """POST or PATCH one JSON:API document; return the reply's `data`."""
+    connection = http.client.HTTPSConnection(API_HOST, timeout=8)
+    try:
+        connection.request(
+            method, route, body=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        if response.status not in (200, 201):
+            raise LookupResponseError(response.status)
+        reply = response.read(MAX_REPLY + 1)
+        if len(reply) > MAX_REPLY:
+            raise ValueError("App Store Connect reply is too large")
+        return json.loads(reply)["data"]
     finally:
         connection.close()
 
