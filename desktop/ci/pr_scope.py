@@ -1,6 +1,7 @@
 """Choose extra PR checks from the delta main would receive, including deleted paths."""
 import json
 import os
+import re
 import subprocess
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -128,8 +129,22 @@ def validation_scope(paths, event, full_ci):
 
 
 if __name__ == "__main__":
-    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
-    flags = validation_scope(paths, os.environ["GITHUB_EVENT_NAME"], os.environ.get("FULL_CI") == "true")
+    base = os.environ.get("SCOPE_BASE")
+    paths = changed_paths(base or "HEAD^1")
+    event = os.environ["GITHUB_EVENT_NAME"]
+    force_full = os.environ.get("FULL_CI") == "true"
+    flags = validation_scope(paths, event, force_full)
+    # Report the PR-shaped alternative from the same diff. These observations
+    # do not contribute to the selected jobs or the required check's result.
+    head = os.environ.get("GITHUB_SHA", "")
+    if event == "merge_group" and all(re.fullmatch(r"[0-9a-f]{40}", ref or "") for ref in (base, head)):
+        checkout = subprocess.run(["git", "rev-parse", "HEAD"], text=True, capture_output=True)
+        if checkout.returncode == 0 and checkout.stdout.strip() == head:
+            print("OX_QUEUE_SHADOW " + json.dumps({
+                "base": base,
+                "head": head,
+                "scope": validation_scope(paths, "pull_request", force_full),
+            }, sort_keys=True))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in flags.items():
             print(f"{key}={json.dumps(value)}", file=out)
