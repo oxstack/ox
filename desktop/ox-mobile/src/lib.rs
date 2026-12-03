@@ -13,6 +13,8 @@ mod provider_keys;
 
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
+#[cfg(target_os = "android")]
+mod android_device_prompt;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
 #[cfg(target_os = "android")]
