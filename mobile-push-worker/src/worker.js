@@ -24,7 +24,7 @@ export const NOTIFICATION_BODY = COPY.approval.body;
  * The one notification category this worker may set. It is fixed here, never
  * supplied by the caller, and only an approval may carry it.
  */
-export const APPROVAL_ACTIONS_CATEGORY = 'OX_APPROVAL_ACTIONS';
+const APPROVAL_ACTIONS_CATEGORY = 'OX_APPROVAL_ACTIONS';
 /** These wait for an answer in the paired app; a tap looks the request up. */
 const ASKS = new Set(['approval', 'question']);
 const SESSION_ALERTS = new Set(['finished', 'goal_reached', 'failed']);
@@ -148,9 +148,7 @@ export async function handle(request, env, deps = {}) {
  */
 export function buildApnsPayload(eventRef, pairingHint, kind = 'approval', approvalActions = false) {
   const { title, body } = COPY[kind];
-  // The category is fixed and belongs to an approval alone, even if a future
-  // caller of this exported builder passes the flag for another kind.
-  const category = approvalActions === true && kind === 'approval'
+  const category = approvalActions === true && isActionableApproval(kind, eventRef, pairingHint)
     ? { category: APPROVAL_ACTIONS_CATEGORY }
     : {};
   const sessionRef = SESSION_ALERTS.has(kind) && eventRef.startsWith(SESSION_REF_PREFIX)
@@ -200,6 +198,12 @@ async function readBody(request) {
   }
 }
 
+function isActionableApproval(kind, eventRef, pairingHint) {
+  return kind === 'approval'
+    && typeof eventRef === 'string' && BASE64URL_32.test(eventRef)
+    && typeof pairingHint === 'string' && BASE64URL_32.test(pairingHint);
+}
+
 /** Unknown fields are refused, so no caller text can reach the lock screen. */
 function readAlert(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -222,13 +226,7 @@ function readAlert(input) {
   }
   if (typeof kind !== 'string' || !Object.hasOwn(COPY, kind)) return undefined;
   if (typeof approvalActions !== 'boolean') return undefined;
-  // The later opt-in action flow needs a canonical approval reference and a
-  // pairing hint to route its answers. Anything else keeps the plain alert.
-  if (approvalActions) {
-    if (kind !== 'approval') return undefined;
-    if (!BASE64URL_32.test(eventRef)) return undefined;
-    if (typeof pairingHint !== 'string' || !BASE64URL_32.test(pairingHint)) return undefined;
-  }
+  if (approvalActions && !isActionableApproval(kind, eventRef, pairingHint)) return undefined;
   return { routingToken, eventRef, expiresAt, pairingHint, kind, approvalActions };
 }
 

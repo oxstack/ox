@@ -3,7 +3,7 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { test } from 'node:test';
 
 import {
-  APPROVAL_ACTIONS_CATEGORY,
+  buildApnsPayload,
   COPY,
   NOTIFICATION_BODY,
   NOTIFICATION_TITLE,
@@ -136,7 +136,7 @@ test('approvalActions adds only the fixed category to a canonical approval', asy
       ox: { approval_ref: EVENT_REF, pairing_hint: HINT },
     }, kind);
   }
-  assert.equal(APPROVAL_ACTIONS_CATEGORY, 'OX_APPROVAL_ACTIONS');
+  assert.equal(buildApnsPayload(EVENT_REF, undefined, 'approval', true).aps.category, undefined);
 });
 
 test('an absent or false approvalActions keeps the payload byte-for-byte', async () => {
