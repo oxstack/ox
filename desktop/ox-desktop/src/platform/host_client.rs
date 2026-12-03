@@ -277,35 +277,49 @@ impl HostLink {
         index: usize,
     ) -> io::Result<()> {
         let (mut input, mut socket, _, _) = self.handshake()?;
+        // A host that stops answering must not hold the alert forever: the
+        // caller opens the conversation when this fails.
+        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
         let key = format!("alert-{:016x}", getrandom::u64().map_err(io::Error::other)?);
-        write_frame(
-            &mut socket,
-            &Client::Subscribe {
-                scope: Some(scope.clone()),
-                after: None,
-                terminal: false,
-            },
-        )?;
-        write_frame(
-            &mut socket,
-            &Client::Act {
-                id: key.clone(),
-                scope,
-                action: Action::AnswerAsk(id, index),
-                approval: Some(token),
-            },
-        )?;
-        loop {
-            match read_frame(&mut input)? {
-                Server::Ack { id } if id == key => return Ok(()),
-                Server::Error {
-                    id: Some(id),
-                    message,
-                } if id == key => {
-                    return Err(io::Error::other(message));
-                }
-                _ => (),
-            }
+        answer_on(&mut input, &mut socket, &key, scope, id, token, index)
+    }
+}
+/// Subscribe to the scope, send the one answer under `key` and wait for the
+/// host's reply to that key. Frames for the subscription are skipped.
+fn answer_on(
+    input: &mut impl io::BufRead,
+    socket: &mut impl io::Write,
+    key: &str,
+    scope: Scope,
+    id: ox_desk_core::runtime::RequestId,
+    token: String,
+    index: usize,
+) -> io::Result<()> {
+    write_frame(
+        socket,
+        &Client::Subscribe {
+            scope: Some(scope.clone()),
+            after: None,
+            terminal: false,
+        },
+    )?;
+    write_frame(
+        socket,
+        &Client::Act {
+            id: key.to_owned(),
+            scope,
+            action: Action::AnswerAsk(id, index),
+            approval: Some(token),
+        },
+    )?;
+    loop {
+        match read_frame(input)? {
+            Server::Ack { id } if id == key => return Ok(()),
+            Server::Error {
+                id: Some(id),
+                message,
+            } if id == key => return Err(io::Error::other(message)),
+            _ => (),
         }
     }
 }
@@ -990,6 +1004,63 @@ mod process_monitor_tests {
         );
         let other = frame(serde_json::json!({"type":"scratch","id":"s2","path":"/x"}));
         assert!(scratch_reply("s1", other).is_none());
+    }
+
+    #[test]
+    fn an_alert_answer_subscribes_then_sends_one_tokened_decision_and_waits_for_its_own_reply() {
+        use std::io::{BufRead as _, Write as _};
+        let scope = Scope {
+            project: "/w/ox".into(),
+            route: ox_desk_core::store::Route::CODEX_SUBSCRIPTION,
+        };
+        let run = |reply: &'static str| {
+            let (client, host) = UnixStream::pair().unwrap();
+            let served = thread::spawn(move || {
+                let mut lines = BufReader::new(host.try_clone().unwrap()).lines();
+                let mut next = || -> serde_json::Value {
+                    serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+                };
+                let frames = [next(), next()];
+                let mut host = host;
+                // Subscription traffic and another request's reply come first.
+                host.write_all(b"{\"type\":\"ack\",\"id\":\"someone-else\"}\n")
+                    .unwrap();
+                host.write_all(
+                    b"{\"type\":\"error\",\"id\":\"someone-else\",\"message\":\"no\"}\n",
+                )
+                .unwrap();
+                host.write_all(reply.as_bytes()).unwrap();
+                frames
+            });
+            let mut socket = client.try_clone().unwrap();
+            let result = answer_on(
+                &mut BufReader::new(client),
+                &mut socket,
+                "alert-1",
+                scope.clone(),
+                ox_desk_core::runtime::RequestId::Number(7),
+                "token-7".into(),
+                1,
+            );
+            (result, served.join().unwrap())
+        };
+        let (sent, [subscribe, act]) = run("{\"type\":\"ack\",\"id\":\"alert-1\"}\n");
+        sent.unwrap();
+        assert_eq!(subscribe["type"], "subscribe");
+        assert_eq!(subscribe["scope"]["project"], "/w/ox");
+        assert_eq!(act["type"], "act");
+        assert_eq!(act["id"], "alert-1");
+        assert_eq!(act["scope"]["project"], "/w/ox");
+        assert_eq!(act["approval"], "token-7");
+        assert_eq!(act["action"], serde_json::json!({"answer_ask":[7,1]}));
+
+        let (refused, _) = run(
+            "{\"type\":\"error\",\"id\":\"alert-1\",\"message\":\"Approval was already resolved or belongs to an earlier runtime\"}\n",
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "Approval was already resolved or belongs to an earlier runtime"
+        );
     }
 
     #[test]

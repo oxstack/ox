@@ -480,6 +480,7 @@ impl Notice {
         if settings.details {
             lines.push(clean(&self.detail, 240));
         }
+        lines.retain(|line| !line.is_empty());
         let body = lines.join("\n");
         let title = format!("{} · {event}", clean(host, 128));
         // Only an approval carries a pair, so an alert with the pair offers buttons.
