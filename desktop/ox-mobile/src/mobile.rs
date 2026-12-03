@@ -5446,41 +5446,23 @@ impl Render for Mobile {
         // state machine tracks the last turn per thread, so switching
         // conversations never shows another thread's finale, and it seeds
         // every replay so two Done finales both animate and both finish.
-        if self.screen == Screen::Conversation && !self.busy {
-            let observed = self.owner().and_then(|id| {
-                let store = self.store()?;
-                let transcript = store.transcript(id);
-                Some((
-                    id.to_owned(),
-                    transcript
-                        .and_then(Transcript::active_turn)
-                        .map(str::to_owned),
-                    transcript.is_some_and(|transcript| transcript.error().is_some()),
-                    transcript.is_some_and(|transcript| transcript.interrupted()),
-                ))
-            });
-            if let Some((id, current, failed, stopped)) = observed {
-                if activity.is_none() {
-                    activity = self.finale.observe(
-                        &id,
-                        current.as_deref(),
-                        failed,
-                        stopped,
-                        palette.motion,
-                    );
-                } else {
-                    // Still keep the turn baseline current while a live scene
-                    // owns the strip.
-                    let _ = self.finale.observe(
-                        &id,
-                        current.as_deref(),
-                        failed,
-                        stopped,
-                        palette.motion,
-                    );
-                }
-            } else {
-                self.finale.clear();
+        if self.screen == Screen::Conversation
+            && !self.busy
+            && !self.creating
+            && let Some(session) = &self.session
+            && let Some(id) = session.store.selected()
+        {
+            let finale = self.finale.observe(
+                id,
+                session
+                    .store
+                    .transcript(id)
+                    .and_then(Transcript::active_turn),
+                session.store.last_result(id),
+                palette.motion,
+            );
+            if activity.is_none() {
+                activity = finale;
             }
         } else {
             self.finale.clear();
