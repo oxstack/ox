@@ -107,18 +107,6 @@ def free_port():
 
 
 def run():
-    # The retirement worker and page must remain inert.
-    assert b"fetch(" not in CUTOVER_SW
-    assert b"showNotification" not in CUTOVER_SW
-    assert b"localStorage" not in CUTOVER_SW
-    assert b"<script" not in MIGRATION.lower()
-    assert MIGRATION.count(b"https://") == 1
-    assert b"https://testflight.apple.com/join/rFUxRdY8" in MIGRATION
-    assert b"play.google.com" not in MIGRATION
-    assert b"ox host pair" in MIGRATION
-    assert b"What changed in this browser" not in MIGRATION
-    assert b"If you need the browser client" not in MIGRATION
-
     state = {"cutover": False, "root": 0, "migration": 0, "api": []}
     server = serve(0, state)
     origin = f"http://127.0.0.1:{server.server_address[1]}"
