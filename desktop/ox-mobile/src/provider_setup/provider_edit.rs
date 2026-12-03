@@ -375,9 +375,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::to_string(&request).unwrap(),
-            concat!(
-                r#"{"action":"edit","revision":"rendered-revision","edit":{"section":"providers","changes":[{"row":{"original":"visible","id":"visible","fields":{"base_url":{"type":"text","value":"https://new.example.test/v1"}}},"models":[]}]}}"#
-            )
+            r#"{"action":"edit","revision":"rendered-revision","edit":{"section":"providers","changes":[{"row":{"original":"visible","id":"visible","fields":{"base_url":{"type":"text","value":"https://new.example.test/v1"}}},"models":[]}]}}"#
         );
     }
 
