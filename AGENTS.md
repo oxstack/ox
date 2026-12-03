@@ -246,6 +246,11 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **A pinned download is fetched once, not on every run.** A required job
+  failed on 2026-12-03 downloading a pinned Claude Code release; `curl
+  --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
+  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  tries each source with `--retry-all-errors`.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
