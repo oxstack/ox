@@ -64,7 +64,6 @@ pub(super) struct Notifications {
     /// `Unsupported` both hide the control; only `Unknown` is retried.
     approval_actions: ApprovalActions,
     approval_actions_request: u64,
-    approval_actions_busy: bool,
     approval_actions_error: Option<&'static str>,
     approval_actions_task: Option<Task<()>>,
 }
@@ -112,7 +111,6 @@ impl Notifications {
     fn clear_approval_actions(&mut self) {
         self.approval_actions = ApprovalActions::default();
         self.approval_actions_request = 0;
-        self.approval_actions_busy = false;
         self.approval_actions_error = None;
     }
 
@@ -305,7 +303,7 @@ impl Mobile {
             )
             .when(alerts.approval_actions_visible(), |card| {
                 let on = alerts.approval_actions.is_on();
-                let busy = alerts.busy || alerts.approval_actions_busy;
+                let busy = alerts.busy || alerts.approval_actions_request != 0;
                 let error = alerts.approval_actions_error;
                 card.child(arcade::section_rule(p, "APPROVAL ACTIONS", cx))
                     .child(
@@ -463,14 +461,34 @@ impl Mobile {
     /// that predates the setting refuses it and the control stays hidden; no
     /// timer retries the read.
     fn read_approval_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notifications.approval_actions.needs_read() {
+            self.request_approval_actions(None, window, cx);
+        }
+    }
+
+    /// Change only the host's per-phone approval-action opt-in. Enrollment,
+    /// permission and the per-kind alert choices stay untouched.
+    fn set_approval_actions(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notifications.approval_actions_visible()
+            && self.notifications.approval_actions.is_on() != on
+        {
+            self.request_approval_actions(Some(on), window, cx);
+        }
+    }
+
+    fn request_approval_actions(
+        &mut self,
+        enabled: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let binding = client.local_pairing_id().to_owned();
         if self.notifications.binding.as_deref() != Some(binding.as_str())
             || self.notifications.busy
-            || self.notifications.approval_actions_busy
-            || !self.notifications.approval_actions.needs_read()
+            || self.notifications.approval_actions_request != 0
             || !self.notifications.approval_actions_active()
         {
             return;
@@ -478,10 +496,9 @@ impl Mobile {
         let epoch = self.pairing_epoch;
         let request = next_approval_actions();
         self.notifications.approval_actions_request = request;
-        self.notifications.approval_actions_busy = true;
         self.notifications.approval_actions_error = None;
         let task =
-            cx.background_spawn(async move { alert_settings::approval_actions(&client, None) });
+            cx.background_spawn(async move { alert_settings::approval_actions(&client, enabled) });
         self.notifications.approval_actions_task =
             Some(cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
@@ -495,67 +512,14 @@ impl Mobile {
                     {
                         return;
                     }
-                    app.notifications.approval_actions_busy = false;
-                    if app.notifications.approval_actions_active() {
-                        app.notifications.approval_actions = ApprovalActions::from_read(result);
-                    } else {
-                        app.notifications.clear_approval_actions();
-                    }
-                    cx.notify();
-                });
-            }));
-        cx.notify();
-    }
-
-    /// Change only the host's per-phone approval-action opt-in. Enrollment,
-    /// permission and the per-kind alert choices stay untouched.
-    fn set_approval_actions(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let binding = client.local_pairing_id().to_owned();
-        if self.notifications.binding.as_deref() != Some(binding.as_str())
-            || self.notifications.busy
-            || self.notifications.approval_actions_busy
-            || !self.notifications.approval_actions_visible()
-            || self.notifications.approval_actions.is_on() == on
-        {
-            return;
-        }
-        let epoch = self.pairing_epoch;
-        let request = next_approval_actions();
-        self.notifications.approval_actions_request = request;
-        self.notifications.approval_actions_busy = true;
-        self.notifications.approval_actions_error = None;
-        let task =
-            cx.background_spawn(async move { alert_settings::approval_actions(&client, Some(on)) });
-        self.notifications.approval_actions_task =
-            Some(cx.spawn_in(window, async move |this, cx| {
-                let result = task.await;
-                let _ = this.update_in(cx, |app, _, cx| {
-                    if app.pairing_epoch != epoch
-                        || app.notifications.approval_actions_request != request
-                        || app
-                            .client
-                            .as_ref()
-                            .is_none_or(|client| client.local_pairing_id() != binding)
-                    {
-                        return;
-                    }
-                    app.notifications.approval_actions_busy = false;
+                    app.notifications.approval_actions_request = 0;
                     if !app.notifications.approval_actions_active() {
                         app.notifications.clear_approval_actions();
+                    } else if enabled.is_some() && result.is_err() {
+                        app.notifications.approval_actions_error =
+                            Some("Could not change approval actions for this host.");
                     } else {
-                        match result {
-                            Ok(enabled) => {
-                                app.notifications.approval_actions =
-                                    ApprovalActions::from_read(Ok(enabled));
-                            }
-                            Err(_) => {
-                                app.notifications.approval_actions_error =
-                                    Some("Could not change approval actions for this host.");
-                            }
-                        }
+                        app.notifications.approval_actions = ApprovalActions::from_read(result);
                     }
                     cx.notify();
                 });
@@ -943,14 +907,12 @@ mod tests {
         let mut alerts = Notifications {
             approval_actions: ApprovalActions::On,
             approval_actions_request: 42,
-            approval_actions_busy: true,
             approval_actions_error: Some("error"),
             ..Notifications::default()
         };
         alerts.clear_approval_actions();
         assert_eq!(alerts.approval_actions, ApprovalActions::default());
         assert_eq!(alerts.approval_actions_request, 0);
-        assert!(!alerts.approval_actions_busy);
         assert!(alerts.approval_actions_error.is_none());
     }
 }
