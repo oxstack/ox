@@ -216,8 +216,8 @@ impl Preferences {
                 if self.page != Page::Advanced {
                     // The first settings load is in flight and would leave this
                     // page without its documents. Hold the page until it lands.
-                    self.pending_page = Some(Page::Advanced);
                     self.goto(Page::Advanced, cx);
+                    self.pending_page = Some(Page::Advanced);
                 }
             }
             // A remote host has no local Remote access page.
@@ -233,6 +233,7 @@ impl Preferences {
     }
 
     fn goto(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.pending_page = None;
         let page = if page == Page::Remote && self.link.remote().is_some() {
             Page::Hosts
         } else {
