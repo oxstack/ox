@@ -59,9 +59,49 @@ pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<P
 
 pub(crate) struct Peer {
     writer: SyncSender<Packet>,
-    queued: Arc<AtomicUsize>,
+    backlog: Arc<Backlog>,
     stop: UnixStream,
 }
+
+#[derive(Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    large: AtomicUsize,
+}
+
+impl Backlog {
+    fn reserve(&self, len: usize) -> Result<(), String> {
+        // Keep one large frame outstanding independently of ordinary traffic.
+        // A transcript snapshot can take several writes without being a slow
+        // subscriber. Live updates and replies must be able to queue behind it.
+        if len > QUEUE_BYTES {
+            self.large
+                .compare_exchange(0, len, Ordering::Relaxed, Ordering::Relaxed)
+                .map(|_| ())
+                .map_err(|_| "large frame still pending".into())
+        } else {
+            self.bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                    (bytes + len <= QUEUE_BYTES).then_some(bytes + len)
+                })
+                .map(|_| ())
+                .map_err(|_| format!("queue over {} MiB", QUEUE_BYTES >> 20))
+        }
+    }
+
+    fn release(&self, len: usize) {
+        if len > QUEUE_BYTES {
+            self.large.store(0, Ordering::Release);
+        } else {
+            self.bytes.fetch_sub(len, Ordering::Release);
+        }
+    }
+
+    fn bytes(&self, ordering: Ordering) -> usize {
+        self.bytes.load(ordering) + self.large.load(ordering)
+    }
+}
+
 impl Peer {
     pub(crate) fn send(&self, packet: Packet) -> bool {
         self.send_for(packet, "reply")
@@ -71,21 +111,24 @@ impl Peer {
     /// (shown by `ox host doctor`), so a desktop that reloads its catalog can
     /// be traced to it.
     pub(crate) fn send_for(&self, packet: Packet, what: &str) -> bool {
-        let n = packet.len();
-        let old = self.queued.fetch_add(n, Ordering::Relaxed);
-        let over_bytes = old != 0 && old.saturating_add(n) > QUEUE_BYTES;
-        if !over_bytes && self.writer.try_send(packet).is_ok() {
-            return true;
-        }
-        self.queued.fetch_sub(n, Ordering::Relaxed);
-        let _ = self.stop.shutdown(Shutdown::Both);
-        let reason = if over_bytes {
-            format!("queue over {} MiB", QUEUE_BYTES >> 20)
-        } else {
-            format!("queue over {QUEUE_FRAMES} frames")
+        let len = packet.len();
+        let reason = match self.backlog.reserve(len) {
+            Err(reason) => reason,
+            Ok(()) => match self.writer.try_send(packet) {
+                Ok(()) => return true,
+                Err(error) => {
+                    self.backlog.release(len);
+                    match error {
+                        mpsc::TrySendError::Full(_) => format!("queue over {QUEUE_FRAMES} frames"),
+                        mpsc::TrySendError::Disconnected(_) => return false,
+                    }
+                }
+            },
         };
+        let _ = self.stop.shutdown(Shutdown::Both);
+        let bytes = self.backlog.bytes(Ordering::Relaxed);
         ox_host_service::errlog::record(&format!(
-            "evicted a slow subscriber ({what}): {reason}, {old} bytes queued; it must reconnect"
+            "evicted a slow subscriber ({what}): {reason}, {bytes} bytes queued; it must reconnect"
         ));
         false
     }
@@ -103,7 +146,7 @@ pub(crate) fn flush_outputs<'a>(peers: impl Iterator<Item = &'a Peer> + Clone) {
     let deadline = Instant::now() + FINAL_WRITE_GRACE;
     while peers
         .clone()
-        .any(|peer| peer.queued.load(Ordering::Acquire) != 0)
+        .any(|peer| peer.backlog.bytes(Ordering::Acquire) != 0)
     {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -155,14 +198,13 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
     let read = stream.try_clone()?;
     let write = stream.try_clone()?;
     let (writer, rx) = mpsc::sync_channel::<Packet>(QUEUE_FRAMES);
-    let queued = Arc::new(AtomicUsize::new(0));
-    let backlog = queued.clone();
+    let backlog = Arc::new(Backlog::default());
     events
         .send(Message::Connect(
             id,
             Peer {
                 writer,
-                queued,
+                backlog: backlog.clone(),
                 stop: stream,
             },
         ))
@@ -178,7 +220,7 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
             {
                 break;
             }
-            backlog.fetch_sub(data.len(), Ordering::Release);
+            backlog.release(data.len());
         }
         let _ = lost.send(Message::Disconnect(id));
     });
@@ -211,12 +253,12 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
 
 #[cfg(test)]
 pub(crate) fn test_peer() -> (Peer, mpsc::Receiver<Packet>) {
-    let (writer, rx) = mpsc::sync_channel(256);
+    let (writer, rx) = mpsc::sync_channel(QUEUE_FRAMES);
     let (stop, _) = UnixStream::pair().expect("socket pair");
     (
         Peer {
             writer,
-            queued: Arc::new(AtomicUsize::new(0)),
+            backlog: Arc::new(Backlog::default()),
             stop,
         },
         rx,
@@ -227,7 +269,10 @@ pub(crate) fn test_peer() -> (Peer, mpsc::Receiver<Packet>) {
 mod tests {
     use super::*;
     use ox_desk_core::{
-        host_protocol::{Cursor, ProjectDirectory, Scope, ScopeState},
+        host_protocol::{
+            Cursor, ProjectDirectory, Scope, ScopeState, Timeline, TimelineItem, read_frame,
+            write_frame,
+        },
         runtime::{Route, Runtime},
     };
 
@@ -259,6 +304,105 @@ mod tests {
             assert!(peer.send_for(packet.clone(), "test"));
         }
         assert!(!peer.send_for(packet, "test"), "frame 257 evicts");
+    }
+
+    #[test]
+    fn a_large_snapshot_can_be_followed_by_a_live_update() {
+        let (host, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (events, input) = mpsc::sync_channel(8);
+        attach(host, 1, events).unwrap();
+        let Message::Connect(1, peer) = input.recv().unwrap() else {
+            panic!("transport did not create a peer");
+        };
+        let scope = Scope {
+            project: "/project".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let snapshot = Server::Snapshot {
+            cursor: Cursor {
+                epoch: "boot".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: [(
+                    "long".into(),
+                    Timeline {
+                        items: vec![TimelineItem {
+                            turn: "turn".into(),
+                            id: "item".into(),
+                            role: "tool".into(),
+                            text: "x".repeat(QUEUE_BYTES),
+                            revision: 1,
+                            detail: serde_json::Value::Null,
+                        }],
+                        detail: serde_json::Value::Null,
+                    },
+                )]
+                .into(),
+                detail: serde_json::Value::Null,
+            }],
+        };
+        let snapshot = encode(&snapshot).unwrap();
+        assert!(snapshot.len() > QUEUE_BYTES);
+        assert!(peer.send(snapshot));
+        // The client has not read even the first byte of the snapshot yet.
+        let update = Server::Delta {
+            cursor: Cursor {
+                epoch: "boot".into(),
+                seq: 2,
+            },
+            scope,
+            changes: vec![],
+        };
+        assert!(peer.send_for(encode(&update).unwrap(), "live update"));
+        write_frame(&mut &client, &Client::ListProcesses { id: "check".into() }).unwrap();
+        let Message::Request(1, request) = input.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("transport did not receive the request");
+        };
+        let Client::ListProcesses { id } = *request else {
+            panic!("transport received the wrong request");
+        };
+        assert!(peer.send(encode(&Server::Ack { id }).unwrap()));
+
+        let mut client = BufReader::new(client);
+        assert!(matches!(
+            read_frame(&mut client).unwrap(),
+            Server::Snapshot { cursor, scopes }
+                if cursor.seq == 1 && scopes[0].transcripts["long"].items[0].text.len() == QUEUE_BYTES
+        ));
+        assert!(matches!(
+            read_frame(&mut client).unwrap(),
+            Server::Delta { cursor, .. } if cursor.seq == 2
+        ));
+        assert!(matches!(
+            read_frame(&mut client).unwrap(),
+            Server::Ack { id } if id == "check"
+        ));
+    }
+
+    #[test]
+    fn an_outstanding_large_frame_keeps_both_backlog_limits() {
+        let large: Packet = vec![b'x'; QUEUE_BYTES + 1].into();
+        let (peer, _frames) = test_peer();
+        assert!(peer.send(large.clone()));
+        assert!(!peer.send(large.clone()), "only one large frame can wait");
+
+        let (peer, _frames) = test_peer();
+        assert!(peer.send(large));
+        assert!(peer.send(vec![b'x'; QUEUE_BYTES].into()));
+        assert!(
+            !peer.send(vec![b'x'].into()),
+            "ordinary bytes are still bounded"
+        );
     }
 
     #[test]

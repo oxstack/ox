@@ -99,6 +99,10 @@ The lightweight tags `delivered/dev` and `delivered/testflight` identify the lat
 
 The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `app/ci/pr_scope.py` to see which inputs affect the channel.
 
+**Nightly release recovery** checks at 00:17 and 03:17 UTC. It defers when it sees a queued or running main CI run. When main is idle, it dispatches the normal CI workflow for the exact main commit, which reuses the existing dev and TestFlight delivery positions. If those channels are already current, or TestFlight is processing that commit, it does not upload another build. If main moved before the dispatch starts, the stale request does no release work. The Android APK build on push is unchanged; verified Google Play delivery and a recovery marker are separate work.
+
+To rehearse the dispatcher without starting production CI, run **Nightly release recovery** manually with **Dry run** enabled. After merge, verify a no-op when both delivery positions are current and inspect the first real recovery's main CI run, publication and delivery markers. Normal manual CI runs still allow an explicit rebuild.
+
 ## Live smoke checks
 
 The Linux ARM64 build returned a short, exact reply through both gateway
