@@ -82,6 +82,8 @@ accent = "#92bcf5"
 
 Desktop applies valid changes while your sessions run. A malformed file or unreadable foreground/background pair keeps the last working palette. Remove the file to return to the system palette, or choose **Light** or **Dark** to use the built-in theme.
 
+Live weather follows the system timezone by default and sends only that timezone's city-level coordinates to MET Norway. **Use my location** asks the desktop's location portal for a city-level position. On Linux the portal needs GeoClue and Location Services turned on; on Omarchy or Arch, install `geoclue` and run `gsettings set org.gnome.system.location enabled true`. macOS asks for Location Services permission the first time. If the system refuses the request, Settings names what is missing and you can enter latitude and longitude instead.
+
 The permissions picker in the composer applies to the selected Codex thread. Choose **Read only**, **Workspace**, **Auto-review**, or **YOLO**. YOLO grants full filesystem and network access and runs commands without approval. A burning ox marks that mode after Codex accepts it. Switch back in the same picker.
 
 Subagents and OX workers appear beneath the session that started them. Click a child to see its activity, send an instruction, or stop it. Click the parent to return to the conversation. Saved OX jobs from a previous process show their recorded activity. Live OX controls reconnect through the session host.
