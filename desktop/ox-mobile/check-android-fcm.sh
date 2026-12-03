@@ -124,6 +124,26 @@ grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "
     die "the unsigned pilot must build the release Rust adapter without the normal packaging"
 grep -Fq ':app:assembleRelease' "$mobile/build-android-fcm.sh" ||
     die "the unsigned pilot must assemble the release variant"
+# The Google Play bundle reuses the same native staging and Gradle project.
+# A standard bundle keeps Firebase out of the plugin, manifest, dependency and
+# source set; only an explicit app configuration selects the FCM bundle.
+grep -Fq -- '--bundle' "$mobile/build-android-fcm.sh" || die "--bundle is not accepted"
+grep -Fq ':app:bundleRelease' "$mobile/build-android-fcm.sh" ||
+    die "the bundle path must use bundleRelease"
+grep -Fq 'OXMobile-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the standard bundle artifact is missing"
+grep -Fq 'OXMobile-fcm-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the FCM bundle artifact is missing"
+grep -Fq 'BundleConfig.pb' "$mobile/build-android-fcm.sh" ||
+    die "the bundle validation does not check BundleConfig.pb"
+grep -Fq -- '-Pox.fcm="$fcm_enabled"' "$mobile/build-android-fcm.sh" ||
+    die "the bundle does not select its Firebase source set explicitly"
+grep -Fq 'val fcmEnabled = providers.gradleProperty("ox.fcm").getOrElse("true").toBoolean()' \
+    "$pilot/app/build.gradle.kts" || die "the pilot does not default to the existing FCM build"
+grep -Fq 'apply(plugin = "com.google.gms.google-services")' "$pilot/app/build.gradle.kts" ||
+    die "the FCM plugin is not applied conditionally"
+grep -Fq 'if (fcmEnabled) {' "$pilot/app/build.gradle.kts" ||
+    die "the Firebase dependency and source set are not conditional"
 grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo feature is missing"
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"
