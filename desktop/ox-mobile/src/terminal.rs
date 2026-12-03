@@ -3,7 +3,7 @@
 //! This view only speaks the typed operator protocol the paired client already
 //! opens for the web phone. The host authorizes the terminal, shows its explicit
 //! command review and owns the PTY; the screen here is the host's last frame,
-//! and input is one command line sent to that reviewed process.
+//! and input is a command line or a terminal key sent to that reviewed process.
 use crate::{
     arcade::{self, Palette, Tone},
     remote,
@@ -24,6 +24,14 @@ use ox_host_web::{
     terminal_protocol::{Event, OpenTerminal},
 };
 use std::{io, path::PathBuf, sync::Arc};
+
+const TERMINAL_KEYS: [(&str, &str, &str, &str); 5] = [
+    ("terminal-eof", "Ctrl+D", "End of input, Control D", "\x04"),
+    ("terminal-tab", "Tab", "Tab", "\t"),
+    ("terminal-escape", "Esc", "Escape", "\x1b"),
+    ("terminal-up", "↑", "Up arrow", "\x1b[A"),
+    ("terminal-down", "↓", "Down arrow", "\x1b[B"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -330,17 +338,10 @@ impl Terminal {
         if self.phase != Phase::Running {
             return;
         }
-        let Some(operator) = self.operator.clone() else {
-            return;
-        };
         let mut line = input.read(cx).value().to_string();
         line.push('\r');
-        match operator.keys(&line) {
-            Ok(()) => {
-                self.clear_command(window, cx);
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        if self.send_keys(&line) {
+            self.clear_command(window, cx);
         }
         input.read(cx).focus_handle(cx).focus(window, cx);
         gpui_mobile::show_keyboard();
@@ -351,16 +352,24 @@ impl Terminal {
         if self.phase != Phase::Running {
             return;
         }
-        if let Some(operator) = self.operator.clone()
-            && let Err(error) = operator.keys("\u{3}")
-        {
-            self.error = Some(error.to_string());
+        if self.send_keys("\x03") {
+            // Ctrl+C cancels the shell's current line and its local draft.
+            self.clear_command(window, cx);
         }
-        // Ctrl-C cancels the line the shell is reading, so drop it here too.
-        self.clear_command(window, cx);
         self.command.read(cx).focus_handle(cx).focus(window, cx);
         gpui_mobile::show_keyboard();
         cx.notify();
+    }
+
+    fn send_keys(&mut self, keys: &str) -> bool {
+        if self.phase != Phase::Running {
+            return false;
+        }
+        let Some(operator) = &self.operator else {
+            return false;
+        };
+        self.error = operator.keys(keys).err().map(|error| error.to_string());
+        self.error.is_none()
     }
 
     /// Drop the socket without leaving the screen, so the host reaps the shell.
@@ -523,6 +532,20 @@ impl Render for Terminal {
                     .disabled(!running),
                 self.command.read(cx).focus_handle(cx),
             ))
+            .when(running, |view| {
+                view.child(div().flex().flex_wrap().gap_1().children(TERMINAL_KEYS.map(
+                    |(id, label, accessible, keys)| {
+                        button(id, label)
+                            .min_w(px(arcade::TOUCH_TARGET))
+                            .accessibility_label(accessible)
+                            .on_click(cx.listener(move |terminal, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                terminal.send_keys(keys);
+                                cx.notify();
+                            }))
+                    },
+                )))
+            })
             .child(
                 div()
                     .flex()
