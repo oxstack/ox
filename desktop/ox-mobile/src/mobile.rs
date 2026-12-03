@@ -10001,18 +10001,20 @@ impl Mobile {
             .border_color(rgb(palette.line_strong))
             .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.warning)))
             .child(content);
-        // A definite pixel cap keeps the pinned Deny row and Send answers
-        // button on screen even when the detail is long.
+        // Shrink the detail first to keep ordinary decisions pinned. If the
+        // controls alone exceed the available space, scroll the whole pane.
         let detail_cap = px((window.viewport_size().height.as_f32() * 0.36).clamp(120., 280.));
         column()
             .id("approval")
-            .flex_shrink_0()
+            .flex_shrink_1()
+            .max_h(relative(0.55))
+            .overflow_y_scroll()
             .gap_2()
             .child(
                 div()
                     .id("approval-detail")
                     .flex_shrink_1()
-                    .min_h_0()
+                    .min_h(px(arcade::TOUCH_TARGET))
                     .max_h(detail_cap)
                     .overflow_y_scroll()
                     .child(pane),
