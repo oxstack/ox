@@ -683,6 +683,7 @@ grep -Fxq "minSdkVersion:'28'" <<<"$badging" || die "the pilot APK does not have
 grep -Fxq "targetSdkVersion:'36'" <<<"$badging" || die "the pilot APK does not have targetSdk 36"
 grep -Fxq "native-code: '$abi'" <<<"$badging" || die "the pilot APK does not contain only $abi"
 grep -Fq "uses-permission: name='android.permission.CAMERA'" <<<"$badging" || die "the pilot APK lost the camera permission"
+grep -Fq "uses-permission: name='android.permission.USE_BIOMETRIC'" <<<"$badging" || die "the pilot APK lost the biometric permission"
 if [[ "$variant" == release ]] && grep -q '^application-debuggable' <<<"$badging"; then
     die "the release APK is debuggable"
 fi
