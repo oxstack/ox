@@ -59,6 +59,20 @@ class QueueTiming(unittest.TestCase):
         next(j for j in jobs if j["name"] == "Release binaries (linux-x86_64)")["conclusion"] = "failure"
         self.assertEqual(timing.compare_scope(jobs, SCOPE)[0], "scoped not green")
 
+    def test_a_failed_latest_client_job_does_not_hide_a_miss(self):
+        def with_latest(conclusion, gate, extra=()):
+            return [dict(row, conclusion=conclusion) if row["name"] in timing.OPTIONAL else row
+                    for row in actual(gate, extra)]
+        self.assertTrue(timing.OPTIONAL <= timing.scoped_jobs(SCOPE))
+        omitted = job("Release binaries (macos-x86_64)", "failure")
+        self.assertEqual(timing.compare_scope(with_latest("failure", "failure", [omitted]), SCOPE)[:2],
+                         ("miss", [omitted["name"]]))
+        self.assertEqual(timing.compare_scope(with_latest("failure", "success"), SCOPE)[0], "both green")
+        self.assertEqual(timing.compare_scope(with_latest("cancelled", "success"), SCOPE)[0], "scoped not green")
+        required = [dict(row, conclusion="failure") if row["name"] == "Stock clients (baseline)" else row
+                    for row in actual("failure")]
+        self.assertEqual(timing.compare_scope(required, SCOPE)[0], "scoped not green")
+
     def test_failures_are_named_by_job_and_first_failed_step(self):
         def run(number, conclusion):
             return {"head_branch": f"gh-readonly-queue/main/pr-{number}-{HEAD}", "conclusion": conclusion}
