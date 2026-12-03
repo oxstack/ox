@@ -1,8 +1,10 @@
 # OX Mobile Design System (OX Arcade)
 
-Every screen and native surface in `desktop/ox-mobile` follows the **OX Arcade**
-design system shared with OX Desktop (`desktop/ox-desktop/src/appearance.rs`,
-`docs/design/polish-plan.md`).
+Every screen and native surface in `desktop/ox-mobile` follows the shared
+**OX Arcade Design System** ([docs/design-system.md](../../docs/design-system.md)),
+covering unified Desktop + Mobile button grammar, the 4-group Settings
+architecture, and headless-host mobile-only parity. This file documents the
+mobile-specific `crate::arcade` primitives and iOS/Android layout rules.
 
 **Core principle:** *The cabinet is pixel, the screen is clean.*
 Chrome, navigation, status, and identity use the 80s arcade palette and pixel

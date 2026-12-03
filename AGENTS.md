@@ -358,15 +358,27 @@ that goes wrong.
   to get the pull request moving.
 - Request admission with `/queue <full-head-sha>` when the change is ready.
 
-## OX Mobile design system
+## OX Arcade design system (Desktop & Mobile)
 
-Every UI change in `desktop/ox-mobile` follows `desktop/ox-mobile/DESIGN.md`
-(`crate::arcade` in `desktop/ox-mobile/src/arcade.rs`): build screens from
-`arcade::card`, `arcade::section_rule`, `arcade::status_pill`, `arcade::banner`,
-`arcade::primary_keycap`, `arcade::mono_well`, `arcade::eyebrow`, and
-`arcade::cartridge`; keep native iOS chrome synced to the OX Arcade Dark/Light
-palette; keep touch targets >= 44pt (`48pt` for primary/approval CTAs); wrap
-button/chip rows for large text sizes; and honor Reduce Motion.
+Every UI change in `desktop/ox-desktop` and `desktop/ox-mobile` follows
+[docs/design-system.md](docs/design-system.md) (and mobile specifics in
+`desktop/ox-mobile/DESIGN.md`):
+
+- **Core principle:** *The cabinet is pixel, the screen is clean.* Build
+  surfaces from `crate::kit` (Desktop) or `crate::arcade` (Mobile) using
+  `Palette::get(cx)` — never raw theme boxes or hex literals.
+- **Buttons:** At most one primary key-cap CTA (`accent_dim` bottom bevel) per
+  view. Tabs, choices, and selectors always use uniform-height segmented/choice
+  controls (never `primary = selected`). Confirmations apply only to
+  irreversible harm and require a user setting to disable them.
+- **Settings:** Place every setting in one of the 4 canonical groups
+  (`HOST & FLEET`, `ACCOUNTS & MODELS`, `WORKSPACE`, `ADVANCED`), with live
+  Mobile disclosure summaries and non-blocking inline Desktop saves.
+- **Mobile-first / headless-host parity:** Keep native iOS/Android and Desktop
+  at full parity so a phone-only user with a headless `ox-host` can perform
+  every workflow cleanly (`>= 44pt` touch targets, `48pt` primary/approval CTAs,
+  wrapping button/chip rows at large text sizes, explicit sheet `Close`
+  controls, and Reduce Motion honored).
 
 ## Local checks before you push
 
