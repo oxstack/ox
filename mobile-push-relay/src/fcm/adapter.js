@@ -1,12 +1,13 @@
-import { NOTIFICATION_BODY, NOTIFICATION_TITLE } from '../copy.js';
+import { NOTIFICATION_BODY, NOTIFICATION_TITLE, SESSION_COPY } from '../copy.js';
 import { InvalidInputError, TransportError } from '../errors.js';
-import { readApprovalRequest } from '../input.js';
+import { readApprovalRequest, readSessionRequest } from '../input.js';
 import { delivered, expired, invalidRequest, invalidToken, providerAuth, transient } from '../outcome.js';
 import {
   FCM_AUTH_REASONS,
   FCM_INVALID_TOKEN_REASONS,
   FCM_TRANSIENT_REASONS,
 } from '../reasons.js';
+import { sessionRefSuffix } from '../values.js';
 
 const PROJECT_ID = /^[a-z0-9][a-z0-9.:-]{2,127}$/;
 const MAX_PAYLOAD_BYTES = 4096;
@@ -16,6 +17,8 @@ const MAX_TTL_SECONDS = 2_419_200;
 const ACCESS_TOKEN_SKEW_MS = 60_000;
 /** Never wait past the moment the alert stops being useful. */
 export const FCM_REQUEST_TIMEOUT_MS = 10_000;
+/** The tap action the pilot APK registers for every FCM alert. */
+const CLICK_ACTION = 'dev.ox.mobile.action.APPROVAL';
 
 const KNOWN_WORDS = new Set([
   ...FCM_INVALID_TOKEN_REASONS,
@@ -37,7 +40,42 @@ export function buildFcmMessage({ routingToken, approvalRef, pairingHint, ttlSec
         priority: 'high',
         ttl: `${ttlSeconds}s`,
         notification: {
-          click_action: 'dev.ox.mobile.action.APPROVAL',
+          click_action: CLICK_ACTION,
+          proxy: 'DENY',
+        },
+      },
+    },
+  };
+}
+
+/**
+ * The session copy is fixed per known kind. Its data names the kind, the
+ * reference suffix a tap looks up and the required pairing hint. It carries no
+ * approval reference and nothing supplied by the host.
+ */
+export function buildFcmSessionMessage({
+  routingToken,
+  kind,
+  eventRef,
+  sessionRef,
+  pairingHint,
+  ttlSeconds,
+  targetField = 'token',
+}) {
+  const { title, body } = SESSION_COPY[kind];
+  // `eventRef` is the host's full `s1_` reference; `sessionRef` is the checked
+  // suffix the adapter already extracted.
+  const ref = sessionRef ?? sessionRefSuffix(eventRef) ?? eventRef;
+  return {
+    message: {
+      [targetField === 'fid' ? 'fid' : 'token']: routingToken,
+      notification: { title, body },
+      data: { kind, session_ref: ref, pairing_hint: pairingHint },
+      android: {
+        priority: 'high',
+        ttl: `${ttlSeconds}s`,
+        notification: {
+          click_action: CLICK_ACTION,
           proxy: 'DENY',
         },
       },
@@ -91,19 +129,58 @@ export class FcmPushAdapter {
    * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number, pairingHint?: string }} request
    */
   async send(request) {
+    // An explicitly typed request is a session alert; the approval path stays
+    // exactly the request shape the dispatcher sends today.
+    if (isSessionRequest(request)) return this.sendSession(request);
     const parsed = readApprovalRequest(request);
-    if (parsed.expiresAtMs <= this.#now()) return expired('fcm');
+    return this.#deliver({
+      expiresAtMs: parsed.expiresAtMs,
+      message: {
+        routingToken: parsed.routingToken,
+        approvalRef: parsed.approvalRef,
+        pairingHint: parsed.pairingHint,
+        targetField: this.#targetField,
+      },
+      build: buildFcmMessage,
+    });
+  }
+
+  /**
+   * Deliver one explicitly typed finished, failed or goal_reached session
+   * alert. The request is validated before an access token is fetched or a
+   * transport is called, and the same expiry, size and response handling as
+   * an approval applies.
+   *
+   * @param {{
+   *   routingToken: string,
+   *   kind: 'finished'|'failed'|'goal_reached',
+   *   eventRef: string,
+   *   expiresAt: Date|number,
+   *   pairingHint: string,
+   * }} request
+   */
+  async sendSession(request) {
+    const parsed = readSessionRequest(request);
+    return this.#deliver({
+      expiresAtMs: parsed.expiresAtMs,
+      message: {
+        routingToken: parsed.routingToken,
+        kind: parsed.kind,
+        sessionRef: parsed.sessionRef,
+        pairingHint: parsed.pairingHint,
+        targetField: this.#targetField,
+      },
+      build: buildFcmSessionMessage,
+    });
+  }
+
+  async #deliver({ expiresAtMs, message, build }) {
+    if (expiresAtMs <= this.#now()) return expired('fcm');
 
     // The ttl string only shrinks with the real value, so this probe is an
     // upper bound: an oversized payload is refused before a credential is
     // fetched for a send that could never happen.
-    const message = {
-      routingToken: parsed.routingToken,
-      approvalRef: parsed.approvalRef,
-      pairingHint: parsed.pairingHint,
-      targetField: this.#targetField,
-    };
-    const upperBound = JSON.stringify(buildFcmMessage({ ...message, ttlSeconds: MAX_TTL_SECONDS }));
+    const upperBound = JSON.stringify(build({ ...message, ttlSeconds: MAX_TTL_SECONDS }));
     if (Buffer.byteLength(upperBound) > MAX_PAYLOAD_BYTES) {
       return invalidRequest('fcm', 'payload_too_large');
     }
@@ -114,15 +191,12 @@ export class FcmPushAdapter {
     // Getting an access token can mean a network refresh, so the expiry is
     // checked again before anything is sent or timed.
     const nowMs = this.#now();
-    if (parsed.expiresAtMs <= nowMs) return expired('fcm');
+    if (expiresAtMs <= nowMs) return expired('fcm');
 
-    const ttlSeconds = Math.min(
-      MAX_TTL_SECONDS,
-      Math.floor((parsed.expiresAtMs - nowMs) / 1000),
-    );
-    const body = JSON.stringify(buildFcmMessage({ ...message, ttlSeconds }));
+    const ttlSeconds = Math.min(MAX_TTL_SECONDS, Math.floor((expiresAtMs - nowMs) / 1000));
+    const body = JSON.stringify(build({ ...message, ttlSeconds }));
 
-    const timeoutMs = Math.min(FCM_REQUEST_TIMEOUT_MS, parsed.expiresAtMs - nowMs);
+    const timeoutMs = Math.min(FCM_REQUEST_TIMEOUT_MS, expiresAtMs - nowMs);
 
     let response;
     try {
@@ -166,6 +240,11 @@ export class FcmPushAdapter {
     }
     return accessToken;
   }
+}
+
+function isSessionRequest(input) {
+  return input !== null && typeof input === 'object' && !Array.isArray(input) &&
+    Object.hasOwn(input, 'kind');
 }
 
 /**
