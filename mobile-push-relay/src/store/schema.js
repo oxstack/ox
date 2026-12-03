@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * The schema as shipped in version 1. A database that already has it is moved
@@ -109,7 +109,21 @@ CREATE INDEX registration_fences_retention
   ON registration_fences (host_id, retain_until);
 `;
 
-export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;
+/**
+ * The version-3 delivery kind. An approval is the default, so every delivery
+ * that existed before this column was added reads as the legacy approval and
+ * no row has to be rewritten. Only the fixed session kinds are additional
+ * values; the check keeps a corrupt or future value out of the dispatch path.
+ */
+export const DELIVERY_KIND_COLUMN_SQL = `
+ALTER TABLE deliveries
+  ADD COLUMN kind TEXT NOT NULL DEFAULT 'approval'
+    CHECK (kind IN ('approval', 'finished', 'failed', 'goal_reached'));
+`;
+
+export const SCHEMA_V2_SQL = `${SCHEMA_V1_SQL}\n${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;
+
+export const SCHEMA_SQL = `${SCHEMA_V2_SQL}\n${DELIVERY_KIND_COLUMN_SQL}`;
 
 /**
  * Add the marker and the fence table without reading or rewriting any existing
@@ -117,3 +131,10 @@ export const SCHEMA_SQL = `${SCHEMA_V1_SQL}\n${ORDERED_COLUMN_SQL}\n${REGISTRATI
  * generation, token and timestamps exactly as they were.
  */
 export const MIGRATION_1_TO_2_SQL = `${ORDERED_COLUMN_SQL}\n${REGISTRATION_FENCES_SQL}`;
+
+/**
+ * Move a version-2 database to version 3 by adding the delivery kind column.
+ * SQLite fills every existing row with the `approval` default. No delivery
+ * state, attempt count, lease, next-attempt time or dedup key changes.
+ */
+export const MIGRATION_2_TO_3_SQL = DELIVERY_KIND_COLUMN_SQL;
