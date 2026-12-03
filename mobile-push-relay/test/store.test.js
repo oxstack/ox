@@ -19,13 +19,23 @@ import {
   StaleOperationError,
   StoreError,
 } from '../src/errors.js';
-import { DeliveryState, EnqueueStatus, Provider, RelayStore } from '../src/store/relay-store.js';
-import { SCHEMA_V1_SQL, SCHEMA_VERSION } from '../src/store/schema.js';
+import {
+  DeliveryKind,
+  DeliveryState,
+  EnqueueStatus,
+  Provider,
+  RelayStore,
+} from '../src/store/relay-store.js';
+import {
+  MIGRATION_1_TO_2_SQL,
+  SCHEMA_V1_SQL,
+  SCHEMA_VERSION,
+} from '../src/store/schema.js';
 import {
   MAX_OPERATION_LIFETIME_MS,
   SqliteRelayStore,
 } from '../src/store/sqlite-store.js';
-import { NOW } from './helpers.js';
+import { NOW, PAIRING_HINT_INSTALLATION } from './helpers.js';
 
 const HOST_A = 'host-alpha';
 const HOST_B = 'host-bravo';
@@ -538,6 +548,7 @@ test('the schema has no column for prompts, sessions, keys or decisions', async 
     assert.equal(columns.has('event_ref'), true);
     assert.equal(columns.has('host_id'), true);
     assert.equal(columns.has('registration_id'), true);
+    assert.equal(columns.has('kind'), true);
   } finally {
     db.close();
   }
@@ -1426,6 +1437,23 @@ test('opens a version 1 database without rewriting its rows', async (t) => {
          VALUES ('legacy-registration', ?, ?, 'apns', ?, 4, 'active', ?, ?)`,
       )
       .run(HOST_A, INSTALL_A, TOKEN_A, createdAt, createdAt);
+    legacy
+      .prepare(
+        `INSERT INTO deliveries
+           (delivery_id, host_id, registration_id, registration_generation,
+            event_ref, state, attempts, max_attempts, expires_at,
+            next_attempt_at, created_at, updated_at)
+         VALUES ('legacy-delivery', ?, 'legacy-registration', 4, ?, 'queued',
+                 0, 3, ?, ?, ?, ?)`,
+      )
+      .run(
+        HOST_A,
+        eventRef('legacy-delivery'),
+        NOW + 60_000,
+        NOW,
+        createdAt,
+        createdAt,
+      );
   } finally {
     legacy.close();
   }
@@ -1465,6 +1493,15 @@ test('opens a version 1 database without rewriting its rows', async (t) => {
         0,
         'a migrated row is legacy until its first versioned operation',
       );
+      assert.deepEqual(
+        {
+          ...db
+            .prepare('SELECT kind, state, attempts FROM deliveries WHERE delivery_id = ?')
+            .get('legacy-delivery'),
+        },
+        { kind: 'approval', state: 'queued', attempts: 0 },
+        'a version-1 delivery keeps its state and becomes the approval kind',
+      );
     } finally {
       db.close();
     }
@@ -1487,6 +1524,252 @@ test('opens a version 1 database without rewriting its rows', async (t) => {
     } finally {
       marked.close();
     }
+  } finally {
+    await store.close();
+  }
+});
+
+test('opens a version 2 database and keeps lease, retry and dedup state in version 3', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ox-relay-v2-v3-'));
+  const path = join(dir, 'relay.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const createdAt = NOW - 60_000;
+  const queuedRef = eventRef('migrated-queued');
+  const leasedRef = eventRef('migrated-leased');
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(SCHEMA_V1_SQL);
+    legacy.exec(MIGRATION_1_TO_2_SQL);
+    legacy.exec('PRAGMA user_version = 2');
+    legacy
+      .prepare(
+        `INSERT INTO registrations
+           (registration_id, host_id, installation_id, provider, routing_token,
+            generation, state, ordered, created_at, updated_at)
+         VALUES ('v2-registration', ?, ?, 'apns', ?, 2, 'active', 1, ?, ?)`,
+      )
+      .run(HOST_A, INSTALL_A, TOKEN_A, createdAt, createdAt);
+    legacy
+      .prepare(
+        `INSERT INTO registration_fences
+           (host_id, installation_id, version, operation, recorded_at, retain_until)
+         VALUES (?, ?, 5, 'register', ?, ?)`,
+      )
+      .run(HOST_A, INSTALL_A, createdAt, NOW + 60_000);
+    legacy
+      .prepare(
+        `INSERT INTO deliveries
+           (delivery_id, host_id, registration_id, registration_generation,
+            event_ref, state, attempts, max_attempts, expires_at,
+            next_attempt_at, created_at, updated_at)
+         VALUES ('v2-queued', ?, 'v2-registration', 2, ?, 'queued', 0, 3, ?,
+                 ?, ?, ?)`,
+      )
+      .run(HOST_A, queuedRef, NOW + 60_000, NOW, createdAt, createdAt);
+    // An expired lease with one attempt already spent, as a worker that died
+    // after claiming would leave it.
+    legacy
+      .prepare(
+        `INSERT INTO deliveries
+           (delivery_id, host_id, registration_id, registration_generation,
+            event_ref, state, attempts, max_attempts, expires_at,
+            next_attempt_at, lease_id, lease_expires_at, created_at, updated_at)
+         VALUES ('v2-leased', ?, 'v2-registration', 2, ?, 'leased', 1, 3, ?,
+                 ?, 'legacy-lease', ?, ?, ?)`,
+      )
+      .run(
+        HOST_A,
+        leasedRef,
+        NOW + 60_000,
+        NOW,
+        NOW - 1,
+        createdAt,
+        createdAt,
+      );
+  } finally {
+    legacy.close();
+  }
+
+  let store = new SqliteRelayStore({
+    path,
+    now: () => NOW,
+    maxAttempts: 3,
+    leaseMs: 1_000,
+    retryDelayMs: 0,
+  });
+  try {
+    const db = new DatabaseSync(path);
+    try {
+      assert.equal(
+        db.prepare('PRAGMA user_version').get().user_version,
+        SCHEMA_VERSION,
+      );
+      const kind = db
+        .prepare("PRAGMA table_info('deliveries')")
+        .all()
+        .find((column) => column.name === 'kind');
+      assert.deepEqual(
+        { type: kind.type, notnull: kind.notnull, dflt_value: kind.dflt_value },
+        { type: 'TEXT', notnull: 1, dflt_value: "'approval'" },
+      );
+      assert.deepEqual(
+        db
+          .prepare('SELECT delivery_id, kind FROM deliveries ORDER BY delivery_id')
+          .all()
+          .map((row) => ({ ...row })),
+        [
+          { delivery_id: 'v2-leased', kind: 'approval' },
+          { delivery_id: 'v2-queued', kind: 'approval' },
+        ],
+      );
+    } finally {
+      db.close();
+    }
+
+    // The register fence and its exact repeat survive the migration.
+    const repeated = await store.registerInstallation({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      provider: Provider.APNS,
+      routingToken: TOKEN_A,
+      version: 5,
+      operationExpiresAt: NOW + 60_000,
+    });
+    assert.equal(repeated.version, 5);
+    assert.equal(repeated.created, false);
+
+    const duplicate = await store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      eventRef: queuedRef,
+      expiresAt: NOW + 60_000,
+    });
+    assert.equal(duplicate.status, EnqueueStatus.DUPLICATE);
+    assert.equal(duplicate.delivery.deliveryId, 'v2-queued');
+    assert.equal(duplicate.delivery.kind, DeliveryKind.APPROVAL);
+  } finally {
+    await store.close();
+  }
+
+  // Reopening a version-3 file changes nothing, and the queued and expired
+  // lease rows are still claimed through the same retry and dedup path.
+  store = new SqliteRelayStore({
+    path,
+    now: () => NOW,
+    maxAttempts: 3,
+    leaseMs: 1_000,
+    retryDelayMs: 0,
+  });
+  try {
+    const leases = await store.claimDeliveries({ limit: 10 });
+    assert.equal(leases.length, 2);
+    const queued = leases.find((lease) => lease.deliveryId === 'v2-queued');
+    const leased = leases.find((lease) => lease.deliveryId === 'v2-leased');
+    assert.equal(queued.attempt, 1);
+    assert.equal(queued.kind, DeliveryKind.APPROVAL);
+    assert.equal(leased.attempt, 2, 'the expired v2 lease is reclaimed');
+    assert.equal(leased.kind, DeliveryKind.APPROVAL);
+
+    assert.deepEqual(await store.failDelivery({
+      leaseId: queued.leaseId,
+      retryable: true,
+    }), { status: 'queued', retryAt: NOW });
+    const [retried] = await store.claimDeliveries({ limit: 1 });
+    assert.equal(retried.deliveryId, 'v2-queued');
+    assert.equal(retried.attempt, 2);
+    assert.equal(retried.kind, DeliveryKind.APPROVAL);
+
+    const duplicate = await store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      eventRef: queuedRef,
+      expiresAt: NOW + 60_000,
+    });
+    assert.equal(duplicate.status, EnqueueStatus.DUPLICATE);
+    assert.equal(duplicate.delivery.deliveryId, 'v2-queued');
+  } finally {
+    await store.close();
+  }
+});
+
+test('queues a typed session only for a canonical FCM registration', async (t) => {
+  const { open } = workspace(t);
+  let store = open();
+  const sessionRef = `s1_${'A'.repeat(43)}`;
+
+  // The canonical session reference is required before the store is touched.
+  await assert.rejects(
+    store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: PAIRING_HINT_INSTALLATION,
+      eventRef: eventRef('not-a-session'),
+      expiresAt: NOW + 60_000,
+      kind: DeliveryKind.FINISHED,
+    }),
+    (error) => error instanceof InvalidInputError && error.field === 'eventRef',
+  );
+  // The dispatcher derives the pairing hint from the installation id, so a
+  // non-canonical one cannot produce a valid session request.
+  await assert.rejects(
+    store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      eventRef: sessionRef,
+      expiresAt: NOW + 60_000,
+      kind: DeliveryKind.FINISHED,
+    }),
+    (error) => error instanceof InvalidInputError && error.field === 'installationId',
+  );
+  await assert.rejects(
+    store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: INSTALL_A,
+      eventRef: sessionRef,
+      expiresAt: NOW + 60_000,
+      kind: 'question',
+    }),
+    (error) => error instanceof InvalidInputError && error.field === 'kind',
+  );
+
+  await register(store, {
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.APNS,
+  });
+  assert.deepEqual(
+    await store.enqueueDelivery({
+      hostId: HOST_A,
+      installationId: PAIRING_HINT_INSTALLATION,
+      eventRef: sessionRef,
+      expiresAt: NOW + 60_000,
+      kind: DeliveryKind.GOAL_REACHED,
+    }),
+    { status: EnqueueStatus.KIND_UNAVAILABLE },
+    'APNs carries approvals only',
+  );
+
+  await register(store, {
+    installationId: PAIRING_HINT_INSTALLATION,
+    provider: Provider.FCM,
+    routingToken: `fcm:${'c'.repeat(40)}`,
+  });
+  const queued = await store.enqueueDelivery({
+    hostId: HOST_A,
+    installationId: PAIRING_HINT_INSTALLATION,
+    eventRef: sessionRef,
+    expiresAt: NOW + 60_000,
+    kind: DeliveryKind.GOAL_REACHED,
+  });
+  assert.equal(queued.status, EnqueueStatus.QUEUED);
+  assert.equal(queued.delivery.kind, DeliveryKind.GOAL_REACHED);
+  await store.close();
+
+  store = open();
+  try {
+    const [lease] = await store.claimDeliveries({ limit: 1 });
+    assert.equal(lease.eventRef, sessionRef);
+    assert.equal(lease.kind, DeliveryKind.GOAL_REACHED);
+    assert.equal(lease.provider, Provider.FCM);
   } finally {
     await store.close();
   }

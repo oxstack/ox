@@ -173,6 +173,12 @@ pub enum Client {
         caller: crate::origin::ExternalCaller,
         start: crate::origin::WorkerStart,
     },
+    /// Queue a message from the host owner on the local CLI. Answers WorkerReply.
+    MessageSession {
+        id: String,
+        thread: String,
+        text: String,
+    },
     /// Ask for the live processes the host runs. Answered by `Server::Processes`.
     /// Only clients that send this receive that frame, so older clients are unaffected.
     ListProcesses {
@@ -805,6 +811,15 @@ pub enum Change {
         event: NotificationKind,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal_reached: bool,
+        /// One bounded line saying what the alert is about: the request, the
+        /// question, the error, or the end of the reply. Empty when the host has
+        /// nothing to say. Phone push payloads never carry it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        /// The approval this alert is about, when the host proved its pair. The
+        /// alert answers exactly this request; it carries no token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<ApprovalRef>,
     },
     Session {
         session: SessionView,
@@ -844,6 +859,23 @@ pub enum Change {
     },
 }
 
+/// The approval an alert answers: the host's request id and the exact decision
+/// indices it proved. The approval token is never sent in a notification; a
+/// client fetches it from the catalog when the user presses a button.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ApprovalRef {
+    pub id: RequestId,
+    pub decisions: crate::asks::LockScreenDecisions,
+    /// The opaque reference of the token the host minted for this ask generation
+    /// (`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The
+    /// host fills it before it sends the notification; the projection that builds
+    /// the notification does not know tokens and leaves it empty. A client that
+    /// finds it empty or malformed shows the alert without buttons.
+    #[serde(default)]
+    pub reference: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -852,6 +884,83 @@ pub enum NotificationKind {
     Failed,
     Approval,
     Question,
+}
+
+#[cfg(test)]
+#[test]
+fn detail_is_additive_to_the_notification_change() {
+    let legacy = serde_json::json!({"kind":"notification","thread":"t","title":"Example","event":"approval"});
+    let parsed: Change = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(&parsed, Change::Notification { detail, .. } if detail.is_empty()));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let next = serde_json::to_value(Change::Notification {
+        thread: "t".into(),
+        title: "Example".into(),
+        event: NotificationKind::Approval,
+        goal_reached: false,
+        detail: "Run cargo test".into(),
+        approval: None,
+    })
+    .unwrap();
+    assert_eq!(next["detail"], "Run cargo test");
+    assert!(next.get("goal_reached").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn approval_is_additive_to_the_notification_change() {
+    let legacy = serde_json::json!({"kind":"notification","thread":"t","title":"Example","event":"approval"});
+    let parsed: Change = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        &parsed,
+        Change::Notification { approval: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let next = serde_json::to_value(Change::Notification {
+        thread: "t".into(),
+        title: "Example".into(),
+        event: NotificationKind::Approval,
+        goal_reached: false,
+        detail: String::new(),
+        approval: Some(ApprovalRef {
+            id: RequestId::Number(7),
+            decisions: crate::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+            reference: "r".repeat(43),
+        }),
+    })
+    .unwrap();
+    assert_eq!(
+        next["approval"],
+        serde_json::json!({
+            "id": 7,
+            "decisions": {"allow_once": 0, "deny": 1},
+            "reference": "r".repeat(43)
+        })
+    );
+    // An older host sends no reference: the alert still parses, with none.
+    let older = serde_json::json!({
+        "kind": "notification", "thread": "t", "title": "Example", "event": "approval",
+        "approval": {"id": 7, "decisions": {"allow_once": 0, "deny": 1}}
+    });
+    let Change::Notification { approval, .. } = serde_json::from_value(older).unwrap() else {
+        panic!("expected a notification");
+    };
+    assert_eq!(approval.unwrap().reference, "");
+    assert!(
+        !next.to_string().contains("token"),
+        "a notification never carries an approval token: {next}"
+    );
+    let back: Change = serde_json::from_value(next).unwrap();
+    assert!(matches!(
+        back,
+        Change::Notification {
+            approval: Some(_),
+            ..
+        }
+    ));
 }
 
 #[cfg(test)]
@@ -881,6 +990,8 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
         title: "Example".into(),
         event: NotificationKind::Finished,
         goal_reached: true,
+        detail: String::new(),
+        approval: None,
     })
     .unwrap();
     assert_eq!(next["goal_reached"], true);
