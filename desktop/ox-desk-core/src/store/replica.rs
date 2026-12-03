@@ -1079,21 +1079,34 @@ pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
 }
-pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> {
+pub(super) fn apply_item(t: &mut Transcript, mut i: TimelineItem) -> io::Result<()> {
+    // The item is owned: move its parts out. A long history carries every tool
+    // output here, and copying each tree before reading it doubles that work.
+    // Only a tool row keeps its output beside the item. Elsewhere the detail is
+    // the item, and a field of that name has to stay in it.
+    let output = match i.detail.get_mut("output") {
+        Some(output) if i.role == "tool" => output.take(),
+        Some(output) => output.clone(),
+        None => Value::Null,
+    };
+    let output = match output {
+        Value::String(output) => Some(output),
+        _ => None,
+    };
     let item = match i.role.as_str() {
         "assistant" => Item::AgentMessage {
             text: i.text,
             is_update: i.detail["update"] == true,
         },
         "plan" => Item::Plan { text: i.text },
-        "tool" => serde_json::from_value(i.detail["item"].clone())?,
-        _ => serde_json::from_value(i.detail.clone())?,
+        "tool" => serde_json::from_value(i.detail["item"].take())?,
+        _ => serde_json::from_value(i.detail)?,
     };
     let key = crate::transcript::ItemKey {
         turn: i.turn.clone(),
         item: i.id.clone(),
     };
-    t.observe_item(i.turn, i.id, item, true, bits(&i.detail["output"]));
+    t.observe_item(i.turn, i.id, item, true, output);
     t.host_revision(&key, i.revision);
     Ok(())
 }

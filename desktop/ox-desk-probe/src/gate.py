@@ -689,6 +689,7 @@ def streaming(f):
                timing_ok=end["draw_p95_ns"] <= limits["stream_frame_p95_ms"]*1e6,
                simultaneous_threads=cohort, message_bytes=200000, deltas_per_second_per_thread=200,
                draw_p95_ms=end["draw_p95_ns"]/1e6, dirty_to_present_p95_ms=end["dirty_to_present_p95_ns"]/1e6,
+               dirty_to_present_p50_ms=end["dirty_to_present_p50_ns"]/1e6,
                present_interval_p95_ms=end["present_interval_p95_ns"]/1e6,
                drains=end["drains"]-start["drains"], frames=end["frames_drawn"], typed_draft_visible=typed)
     if "G10" in selected:
