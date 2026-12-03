@@ -52,7 +52,7 @@ Desktop starts the packaged OX session host on first use. Close and reopen the w
 
 The phone and desktop show live sessions across projects. The phone groups consecutive tool calls into one collapsed row. Tap the count, then a specific call, to read its command and output. Assistant replies render headings, lists, tables and code inline. Start a thread on either device, then open its row on the other to follow the same reply, answer an approval, steer a worker or press Stop. The session settings use the runtime’s confirmed mode, including YOLO. Your selection on one screen stays independent of what you open on the other. Device revocation and disabling remote access take effect on open connections. [Tailscale Serve](https://tailscale.com/kb/1312/serve)
 
-When OX Desktop is in the background, a session alert names the host. Click it to open the thread on that host. Open **Settings → Notifications** to choose alerts for approvals, questions, finished turns, completed Codex goals and failures. If you enable both turn and goal alerts, a turn that completes a goal sends one goal alert. The switches apply to this computer. Turn on **Include thread titles** if you want them in OS notifications. On Wayland, clicking an alert selects the thread, and the compositor determines whether to switch to the OX workspace.
+When OX Desktop is in the background, a session alert names the host. Click it to open the thread on that host. Open **Settings → Notifications** to choose alerts for approvals, questions, finished turns, completed Codex goals and failures. If you enable both turn and goal alerts, a turn that completes a goal sends one goal alert. The switches apply to this computer. Turn on **Include thread titles** if you want them in OS notifications. Turn on **Include request and result details** to show what an alert is about, and **Allow once or deny from the notification** to answer an approval from its alert; the buttons appear only for a request that offers exactly “allow once” and “deny”. On Wayland, clicking an alert selects the thread, and the compositor determines whether to switch to the OX workspace.
 
 In OX Mobile, **Home** lists the host's projects and recent threads. **Host settings** manages accounts, credentials, providers, and advanced configuration. Run `ox help settings` for the same map from the CLI. [OX Mobile guide](ox-mobile/README.md#home-and-projects)
 
@@ -81,6 +81,8 @@ accent = "#92bcf5"
 ```
 
 Desktop applies valid changes while your sessions run. A malformed file or unreadable foreground/background pair keeps the last working palette. Remove the file to return to the system palette, or choose **Light** or **Dark** to use the built-in theme.
+
+Live weather follows the system timezone by default and sends only that timezone's city-level coordinates to MET Norway. **Use my location** asks the desktop's location portal for a city-level position. On Linux the portal needs GeoClue and Location Services turned on; on Omarchy or Arch, install `geoclue` and run `gsettings set org.gnome.system.location enabled true`. macOS asks for Location Services permission the first time. If the system refuses the request, Settings names what is missing and you can enter latitude and longitude instead.
 
 The permissions picker in the composer applies to the selected Codex thread. Choose **Read only**, **Workspace**, **Auto-review**, or **YOLO**. YOLO grants full filesystem and network access and runs commands without approval. A burning ox marks that mode after Codex accepts it. Switch back in the same picker.
 

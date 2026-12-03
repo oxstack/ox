@@ -29,6 +29,8 @@ mod catalog;
 mod composer_caret;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod composer_mentions;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod conversation_options;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

@@ -164,6 +164,59 @@ pub(crate) fn save_appearance(appearance: Appearance) -> std::io::Result<()> {
     store::save_appearance(appearance)
 }
 
+/// Whether the app asks for reduced motion in addition to the phone's own
+/// accessibility setting. The app can only reduce motion: a phone that asks
+/// for it always wins, so the default follows the phone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReduceMotion {
+    #[default]
+    System,
+    Reduced,
+}
+
+impl ReduceMotion {
+    /// The value written to phone-private storage.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Reduced => "reduced",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "system" => Some(Self::System),
+            "reduced" => Some(Self::Reduced),
+            _ => None,
+        }
+    }
+
+    /// Whether the app has explicitly asked to reduce motion.
+    pub(crate) const fn reduces(self) -> bool {
+        matches!(self, Self::Reduced)
+    }
+
+    /// Whether to animate. The system value can be unavailable on Android.
+    pub(crate) const fn motion_allowed(self, system_motion_allowed: Option<bool>) -> Option<bool> {
+        if self.reduces() {
+            Some(false)
+        } else {
+            system_motion_allowed
+        }
+    }
+}
+
+pub(crate) fn load_reduce_motion() -> ReduceMotion {
+    store::load_reduce_motion()
+        .ok()
+        .and_then(|value| ReduceMotion::parse(&value))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_reduce_motion(reduce_motion: ReduceMotion) -> std::io::Result<()> {
+    store::save_reduce_motion(reduce_motion)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum EnterKey {
     #[default]
@@ -210,7 +263,7 @@ pub(crate) fn save_enter_key(key: EnterKey) -> std::io::Result<()> {
 
 #[cfg(target_os = "ios")]
 mod store {
-    use super::{Appearance, EnterKey, TextSize};
+    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
     use std::{
         ffi::{CString, c_char},
         io,
@@ -218,6 +271,7 @@ mod store {
 
     const TEXT_SIZE_KEY: &str = "OXPhoneTextSize";
     const APPEARANCE_KEY: &str = "OXPhoneAppearance";
+    const REDUCE_MOTION_KEY: &str = "OXPhoneReduceMotion";
     const ENTER_KEY: &str = "OXPhoneEnterKey";
 
     unsafe extern "C" {
@@ -261,6 +315,14 @@ mod store {
         write(APPEARANCE_KEY, appearance.key())
     }
 
+    pub(super) fn load_reduce_motion() -> io::Result<String> {
+        read(REDUCE_MOTION_KEY)
+    }
+
+    pub(super) fn save_reduce_motion(reduce_motion: ReduceMotion) -> io::Result<()> {
+        write(REDUCE_MOTION_KEY, reduce_motion.key())
+    }
+
     pub(super) fn load_enter_key() -> io::Result<String> {
         read(ENTER_KEY)
     }
@@ -277,13 +339,14 @@ pub(crate) fn initialize_android_storage(directory: Option<std::path::PathBuf>) 
 
 #[cfg(target_os = "android")]
 mod store {
-    use super::{Appearance, EnterKey, TextSize};
+    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
     use std::{fs, io, path::PathBuf, sync::OnceLock};
 
     /// The text size keeps the file name and JSON string it has always used,
     /// so a stored setting survives the arrival of the appearance choice.
     const TEXT_SIZE_FILE: &str = "phone-preferences.json";
     const APPEARANCE_FILE: &str = "phone-appearance.json";
+    const REDUCE_MOTION_FILE: &str = "phone-reduce-motion.json";
     const ENTER_KEY_FILE: &str = "phone-enter-key.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
@@ -324,6 +387,14 @@ mod store {
         ox_desk_core::state_file::write_json(&path(APPEARANCE_FILE)?, &appearance.key())
     }
 
+    pub(super) fn load_reduce_motion() -> io::Result<String> {
+        read(REDUCE_MOTION_FILE)
+    }
+
+    pub(super) fn save_reduce_motion(reduce_motion: ReduceMotion) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(REDUCE_MOTION_FILE)?, &reduce_motion.key())
+    }
+
     pub(super) fn load_enter_key() -> io::Result<String> {
         read(ENTER_KEY_FILE)
     }
@@ -355,6 +426,14 @@ mod store {
         Ok(())
     }
 
+    pub(super) fn load_reduce_motion() -> io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(super) fn save_reduce_motion(_: super::ReduceMotion) -> io::Result<()> {
+        Ok(())
+    }
+
     pub(super) fn load_enter_key() -> io::Result<String> {
         Ok(String::new())
     }
@@ -366,7 +445,7 @@ mod store {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, EnterKey, TextSize};
+    use super::{Appearance, EnterKey, ReduceMotion, TextSize};
 
     #[test]
     fn an_unset_or_unknown_enter_key_keeps_newlines() {
@@ -453,6 +532,34 @@ mod tests {
     }
 
     #[test]
+    fn reduce_motion_values_round_trip_and_default_to_the_system() {
+        for reduce_motion in [ReduceMotion::System, ReduceMotion::Reduced] {
+            assert_eq!(
+                ReduceMotion::parse(reduce_motion.key()),
+                Some(reduce_motion)
+            );
+        }
+        assert_eq!(
+            ReduceMotion::parse(" reduced \n"),
+            Some(ReduceMotion::Reduced)
+        );
+        assert_eq!(ReduceMotion::parse(""), None);
+        assert_eq!(ReduceMotion::parse("on"), None);
+        assert_eq!(ReduceMotion::parse("REDUCED"), None);
+        assert_eq!(ReduceMotion::default(), ReduceMotion::System);
+    }
+
+    #[test]
+    fn the_app_can_reduce_motion_but_never_re_enable_the_phone() {
+        for system in [Some(true), Some(false), None] {
+            assert_eq!(ReduceMotion::System.motion_allowed(system), system);
+            assert_eq!(ReduceMotion::Reduced.motion_allowed(system), Some(false));
+        }
+        assert!(!ReduceMotion::System.reduces());
+        assert!(ReduceMotion::Reduced.reduces());
+    }
+
+    #[test]
     fn ios_styles_are_ui_user_interface_styles() {
         // UIKit: 0 is unspecified (follow the system), 1 light, 2 dark.
         assert_eq!(Appearance::System.ios_style_code(), 0);
@@ -467,6 +574,8 @@ mod tests {
         assert_eq!(super::load_text_size(), TextSize::Default);
         super::save_appearance(Appearance::Dark).unwrap();
         assert_eq!(super::load_appearance(), Appearance::System);
+        super::save_reduce_motion(ReduceMotion::Reduced).unwrap();
+        assert_eq!(super::load_reduce_motion(), ReduceMotion::System);
         super::save_enter_key(EnterKey::Send).unwrap();
         assert_eq!(super::load_enter_key(), EnterKey::NewLine);
     }

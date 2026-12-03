@@ -370,6 +370,83 @@ fn record_body(record: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn fcm_action_registration_requires_an_explicit_relay_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 404, "body": {}},
+        {"status": 200, "body": {"approvalActions": 0}},
+        {"status": 401, "body": {}},
+        {"status": 200, "body": {"approvalActions": true}},
+        {"status": 200, "body": [1]},
+        {"status": 200, "body": {"approvalActions": 1, "sessionAlerts": 1}},
+        {"status": 200, "body": {"approvalActions": 1}},
+        {"status": 200, "body": {"status": "registered", "version": 3}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let ca =
+        reqwest::Certificate::from_pem(&std::fs::read(dir.path().join("ca.pem")).unwrap()).unwrap();
+    let address: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let http = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .resolve("relay.fixture.test", address)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let client = client_with("https://relay.fixture.test", http);
+    let id = "A".repeat(43);
+    let installation = Installation::new(
+        InstallationId::new(&id).unwrap(),
+        Provider::Fcm,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+    );
+    for error in [
+        Error::ApprovalActionsUnavailable,
+        Error::ApprovalActionsUnavailable,
+        Error::Unauthorized,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+        Error::UnexpectedResponse,
+    ] {
+        assert_eq!(
+            client
+                .register_fcm_approval_actions_versioned(&installation, 3)
+                .await,
+            Err(error)
+        );
+    }
+    assert_eq!(
+        client
+            .register_fcm_approval_actions_versioned(&installation, 3)
+            .await,
+        Ok(RegistrationStatus::Registered)
+    );
+    assert!(server.wait().unwrap().success());
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    let bearer = format!("Bearer {}", credential());
+    for probe in &records[..7] {
+        assert_eq!(probe["path"], "/v1/capabilities/approval-actions");
+        assert_eq!(probe["method"], "GET");
+        assert_eq!(probe["authorization"], bearer);
+        assert_eq!(probe["body"], "");
+    }
+    let registration = &records[7];
+    assert_eq!(registration["method"], "PUT");
+    assert_eq!(registration["path"], "/v1/registrations");
+    let body = record_body(registration);
+    assert_eq!(body["installationId"], id);
+    assert_eq!(body["provider"], "fcm");
+    assert_eq!(body["version"], 3);
+    assert_eq!(body["approvalActions"], true);
+}
+
+#[tokio::test]
 async fn wire_requests_follow_the_relay_contract() {
     let dir = tempfile::tempdir().unwrap();
     let scenario = json!([
@@ -618,6 +695,34 @@ fn routed(expires: i64) -> Notification {
     )
 }
 
+/// The canonical 43-character base64url forms the worker accepts for the
+/// fixed approval actions: one opaque approval reference and one pairing hint.
+fn canonical_event() -> EventRef {
+    EventRef::new(&URL_SAFE_NO_PAD.encode([9u8; 32])).unwrap()
+}
+
+fn canonical_hint() -> String {
+    URL_SAFE_NO_PAD.encode([5u8; 32])
+}
+
+fn actionable(expires: i64) -> Notification {
+    Notification::new(
+        InstallationId::new("installation-fixture").unwrap(),
+        canonical_event(),
+        expires,
+    )
+    .unwrap()
+    .with_registration_version(7)
+    .unwrap()
+    .with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        Some(canonical_hint()),
+        Kind::Approval,
+    )
+    .with_approval_actions()
+}
+
 #[test]
 fn a_configuration_without_a_credential_is_stateless() {
     let stateless = Config::stateless("https://relay.example").unwrap();
@@ -745,4 +850,173 @@ fn a_routed_notification_does_not_print_its_token() {
     let text = format!("{:?}", routed(1));
     assert!(!text.contains("routing-token-fixture"), "{text}");
     assert!(!text.contains("pairing-hint-fixture"), "{text}");
+}
+
+#[test]
+fn approval_actions_are_omitted_by_default_and_only_set_when_asked() {
+    assert!(!routed(1).requests_approval_actions());
+    assert!(actionable(1).requests_approval_actions());
+    assert!(
+        !actionable(1)
+            .without_approval_actions()
+            .requests_approval_actions()
+    );
+}
+
+#[tokio::test]
+async fn the_approval_actions_field_is_sent_only_for_a_canonical_apns_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 200, "body": {"status": "delivered"}},
+        {"status": 200, "body": {"status": "delivered"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = stateless_client(fixture_http(dir.path(), port));
+
+    let alert = actionable(unix_ms() + 60_000);
+    assert_eq!(client.queue(&alert).await, Ok(QueueStatus::Queued));
+    let plain = alert.clone().without_approval_actions();
+    assert_eq!(client.queue(&plain).await, Ok(QueueStatus::Queued));
+    // A question keeps its ordinary body even if the caller asked.
+    let question = alert.clone().with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        Some(canonical_hint()),
+        Kind::Question,
+    );
+    assert_eq!(client.queue(&question).await, Err(Error::BadRequest));
+    assert!(server.wait().unwrap().success());
+
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    let body = record_body(&records[0]);
+    assert_eq!(
+        body,
+        json!({
+            "provider": "apns",
+            "routingToken": "routing-token-fixture",
+            "eventRef": URL_SAFE_NO_PAD.encode([9u8; 32]),
+            "expiresAt": alert.expires_at(),
+            "pairingHint": canonical_hint(),
+            "approvalActions": true,
+        })
+    );
+    let body = record_body(&records[1]);
+    assert_eq!(body.get("approvalActions"), None);
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "eventRef",
+            "expiresAt",
+            "pairingHint",
+            "provider",
+            "routingToken"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_actionable_alert_is_refused_before_the_network_without_the_canonical_route() {
+    // Port 1 is never listening: a request that reached the network would
+    // answer Transport instead of BadRequest.
+    let client = stateless_client(reqwest::Client::new());
+    let expires = unix_ms() + 60_000;
+    let installation = InstallationId::new("installation-fixture").unwrap();
+    let token = || RoutingToken::new("routing-token-fixture").unwrap();
+    let reference = || canonical_event();
+    let build = |provider: Provider, hint: Option<String>, kind: Kind, event_ref: EventRef| {
+        Notification::new(installation.clone(), event_ref, expires)
+            .unwrap()
+            .with_route(provider, token(), hint, kind)
+            .with_approval_actions()
+    };
+
+    // A short reference is not the canonical approval reference.
+    assert_eq!(
+        client
+            .queue(&build(
+                Provider::Apns,
+                Some(canonical_hint()),
+                Kind::Approval,
+                event()
+            ))
+            .await,
+        Err(Error::BadRequest)
+    );
+    // The pairing hint is required and must be canonical.
+    for hint in [None, Some("pairing-hint-fixture".to_owned())] {
+        assert_eq!(
+            client
+                .queue(&build(Provider::Apns, hint, Kind::Approval, reference()))
+                .await,
+            Err(Error::BadRequest)
+        );
+    }
+    // Only an approval may ask, and only through APNs.
+    assert_eq!(
+        client
+            .queue(&build(
+                Provider::Apns,
+                Some(canonical_hint()),
+                Kind::Question,
+                reference()
+            ))
+            .await,
+        Err(Error::BadRequest)
+    );
+    assert_eq!(
+        client
+            .queue(&build(
+                Provider::Fcm,
+                Some(canonical_hint()),
+                Kind::Approval,
+                reference()
+            ))
+            .await,
+        Err(Error::BadRequest)
+    );
+}
+
+#[tokio::test]
+async fn only_the_explicit_invalid_request_refusal_is_typed_for_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = json!([
+        {"status": 400, "body": {"status": "invalid_request"}},
+        {"status": 400, "body": {"status": "expired"}},
+        {"status": 400, "oversized": true},
+        {"status": 502, "body": {"status": "provider_rejected", "reason": "bad_request"}},
+    ]);
+    let (mut server, port) = spawn_server(dir.path(), &scenario);
+    let client = stateless_client(fixture_http(dir.path(), port));
+    let alert = actionable(unix_ms() + 60_000);
+    assert_eq!(
+        client.queue(&alert).await,
+        Err(Error::ApprovalActionsUnsupported)
+    );
+    assert_eq!(client.queue(&alert).await, Err(Error::BadRequest));
+    // An ordinary 400 is not read, as before, so an oversized body is still
+    // a plain BadRequest rather than a body error.
+    assert_eq!(
+        client
+            .queue(&alert.clone().without_approval_actions())
+            .await,
+        Err(Error::BadRequest)
+    );
+    // A hard failure is final: it may have reached the phone, so it is never
+    // turned into the fallback.
+    assert_eq!(client.queue(&alert).await, Err(Error::NotDelivered));
+    assert!(server.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
 }

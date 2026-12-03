@@ -207,6 +207,10 @@ pub enum Error {
     InvalidToken,
     /// The stateless worker could not hand the alert to the push provider.
     NotDelivered,
+    /// A stateless worker that predates the `approvalActions` field refused
+    /// the whole body. The worker validates before it sends, so nothing was
+    /// delivered and the caller may retry once without the field.
+    ApprovalActionsUnsupported,
     /// Unexpected handler failure at the relay.
     Internal,
     /// The relay store failed or is closed.
@@ -215,6 +219,8 @@ pub enum Error {
     UnexpectedStatus(u16),
     /// A known status whose body was not its fixed shape.
     UnexpectedResponse,
+    /// The relay does not advertise support for versioned FCM approval actions.
+    ApprovalActionsUnavailable,
     /// The request ran past the client's deadline.
     Timeout,
     /// DNS, TLS or connection failure. The URL is deliberately not carried.
@@ -241,10 +247,16 @@ impl fmt::Display for Error {
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
             Self::InvalidToken => "the push provider no longer knows this phone",
             Self::NotDelivered => "the approval relay could not deliver the alert",
+            Self::ApprovalActionsUnsupported => {
+                "the push worker does not accept approval notification actions"
+            }
             Self::Internal => "the approval relay failed the request",
             Self::StoreUnavailable => "the approval relay store is unavailable",
             Self::UnexpectedStatus(_) => "the approval relay returned an unexpected status",
             Self::UnexpectedResponse => "the approval relay returned an unexpected body",
+            Self::ApprovalActionsUnavailable => {
+                "the approval relay does not support FCM approval actions"
+            }
             Self::Timeout => "the approval relay request timed out",
             Self::Transport => "the approval relay could not be reached",
         })
@@ -392,6 +404,8 @@ pub struct Notification {
     expires_at: i64,
     registration_version: Option<u64>,
     route: Option<Route>,
+    /// Ask a stateless worker for the fixed lock-screen approval actions.
+    approval_actions: bool,
 }
 
 /// Where a stateless worker sends the alert. A relay with a credential holds
@@ -431,6 +445,7 @@ impl Notification {
                 expires_at,
                 registration_version: None,
                 route: None,
+                approval_actions: false,
             })
             .ok_or(Invalid::ExpiresAt)
     }
@@ -486,6 +501,28 @@ impl Notification {
         self.route.as_ref().map(|route| route.kind)
     }
 
+    /// Ask a stateless worker to attach its one fixed approval action
+    /// category. The caller must have proved a live exact approval with a
+    /// canonical reference and pairing hint; [`Client::queue`] refuses the
+    /// request before the network otherwise.
+    pub fn with_approval_actions(mut self) -> Self {
+        self.approval_actions = true;
+        self
+    }
+
+    /// The same alert as a worker without the field sends. The sender uses
+    /// this once when a worker predating the field refuses it, so the
+    /// ordinary tap-through alert still arrives.
+    pub fn without_approval_actions(mut self) -> Self {
+        self.approval_actions = false;
+        self
+    }
+
+    /// Whether this alert asks for the lock-screen approval actions.
+    pub fn requests_approval_actions(&self) -> bool {
+        self.approval_actions
+    }
+
     /// The confirmed host generation, when the caller supplied one.
     pub fn registration_version(&self) -> Option<u64> {
         self.registration_version
@@ -500,6 +537,7 @@ impl fmt::Debug for Notification {
             .field("expires_at", &self.expires_at)
             .field("registration_version", &self.registration_version)
             .field("route", &self.route.as_ref().map(|_| "<redacted>"))
+            .field("approval_actions", &self.approval_actions)
             .finish()
     }
 }
@@ -601,7 +639,7 @@ impl Client {
 
     /// `PUT /v1/registrations`.
     pub async fn register(&self, installation: &Installation) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, None).await
+        self.register_inner(installation, None, None).await
     }
 
     /// Register or rotate with the installation's durable host generation.
@@ -610,7 +648,61 @@ impl Client {
         installation: &Installation,
         version: u64,
     ) -> Result<RegistrationStatus, Error> {
-        self.register_inner(installation, Some(MutationOrder::new(version)?))
+        self.register_inner(installation, Some(MutationOrder::new(version)?), None)
+            .await
+    }
+
+    /// Check whether the credentialed relay supports versioned FCM approval
+    /// actions. An older deployment omits this endpoint.
+    pub async fn supports_fcm_approval_actions(&self) -> Result<bool, Error> {
+        if self.is_stateless() {
+            return Ok(false);
+        }
+        let response = self
+            .send(Method::GET, "/v1/capabilities/approval-actions", Vec::new())
+            .await?;
+        match response.status().as_u16() {
+            200 => {}
+            401 => return Err(Error::Unauthorized),
+            404 => return Ok(false),
+            code => return Err(Error::UnexpectedStatus(code)),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Capabilities {
+            approval_actions: u8,
+        }
+        let body = bounded_body(response).await?;
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::UnexpectedResponse);
+        }
+        match serde_json::from_slice::<Capabilities>(&body) {
+            Ok(Capabilities {
+                approval_actions: 0,
+            }) => Ok(false),
+            Ok(Capabilities {
+                approval_actions: 1,
+            }) => Ok(true),
+            _ => Err(Error::UnexpectedResponse),
+        }
+    }
+
+    /// Register a canonical FCM installation with an explicit action opt-in.
+    pub async fn register_fcm_approval_actions_versioned(
+        &self,
+        installation: &Installation,
+        version: u64,
+    ) -> Result<RegistrationStatus, Error> {
+        let order = MutationOrder::new(version)?;
+        if installation.provider != Provider::Fcm
+            || !crate::approval_ref::is_ref(&installation.installation_id.0)
+        {
+            return Err(Error::BadRequest);
+        }
+        if !self.supports_fcm_approval_actions().await? {
+            return Err(Error::ApprovalActionsUnavailable);
+        }
+        self.register_inner(installation, Some(order), Some(true))
             .await
     }
 
@@ -618,6 +710,7 @@ impl Client {
         &self,
         installation: &Installation,
         order: Option<MutationOrder>,
+        approval_actions: Option<bool>,
     ) -> Result<RegistrationStatus, Error> {
         // A stateless worker keeps no registration: the host's own record is
         // the whole enrollment.
@@ -636,6 +729,8 @@ impl Client {
             installation_id: &'a str,
             provider: Provider,
             routing_token: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approval_actions: Option<bool>,
             #[serde(flatten)]
             order: Option<MutationOrder>,
         }
@@ -643,6 +738,7 @@ impl Client {
             installation_id: &installation.installation_id.0,
             provider: installation.provider,
             routing_token: &installation.routing_token.0,
+            approval_actions,
             order,
         })
         .map_err(|_| Error::UnexpectedResponse)?;
@@ -772,6 +868,21 @@ impl Client {
         let Some(route) = &notification.route else {
             return Err(Error::BadRequest);
         };
+        let approval_actions = notification.approval_actions;
+        // The worker accepts the field only for an APNs approval whose
+        // reference and pairing hint are the canonical 43-character forms.
+        // Refuse anything else here, before the network.
+        if approval_actions
+            && !(route.provider == Provider::Apns
+                && route.kind == Kind::Approval
+                && crate::approval_ref::is_ref(&notification.event_ref.0)
+                && route
+                    .pairing_hint
+                    .as_deref()
+                    .is_some_and(crate::approval_ref::is_ref))
+        {
+            return Err(Error::BadRequest);
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
@@ -785,6 +896,10 @@ impl Client {
             // field sends.
             #[serde(skip_serializing_if = "Option::is_none")]
             kind: Option<Kind>,
+            // Absent for every alert that does not ask for the fixed
+            // lock-screen actions, which is byte-for-byte the older body.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            approval_actions: Option<bool>,
         }
         let body = serde_json::to_vec(&Body {
             provider: route.provider,
@@ -793,6 +908,7 @@ impl Client {
             expires_at: notification.expires_at,
             pairing_hint: route.pairing_hint.as_deref(),
             kind: (route.kind != Kind::Approval).then_some(route.kind),
+            approval_actions: approval_actions.then_some(true),
         })
         .map_err(|_| Error::UnexpectedResponse)?;
         let response = self.send(Method::POST, PUSH, body).await?;
@@ -803,7 +919,21 @@ impl Client {
             .and_then(|value| value.to_str().ok())
             .and_then(retry_after);
         if status != 200 {
+            // Only the explicit refusal names the worker's `invalid_request`
+            // word, which is the one answer that proves the body was never
+            // sent to APNs. An ordinary 400 keeps its earlier meaning and is
+            // not read, so an oversized body still answers as before.
+            let body = if status == 400 && approval_actions {
+                bounded_body(response).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             return Err(match status {
+                400 if approval_actions
+                    && push_error_status(&body).as_deref() == Some("invalid_request") =>
+                {
+                    Error::ApprovalActionsUnsupported
+                }
                 400 => Error::BadRequest,
                 404 => Error::NotFound,
                 405 => Error::MethodNotAllowed,
@@ -998,6 +1128,18 @@ fn error_code(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<ErrorBody>(body)
         .ok()
         .map(|body| body.error)
+}
+
+/// The fixed status word a stateless worker answers with.
+#[derive(Deserialize)]
+struct PushErrorBody {
+    status: String,
+}
+
+fn push_error_status(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<PushErrorBody>(body)
+        .ok()
+        .map(|body| body.status)
 }
 
 fn retry_after(value: &str) -> Option<Duration> {
