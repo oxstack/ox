@@ -28,6 +28,15 @@ typedef NS_OPTIONS(uint32_t, OXPushAuthorizationOptions) {
     OXPushAuthorizationOptionProvisional = 1 << 3,
 };
 
+// Values mirror ox_mobile::push::AlertIntent. Default is the ordinary
+// notification tap; AllowOnce and Deny are the fixed lock-screen action
+// identifiers defined in PushBridge.m.
+typedef NS_ENUM(int32_t, OXPushAlertIntent) {
+    OXPushAlertIntentDefault = 0,
+    OXPushAlertIntentAllowOnce = 1,
+    OXPushAlertIntentDeny = 2,
+};
+
 // Set the UserNotifications delegate. Installing requests no authorization
 // and registers for no remote notifications.
 void ox_ios_push_install(void);
@@ -56,9 +65,11 @@ void ox_ios_push_bridge_authorization(uint64_t sequence,
                                       int64_t error_code);
 void ox_ios_push_bridge_registration_token(const uint8_t *bytes, uintptr_t length);
 void ox_ios_push_bridge_registration_failed(int64_t error_code);
-void ox_ios_push_bridge_tap(int32_t session, const uint8_t *bytes, uintptr_t length,
-                           int32_t has_hint, const uint8_t *_Nullable hint_bytes,
-                           uintptr_t hint_length);
+void ox_ios_push_bridge_tap(int32_t intent,
+                            int32_t session,
+                            const uint8_t *bytes, uintptr_t length,
+                            int32_t has_hint, const uint8_t *_Nullable hint_bytes,
+                            uintptr_t hint_length);
 void ox_ios_push_bridge_activated(void);
 
 NS_ASSUME_NONNULL_END

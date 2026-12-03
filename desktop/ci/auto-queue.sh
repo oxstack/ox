@@ -168,10 +168,12 @@ required_checks_passed() {
         | select(length == 1) | .[0].link | capture("/actions/runs/(?<id>[0-9]+)/jobs?/").id' <<< "${checks}") || return 1
     # The required check can still point to a green preflight while its
     # replacement runs on the same commit. Only the latest PR run can admit it.
-    gh api --method GET "repos/${repo}/actions/workflows/ci.yml/runs" \
-        -f event=pull_request -f head_sha="${head}" -f branch="${head_ref}" -F per_page=1 |
+    # Runs created in the same second can arrive out of run-number order.
+    gh api --paginate --method GET "repos/${repo}/actions/workflows/ci.yml/runs" \
+        -f event=pull_request -f head_sha="${head}" -f branch="${head_ref}" -F per_page=100 |
         jq -e --arg run "${run}" --arg head "${head}" --arg repo "${repo}" \
-            '.workflow_runs[0] | (.id | tostring) == $run and .event == "pull_request" and
+            -s '[.[].workflow_runs[]] | select(all(.[]; (.run_number | type) == "number")) |
+            max_by(.run_number) | (.id | tostring) == $run and .event == "pull_request" and
             .head_sha == $head and .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml"
             and .status == "completed" and .conclusion == "success"' >/dev/null
 }

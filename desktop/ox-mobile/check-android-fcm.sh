@@ -57,7 +57,7 @@ fi
 # The pilot's debug overlay, and nothing else, adds the relay's exact
 # click_action to the existing exported GPUI activity as an implicit-intent
 # filter. The base manifest keeps the launcher filter, and no new exported
-# component is introduced.
+# component is introduced. Warm-intent behavior is not asserted here.
 pilot_manifest="$pilot/app/src/fcm/AndroidManifest.xml"
 grep -Fq '<activity android:name="dev.gpui.mobile.GpuiInputActivity">' "$pilot_manifest" ||
     die "the pilot overlay must extend the existing GPUI activity without changing its export"
@@ -153,6 +153,26 @@ grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "
     die "the unsigned pilot must build the release Rust adapter without the normal packaging"
 grep -Fq ':app:assembleRelease' "$mobile/build-android-fcm.sh" ||
     die "the unsigned pilot must assemble the release variant"
+# The Google Play bundle reuses the same native staging and Gradle project.
+# A standard bundle keeps Firebase out of the plugin, manifest, dependency and
+# source set; only an explicit app configuration selects the FCM bundle.
+grep -Fq -- '--bundle' "$mobile/build-android-fcm.sh" || die "--bundle is not accepted"
+grep -Fq ':app:bundleRelease' "$mobile/build-android-fcm.sh" ||
+    die "the bundle path must use bundleRelease"
+grep -Fq 'OXMobile-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the standard bundle artifact is missing"
+grep -Fq 'OXMobile-fcm-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the FCM bundle artifact is missing"
+grep -Fq 'BundleConfig.pb' "$mobile/build-android-fcm.sh" ||
+    die "the bundle validation does not check BundleConfig.pb"
+grep -Fq -- '-Pox.fcm="$fcm_enabled"' "$mobile/build-android-fcm.sh" ||
+    die "the bundle does not select its Firebase source set explicitly"
+grep -Fq 'val fcmEnabled = providers.gradleProperty("ox.fcm").getOrElse("true").toBoolean()' \
+    "$pilot/app/build.gradle.kts" || die "the pilot does not default to the existing FCM build"
+grep -Fq 'apply(plugin = "com.google.gms.google-services")' "$pilot/app/build.gradle.kts" ||
+    die "the FCM plugin is not applied conditionally"
+grep -Fq 'if (fcmEnabled) {' "$pilot/app/build.gradle.kts" ||
+    die "the Firebase dependency and source set are not conditional"
 grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo feature is missing"
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"
@@ -178,7 +198,7 @@ grep -Fq 'next_operation' "$alerts" || die "the alert screen does not allocate o
 grep -Fq 'alert_installation_cleanup.finish(operation)' "$alerts" || die "the alert screen does not correlate shared unregistration completions"
 grep -Fq 'Intent::may_unregister(&pairing)' "$alerts" || die "unregistration does not consider other paired hosts"
 grep -Fq 'RegistrationHint' "$alerts" || die "the alert screen does not receive the untagged SDK hint"
-grep -Fq 'ApprovalRef(_) => {}' "$alerts" || die "the settings pump must not process approval taps"
+grep -Fq 'Event::ApprovalRef(_) | Event::SessionAlert(_) => {}' "$alerts" || die "the settings pump must not process alert taps"
 grep -Fq 'mod android_alerts;' "$mobile/src/mobile.rs" || die "the alert settings are not compiled into the pilot only"
 grep -Fq 'android_alerts_controls' "$mobile/src/mobile.rs" || die "the alert controls are not in host settings"
 if grep -Eq 'register\(\)' "$mobile/src/mobile.rs"; then
@@ -198,10 +218,11 @@ fi
 # The typed Rust adapter owns bounded events, an exact 43-character ref and
 # redacted registration IDs. No legacy token API appears.
 grep -Fq 'APPROVAL_REF_LEN: usize = 43' "$mobile/src/android_fcm.rs" || die "the approval ref length is not 43"
-grep -Fq 'MAX_RECENT_APPROVAL_REFS: usize = 16' "$mobile/src/android_fcm.rs" || die "the approval ref store is not bounded"
+grep -Fq 'MAX_RECENT_ALERTS: usize = 16' "$mobile/src/android_fcm.rs" || die "the alert ref store is not bounded"
 grep -Fq 'MAX_PENDING_EVENTS: usize = 64' "$mobile/src/android_fcm.rs" || die "the event queue is not bounded"
 grep -Fq 'RegistrationId(<redacted>)' "$mobile/src/android_fcm.rs" || die "registration IDs are not redacted"
 grep -Fq 'ApprovalRef(<redacted>)' "$mobile/src/android_fcm.rs" || die "approval refs are not redacted"
+grep -Fq 'SessionAlertRef(<redacted>)' "$mobile/src/android_fcm.rs" || die "session refs are not redacted"
 grep -Fq 'Java_dev_ox_mobile_OXNotificationPermission_nativeOnResult' "$mobile/src/android_fcm.rs" || die "the permission result JNI callback is missing"
 grep -Fq 'pub fn next_operation()' "$mobile/src/android_fcm.rs" || die "the monotonic operation allocator is missing"
 grep -Fq 'RegistrationHint' "$mobile/src/android_fcm.rs" || die "the untagged SDK hint event is missing"
@@ -250,12 +271,28 @@ if grep -Fq 'CountDownLatch' "$fcm_java/OXNotificationPermission.java"; then
 fi
 grep -Fq 'ACTION_APPROVAL = "dev.ox.mobile.action.APPROVAL"' "$fcm_java/OXApprovalIntents.java" || die "the typed approval action is missing"
 grep -Fq 'EXTRA_APPROVAL_REF = "approval_ref"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not approval_ref"
+grep -Fq 'EXTRA_SESSION_REF = "session_ref"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not session_ref"
+grep -Fq 'EXTRA_KIND = "kind"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not kind"
 grep -Fq 'EXTRA_PAIRING_HINT = "pairing_hint"' "$fcm_java/OXApprovalIntents.java" || die "the FCM data key is not pairing_hint"
 if grep -Fq 'dev.ox.mobile.extra.APPROVAL_REF' "$fcm_java/OXApprovalIntents.java"; then
     die "the pilot intent reader still expects the old custom extra"
 fi
-[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 2 ]] ||
-    die "the pilot intent reader must read only approval_ref and pairing_hint"
+[[ "$(grep -Ec 'get[A-Za-z]*Extra\(' "$fcm_java/OXApprovalIntents.java")" == 5 ]] ||
+    die "the pilot intent reader must read only the two references, kind and hint"
+grep -Fq 'if (hasApproval == hasSession) return new String[0];' "$fcm_java/OXApprovalIntents.java" ||
+    die "an approval and a session reference must be mutually exclusive by presence"
+grep -Fq 'boolean hasApproval = intent.hasExtra(EXTRA_APPROVAL_REF);' "$fcm_java/OXApprovalIntents.java" ||
+    die "the approval extra presence is not checked before its type"
+grep -Fq 'boolean hasSession = intent.hasExtra(EXTRA_SESSION_REF);' "$fcm_java/OXApprovalIntents.java" ||
+    die "the session extra presence is not checked before its type"
+grep -Fq 'if (!approvalKind(kind)) return new String[0];' "$fcm_java/OXApprovalIntents.java" ||
+    die "a session kind must not ride an approval reference"
+grep -Fq '"finished".equals(kind) || "failed".equals(kind) || "goal_reached".equals(kind)' \
+    "$fcm_java/OXApprovalIntents.java" || die "the known session kinds are not enforced"
+grep -Fq 'if (!canonical(hint)) return new String[0];' "$fcm_java/OXApprovalIntents.java" ||
+    die "a session launch without its exact pairing hint must be refused"
+grep -Fq 'MARKER_SESSION = "session"' "$fcm_java/OXApprovalIntents.java" ||
+    die "the session launch envelope has no marker"
 grep -Fq 'REF_LENGTH = 43' "$fcm_java/OXApprovalIntents.java" || die "the intent ref length is not 43"
 grep -Fq 'MAX_STORED = 16' "$fcm_java/OXApprovalIntents.java" || die "the intent ref store is not bounded"
 grep -Fq 'ClassCastException' "$fcm_java/OXApprovalIntents.java" || die "a non-String approval extra must be rejected"
