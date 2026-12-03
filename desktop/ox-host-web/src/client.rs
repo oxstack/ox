@@ -63,51 +63,26 @@ pub fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
 pub struct Invitation {
     pub origin: String,
     code: String,
+    target: Option<crate::phone_link::SessionTarget>,
 }
 impl Invitation {
     pub fn parse(address: &str, manual: &str) -> io::Result<Self> {
-        let invitation = address.trim().split_once("#pair=");
-        let (address, code) = match invitation {
-            Some((origin, secret)) if manual.trim().is_empty() => (origin, secret),
-            None => (address.trim(), manual.trim()),
-            _ => {
-                return Err(io::Error::other(
-                    "Paste one invitation link or enter the host URL and code.",
-                ));
-            }
-        };
-        let raw = if address.contains("://") {
-            address.to_owned()
-        } else {
-            format!("https://{address}")
-        };
-        let normalized = raw
-            .trim_end_matches('/')
-            .strip_suffix(":443")
-            .unwrap_or(&raw);
-        let mut origin = crate::pairing::origin(normalized).ok_or_else(|| {
-            io::Error::other("Enter the HTTPS .ts.net address printed by ox host pair.")
-        })?;
-        if invitation.is_none()
-            && !address
-                .trim_end_matches('/')
-                .trim_start_matches("https://")
-                .contains(':')
-        {
-            origin.push_str(":8443");
-        }
-        let code = if code.len() == 43
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            code.to_owned()
-        } else {
-            crate::pairing::manual_code(code).ok_or_else(|| {
-                io::Error::other("Enter the 12-character code or paste the full invitation link.")
-            })?
-        };
-        Ok(Self { origin, code })
+        let invitation = crate::phone_link::parse_invitation(address, manual)?;
+        Ok(Self {
+            origin: invitation.origin,
+            code: invitation.code,
+            target: invitation.target,
+        })
+    }
+
+    /// Check a camera payload against the native pairing form’s invitation parser.
+    pub fn is_qr_payload(text: &str) -> bool {
+        text.starts_with("https://") && text.contains('#') && Self::parse(text, "").is_ok()
+    }
+
+    /// The scoped conversation this invitation names, if it names one.
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_ref().map(|target| target.as_str())
     }
 }
 
@@ -684,6 +659,11 @@ impl PairedClient {
             fixture,
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// The canonical HTTPS origin bound to this paired client.
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     /// A local storage key for this credential's per-pairing preferences.

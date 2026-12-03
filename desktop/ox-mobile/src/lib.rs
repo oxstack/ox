@@ -47,6 +47,8 @@ mod handoff;
 mod host_connection;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod host_status;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod invitation_open;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -66,6 +68,8 @@ mod native_pairing;
 mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod new_thread_route;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod pairing_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -164,8 +168,29 @@ fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElem
         })
 }
 
+/// Room a protected GPUI call is guaranteed before it runs. GPUI moves `Div`
+/// layout, prepaint and paint onto a heap segment when less than this remains,
+/// but Taffy then lays out the whole subtree below that call without coming back
+/// through a protected entry point. It needs about 1.8 KiB per level at
+/// `opt-level = 1`, so 2 MiB covers about 1,100 levels. The crate's 128 KiB
+/// default let the 1000-level `--stack-stress` tree overflow inside Taffy.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+const MINIMUM_STACK: usize = 2 << 20;
+/// Size of each heap segment. A protected call nested inside a segment reuses it
+/// until less than [`MINIMUM_STACK`] remains, so each segment holds about 2 MiB
+/// of nested `Div` frames (about 6 KiB per level). `stacker` cannot read the
+/// main thread's stack limit on iOS, so there every top-level protected call
+/// maps a fresh segment. Mapping costs more as segments grow: on an iPhone 4 MiB
+/// segments cost about 0.3 ms of main-thread time per frame more than 2 MiB,
+/// and 32 MiB segments about 0.8 ms more.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+const STACK_SEGMENT: usize = 4 << 20;
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn launch(cx: &mut App) {
+    // Before the first frame, so every protected call sees these sizes.
+    stacksafe::set_minimum_stack_size(MINIMUM_STACK);
+    stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
     cx.open_window(WindowOptions::default(), |window, cx| {
         let app = cx.new(|cx| mobile::Mobile::new(window, cx));
@@ -174,9 +199,42 @@ fn launch(cx: &mut App) {
     .expect("open OX Mobile");
 }
 
+/// Makes a write to a closed socket fail with `EPIPE` instead of killing the
+/// app. Rust ignores `SIGPIPE` before `main`, but OX Mobile is a library that
+/// UIKit or Android starts, so that never runs here. Without this, writing to a
+/// host connection the other side has closed ends the process with signal 13,
+/// and iOS writes no crash report for it.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn ignore_sigpipe() {
+    // SAFETY: `SIG_IGN` installs no handler code, and the disposition is
+    // process-wide, so setting it once at startup is enough.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+/// `--sigpipe-test`: write to a socket whose peer is gone. With `SIGPIPE`
+/// ignored the write returns `EPIPE` and the marker prints; otherwise the
+/// process dies silently.
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+fn sigpipe_test() {
+    use std::io::Write as _;
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    drop(theirs);
+    let error = ours
+        .write_all(b"ox")
+        .expect_err("a write to a closed socket must fail");
+    eprintln!("OX Mobile survived a write to a closed socket: {error}");
+}
+
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_register_app() {
+    ignore_sigpipe();
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    if std::env::args_os().any(|arg| arg == "--sigpipe-test") {
+        sigpipe_test();
+    }
     gpui_mobile::ios::ffi::set_app_callback(Box::new(launch));
 }
 
@@ -184,6 +242,7 @@ pub extern "C" fn gpui_ios_register_app() {
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     use gpui_mobile::android::jni;
+    ignore_sigpipe();
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
