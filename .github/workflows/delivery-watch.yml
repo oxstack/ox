@@ -90,12 +90,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 desktop/ci/delivery.py advance testflight "$VERIFIED_SHA"
-        if: needs.processing.outputs.verified_sha != ''
+        if: ${{ !cancelled() && needs.processing.outputs.verified_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SHA: ${{ needs.processing.outputs.verified_sha }}
       - run: python3 desktop/ci/delivery.py advance android "$VERIFIED_SHA"
-        if: needs.android-processing.outputs.verified_sha != ''
+        if: ${{ !cancelled() && needs.android-processing.outputs.verified_sha != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SHA: ${{ needs.android-processing.outputs.verified_sha }}
