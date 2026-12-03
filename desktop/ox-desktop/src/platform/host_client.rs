@@ -3,7 +3,7 @@
 pub(super) use ox_desk_core::host_protocol::{read_frame, write_frame};
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{Client, ProcessView, Scope, Server, VERSION},
+    host_protocol::{Client, ProcessView, Scope, ScopeState, Server, VERSION},
     links::LinkEvent,
     store::{Route, Store, ThreadRow, replica},
 };
@@ -266,34 +266,37 @@ impl HostLink {
     }
 }
 impl HostLink {
-    /// Answer one approval the host raised, from a connection of its own and
-    /// without a window. The host takes an answer only from a connection
-    /// subscribed to the scope, and only with the token it issued for that ask.
+    /// Answer the approval `id` of `thread` in `scope` with the button the user
+    /// pressed, from a connection of its own and without a window. The host takes
+    /// an answer only from a connection subscribed to the scope, and only with the
+    /// token it issued for that ask. Both the token and the index are read from
+    /// the host's own snapshot of that request, never from the alert.
     pub(crate) fn answer_ask(
         &self,
         scope: Scope,
         id: ox_desk_core::runtime::RequestId,
-        token: String,
-        index: usize,
+        thread: &str,
+        button: crate::app::notifications::Button,
     ) -> io::Result<()> {
         let (mut input, mut socket, _, _) = self.handshake()?;
         // A host that stops answering must not hold the alert forever: the
         // caller opens the conversation when this fails.
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
         let key = format!("alert-{:016x}", getrandom::u64().map_err(io::Error::other)?);
-        answer_on(&mut input, &mut socket, &key, scope, id, token, index)
+        answer_on(&mut input, &mut socket, &key, scope, id, thread, button)
     }
 }
-/// Subscribe to the scope, send the one answer under `key` and wait for the
-/// host's reply to that key. Frames for the subscription are skipped.
+/// Subscribe to the scope, read the host's snapshot of that scope to find the
+/// request, then send the one answer under `key` and wait for the host's reply to
+/// that key. Frames for the subscription are skipped.
 fn answer_on(
     input: &mut impl io::BufRead,
     socket: &mut impl io::Write,
     key: &str,
     scope: Scope,
     id: ox_desk_core::runtime::RequestId,
-    token: String,
-    index: usize,
+    thread: &str,
+    button: crate::app::notifications::Button,
 ) -> io::Result<()> {
     write_frame(
         socket,
@@ -303,6 +306,16 @@ fn answer_on(
             terminal: false,
         },
     )?;
+    let (token, index) = loop {
+        match read_frame(input)? {
+            Server::Snapshot { scopes, .. } => {
+                break pressed_answer(&scopes, &scope, &id, thread, button)?;
+            }
+            // A refused subscription has no id to match; it ends the exchange.
+            Server::Error { id: None, message } => return Err(io::Error::other(message)),
+            _ => (),
+        }
+    };
     write_frame(
         socket,
         &Client::Act {
@@ -322,6 +335,33 @@ fn answer_on(
             _ => (),
         }
     }
+}
+/// The token and decision index the pressed button sends, read from the host's
+/// snapshot of exactly this request. Anything but a validated allow or deny pair
+/// on the same thread in the same scope is an error, and nothing is sent.
+fn pressed_answer(
+    scopes: &[ScopeState],
+    scope: &Scope,
+    id: &ox_desk_core::runtime::RequestId,
+    thread: &str,
+    button: crate::app::notifications::Button,
+) -> io::Result<(String, usize)> {
+    let ask = scopes
+        .iter()
+        .filter(|state| &state.scope == scope)
+        .flat_map(|state| &state.asks)
+        .find(|ask| &ask.id == id && ask.thread.as_deref() == Some(thread))
+        .ok_or_else(|| io::Error::other("This approval is no longer waiting."))?;
+    let decisions = ask
+        .lock_screen
+        .and_then(|pair| pair.validate(ask.choices.len(), ask.questions.len()))
+        .ok_or_else(|| io::Error::other("This approval has no exact allow or deny choice."))?;
+    if ask.token.is_empty() {
+        return Err(io::Error::other("This approval has no token."));
+    }
+    let index = crate::app::notifications::answer_index(button, decisions)
+        .ok_or_else(|| io::Error::other("This button does not answer an approval."))?;
+    Ok((ask.token.clone(), index))
 }
 /// Keep only the id of an unacknowledged request across window and process restarts.
 struct PendingTransfer {
@@ -1006,46 +1046,115 @@ mod process_monitor_tests {
         assert!(scratch_reply("s1", other).is_none());
     }
 
-    #[test]
-    fn an_alert_answer_subscribes_then_sends_one_tokened_decision_and_waits_for_its_own_reply() {
+    fn snapshot_with(scope: &Scope, ask: ox_desk_core::host_protocol::AskView) -> Server {
+        use ox_desk_core::host_protocol::ScopeState;
+        Server::Snapshot {
+            cursor: ox_desk_core::host_protocol::Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![ask],
+                transcripts: Default::default(),
+                detail: serde_json::json!({}),
+            }],
+        }
+    }
+
+    fn approval_ask(
+        thread: Option<&str>,
+        lock_screen: Option<ox_desk_core::asks::LockScreenDecisions>,
+    ) -> ox_desk_core::host_protocol::AskView {
+        ox_desk_core::host_protocol::AskView {
+            command: None,
+            id: ox_desk_core::runtime::RequestId::Number(7),
+            token: "token-7".into(),
+            thread: thread.map(str::to_owned),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            lock_screen,
+        }
+    }
+
+    /// Drive `answer_on` against a fake host that sends `snapshot` for the
+    /// subscription, and answers the act (if any) with `reply`. Returns the
+    /// result and every frame the host received.
+    fn answer_against(
+        snapshot: Server,
+        reply: &'static str,
+        button: crate::app::notifications::Button,
+    ) -> (io::Result<()>, Vec<serde_json::Value>) {
         use std::io::{BufRead as _, Write as _};
         let scope = Scope {
             project: "/w/ox".into(),
             route: ox_desk_core::store::Route::CODEX_SUBSCRIPTION,
         };
-        let run = |reply: &'static str| {
-            let (client, host) = UnixStream::pair().unwrap();
-            let served = thread::spawn(move || {
-                let mut lines = BufReader::new(host.try_clone().unwrap()).lines();
-                let mut next = || -> serde_json::Value {
-                    serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
-                };
-                let frames = [next(), next()];
-                let mut host = host;
-                // Subscription traffic and another request's reply come first.
-                host.write_all(b"{\"type\":\"ack\",\"id\":\"someone-else\"}\n")
-                    .unwrap();
-                host.write_all(
-                    b"{\"type\":\"error\",\"id\":\"someone-else\",\"message\":\"no\"}\n",
-                )
-                .unwrap();
-                host.write_all(reply.as_bytes()).unwrap();
-                frames
-            });
+        let (client, host) = UnixStream::pair().unwrap();
+        let snapshot_line = format!("{}\n", serde_json::to_string(&snapshot).unwrap());
+        let served = thread::spawn(move || {
+            let mut host = host;
+            let mut frames = Vec::new();
+            // Read until the client closes its end, which ends the exchange.
+            for line in BufReader::new(host.try_clone().unwrap()).lines() {
+                let frame: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let first = frames.is_empty();
+                let is_act = frame["type"] == "act";
+                frames.push(frame);
+                if first {
+                    host.write_all(snapshot_line.as_bytes()).unwrap();
+                }
+                if is_act {
+                    // Subscription traffic and another request's reply come first.
+                    host.write_all(b"{\"type\":\"ack\",\"id\":\"someone-else\"}\n")
+                        .unwrap();
+                    host.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+            frames
+        });
+        let result = {
             let mut socket = client.try_clone().unwrap();
-            let result = answer_on(
+            answer_on(
                 &mut BufReader::new(client),
                 &mut socket,
                 "alert-1",
-                scope.clone(),
+                scope,
                 ox_desk_core::runtime::RequestId::Number(7),
-                "token-7".into(),
-                1,
-            );
-            (result, served.join().unwrap())
+                "t",
+                button,
+            )
         };
-        let (sent, [subscribe, act]) = run("{\"type\":\"ack\",\"id\":\"alert-1\"}\n");
+        (result, served.join().unwrap())
+    }
+
+    #[test]
+    fn an_alert_answer_sends_one_tokened_decision_from_the_snapshot_of_its_own_request() {
+        use crate::app::notifications::Button;
+        let scope = Scope {
+            project: "/w/ox".into(),
+            route: ox_desk_core::store::Route::CODEX_SUBSCRIPTION,
+        };
+        // The pair is the host's, not the alert's: allow once is index 1 here.
+        let pair = ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 1,
+            deny: 0,
+        };
+        let ok = "{\"type\":\"ack\",\"id\":\"alert-1\"}\n";
+        let snapshot = snapshot_with(&scope, approval_ask(Some("t"), Some(pair)));
+        let (sent, frames) = answer_against(snapshot, ok, Button::Allow);
         sent.unwrap();
+        let [subscribe, act] = frames.as_slice() else {
+            panic!("expected subscribe and act, got {frames:?}");
+        };
         assert_eq!(subscribe["type"], "subscribe");
         assert_eq!(subscribe["scope"]["project"], "/w/ox");
         assert_eq!(act["type"], "act");
@@ -1054,13 +1163,76 @@ mod process_monitor_tests {
         assert_eq!(act["approval"], "token-7");
         assert_eq!(act["action"], serde_json::json!({"answer_ask":[7,1]}));
 
-        let (refused, _) = run(
-            "{\"type\":\"error\",\"id\":\"alert-1\",\"message\":\"Approval was already resolved or belongs to an earlier runtime\"}\n",
+        let deny = snapshot_with(&scope, approval_ask(Some("t"), Some(pair)));
+        let (sent, frames) = answer_against(deny, ok, Button::Deny);
+        sent.unwrap();
+        assert_eq!(frames[1]["action"], serde_json::json!({"answer_ask":[7,0]}));
+
+        let refused = "{\"type\":\"error\",\"id\":\"alert-1\",\"message\":\"Approval was already resolved or belongs to an earlier runtime\"}\n";
+        let (refused, _) = answer_against(
+            snapshot_with(&scope, approval_ask(Some("t"), Some(pair))),
+            refused,
+            Button::Allow,
         );
         assert_eq!(
             refused.unwrap_err().to_string(),
             "Approval was already resolved or belongs to an earlier runtime"
         );
+    }
+
+    #[test]
+    fn an_alert_answer_sends_nothing_unless_the_snapshot_holds_its_exact_request() {
+        use crate::app::notifications::Button;
+        let scope = Scope {
+            project: "/w/ox".into(),
+            route: ox_desk_core::store::Route::CODEX_SUBSCRIPTION,
+        };
+        let pair = ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let cases = [
+            (
+                "the ask is absent",
+                snapshot_with(&scope, {
+                    let mut ask = approval_ask(Some("t"), Some(pair));
+                    ask.id = ox_desk_core::runtime::RequestId::Number(8);
+                    ask
+                }),
+            ),
+            (
+                "the ask belongs to another thread",
+                snapshot_with(&scope, approval_ask(Some("other"), Some(pair))),
+            ),
+            (
+                "the ask has no pair",
+                snapshot_with(&scope, approval_ask(Some("t"), None)),
+            ),
+            (
+                "the pair does not fit the choices",
+                snapshot_with(&scope, {
+                    let mut ask = approval_ask(Some("t"), Some(pair));
+                    ask.choices.push("Cancel".into());
+                    ask
+                }),
+            ),
+            (
+                "the scope is missing",
+                Server::Snapshot {
+                    cursor: ox_desk_core::host_protocol::Cursor {
+                        epoch: "e".into(),
+                        seq: 1,
+                    },
+                    scopes: vec![],
+                },
+            ),
+        ];
+        for (case, snapshot) in cases {
+            let (sent, frames) = answer_against(snapshot, "", Button::Allow);
+            assert!(sent.is_err(), "{case}");
+            assert_eq!(frames.len(), 1, "{case}: only the subscription is sent");
+            assert_eq!(frames[0]["type"], "subscribe", "{case}");
+        }
     }
 
     #[test]

@@ -262,6 +262,7 @@ impl Engine {
                             },
                             goal_reached: false,
                             detail: String::new(),
+                            approval: None,
                         }],
                     )?;
                 }

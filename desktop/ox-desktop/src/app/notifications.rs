@@ -8,11 +8,11 @@ use gpui::{App, AppContext as _, Context, Global, Window};
 use gpui::{SystemNotification, SystemNotificationAction};
 use ox_desk_core::{
     asks::LockScreenDecisions,
-    host_protocol::{Cursor, NotificationKind, Scope},
-    live_catalog::LockScreenAsk,
+    host_protocol::{ApprovalRef, Cursor, NotificationKind, Scope},
+    runtime::RequestId,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
@@ -272,7 +272,7 @@ mod tests {
         assert!(path.exists());
     }
 
-    fn notice_with(lock_screen: Option<LockScreenAsk>) -> Notice {
+    fn notice_with(approval: Option<ApprovalRef>) -> Notice {
         Notice {
             host_name: None,
             cursor: Cursor {
@@ -288,20 +288,23 @@ mod tests {
             kind: NotificationKind::Approval,
             goal_reached: false,
             detail: String::new(),
-            lock_screen,
+            approval,
+        }
+    }
+
+    fn approval(id: i64) -> ApprovalRef {
+        ApprovalRef {
+            id: RequestId::Number(id),
+            decisions: LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
         }
     }
 
     #[test]
     fn a_reply_is_taken_once_and_only_an_approval_with_a_pair_has_one() {
-        let pair = LockScreenAsk {
-            id: ox_desk_core::runtime::RequestId::Number(7),
-            token: "token".into(),
-            decisions: LockScreenDecisions {
-                allow_once: 0,
-                deny: 1,
-            },
-        };
+        let pair = approval(7);
         let mut notifications = Notifications::default();
         let tag = notifications
             .remember(&HostLink::Local, &notice_with(Some(pair.clone())))
@@ -319,6 +322,81 @@ mod tests {
         };
         let tag = notifications.remember(&HostLink::Local, &plain).unwrap();
         assert!(notifications.take_reply(&tag).is_none());
+    }
+
+    #[test]
+    fn two_approvals_on_one_thread_get_their_own_alerts_and_the_second_supersedes_the_first() {
+        let scope = notice_with(None).scope;
+        let mut notifications = Notifications::default();
+        let first = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(1))))
+            .unwrap();
+        let second = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(2))))
+            .unwrap();
+        assert_ne!(first, second, "each request has its own alert");
+        let replies: Vec<_> = notifications
+            .targets
+            .iter()
+            .filter_map(|(_, _, t)| t.reply.as_ref().map(|r| r.id.clone()))
+            .collect();
+        assert_eq!(replies, [RequestId::Number(1), RequestId::Number(2)]);
+
+        let gone = notifications.supersede(&None, &scope, "thread", &RequestId::Number(2));
+        assert_eq!(gone, vec![first.clone()]);
+        assert!(notifications.take_reply(&first).is_none());
+        assert!(notifications.take_reply(&second).is_some());
+        assert!(
+            notifications
+                .supersede(&None, &scope, "thread", &RequestId::Number(2))
+                .is_empty(),
+            "the current request keeps its alert"
+        );
+    }
+
+    #[test]
+    fn resolved_forgets_only_approval_alerts_of_threads_no_longer_waiting() {
+        let scope = notice_with(None).scope;
+        let other_scope = Scope {
+            project: "/b".into(),
+            ..scope.clone()
+        };
+        let mut notifications = Notifications::default();
+        let answered = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval(1))))
+            .unwrap();
+        let still_waiting = Notice {
+            thread: "kept".into(),
+            ..notice_with(Some(approval(2)))
+        };
+        let kept = notifications
+            .remember(&HostLink::Local, &still_waiting)
+            .unwrap();
+        let finished = Notice {
+            thread: "done".into(),
+            kind: NotificationKind::Finished,
+            ..notice_with(None)
+        };
+        let finished = notifications.remember(&HostLink::Local, &finished).unwrap();
+        let elsewhere = Notice {
+            scope: other_scope,
+            ..notice_with(Some(approval(3)))
+        };
+        let elsewhere = notifications
+            .remember(&HostLink::Local, &elsewhere)
+            .unwrap();
+        let waiting = HashSet::from(["kept".to_owned()]);
+
+        let gone = notifications.resolve(&None, &scope, &waiting);
+        assert_eq!(gone, vec![answered.clone()]);
+        assert!(notifications.take_reply(&answered).is_none());
+        assert!(notifications.take_reply(&kept).is_some());
+        let remaining: Vec<_> = notifications
+            .targets
+            .iter()
+            .map(|(tag, _, _)| tag.clone())
+            .collect();
+        assert_eq!(remaining, [kept, finished, elsewhere]);
     }
 
     #[test]
@@ -370,11 +448,11 @@ pub(crate) struct Notice {
     /// One bounded line from the host; shown only when `Settings::details` is on.
     pub detail: String,
     /// The approval an alert's buttons answer, when the host proved its pair.
-    pub lock_screen: Option<LockScreenAsk>,
+    pub approval: Option<ApprovalRef>,
 }
 /// What the user chose on an alert: its body, or one of its two buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Button {
+pub(crate) enum Button {
     Open,
     Allow,
     Deny,
@@ -386,7 +464,13 @@ struct Target {
     scope: Scope,
     thread: String,
     /// The approval the buttons answer. One click takes it, so it is sent once.
-    reply: Option<LockScreenAsk>,
+    reply: Option<ApprovalRef>,
+}
+type Host = Option<(String, String, String)>;
+/// The paired host an alert belongs to, or None for this computer.
+fn host_of(link: &HostLink) -> Host {
+    link.remote()
+        .map(|h| (h.id.clone(), h.origin.clone(), h.pairing_id().to_owned()))
 }
 #[derive(Default)]
 struct Notifications {
@@ -399,11 +483,13 @@ impl Global for Notifications {}
 impl Notifications {
     /// Independent sidebar and fleet subscriptions can observe the same event.
     fn remember(&mut self, link: &HostLink, notice: &Notice) -> Option<String> {
-        let host = link
-            .remote()
-            .map(|h| (h.id.clone(), h.origin.clone(), h.pairing_id().to_owned()));
+        let host = host_of(link);
         let mut hash = DefaultHasher::new();
         (&host, &notice.scope, &notice.thread, notice.kind as u8).hash(&mut hash);
+        // An approval alert belongs to its request, so two requests on one thread never share an alert.
+        if let Some(approval) = &notice.approval {
+            approval.id.hash(&mut hash);
+        }
         let tag = format!("ox-session-{:016x}", hash.finish());
         if let Some(index) = self.targets.iter().position(|(t, _, _)| t == &tag) {
             let (_, previous, _) = &self.targets[index];
@@ -428,22 +514,67 @@ impl Notifications {
                 link: link.clone(),
                 scope: notice.scope.clone(),
                 thread: notice.thread.clone(),
-                reply: notice.lock_screen.clone(),
+                reply: notice.approval.clone(),
             },
         ));
         Some(tag)
     }
     /// The alert's target and its approval. Taking it leaves the target in
     /// place, so a second click on the same alert finds nothing to answer.
-    fn take_reply(&mut self, tag: &str) -> Option<(Target, LockScreenAsk)> {
+    fn take_reply(&mut self, tag: &str) -> Option<(Target, ApprovalRef)> {
         let (_, _, target) = self.targets.iter_mut().find(|(key, _, _)| key == tag)?;
         let reply = target.reply.take()?;
         Some((target.clone(), reply))
     }
+    /// Remove the alerts matching `remove` and return their tags, so the caller can close them.
+    fn drop_where(&mut self, remove: impl Fn(&Target) -> bool) -> Vec<String> {
+        let mut tags = Vec::new();
+        self.targets.retain(|(tag, _, target)| {
+            let drop = remove(target);
+            if drop {
+                tags.push(tag.clone());
+            }
+            !drop
+        });
+        tags
+    }
+    /// Forget the approval alerts of `thread` that show a request other than `current`.
+    fn supersede(
+        &mut self,
+        host: &Host,
+        scope: &Scope,
+        thread: &str,
+        current: &RequestId,
+    ) -> Vec<String> {
+        self.drop_where(|t| {
+            t.host == *host
+                && t.scope == *scope
+                && t.thread == thread
+                && t.reply.as_ref().is_some_and(|r| &r.id != current)
+        })
+    }
+    /// Forget the approval alerts of `host` and `scope` whose thread is not in `waiting`.
+    fn resolve(&mut self, host: &Host, scope: &Scope, waiting: &HashSet<String>) -> Vec<String> {
+        self.drop_where(|t| {
+            t.host == *host
+                && t.scope == *scope
+                && t.reply.is_some()
+                && !waiting.contains(&t.thread)
+        })
+    }
+}
+
+/// Dismiss the approval alerts of `link`'s host and `scope` whose thread the host
+/// no longer reports as waiting: the request was answered or withdrawn elsewhere.
+pub(crate) fn resolved(link: &HostLink, scope: &Scope, waiting: &HashSet<String>, cx: &mut App) {
+    let tags = cx
+        .default_global::<Notifications>()
+        .resolve(&host_of(link), scope, waiting);
+    close_tags(cx, tags);
 }
 
 /// The answer an alert button sends: the exact allow-once or deny index.
-fn answer_index(button: Button, decisions: LockScreenDecisions) -> Option<usize> {
+pub(crate) fn answer_index(button: Button, decisions: LockScreenDecisions) -> Option<usize> {
     match button {
         Button::Allow => Some(decisions.allow_once),
         Button::Deny => Some(decisions.deny),
@@ -452,6 +583,19 @@ fn answer_index(button: Button, decisions: LockScreenDecisions) -> Option<usize>
 }
 impl Notice {
     pub(crate) fn show(&self, link: &HostLink, cx: &mut App) {
+        // A new approval makes the thread's earlier approval alerts stale, whether or not
+        // the window is active.
+        if self.kind == NotificationKind::Approval
+            && let Some(approval) = &self.approval
+        {
+            let tags = cx.default_global::<Notifications>().supersede(
+                &host_of(link),
+                &self.scope,
+                &self.thread,
+                &approval.id,
+            );
+            close_tags(cx, tags);
+        }
         let settings = *cx.default_global::<Settings>();
         let Some(event) = settings.headline(self.kind, self.goal_reached) else {
             return;
@@ -484,7 +628,7 @@ impl Notice {
         let body = lines.join("\n");
         let title = format!("{} · {event}", clean(host, 128));
         // Only an approval carries a pair, so an alert with the pair offers buttons.
-        let actions = settings.actions && self.lock_screen.is_some();
+        let actions = settings.actions && self.approval.is_some();
         #[cfg(target_os = "linux")]
         if let Some(sender) = &cx.default_global::<Notifications>().sender {
             // An approval or question waits for an answer; a finished turn expires.
@@ -663,17 +807,15 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
         let Some((target, reply)) = cx.default_global::<Notifications>().take_reply(tag) else {
             return;
         };
-        let Some(index) = answer_index(button, reply.decisions) else {
-            return;
-        };
         if !cx.default_global::<Settings>().actions || !is_paired(&target.host, cx) {
             open(tag, cx);
             return forget(cx, tag);
         }
+        // The host's own snapshot of the request supplies the token and the index.
         let answer = cx.background_spawn(async move {
             target
                 .link
-                .answer_ask(target.scope, reply.id, reply.token, index)
+                .answer_ask(target.scope, reply.id, &target.thread, button)
         });
         let open = open.clone();
         let tag = tag.to_owned();

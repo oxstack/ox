@@ -5081,6 +5081,7 @@ mod tests {
                         event: ox_desk_core::host_protocol::NotificationKind::Finished,
                         goal_reached: false,
                         detail: String::new(),
+                        approval: None,
                     },
                 ],
             )
@@ -5131,6 +5132,94 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Change::Transcript { .. }))
         );
+    }
+
+    #[test]
+    fn a_catalog_watcher_gets_an_approval_reference_and_never_the_asks() {
+        // The desktop shows an approval's buttons from the alert alone: the reference
+        // must survive the catalog filter, and the asks stay out of the watch stream.
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().to_owned(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: true,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let id = ox_desk_core::runtime::RequestId::Number(7);
+        let decisions = ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let ask = wire::AskView {
+            command: None,
+            id: id.clone(),
+            token: "token-7".into(),
+            thread: Some("t".into()),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run".into(),
+            detail: "cargo test".into(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            lock_screen: Some(decisions),
+        };
+        let approval = wire::ApprovalRef { id, decisions };
+        engine
+            .broadcast(
+                &scope,
+                vec![
+                    Change::Asks { asks: vec![ask] },
+                    Change::Notification {
+                        thread: "t".into(),
+                        title: "Run".into(),
+                        event: ox_desk_core::host_protocol::NotificationKind::Approval,
+                        goal_reached: false,
+                        detail: "cargo test".into(),
+                        approval: Some(approval.clone()),
+                    },
+                ],
+            )
+            .unwrap();
+        let packets: Vec<_> = frames.try_iter().collect();
+        let [packet] = packets.as_slice() else {
+            panic!("expected one catalog delta, got {}", packets.len());
+        };
+        let Server::Delta { changes, .. } = serde_json::from_slice(packet).unwrap() else {
+            panic!("expected a delta");
+        };
+        assert!(
+            changes.iter().all(|c| !matches!(c, Change::Asks { .. })),
+            "{changes:?}"
+        );
+        let carried: Vec<_> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Notification { approval, .. } => Some(approval.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carried, [Some(approval)]);
     }
 
     #[test]

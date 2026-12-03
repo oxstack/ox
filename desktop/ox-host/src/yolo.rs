@@ -121,6 +121,7 @@ pub(crate) fn merge(
                 event: NotificationKind::Approval,
                 goal_reached: false,
                 detail: String::new(),
+                approval: None,
             });
         }
     }

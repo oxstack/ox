@@ -385,7 +385,10 @@ impl Store {
                         } else {
                             (NotificationKind::Question, question_detail(ask))
                         };
-                        out.push(self.note(thread, event, false, detail));
+                        let approval = (event == NotificationKind::Approval)
+                            .then(|| approval_ref(ask))
+                            .flatten();
+                        out.push(self.note(thread, event, false, detail, approval));
                     }
                 }
                 state.asks = asks.clone();
@@ -478,6 +481,7 @@ impl Store {
                     event,
                     event == NotificationKind::Finished && t.finished_goal(),
                     text,
+                    None,
                 ));
             }
             if detail != previous.detail {
@@ -551,6 +555,7 @@ impl Store {
         event: NotificationKind,
         goal_reached: bool,
         detail: String,
+        approval: Option<ApprovalRef>,
     ) -> Change {
         let title = self
             .catalog_row(thread)
@@ -562,6 +567,7 @@ impl Store {
             event,
             goal_reached,
             detail,
+            approval,
         }
     }
 }
@@ -603,6 +609,18 @@ fn approval_detail(ask: &AskView) -> String {
             .collect::<Vec<_>>()
             .join(": "),
     )
+}
+
+/// The approval an alert of this ask answers: its id and the pair the host
+/// validated for it. Absent when the ask has no proven allow-once and deny pair.
+fn approval_ref(ask: &AskView) -> Option<ApprovalRef> {
+    let decisions = ask
+        .lock_screen?
+        .validate(ask.choices.len(), ask.questions.len())?;
+    Some(ApprovalRef {
+        id: ask.id.clone(),
+        decisions,
+    })
 }
 
 fn question_detail(ask: &AskView) -> String {
@@ -942,6 +960,80 @@ mod session_change_tests {
             store.host_snapshot(&scope).asks[0].lock_screen,
             None,
             "an out-of-bounds pair is never projected"
+        );
+    }
+
+    #[test]
+    fn a_new_approval_notice_names_its_request_only_with_a_proven_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            changed::Changed,
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let approvals = |store: &mut Store, lock_screen: Option<LockScreenDecisions>| {
+            store.asks.clear();
+            let mut state = store.host_snapshot(&scope);
+            store.asks.push(Ask {
+                command: None,
+                id: RequestId::Number(7),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Run command".into(),
+                detail: String::new(),
+                questions: vec![],
+                decisions: vec![
+                    Decision::new("Allow once", json!({})),
+                    Decision::new("Deny", json!({})),
+                ],
+                lock_screen,
+            });
+            store.changed.mark(Changed::ASK);
+            store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification {
+                        event: NotificationKind::Approval,
+                        approval,
+                        ..
+                    } => Some(approval),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            approvals(&mut store, Some(pair)),
+            [Some(ApprovalRef {
+                id: RequestId::Number(7),
+                decisions: pair,
+            })]
+        );
+        assert_eq!(
+            approvals(&mut store, None),
+            [None],
+            "an approval without a proven pair alerts without a reference"
         );
     }
 

@@ -4,10 +4,8 @@
 //! owns the ordering and fallback rules for catalog frames so both consumers
 //! observe identical semantics. It has no GPUI, socket or thread dependency:
 //! the caller keeps the connection, its reader loop and its reconnection policy.
-use crate::{
-    asks::LockScreenDecisions,
-    host_protocol::{AskView, Change, Cursor, NotificationKind, Scope, ScopeState, SessionView},
-    runtime::RequestId,
+use crate::host_protocol::{
+    ApprovalRef, AskView, Change, Cursor, NotificationKind, Scope, ScopeState, SessionView,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -40,18 +38,8 @@ pub struct NotificationNotice {
     pub goal_reached: bool,
     /// What the alert is about, as the host wrote it; empty when it said nothing.
     pub detail: String,
-    /// The one pending approval this alert raised, when the host proved its
-    /// allow-once and deny pair. Absent when the thread has several pending asks.
-    pub lock_screen: Option<LockScreenAsk>,
-}
-
-/// An approval a notification may answer in place: the host's request id, the
-/// approval token the host issued for it, and the exact decision indices.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LockScreenAsk {
-    pub id: RequestId,
-    pub token: String,
-    pub decisions: LockScreenDecisions,
+    /// The approval this alert is about, as the host sent it with the change.
+    pub approval: Option<ApprovalRef>,
 }
 
 /// Decode a `Server::Snapshot` and emit its events in protocol order.
@@ -100,15 +88,6 @@ pub fn decode_delta<E>(
     changes: Vec<Change>,
     mut emit: impl FnMut(LiveCatalogEvent) -> Result<(), E>,
 ) -> Result<(), E> {
-    // The host pushes an alert before the asks it raised, so the pair is looked up
-    // in the whole delta, not in the changes already decoded.
-    let asks = changes
-        .iter()
-        .find_map(|change| match change {
-            Change::Asks { asks } => Some(asks.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
     for change in changes {
         match change {
             Change::Notification {
@@ -117,21 +96,17 @@ pub fn decode_delta<E>(
                 event,
                 goal_reached,
                 detail,
-            } => {
-                let lock_screen = (event == NotificationKind::Approval)
-                    .then(|| lock_screen_for(&thread, &asks))
-                    .flatten();
-                emit(LiveCatalogEvent::Notice(NotificationNotice {
-                    cursor: cursor.clone(),
-                    scope: scope.clone(),
-                    thread,
-                    title,
-                    kind: event,
-                    goal_reached,
-                    detail,
-                    lock_screen,
-                }))?
-            }
+                approval,
+            } => emit(LiveCatalogEvent::Notice(NotificationNotice {
+                cursor: cursor.clone(),
+                scope: scope.clone(),
+                thread,
+                title,
+                kind: event,
+                goal_reached,
+                detail,
+                approval,
+            }))?,
             Change::Sessions { sessions } => {
                 emit(LiveCatalogEvent::Replace(scope.clone(), sessions))?
             }
@@ -177,31 +152,11 @@ fn waiting_threads_from_asks(asks: Vec<AskView>) -> HashSet<String> {
     asks.into_iter().filter_map(|ask| ask.thread).collect()
 }
 
-/// The approval an alert of `thread` may answer: the thread's only pending ask,
-/// and only with a pair the host validated and a token it issued.
-fn lock_screen_for(thread: &str, asks: &[AskView]) -> Option<LockScreenAsk> {
-    let mut pending = asks
-        .iter()
-        .filter(|ask| ask.thread.as_deref() == Some(thread));
-    let ask = pending.next()?;
-    if pending.next().is_some() || ask.token.is_empty() {
-        return None;
-    }
-    let decisions = ask
-        .lock_screen?
-        .validate(ask.choices.len(), ask.questions.len())?;
-    Some(LockScreenAsk {
-        id: ask.id.clone(),
-        token: ask.token.clone(),
-        decisions,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        asks::{LockScreenDecisions, Question},
+        asks::Question,
         host_protocol::{ScopeState, SessionView},
         runtime::{RequestId, Route},
     };
@@ -450,6 +405,7 @@ mod tests {
                 event: NotificationKind::Finished,
                 goal_reached: true,
                 detail: "All green".into(),
+                approval: None,
             }],
         );
         assert_eq!(
@@ -462,96 +418,37 @@ mod tests {
                 kind: NotificationKind::Finished,
                 goal_reached: true,
                 detail: "All green".into(),
-                lock_screen: None,
+                approval: None,
             })]
         );
     }
 
-    fn paired_ask(thread: &str, id: i64, choices: &[&str]) -> AskView {
-        AskView {
-            id: RequestId::Number(id),
-            token: format!("token-{id}"),
-            choices: choices.iter().map(|c| (*c).to_owned()).collect(),
-            lock_screen: Some(LockScreenDecisions {
+    #[test]
+    fn delta_notification_passes_its_approval_reference_through_unchanged() {
+        use crate::{asks::LockScreenDecisions, runtime::RequestId};
+        let approval = ApprovalRef {
+            id: RequestId::Number(7),
+            decisions: LockScreenDecisions {
                 allow_once: 0,
                 deny: 1,
-            }),
-            ..ask(Some(thread))
-        }
-    }
-
-    fn approval_delta(asks: Vec<AskView>) -> Vec<Change> {
-        vec![
-            Change::Notification {
+            },
+        };
+        let events = collect_delta(
+            scope("/a"),
+            cursor(1),
+            vec![Change::Notification {
                 thread: "t".into(),
                 title: "Run".into(),
                 event: NotificationKind::Approval,
                 goal_reached: false,
                 detail: "Run cargo test".into(),
-            },
-            Change::Asks { asks },
-        ]
-    }
-
-    fn notice_lock_screen(events: Vec<LiveCatalogEvent>) -> Option<LockScreenAsk> {
-        match events.into_iter().next() {
-            Some(LiveCatalogEvent::Notice(notice)) => notice.lock_screen,
-            other => panic!("expected a notice first, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_approval_alert_carries_the_pair_of_its_only_pending_ask() {
-        let events = collect_delta(
-            scope("/a"),
-            cursor(1),
-            approval_delta(vec![paired_ask("t", 7, &["Allow once", "Deny"])]),
+                approval: Some(approval.clone()),
+            }],
         );
-        assert_eq!(
-            notice_lock_screen(events),
-            Some(LockScreenAsk {
-                id: RequestId::Number(7),
-                token: "token-7".into(),
-                decisions: LockScreenDecisions {
-                    allow_once: 0,
-                    deny: 1,
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn an_approval_alert_attaches_nothing_when_its_thread_has_several_asks_or_no_pair() {
-        let two = approval_delta(vec![
-            paired_ask("t", 7, &["Allow once", "Deny"]),
-            paired_ask("t", 8, &["Allow once", "Deny"]),
-        ]);
-        assert_eq!(
-            notice_lock_screen(collect_delta(scope("/a"), cursor(1), two)),
-            None
-        );
-        let unpaired = approval_delta(vec![AskView {
-            lock_screen: None,
-            ..paired_ask("t", 7, &["Allow once", "Deny"])
-        }]);
-        assert_eq!(
-            notice_lock_screen(collect_delta(scope("/a"), cursor(1), unpaired)),
-            None
-        );
-        // A pair the choices do not prove (a third choice) is not trusted either.
-        let three = approval_delta(vec![paired_ask("t", 7, &["Allow once", "Deny", "Other"])]);
-        assert_eq!(
-            notice_lock_screen(collect_delta(scope("/a"), cursor(1), three)),
-            None
-        );
-        let empty_token = approval_delta(vec![AskView {
-            token: String::new(),
-            ..paired_ask("t", 7, &["Allow once", "Deny"])
-        }]);
-        assert_eq!(
-            notice_lock_screen(collect_delta(scope("/a"), cursor(1), empty_token)),
-            None
-        );
+        let [LiveCatalogEvent::Notice(notice)] = events.as_slice() else {
+            panic!("expected one notice, got {events:?}");
+        };
+        assert_eq!(notice.approval, Some(approval));
     }
 
     #[test]

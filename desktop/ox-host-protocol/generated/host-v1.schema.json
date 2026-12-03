@@ -689,6 +689,22 @@
         }
       ]
     },
+    "ApprovalRef": {
+      "description": "The approval an alert answers: the host's request id and the exact decision\nindices it proved. The approval token is never sent in a notification; a\nclient fetches it from the catalog when the user presses a button.",
+      "properties": {
+        "decisions": {
+          "$ref": "#/$defs/LockScreenDecisions"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "id",
+        "decisions"
+      ],
+      "type": "object"
+    },
     "AskView": {
       "properties": {
         "choice_details": {
@@ -829,6 +845,17 @@
       "oneOf": [
         {
           "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The approval this alert is about, when the host proved its pair. The\nalert answers exactly this request; it carries no token."
+            },
             "detail": {
               "description": "One bounded line saying what the alert is about: the request, the\nquestion, the error, or the end of the reply. Empty when the host has\nnothing to say. Phone push payloads never carry it.",
               "type": "string"
