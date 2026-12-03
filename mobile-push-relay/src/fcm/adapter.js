@@ -7,7 +7,6 @@ import {
   FCM_INVALID_TOKEN_REASONS,
   FCM_TRANSIENT_REASONS,
 } from '../reasons.js';
-import { sessionRefSuffix } from '../values.js';
 
 const PROJECT_ID = /^[a-z0-9][a-z0-9.:-]{2,127}$/;
 const MAX_PAYLOAD_BYTES = 4096;
@@ -53,24 +52,20 @@ export function buildFcmMessage({ routingToken, approvalRef, pairingHint, ttlSec
  * reference suffix a tap looks up and the required pairing hint. It carries no
  * approval reference and nothing supplied by the host.
  */
-export function buildFcmSessionMessage({
+function buildFcmSessionMessage({
   routingToken,
   kind,
-  eventRef,
   sessionRef,
   pairingHint,
   ttlSeconds,
   targetField = 'token',
 }) {
   const { title, body } = SESSION_COPY[kind];
-  // `eventRef` is the host's full `s1_` reference; `sessionRef` is the checked
-  // suffix the adapter already extracted.
-  const ref = sessionRef ?? sessionRefSuffix(eventRef) ?? eventRef;
   return {
     message: {
       [targetField === 'fid' ? 'fid' : 'token']: routingToken,
       notification: { title, body },
-      data: { kind, session_ref: ref, pairing_hint: pairingHint },
+      data: { kind, session_ref: sessionRef, pairing_hint: pairingHint },
       android: {
         priority: 'high',
         ttl: `${ttlSeconds}s`,
@@ -125,56 +120,11 @@ export class FcmPushAdapter {
     this.#now = now;
   }
 
-  /**
-   * @param {{ routingToken: string, approvalRef: string, expiresAt: Date|number, pairingHint?: string }} request
-   */
   async send(request) {
-    // An explicitly typed request is a session alert; the approval path stays
-    // exactly the request shape the dispatcher sends today.
-    if (isSessionRequest(request)) return this.sendSession(request);
-    const parsed = readApprovalRequest(request);
-    return this.#deliver({
-      expiresAtMs: parsed.expiresAtMs,
-      message: {
-        routingToken: parsed.routingToken,
-        approvalRef: parsed.approvalRef,
-        pairingHint: parsed.pairingHint,
-        targetField: this.#targetField,
-      },
-      build: buildFcmMessage,
-    });
-  }
-
-  /**
-   * Deliver one explicitly typed finished, failed or goal_reached session
-   * alert. The request is validated before an access token is fetched or a
-   * transport is called, and the same expiry, size and response handling as
-   * an approval applies.
-   *
-   * @param {{
-   *   routingToken: string,
-   *   kind: 'finished'|'failed'|'goal_reached',
-   *   eventRef: string,
-   *   expiresAt: Date|number,
-   *   pairingHint: string,
-   * }} request
-   */
-  async sendSession(request) {
-    const parsed = readSessionRequest(request);
-    return this.#deliver({
-      expiresAtMs: parsed.expiresAtMs,
-      message: {
-        routingToken: parsed.routingToken,
-        kind: parsed.kind,
-        sessionRef: parsed.sessionRef,
-        pairingHint: parsed.pairingHint,
-        targetField: this.#targetField,
-      },
-      build: buildFcmSessionMessage,
-    });
-  }
-
-  async #deliver({ expiresAtMs, message, build }) {
+    const session = request !== null && typeof request === 'object' && Object.hasOwn(request, 'kind');
+    const { expiresAtMs, ...fields } = session ? readSessionRequest(request) : readApprovalRequest(request);
+    const message = { ...fields, targetField: this.#targetField };
+    const build = session ? buildFcmSessionMessage : buildFcmMessage;
     if (expiresAtMs <= this.#now()) return expired('fcm');
 
     // The ttl string only shrinks with the real value, so this probe is an
@@ -240,11 +190,6 @@ export class FcmPushAdapter {
     }
     return accessToken;
   }
-}
-
-function isSessionRequest(input) {
-  return input !== null && typeof input === 'object' && !Array.isArray(input) &&
-    Object.hasOwn(input, 'kind');
 }
 
 /**

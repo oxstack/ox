@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SESSION_COPY } from '../src/copy.js';
 import { InvalidInputError, TransportError } from '../src/errors.js';
-import { FcmPushAdapter, buildFcmSessionMessage } from '../src/fcm/adapter.js';
+import { FcmPushAdapter } from '../src/fcm/adapter.js';
 import { Status } from '../src/outcome.js';
 import {
   APPROVAL_REF,
@@ -42,7 +42,7 @@ function sessionRequest(overrides = {}) {
 for (const kind of Object.keys(SESSION_COPY)) {
   test(`sends the fixed ${kind} copy and exactly the session data`, async () => {
     const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
-    const outcome = await adapter(transport).sendSession(sessionRequest({ kind }));
+    const outcome = await adapter(transport).send(sessionRequest({ kind }));
 
     assert.deepEqual({ ...outcome }, { provider: 'fcm', status: Status.DELIVERED });
     const [call] = transport.calls;
@@ -72,7 +72,7 @@ test('sends a session to a Firebase installation id', async () => {
   const installationId = 'c123456789AbCDef_-mnoP';
   const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
   const outcome = await adapter(transport, { targetField: 'fid' })
-    .sendSession(sessionRequest({ routingToken: installationId, kind: 'goal_reached' }));
+    .send(sessionRequest({ routingToken: installationId, kind: 'goal_reached' }));
 
   assert.equal(outcome.status, Status.DELIVERED);
   const message = JSON.parse(transport.calls[0].body).message;
@@ -83,32 +83,6 @@ test('sends a session to a Firebase installation id', async () => {
     session_ref: SESSION_REF_SUFFIX,
     pairing_hint: PAIRING_HINT,
   });
-});
-
-test('send routes an explicitly typed request and the builder renders the full reference', async () => {
-  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
-  const outcome = await adapter(transport).send(sessionRequest({ kind: 'failed' }));
-
-  assert.equal(outcome.status, Status.DELIVERED);
-  assert.deepEqual(JSON.parse(transport.calls[0].body).message.data, {
-    kind: 'failed',
-    session_ref: SESSION_REF_SUFFIX,
-    pairing_hint: PAIRING_HINT,
-  });
-  assert.deepEqual(
-    buildFcmSessionMessage({
-      routingToken: DEVICE_TOKEN,
-      kind: 'finished',
-      eventRef: SESSION_REF,
-      pairingHint: PAIRING_HINT,
-      ttlSeconds: 5,
-    }).message.data,
-    {
-      kind: 'finished',
-      session_ref: SESSION_REF_SUFFIX,
-      pairing_hint: PAIRING_HINT,
-    },
-  );
 });
 
 test('rejects bad kinds, references, hints and custom copy before a token or transport', async () => {
@@ -147,7 +121,7 @@ test('rejects bad kinds, references, hints and custom copy before a token or tra
   });
   for (const [request, field] of bad) {
     await assert.rejects(
-      push.sendSession(request),
+      push.send(request),
       (error) => error instanceof InvalidInputError && error.field === field,
       JSON.stringify(request),
     );
@@ -164,7 +138,7 @@ test('does not send an expired session or ask for a token', async () => {
       asked += 1;
       return ACCESS_TOKEN;
     },
-  }).sendSession(sessionRequest({ expiresAt: NOW - 1 }));
+  }).send(sessionRequest({ expiresAt: NOW - 1 }));
 
   assert.deepEqual({ ...outcome }, {
     provider: 'fcm',
@@ -183,7 +157,7 @@ test('refuses an oversized session payload before asking for an access token', a
       asked += 1;
       return ACCESS_TOKEN;
     },
-  }).sendSession(sessionRequest({ routingToken: 'a'.repeat(4096) }));
+  }).send(sessionRequest({ routingToken: 'a'.repeat(4096) }));
 
   assert.deepEqual({ ...outcome }, {
     provider: 'fcm',
@@ -196,7 +170,7 @@ test('refuses an oversized session payload before asking for an access token', a
 
 test('bounds the session ttl and timeout by the expiry', async () => {
   const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
-  await adapter(transport).sendSession(sessionRequest({ expiresAt: NOW + 4_000 }));
+  await adapter(transport).send(sessionRequest({ expiresAt: NOW + 4_000 }));
 
   assert.equal(JSON.parse(transport.calls[0].body).message.android.ttl, '4s');
   assert.equal(transport.calls[0].timeoutMs, 4_000);
@@ -222,11 +196,11 @@ test('classifies a provider answer for a session like any FCM alert', async () =
   ]);
   const push = adapter(transport);
 
-  const invalid = await push.sendSession(sessionRequest());
+  const invalid = await push.send(sessionRequest());
   assert.equal(invalid.status, Status.INVALID_TOKEN);
   assert.equal(invalid.reason, 'UNREGISTERED');
 
-  const offline = await push.sendSession(sessionRequest({ kind: 'failed' }));
+  const offline = await push.send(sessionRequest({ kind: 'failed' }));
   assert.deepEqual({ ...offline }, {
     provider: 'fcm',
     status: Status.TRANSIENT,
