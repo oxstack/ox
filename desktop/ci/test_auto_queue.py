@@ -19,7 +19,9 @@ fail="$(cat "$dir/fail" 2>/dev/null || true)"
 case "$*" in
     *"pr checks"*) echo '[{"name":"OX merge check","bucket":"pass","link":"https://github.com/o/r/actions/runs/123/job/456"}]'; exit 0 ;;
     *enqueuePullRequest*) echo "$*" >> "$dir/calls"; exit 0 ;;
-    *dequeuePullRequest*) echo "$*" >> "$dir/calls"; [ "$fail" = dequeue ] || rm -f "$dir/queued"; exit 0 ;;
+    *dequeuePullRequest*) echo "$*" >> "$dir/calls"; [ "$fail" = dequeue ] || rm -f "$dir/queued"
+        [ "$fail" = github-first ] && exit 1
+        if [ -f "$dir/after-dequeue.json" ]; then cp "$dir/after-dequeue.json" "$dir/timeline.json"; fi; exit 0 ;;
     *mergeQueueEntry*) if [ -f "$dir/queued" ]; then echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":{"id":"entry"}}}}'; else echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":null}}}'; fi; exit 0 ;;
     *"/actions/workflows/ci.yml/runs"*) cat "$dir/runs.json"; exit 0 ;;
     *REMOVED_FROM_MERGE_QUEUE_EVENT*) cat "$dir/timeline.json"; exit 0 ;;
@@ -58,7 +60,7 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
                event=None, reason=None, queued=False, consent=True, run_head=HEAD, latest_run_id=123,
-               removed_at=None, earlier_run=None):
+               removed_at=None, earlier_run=None, dequeued_at=None):
         base = {"node_id": "PR_38", "auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
                 "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
@@ -83,6 +85,9 @@ class AutoQueue(unittest.TestCase):
             (tmp / "runs.json").write_text(json.dumps({"workflow_runs": [*runs, latest_run]}))
             nodes = [{"createdAt": removed_at}] if removed_at else []
             (tmp / "timeline.json").write_text(json.dumps({"data": {"node": {"timelineItems": {"nodes": nodes}}}}))
+            if dequeued_at:
+                (tmp / "after-dequeue.json").write_text(json.dumps(
+                    {"data": {"node": {"timelineItems": {"nodes": [{"createdAt": dequeued_at}]}}}}))
             if queued:
                 (tmp / "queued").touch()
             if fail:
@@ -100,7 +105,9 @@ class AutoQueue(unittest.TestCase):
             if reason:
                 env["AUTO_QUEUE_REASON"] = reason
             run = subprocess.run(["bash", str(SCRIPT), "38"], env=env, capture_output=True, text=True)
-            self.assertEqual(run.returncode, 1 if fail or (pull or {}).get("auto_merge") else 0, run.stderr)
+            # GitHub removing the entry first is not a fault: the hold is confirmed and the run passes.
+            failed = (fail and fail != "github-first") or (pull or {}).get("auto_merge")
+            self.assertEqual(run.returncode, 1 if failed else 0, run.stderr)
             calls = (tmp / "calls").read_text() if (tmp / "calls").exists() else ""
             return run.stdout.strip(), calls
 
@@ -339,6 +346,34 @@ class AutoQueue(unittest.TestCase):
         _, calls = self.decide(consent=False, comments=[review, {"user": {"login": "someone", "type": "User"},
                                                                   "body": f"/queue {HEAD}{signed}"}])
         self.assertNotIn("enqueuePullRequest", calls)
+
+    def test_this_scripts_own_removal_does_not_end_the_request(self):
+        # Seen on #388: queued by hand while the security review was missing, removed by this
+        # script, then asked for a second /queue once the reviews were in. GitHub recorded that
+        # removal as reason "manual" by the maintainer's account, the same as a removal by hand.
+        waiting = [{"user": BOT_USER, "body": summary(HEAD, "completed", security=None)}]
+        out, calls = self.decide(comments=waiting, queued=True, dequeued_at="2026-11-27T12:03:00Z")
+        self.assertIn("dequeuePullRequest", calls)
+        self.assertIn("<!-- ox-auto-queue-removed 2026-11-27T12:03:00Z -->", calls)
+
+        def status(removed):
+            return {"user": {"login": "maintainer", "type": "User"},
+                    "body": f"<!-- ox-auto-queue -->\n**Not in line to merge yet:** x.\n<!-- ox-auto-queue-removed {removed} -->"}
+        reviewed = {"user": BOT_USER, "body": summary(HEAD, "completed")}
+        _, calls = self.decide(comments=[reviewed, status("2026-11-27T12:03:00Z")], removed_at="2026-11-27T12:03:00Z")
+        self.assertIn("enqueuePullRequest", calls)
+        # A later removal, by GitHub for failed checks or by the maintainer, still ends it.
+        _, calls = self.decide(comments=[reviewed, status("2026-11-27T12:03:00Z")], removed_at="2026-11-27T12:05:00Z")
+        self.assertNotIn("enqueuePullRequest", calls)
+        # Someone else's comment cannot claim a removal as the script's own.
+        forged = dict(status("2026-11-27T12:03:00Z"), user={"login": "someone", "type": "User"})
+        _, calls = self.decide(comments=[reviewed, forged], removed_at="2026-11-27T12:03:00Z")
+        self.assertNotIn("enqueuePullRequest", calls)
+
+    def test_a_removal_github_made_first_is_not_recorded_as_this_scripts(self):
+        waiting = [{"user": BOT_USER, "body": summary(HEAD, "completed", security=None)}]
+        out, calls = self.decide(comments=waiting, queued=True, fail="github-first", dequeued_at="2026-11-27T12:03:00Z")
+        self.assertNotIn("ox-auto-queue-removed", calls)
 
     def test_a_held_pr_is_removed_from_the_queue_and_reread(self):
         for fail in (None, "dequeue"):

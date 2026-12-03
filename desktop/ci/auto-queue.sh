@@ -46,6 +46,16 @@ reviewer='chatgpt-codex-connector'
 # this shell, not in a command substitution, so the commit it judged is the
 # commit the merge request is bound to.
 decision=''
+marker='<!-- ox-auto-queue -->'
+# When this script last took the pull request out of the queue itself, as
+# GitHub dated that removal. Kept in the status comment between runs.
+own_removal=''
+# Prints when the pull request was last removed from the merge queue, or nothing.
+last_removal() {
+    gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{
+        timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{createdAt}}}}}}' |
+        jq -er '.data.node.timelineItems.nodes | if type == "array" then (last.createdAt // "") else error("missing timeline") end'
+}
 head=''
 head_ref=''
 node=''
@@ -86,12 +96,19 @@ decide() {
         decision="hold: awaiting /queue ${head} from the maintainer"; return
     fi
     intent=yes
-    if ! removed_at=$(gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{
-        timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{createdAt}}}}}}' |
-        jq -er '.data.node.timelineItems.nodes | if type == "array" then (last.createdAt // "") else error("missing timeline") end'); then
+    if ! removed_at=$(last_removal); then
         decision="hold: could not read the queue history"; return
     fi
-    if [ -n "${removed_at}" ] && [[ "${consent}" < "${removed_at}" || "${consent}" == "${removed_at}" ]]; then
+    # A removal by GitHub (failed checks) or by the maintainer ends the
+    # request. This script's own removal of a held pull request does not: the
+    # hold is what it was waiting on, and on 2026-12-03 that removal left #388
+    # asking for a second /queue once its reviews had arrived. GitHub records
+    # both kinds as "manual" by the same account, so the script notes its own.
+    own_removal=$(jq -r --arg who "${maintainer}" --arg marker "${marker}" \
+        '[.[] | select(.login == $who and (.body | startswith($marker)))] | last // empty | .body' <<< "${comments}" |
+        sed -n 's/^<!-- ox-auto-queue-removed \([0-9TZ:-]*\) -->$/\1/p' | tail -n 1)
+    if [ -n "${removed_at}" ] && [ "${removed_at}" != "${own_removal}" ] &&
+        [[ "${consent}" < "${removed_at}" || "${consent}" == "${removed_at}" ]]; then
         decision="hold: previous queue request expired after removal; send /queue ${head} to retry"; return
     fi
     # Only the default branch has required checks and the merge queue. A pull
@@ -200,8 +217,13 @@ if [[ "${decision}" == hold:* ]]; then
     node=$(jq -er '.node_id' <<< "${pr}")
     entry=$(queue_entry)
     if [ "${entry}" != none ]; then
-        gh api graphql -f id="${node}" -f query='mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}' >/dev/null ||
+        # Only a removal this script made counts as its own: if GitHub got
+        # there first the mutation fails and the removal stays GitHub's.
+        if gh api graphql -f id="${node}" -f query='mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}' >/dev/null; then
+            own_removal=$(last_removal) || own_removal=''
+        else
             echo "::warning::Checking whether GitHub already removed the queue entry" >&2
+        fi
     fi
     # A missing field, failed read or concurrent merge cannot confirm a hold.
     pr=$(gh api "repos/${repo}/pulls/${number}")
@@ -214,7 +236,6 @@ fi
 
 # One comment that says where the pull request stands, written when it first
 # has something to say and edited only when that changes.
-marker='<!-- ox-auto-queue -->'
 status=''
 if [ -n "${removed}" ]; then
     status="**${removed}.** The run that tested it on top of \`main\` is in this pull request's checks: read the failed job there. After investigating the failed check, send a fresh \`/queue ${head}\` to retry this head."
@@ -232,6 +253,10 @@ fi
 if [ -n "${status}" ] && [ -n "${comments}" ]; then
     status="${marker}
 ${status}"
+    if [ -n "${own_removal}" ]; then
+        status="${status}
+<!-- ox-auto-queue-removed ${own_removal} -->"
+    fi
     previous="$(jq -r --arg who "${maintainer}" --arg marker "${marker}" \
         '[.[] | select(.login == $who and (.body | startswith($marker)))] | last // empty | "\(.id)\t\(.body | @base64)"' <<< "${comments}")"
     if [ -z "${previous}" ]; then

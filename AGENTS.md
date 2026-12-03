@@ -177,7 +177,8 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
    Compare the failure with the PR run to see whether it came from the PR
    itself or its interaction with earlier changes. GitHub rebuilds affected
    candidates on the surviving base. A new push or an explicit queue
-   removal expires the old request. After resolving the cause, post a fresh
+   removal expires the old request. The merge gate's own removal of a
+   pull request it is holding does not: it returns when the hold clears. After resolving the cause, post a fresh
    command for the current head. [Queue timing and verification](docs/verification.md#how-releases-are-published)
 
 ## Stacked pull requests
