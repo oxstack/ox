@@ -12,12 +12,12 @@ import {
   DEFAULT_MAX_NOTIFICATION_LIFETIME_MS,
   MAX_BODY_BYTES_CEILING,
 } from '../src/http/host-api.js';
-import { Provider } from '../src/store/relay-store.js';
+import { DeliveryKind, EnqueueStatus, Provider } from '../src/store/relay-store.js';
 import {
   MAX_OPERATION_LIFETIME_MS,
   SqliteRelayStore,
 } from '../src/store/sqlite-store.js';
-import { PAIRING_HINT } from './helpers.js';
+import { PAIRING_HINT, PAIRING_HINT_INSTALLATION } from './helpers.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const HOST_A = 'host-alpha';
@@ -29,6 +29,10 @@ const CONTENT_TYPE = 'application/json';
 
 function eventRef(label) {
   return `${label}-${'e'.repeat(20)}`;
+}
+
+function sessionRef(seed) {
+  return `s1_${Buffer.alloc(32, seed).toString('base64url')}`;
 }
 
 function authHeaders(credential, extra = {}) {
@@ -265,6 +269,118 @@ test('native enqueue accepts the current registration version only', async (t) =
   assert.deepEqual((await notify(2)).json, { status: 'duplicate' });
 });
 
+test('queues typed FCM session kinds and leaves absence as approval', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 10 });
+  const { call } = await ws.start({ providers: ['fcm'] });
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+
+  const registered = await register({ call }, credential, registerBody({
+    installationId,
+    provider: Provider.FCM,
+    routingToken: `fcm:${'c'.repeat(40)}`,
+  }));
+  assert.equal(registered.status, 200);
+  assert.deepEqual(registered.json, { status: 'registered' });
+
+  const refs = new Map();
+  for (const kind of ['finished', 'failed', 'goal_reached']) {
+    const ref = sessionRef(kind.length);
+    refs.set(kind, ref);
+    const body = notifyBody({ installationId, eventRef: ref, kind });
+    const queued = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body,
+    });
+    assert.equal(queued.status, 202, kind);
+    assert.deepEqual(queued.json, { status: 'queued' });
+    const duplicate = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body,
+    });
+    assert.deepEqual(duplicate.json, { status: 'duplicate' });
+  }
+
+  // The legacy body has no kind field and still becomes an approval.
+  const approvalRef = eventRef('legacy-approval');
+  const approval = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: approvalRef }),
+  });
+  assert.equal(approval.status, 202);
+
+  const leases = await ws.store.claimDeliveries({ limit: 10 });
+  assert.equal(leases.length, 4);
+  const byRef = new Map(leases.map((lease) => [lease.eventRef, lease]));
+  for (const [kind, ref] of refs) {
+    assert.equal(byRef.get(ref).kind, kind);
+    assert.equal(byRef.get(ref).provider, Provider.FCM);
+  }
+  assert.equal(byRef.get(approvalRef).kind, DeliveryKind.APPROVAL);
+});
+
+test('refuses a typed session for an APNs installation without queueing it', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 1 });
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+  await register({ call }, credential, registerBody({ installationId }));
+
+  const refused = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: sessionRef(1), kind: 'finished' }),
+  });
+  assert.equal(refused.status, 422);
+  assert.deepEqual(refused.json, { error: 'kind_unavailable' });
+  assert.deepEqual(await ws.store.claimDeliveries(), []);
+
+  // The refusal did not consume the host's only enqueue slot.
+  const approval = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({ installationId, eventRef: eventRef('after-session') }),
+  });
+  assert.equal(approval.status, 202);
+  assert.deepEqual(approval.json, { status: 'queued' });
+});
+
+test('rejects unknown kinds and non-canonical session values before queueing', async (t) => {
+  const ws = workspace(t, { enqueueLimit: 10 });
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const installationId = PAIRING_HINT_INSTALLATION;
+  const body = (overrides) => notifyBody({ installationId, ...overrides });
+
+  const bad = [
+    body({ kind: 'approval', eventRef: sessionRef(2) }),
+    body({ kind: 'question', eventRef: sessionRef(2) }),
+    body({ kind: 5, eventRef: sessionRef(2) }),
+    body({ kind: null, eventRef: sessionRef(2) }),
+    body({ kind: 'finished', eventRef: eventRef('not-a-session') }),
+    body({ kind: 'finished', installationId: INSTALLATION, eventRef: sessionRef(2) }),
+  ];
+  for (const payload of bad) {
+    const answer = await call({
+      method: 'POST',
+      path: '/v1/notifications',
+      headers: authHeaders(credential),
+      body: payload,
+    });
+    assert.equal(answer.status, 400, payload);
+    assert.deepEqual(answer.json, { error: 'bad_request' });
+  }
+  assert.deepEqual(await ws.store.claimDeliveries(), []);
+});
+
 test('registers, queues and deduplicates through the loopback handler', async (t) => {
   const ws = workspace(t);
   const { call } = await ws.start();
@@ -352,6 +468,90 @@ test('accepts both providers by default and narrows to an explicit provider set'
     (await register({ call: apnsOnly.call }, ws.credentials.a)).status,
     200,
   );
+});
+
+test('reports session alert readiness from the configured provider set', async (t) => {
+  const ws = workspace(t);
+  const read = (instance) => instance.call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    // No content type and no body: this route is a plain authenticated read.
+    headers: { authorization: `Bearer ${ws.credentials.a}` },
+  });
+
+  // A standalone handler defaults to both providers, so FCM session alerts
+  // are available. The answer is exactly the fixed capability object.
+  const both = await ws.start();
+  const withFcm = await read(both);
+  assert.equal(withFcm.status, 200);
+  assert.equal(withFcm.text, '{"sessionAlerts":1}');
+  assert.deepEqual(withFcm.json, { sessionAlerts: 1 });
+  assert.equal(withFcm.headers['cache-control'], 'no-store');
+  assert.equal(withFcm.headers['content-type'], 'application/json; charset=utf-8');
+  // The response is fixed JSON: no credential, host id or token can fit in it.
+  assert.ok(!withFcm.text.includes(ws.credentials.a));
+  assert.ok(!withFcm.text.includes('host-alpha'));
+
+  const apnsOnly = await ws.start({ providers: ['apns'] });
+  const withoutFcm = await read(apnsOnly);
+  assert.equal(withoutFcm.status, 200);
+  assert.equal(withoutFcm.text, '{"sessionAlerts":0}');
+  assert.deepEqual(withoutFcm.json, { sessionAlerts: 0 });
+  assert.equal(withoutFcm.headers['cache-control'], 'no-store');
+
+  // An FCM-only deployment reports the same readiness as one with both.
+  const fcmOnly = await ws.start({ providers: ['fcm'] });
+  assert.deepEqual((await read(fcmOnly)).json, { sessionAlerts: 1 });
+});
+
+test('guards the capability read with auth, the exact path and GET only', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const authorization = { authorization: `Bearer ${ws.credentials.a}` };
+
+  const unauthenticated = await call({ method: 'GET', path: '/v1/capabilities' });
+  assert.equal(unauthenticated.status, 401);
+  assert.deepEqual(unauthenticated.json, { error: 'unauthorized' });
+  assert.equal(unauthenticated.headers['www-authenticate'], 'Bearer');
+  assert.equal(unauthenticated.headers['cache-control'], 'no-store');
+
+  const unknown = await call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    headers: { authorization: `Bearer ${ws.credentials.unknown}` },
+  });
+  assert.equal(unknown.status, 401);
+  assert.deepEqual(unknown.json, { error: 'unauthorized' });
+
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const answer = await call({ method, path: '/v1/capabilities', headers: authorization });
+    assert.equal(answer.status, 405, method);
+    assert.deepEqual(answer.json, { error: 'method_not_allowed' });
+    assert.equal(answer.headers.allow, 'GET');
+    assert.equal(answer.headers['cache-control'], 'no-store');
+  }
+
+  for (const path of [
+    '/v1/capability',
+    '/v1/capabilities/',
+    '/v1/capabilities?x=1',
+    '/v1/capabilities#fragment',
+    '/v1/capabilities%2F',
+  ]) {
+    const answer = await call({ method: 'GET', path, headers: authorization });
+    assert.equal(answer.status, 404, path);
+    assert.deepEqual(answer.json, { error: 'not_found' });
+  }
+
+  // A non-JSON request content type is not the contract here; the route reads
+  // no body, so it neither requires nor refuses one.
+  const plain = await call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    headers: { ...authorization, 'content-type': 'text/plain' },
+  });
+  assert.equal(plain.status, 200);
+  assert.deepEqual(plain.json, { sessionAlerts: 1 });
 });
 
 test('rejects an expired event and an expiry past the configured bound', async (t) => {
@@ -1032,6 +1232,100 @@ test('versioned registration echoes the version and rejects reordering', async (
     assert.ok(!answer.text.includes(HOST_A));
     assert.ok(!answer.text.includes(INSTALLATION));
   }
+});
+
+test('records approval actions only for a canonical versioned FCM registration', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const fcmToken = `fcm:${'c'.repeat(40)}`;
+  const body = (overrides = {}) =>
+    versionedRegisterBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+      ...overrides,
+    });
+
+  // The capability needs the ordering envelope, FCM and a canonical id.
+  for (const request of [
+    registerBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+    }),
+    body({ provider: Provider.APNS }),
+    versionedRegisterBody({
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+    }),
+    body({ approvalActions: 'true' }),
+  ]) {
+    const refused = await register({ call }, credential, request);
+    assert.equal(refused.status, 400, request);
+    assert.deepEqual(refused.json, { error: 'bad_request' });
+  }
+
+  const registered = await register({ call }, credential, body());
+  assert.equal(registered.status, 200);
+  // The capability is stored, never echoed, and adds no field to the wire.
+  assert.deepEqual(registered.json, { status: 'registered', version: 1 });
+  assert.ok(!registered.text.includes(PAIRING_HINT_INSTALLATION));
+  assert.ok(!registered.text.includes(fcmToken));
+
+  // Omitted is false, so the same version without the capability is a
+  // different operation and shares the fixed stale answer.
+  const downgraded = await register(
+    { call },
+    credential,
+    body({ approvalActions: false }),
+  );
+  assert.equal(downgraded.status, 409);
+  assert.deepEqual(downgraded.json, { error: 'stale' });
+  const omitted = await register(
+    { call },
+    credential,
+    body({ approvalActions: undefined }),
+  );
+  assert.equal(omitted.status, 409);
+  assert.deepEqual(omitted.json, { error: 'stale' });
+
+  // A newer version may change the capability; the success body is unchanged.
+  const legacy = await register(
+    { call },
+    credential,
+    body({ version: 2, approvalActions: false }),
+  );
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(legacy.json, { status: 'registered', version: 2 });
+
+  // The downgrade invalidated the old generation: its version is stale even
+  // though its installation row is still active.
+  const stale = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      registrationVersion: 1,
+    }),
+  });
+  assert.equal(stale.status, 409);
+  assert.deepEqual(stale.json, { error: 'stale' });
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      registrationVersion: 2,
+    }),
+  });
+  assert.equal(queued.status, 202);
+  assert.deepEqual(queued.json, { status: 'queued' });
 });
 
 test('versioned revoke of a missing installation records a tombstone', async (t) => {

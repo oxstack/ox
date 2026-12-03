@@ -45,6 +45,10 @@ test('rejects an extra field without echoing its name', () => {
   );
 });
 
+test('the default approval parser rejects the FCM-only action selection', () => {
+  rejects(approvalRequest({ approvalActions: true }), 'field');
+});
+
 test('rejects a malformed routing token without echoing it', () => {
   assert.throws(
     () => readApprovalRequest(approvalRequest({ routingToken: 'has space' })),

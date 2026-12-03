@@ -92,6 +92,7 @@ test('rejects bad kinds, references, hints and custom copy before a token or tra
     [sessionRequest({ kind: 'unknown' }), 'kind'],
     [sessionRequest({ kind: 5 }), 'kind'],
     [sessionRequest({ kind: undefined }), 'kind'],
+    [sessionRequest({ approvalActions: true }), 'field'],
     [sessionRequest({ eventRef: SESSION_REF_SUFFIX }), 'eventRef'],
     [sessionRequest({ eventRef: 's1_short' }), 'eventRef'],
     [sessionRequest({ eventRef: `s1_${'A'.repeat(42)}` }), 'eventRef'],
