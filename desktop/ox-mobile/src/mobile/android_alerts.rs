@@ -446,9 +446,9 @@ impl Mobile {
                         self.check_android_alerts(window, cx);
                     }
                 }
-                // Taps never reach this pump, but ignoring one here keeps the
-                // settings path from acting on an approval.
-                Event::ApprovalRef(_) => {}
+                // Taps never reach this pump, but ignoring them here keeps
+                // the settings path from acting on an alert.
+                Event::ApprovalRef(_) | Event::SessionAlert(_) => {}
             }
         }
         cx.notify();
