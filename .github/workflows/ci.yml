@@ -853,22 +853,29 @@ jobs:
             xcrun -sdk macosx metal --version
           fi
           cargo test --release --locked --manifest-path desktop/Cargo.toml -p ox-desktop
-      - name: Prepare matching Chromium and ChromeDriver
-        if: runner.os == 'Linux'
-        run: |
-          if ! command -v convert && ! command -v magick; then
-            desktop/ci/apt-update.sh
-            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
-          fi
-          desktop/ci/browser-runtime.sh
-      - name: Exercise the browser, server and CLI together
+      - name: Exercise the Rust host, CLI and signed native client
         if: runner.os == 'Linux'
         env:
           OX_TEST_CARGO_PROFILE: release
           OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
         run: |
           cargo build --locked --release --bin ox
-          desktop/ox-host-web/tests/check.sh
+          desktop/ox-host-web/tests/check.sh native
+      - name: Prepare matching Chromium and ChromeDriver
+        if: runner.os == 'Linux' && !cancelled()
+        id: browser
+        run: |
+          if ! command -v convert && ! command -v magick; then
+            desktop/ci/apt-update.sh
+            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
+          fi
+          desktop/ci/browser-runtime.sh
+      - name: Exercise the mobile PWA in Chromium
+        if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
+        env:
+          OX_TEST_CARGO_PROFILE: release
+          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
+        run: desktop/ox-host-web/tests/check.sh browser
 
   desktop-release:
     name: Build matching desktop packages
