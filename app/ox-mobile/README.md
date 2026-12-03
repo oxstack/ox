@@ -265,8 +265,14 @@ loopback host. The key environment variable is a name such as
 show a key value. A duplicate provider ID, a validation error from the host and
 a registry that changed on the host are reported before the list is reloaded.
 Adding a provider keeps model discovery off, so OX uses only the static model
-listed. Editing, removing, presets, connection testing and discovery remain in
-the browser settings page.
+listed. A provider with a visible name or endpoint offers **Edit provider**:
+that compact form changes only the visible display name and/or API endpoint,
+shows the current destination, and sends just the changed fields to the paired
+host. A private, malformed or missing value is not shown or edited, and the
+provider ID, protocol, options, static models and credentials stay as saved.
+The host validates the endpoint and refuses a stale revision. A saved key stays
+scoped to its previous endpoint. A key from the host's environment may be used
+for the new endpoint. Saving the change makes no connection test.
 
 ## Session permissions
 
