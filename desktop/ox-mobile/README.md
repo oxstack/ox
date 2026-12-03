@@ -498,8 +498,8 @@ identifier is bounded and redacted from `Debug`, and neither side logs it.
 
 Rust receives typed events (`Registered`, `Unregistered`,
 `RegistrationFailed`, `NotificationPermission`, `RegistrationHint`,
-`ApprovalRef`) through a bounded inbox, matching the GPUI activity/JNI style
-used by the QR bridge. Every completion that can change enrollment carries
+`ApprovalRef`, `SessionAlert`) through a bounded inbox, matching the GPUI
+activity/JNI style used by the QR bridge. Every completion that can change enrollment carries
 the operation id of the explicit request that produced it, so a late result
 from before an opt-out or a second opt-in is rejected even when the pairing
 and generation match. `android_fcm::events()` is the single subscription; a
@@ -527,6 +527,19 @@ typed `approval_ref` and optional `pairing_hint` extras at app start. Both
 values use the canonical 43-character base64url spelling of a 32-byte digest.
 The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
 app applies the same saved-pairing and signed status checks used on iOS.
+
+In a launch intent, a session alert is a `session_ref` with a known `kind`
+(`finished`, `failed` or `goal_reached`) and its exact `pairing_hint`; it
+cannot also carry `approval_ref`, and a session without that hint is refused
+rather than falling back to legacy unpaired routing. Only that valid explicit
+launch reaches the shared signed follow-tap session branch. Received data
+messages and background messages are not read, and no display or tap action
+happens for them. The existing activity and capture remain in place: the
+relay's `NEW_TASK | CLEAR_TOP` click action can recreate the standard-mode
+activity for a background-warm tap, which uses the same capture path and is
+to be verified on a device. A foreground tap delivered as `onNewIntent` is
+not covered by this slice. The relay does not send a session reference yet,
+and this slice adds no Android session alert opt-in control.
 
 ### Opt-in approval alerts in Android Settings
 
