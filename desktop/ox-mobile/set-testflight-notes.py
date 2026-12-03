@@ -49,19 +49,20 @@ def listed_build(number, key, key_id, issuer):
     with processing.verification("looking up the OX Mobile app"):
         application = processing.app_id(bearer)
     query = processing.build_query(application, number)
-    with processing.verification("signing the read-only build API token"):
-        bearer = processing.token(key, key_id, issuer, processing.BUILD_ROUTE, query)
     deadline = time.monotonic() + LISTED_WITHIN
-    with processing.verification("looking up the uploaded build"):
-        while True:
+    while True:
+        # A token lives five minutes and the wait can be longer: sign one per poll.
+        with processing.verification("signing the read-only build API token"):
+            bearer = processing.token(key, key_id, issuer, processing.BUILD_ROUTE, query)
+        with processing.verification("looking up the uploaded build"):
             state, build = processing.build_processing(number, query, bearer)
             if build is not None:
                 if not processing.RESOURCE_ID.fullmatch(build):
                     raise ValueError("Unexpected App Store Connect build ID")
                 return build
-            if time.monotonic() + POLL >= deadline:
-                raise TimeoutError("The build was not listed in time")
-            time.sleep(POLL)
+        if time.monotonic() + POLL >= deadline:
+            raise TimeoutError("The build was not listed in time")
+        time.sleep(POLL)
 
 
 def set_notes(build, text, key, key_id, issuer):

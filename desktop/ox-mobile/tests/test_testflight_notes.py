@@ -76,13 +76,15 @@ class TestFlightNotesTests(unittest.TestCase):
     def test_waits_for_the_build_to_be_listed(self):
         states = iter([("NOT_VISIBLE", None), ("PROCESSING", "fixture-build")])
         with (
-            patch.object(processing, "token", side_effect=fake_token),
+            patch.object(processing, "token", side_effect=fake_token) as token,
             patch.object(processing, "app_id", return_value="fixture-app"),
             patch.object(processing, "build_processing", side_effect=lambda *_: next(states)),
             patch.object(notes.time, "sleep") as sleep,
         ):
             self.assertEqual(notes.listed_build("200.2", "k", "i", "s"), "fixture-build")
         sleep.assert_called_once_with(notes.POLL)
+        # One app token, then a fresh build token for each of the two polls.
+        self.assertEqual([c.args[3] for c in token.call_args_list], ["/v1/apps", "/v1/builds", "/v1/builds"])
 
     def test_failures_are_reported_without_detail(self):
         with (
