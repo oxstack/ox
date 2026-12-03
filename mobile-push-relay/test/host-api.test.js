@@ -470,6 +470,90 @@ test('accepts both providers by default and narrows to an explicit provider set'
   );
 });
 
+test('reports session alert readiness from the configured provider set', async (t) => {
+  const ws = workspace(t);
+  const read = (instance) => instance.call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    // No content type and no body: this route is a plain authenticated read.
+    headers: { authorization: `Bearer ${ws.credentials.a}` },
+  });
+
+  // A standalone handler defaults to both providers, so FCM session alerts
+  // are available. The answer is exactly the fixed capability object.
+  const both = await ws.start();
+  const withFcm = await read(both);
+  assert.equal(withFcm.status, 200);
+  assert.equal(withFcm.text, '{"sessionAlerts":1}');
+  assert.deepEqual(withFcm.json, { sessionAlerts: 1 });
+  assert.equal(withFcm.headers['cache-control'], 'no-store');
+  assert.equal(withFcm.headers['content-type'], 'application/json; charset=utf-8');
+  // The response is fixed JSON: no credential, host id or token can fit in it.
+  assert.ok(!withFcm.text.includes(ws.credentials.a));
+  assert.ok(!withFcm.text.includes('host-alpha'));
+
+  const apnsOnly = await ws.start({ providers: ['apns'] });
+  const withoutFcm = await read(apnsOnly);
+  assert.equal(withoutFcm.status, 200);
+  assert.equal(withoutFcm.text, '{"sessionAlerts":0}');
+  assert.deepEqual(withoutFcm.json, { sessionAlerts: 0 });
+  assert.equal(withoutFcm.headers['cache-control'], 'no-store');
+
+  // An FCM-only deployment reports the same readiness as one with both.
+  const fcmOnly = await ws.start({ providers: ['fcm'] });
+  assert.deepEqual((await read(fcmOnly)).json, { sessionAlerts: 1 });
+});
+
+test('guards the capability read with auth, the exact path and GET only', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const authorization = { authorization: `Bearer ${ws.credentials.a}` };
+
+  const unauthenticated = await call({ method: 'GET', path: '/v1/capabilities' });
+  assert.equal(unauthenticated.status, 401);
+  assert.deepEqual(unauthenticated.json, { error: 'unauthorized' });
+  assert.equal(unauthenticated.headers['www-authenticate'], 'Bearer');
+  assert.equal(unauthenticated.headers['cache-control'], 'no-store');
+
+  const unknown = await call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    headers: { authorization: `Bearer ${ws.credentials.unknown}` },
+  });
+  assert.equal(unknown.status, 401);
+  assert.deepEqual(unknown.json, { error: 'unauthorized' });
+
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const answer = await call({ method, path: '/v1/capabilities', headers: authorization });
+    assert.equal(answer.status, 405, method);
+    assert.deepEqual(answer.json, { error: 'method_not_allowed' });
+    assert.equal(answer.headers.allow, 'GET');
+    assert.equal(answer.headers['cache-control'], 'no-store');
+  }
+
+  for (const path of [
+    '/v1/capability',
+    '/v1/capabilities/',
+    '/v1/capabilities?x=1',
+    '/v1/capabilities#fragment',
+    '/v1/capabilities%2F',
+  ]) {
+    const answer = await call({ method: 'GET', path, headers: authorization });
+    assert.equal(answer.status, 404, path);
+    assert.deepEqual(answer.json, { error: 'not_found' });
+  }
+
+  // A non-JSON request content type is not the contract here; the route reads
+  // no body, so it neither requires nor refuses one.
+  const plain = await call({
+    method: 'GET',
+    path: '/v1/capabilities',
+    headers: { ...authorization, 'content-type': 'text/plain' },
+  });
+  assert.equal(plain.status, 200);
+  assert.deepEqual(plain.json, { sessionAlerts: 1 });
+});
+
 test('rejects an expired event and an expiry past the configured bound', async (t) => {
   const ws = workspace(t);
   const { call } = await ws.start();
