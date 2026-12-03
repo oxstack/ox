@@ -199,8 +199,6 @@ pub enum Error {
     UnsupportedMediaType,
     /// This relay has no adapter for the requested push provider.
     ProviderUnavailable,
-    /// The relay does not advertise support for versioned FCM approval actions.
-    ApprovalActionsUnavailable,
     /// The host enqueue window is full. `retry_after` is the relay's whole
     /// seconds when present and within the bound; this client does not retry.
     RateLimited { retry_after: Option<Duration> },
@@ -217,6 +215,8 @@ pub enum Error {
     UnexpectedStatus(u16),
     /// A known status whose body was not its fixed shape.
     UnexpectedResponse,
+    /// The relay does not advertise support for versioned FCM approval actions.
+    ApprovalActionsUnavailable,
     /// The request ran past the client's deadline.
     Timeout,
     /// DNS, TLS or connection failure. The URL is deliberately not carried.
@@ -240,9 +240,6 @@ impl fmt::Display for Error {
             Self::PayloadTooLarge => "the approval relay rejected the request size",
             Self::UnsupportedMediaType => "the approval relay rejected the content type",
             Self::ProviderUnavailable => "the approval relay does not support this push provider",
-            Self::ApprovalActionsUnavailable => {
-                "the approval relay does not support FCM approval actions"
-            }
             Self::RateLimited { .. } => "the approval relay is rate limiting this host",
             Self::InvalidToken => "the push provider no longer knows this phone",
             Self::NotDelivered => "the approval relay could not deliver the alert",
@@ -250,6 +247,9 @@ impl fmt::Display for Error {
             Self::StoreUnavailable => "the approval relay store is unavailable",
             Self::UnexpectedStatus(_) => "the approval relay returned an unexpected status",
             Self::UnexpectedResponse => "the approval relay returned an unexpected body",
+            Self::ApprovalActionsUnavailable => {
+                "the approval relay does not support FCM approval actions"
+            }
             Self::Timeout => "the approval relay request timed out",
             Self::Transport => "the approval relay could not be reached",
         })
