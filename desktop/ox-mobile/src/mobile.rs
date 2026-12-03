@@ -5025,18 +5025,17 @@ impl Mobile {
             .store()
             .filter(|store| store.state() == &Connection::Ready)
             .and_then(|store| ask.decision(store, self.owner(), intent));
+        // Local dispatch can succeed before the host sees the decision. Keep
+        // the pinned request until the host removes it, so it can be retried.
         self.opened_ask = Some(tap::OpenedAsk::Live(ask));
-        if let Some(decision) = decision {
-            let review = self.opened_ask.replace(tap::OpenedAsk::Gone);
-            if self.action(decision, window, cx) {
-                self.notice = Some(match intent {
-                    AlertIntent::AllowOnce => "Approval sent.".into(),
-                    AlertIntent::Deny => "Denial sent.".into(),
-                    AlertIntent::Default => unreachable!("a default tap cannot send a decision"),
-                });
-            } else {
-                self.opened_ask = review;
-            }
+        if let Some(decision) = decision
+            && self.action(decision, window, cx)
+        {
+            self.notice = Some(match intent {
+                AlertIntent::AllowOnce => "Approval sent.".into(),
+                AlertIntent::Deny => "Denial sent.".into(),
+                AlertIntent::Default => unreachable!("a default tap cannot send a decision"),
+            });
         }
         self.refresh_conversation(window, cx);
         cx.notify();

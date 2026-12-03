@@ -763,6 +763,7 @@ mod tests {
             ask.decision(&store, owner, AlertIntent::Deny),
             Some(Action::AnswerAsk(_, 0))
         ));
+        let mut opened = OpenedAsk::Live(replica_ask(&store, owner, &reference).unwrap());
         store
             .dispatch(ask.decision(&store, owner, AlertIntent::AllowOnce).unwrap())
             .unwrap();
@@ -770,6 +771,16 @@ mod tests {
             forwarded.lock().unwrap().as_slice(),
             [(Action::AnswerAsk(id, 1), Some(token))] if id == &state.asks[1].id && token == TOKEN
         ));
+        assert!(!opened.reconcile(&store, owner));
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Error {
+                id: Some("request-fixture".into()),
+                message: "Approval not accepted".into(),
+            }))],
+            Instant::now(),
+        );
+        assert!(!opened.reconcile(&store, owner));
+        assert_eq!(opened.visible(&store, owner).unwrap().id, state.asks[1].id);
 
         let mut without_pair = state.clone();
         without_pair.asks[1].lock_screen = None;
@@ -778,6 +789,7 @@ mod tests {
         state.asks[1].token = "a3".repeat(16);
         store.drain(vec![snapshot(state)], Instant::now());
         assert!(ask.decision(&store, owner, AlertIntent::Deny).is_none());
+        assert!(opened.reconcile(&store, owner));
     }
 
     #[test]
