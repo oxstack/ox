@@ -280,6 +280,22 @@ struct AwaitingInput {
 /// How long a terminal handoff waits for a client to take it before it is dropped.
 const HELD_HANDOFF_TTL: Duration = Duration::from_secs(600);
 
+/// How long the operator alert for a worker request waits for the parent agent
+/// before it is raised. A parent that may answer usually does so within
+/// seconds, and an alert for every such request is noise. If the parent does not
+/// answer within this grace period, the operator hears about it as before.
+const PARENT_ANSWER_GRACE: Duration = Duration::from_secs(90);
+
+/// A worker request the parent agent may answer, so its operator alert waits.
+/// The request is listed and answerable throughout; only the alert is delayed.
+struct HeldAlert {
+    scope: Scope,
+    thread: String,
+    ask: RequestId,
+    change: Change,
+    due: Instant,
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -402,6 +418,8 @@ pub(crate) struct Engine {
     state_dir: PathBuf,
     idle: Duration,
     next_reap: Instant,
+    /// Alerts for parent-answerable worker requests, held until their grace ends.
+    held_alerts: Vec<HeldAlert>,
     last_mode_policy: Option<HostPolicy>,
 }
 mod flows;
@@ -509,6 +527,7 @@ impl Engine {
             state_dir: dir.to_owned(),
             idle: idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref()),
             next_reap: Instant::now() + REAP_EVERY,
+            held_alerts: Vec::new(),
             last_mode_policy: HostPolicy::read(dir).ok(),
             schema_reader: Default::default(),
         };
@@ -564,6 +583,7 @@ impl Engine {
                         .then_some(self.next_resources),
                 )
                 .chain(self.forward_deadline())
+                .chain(self.held_alerts.iter().map(|held| held.due))
                 .chain(Some(self.next_reap))
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
@@ -635,6 +655,7 @@ impl Engine {
                         self.reap_idle(now)?;
                     }
                     self.poll_forwarded(now)?;
+                    self.raise_held_alerts(now)?;
                     {
                         self.advance_source_moves()?;
                         self.drive_move_transfers()?;
@@ -2632,17 +2653,38 @@ impl Engine {
             }
             return self.finish_launch(scope, launched);
         }
-        if changes.iter().any(|c| matches!(c, Change::Asks { .. })) {
+        let mut minted = Vec::new();
+        let asks_changed = changes.iter().any(|c| matches!(c, Change::Asks { .. }));
+        if asks_changed {
+            let live = self.running.get_mut(scope).expect("live scope");
             let mut tokens = HashMap::new();
             for ask in &mut live.state.asks {
                 let token = match live.tokens.remove(&ask.id) {
                     Some(existing) => existing,
-                    None => nonce()?,
+                    None => {
+                        minted.push((ask.id.clone(), ask.thread.clone(), ask.questions.is_empty()));
+                        nonce()?
+                    }
                 };
                 ask.token.clone_from(&token);
                 tokens.insert(ask.id.clone(), token);
             }
             live.tokens = tokens;
+        }
+        // A new request the parent agent may answer holds only its alert; the
+        // request itself is still listed and answerable.
+        self.hold_parent_answerable_alerts(scope, minted, &mut changes);
+        if asks_changed {
+            let live = self.running.get_mut(scope).expect("live scope");
+            // Whether the operator alert is held is host-owned row decoration,
+            // like the token, set on every publishing of the asks.
+            for ask in &mut live.state.asks {
+                ask.held_for_parent = self.held_alerts.iter().any(|held| {
+                    held.scope == *scope
+                        && held.ask == ask.id
+                        && ask.thread.as_deref() == Some(held.thread.as_str())
+                });
+            }
             for change in &mut changes {
                 if let Change::Asks { asks } = change {
                     asks.clone_from(&live.state.asks);
@@ -3231,6 +3273,125 @@ impl Engine {
                 )
             })
             .collect()
+    }
+    /// Whether the operator alert for this newly published request may wait: a
+    /// worker that reports to a parent agent, with that agent open on this host,
+    /// and the host's existing rule lets the agent answer this request. Nothing
+    /// new decides who may answer; the alert only follows that decision.
+    fn parent_may_answer_alert(&self, scope: &Scope, thread: &str, id: &RequestId) -> bool {
+        let Some(entry) = self.workers.get(scope, thread) else {
+            return false;
+        };
+        // Operator-started, detached and non-worker sessions are not a parent's
+        // to answer. A parent that is not open here cannot be woken at all, so
+        // the operator hears about the request as before; a parent busy in a
+        // turn counts as able.
+        if !self.workers.reports_to_parent(scope, thread)
+            || !entry
+                .origin
+                .parent
+                .scope
+                .as_ref()
+                .is_some_and(|parent| self.running.contains_key(parent))
+        {
+            return false;
+        }
+        let id = json!(id);
+        self.worker_requests(scope, thread, &entry.origin)
+            .into_iter()
+            .find(|request| request["request_id"] == id)
+            .is_some_and(|request| request["parent_may_answer"] == true)
+    }
+    /// Hold the operator alert for each new request the parent agent may answer.
+    /// The request itself is still listed and answerable; only the alert waits
+    /// for the grace period, and is dropped when the request is answered first.
+    fn hold_parent_answerable_alerts(
+        &mut self,
+        scope: &Scope,
+        minted: Vec<(RequestId, Option<String>, bool)>,
+        changes: &mut Vec<Change>,
+    ) {
+        let now = Instant::now();
+        let mut pool = minted;
+        let mut held = Vec::new();
+        changes.retain(|change| {
+            let Change::Notification { thread, event, .. } = change else {
+                return true;
+            };
+            let approval = match event {
+                wire::NotificationKind::Approval => true,
+                wire::NotificationKind::Question => false,
+                _ => return true,
+            };
+            let Some(pos) = pool
+                .iter()
+                .position(|(_, t, a)| t.as_deref() == Some(thread.as_str()) && *a == approval)
+            else {
+                return true;
+            };
+            let (ask, _, _) = pool.remove(pos);
+            // A runtime reconnect re-lists a still-pending request and repeats
+            // its notification. The hold from the first listing already raises
+            // it once, so swallow the repeat.
+            if self
+                .held_alerts
+                .iter()
+                .any(|held| held.scope == *scope && held.thread == *thread && held.ask == ask)
+            {
+                return false;
+            }
+            if !self.parent_may_answer_alert(scope, thread, &ask) {
+                return true;
+            }
+            held.push(HeldAlert {
+                scope: scope.clone(),
+                thread: thread.clone(),
+                ask,
+                change: change.clone(),
+                due: now + PARENT_ANSWER_GRACE,
+            });
+            false
+        });
+        self.held_alerts.extend(held);
+    }
+    /// Raise the alerts whose grace period ended. A request that was answered,
+    /// or whose session ended, raises nothing.
+    fn raise_held_alerts(&mut self, now: Instant) -> io::Result<()> {
+        if self.held_alerts.is_empty() {
+            return Ok(());
+        }
+        let mut due = Vec::new();
+        let mut waiting = Vec::new();
+        for held in std::mem::take(&mut self.held_alerts) {
+            if held.due <= now {
+                due.push(held);
+            } else {
+                waiting.push(held);
+            }
+        }
+        self.held_alerts = waiting;
+        for held in due {
+            let Some(live) = self.running.get_mut(&held.scope) else {
+                continue;
+            };
+            let pending = live.store.asks().iter().any(|ask| {
+                ask.id == held.ask && ask.thread.as_deref() == Some(held.thread.as_str())
+            });
+            if !pending {
+                // The request was answered (or went away) first: drop silently.
+                continue;
+            }
+            for ask in &mut live.state.asks {
+                if ask.id == held.ask && ask.thread.as_deref() == Some(held.thread.as_str()) {
+                    ask.held_for_parent = false;
+                }
+            }
+            let asks = live.state.asks.clone();
+            // The notification first, then the now-unheld listing, as the
+            // projection orders them.
+            self.broadcast(&held.scope, vec![held.change, Change::Asks { asks }])?;
+        }
+        Ok(())
     }
     /// Resolve the caller to exactly one parent identity, or refuse. Every
     /// parent operation uses this one result.
@@ -5332,6 +5493,118 @@ mod tests {
             (parent, worker)
         }
 
+        /// A client subscribed to one scope, so a test reads what the host sent.
+        fn subscriber(
+            engine: &mut Engine,
+            id: u64,
+            scope: &Scope,
+        ) -> std::sync::mpsc::Receiver<crate::transport::Packet> {
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                id,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: Some(Some(scope.clone())),
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            frames
+        }
+
+        /// The notifications sent so far, plus the last ask listing a
+        /// subscribed client received.
+        fn seen(
+            frames: &std::sync::mpsc::Receiver<crate::transport::Packet>,
+        ) -> (Vec<wire::NotificationKind>, Vec<AskView>) {
+            let mut notifications = Vec::new();
+            let mut asks = Vec::new();
+            for packet in frames.try_iter() {
+                let Ok(Server::Delta { changes, .. }) = serde_json::from_slice::<Server>(&packet)
+                else {
+                    continue;
+                };
+                for change in changes {
+                    match change {
+                        Change::Notification { event, .. } => notifications.push(event),
+                        Change::Asks { asks: listed } => asks = listed,
+                        _ => {}
+                    }
+                }
+            }
+            (notifications, asks)
+        }
+        fn asks_arrive(
+            engine: &mut Engine,
+            scope: &Scope,
+            seq: u64,
+            asks: Vec<AskView>,
+        ) -> io::Result<()> {
+            engine
+                .running
+                .get_mut(scope)
+                .expect("live scope")
+                .store
+                .apply(LinkEvent::Host(Box::new(Server::Delta {
+                    cursor: Cursor {
+                        epoch: "e".into(),
+                        seq,
+                    },
+                    scope: scope.clone(),
+                    changes: vec![Change::Asks { asks }],
+                })));
+            engine.process(scope, vec![], true)
+        }
+
+        fn ask_view(id: i64, thread: &str) -> AskView {
+            AskView {
+                command: None,
+                id: RequestId::Number(id),
+                token: "native".into(),
+                thread: Some(thread.into()),
+                turn: Some("t1".into()),
+                item: None,
+                choice_details: vec![None, None],
+                title: "Run command".into(),
+                detail: "cargo test".into(),
+                choices: vec!["Allow".into(), "Decline".into()],
+                questions: vec![],
+                held_for_parent: false,
+            }
+        }
+
+        /// A worker and a parent agent whose own mode answers the worker's
+        /// approvals without a person.
+        fn worker_with_parent(
+            root: &Path,
+            access: &str,
+            ceiling: Ceiling,
+        ) -> (Engine, Scope, Scope) {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root), root, tx).unwrap();
+            let (parent, worker) = scopes(root);
+            engine.running.insert(
+                worker.clone(),
+                live(
+                    &worker,
+                    vec![view(&worker, "w", "needs_input", "workspace")],
+                    &["w"],
+                    vec![],
+                )
+                .0,
+            );
+            with_parent(&mut engine, &parent, access);
+            engine
+                .workers
+                .stamp(&worker, "w", origin(workers_parent(&parent, "a"), ceiling));
+            (engine, parent, worker)
+        }
+
         fn move_plan(engine: &Engine, scope: &Scope, native: &str) -> crate::move_ledger::Plan {
             crate::move_ledger::Plan {
                 id: uuid::Uuid::new_v4(),
@@ -5717,6 +5990,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                held_for_parent: false,
             };
             let (l, log) = live(
                 &worker,
@@ -5887,6 +6161,135 @@ mod tests {
         }
 
         #[test]
+        fn a_worker_request_the_parent_may_answer_does_not_alert_before_the_grace() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Write);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            // The request is listed, so the user can answer it in OX, but the
+            // parent usually answers first and the operator is not alerted yet.
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, Vec::<wire::NotificationKind>::new());
+            assert_eq!(listed.len(), 1);
+            assert!(
+                listed[0].held_for_parent,
+                "the listed request holds its alert"
+            );
+
+            // The parent answers before the grace period ends: no alert at all.
+            asks_arrive(&mut engine, &worker, 2, vec![]).unwrap();
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(120))
+                .unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, Vec::<wire::NotificationKind>::new());
+            assert!(
+                listed.is_empty(),
+                "the answered request is no longer listed"
+            );
+        }
+
+        #[test]
+        fn a_worker_request_left_pending_alerts_once_when_the_grace_ends() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Write);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, Vec::<wire::NotificationKind>::new());
+            assert!(listed[0].held_for_parent);
+            assert_eq!(engine.held_alerts.len(), 1, "the alert was held");
+            assert!(
+                engine.running[&worker]
+                    .store
+                    .asks()
+                    .iter()
+                    .any(|ask| ask.id == RequestId::Number(9)),
+                "the ask is still pending"
+            );
+
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(120))
+                .unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, [wire::NotificationKind::Approval]);
+            assert_eq!(listed.len(), 1);
+            assert!(
+                !listed[0].held_for_parent,
+                "the raised request is no longer held"
+            );
+            // It was raised once, not again by a later deadline pass.
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(240))
+                .unwrap();
+            let (notifications, _) = seen(&frames);
+            assert_eq!(notifications, Vec::<wire::NotificationKind>::new());
+        }
+
+        #[test]
+        fn a_request_already_held_is_not_held_twice() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Write);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            assert_eq!(engine.held_alerts.len(), 1);
+            // A runtime reconnect re-lists the same pending request and repeats
+            // its notification while the first hold still waits.
+            let ask = engine.running[&worker].state.asks[0].clone();
+            let mut changes = vec![Change::Notification {
+                thread: "w".into(),
+                title: "Run command".into(),
+                event: wire::NotificationKind::Approval,
+                goal_reached: false,
+            }];
+            engine.hold_parent_answerable_alerts(
+                &worker,
+                vec![(ask.id.clone(), ask.thread.clone(), true)],
+                &mut changes,
+            );
+            assert!(changes.is_empty(), "the repeated notification is swallowed");
+            assert_eq!(engine.held_alerts.len(), 1, "the request is held once");
+
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(120))
+                .unwrap();
+            let (notifications, _) = seen(&frames);
+            assert_eq!(notifications, [wire::NotificationKind::Approval]);
+        }
+
+        #[test]
+        fn a_worker_request_the_parent_may_not_answer_alerts_at_once() {
+            let root = tempfile::tempdir().unwrap();
+            // A read worker's approvals wait for a person even under a YOLO parent.
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Read);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, [wire::NotificationKind::Approval]);
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].held_for_parent);
+        }
+
+        #[test]
+        fn an_ordinary_session_request_alerts_at_once() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, _worker) = scopes(root.path());
+            with_parent(&mut engine, &parent, "yolo");
+            let frames = subscriber(&mut engine, 1, &parent);
+            asks_arrive(&mut engine, &parent, 1, vec![ask_view(3, "a")]).unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, [wire::NotificationKind::Approval]);
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].held_for_parent);
+        }
+
+        #[test]
         fn worker_approvals_belong_to_operators_and_survive_a_revoked_device() {
             let root = tempfile::tempdir().unwrap();
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
@@ -5904,6 +6307,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                held_for_parent: false,
             };
             let (l, log) = live(
                 &worker,
@@ -7328,6 +7732,7 @@ mod tests {
                 detail: String::new(),
                 choices: vec!["Allow".into()],
                 questions: vec![],
+                held_for_parent: false,
             };
             engine.running.insert(
                 source.clone(),

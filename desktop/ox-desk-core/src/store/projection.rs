@@ -183,6 +183,8 @@ impl Store {
                 detail: a.detail.clone(),
                 choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
                 questions: a.questions.clone(),
+                // Core does not know workers; the host decorates a held row.
+                held_for_parent: false,
             })
             .collect()
     }

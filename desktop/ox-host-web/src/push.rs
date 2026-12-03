@@ -873,8 +873,8 @@ pub(crate) async fn watch(app: App) {
         // While disconnected we cannot know whether the user answered. Cancel
         // pending sends, retaining the known tokens to identify new asks on replay.
         for scope in asks.0.values_mut() {
-            for sender in scope.values_mut() {
-                *sender = watch::channel(()).0;
+            for ask in scope.values_mut() {
+                ask.done = watch::channel(()).0;
             }
         }
         // The queued native alerts see the same cancellation and are skipped
@@ -1007,7 +1007,15 @@ enum Notices {
 // the notification frame. Keep only a digest of that token. A new ask on the
 // same thread must never make a retry for its predecessor valid again.
 #[derive(Default)]
-struct ActiveAsks(HashMap<Scope, HashMap<[u8; 32], watch::Sender<()>>>);
+struct ActiveAsks(HashMap<Scope, HashMap<[u8; 32], TrackedAsk>>);
+
+/// One ask the feed knows is live. A held ask is tracked so its token is known
+/// and its queued alert can be cancelled, but it is not announced until the
+/// host lifts `held_for_parent`.
+struct TrackedAsk {
+    done: watch::Sender<()>,
+    held: bool,
+}
 
 struct NewAsk {
     thread: String,
@@ -1035,23 +1043,49 @@ impl ActiveAsks {
                 .as_ref()
                 .try_into()
                 .unwrap();
-            let sender = previous.remove(&token).unwrap_or_else(|| {
-                let (tx, rx) = watch::channel(());
-                let kind = if ask.questions.is_empty() {
-                    NotificationKind::Approval
-                } else {
-                    NotificationKind::Question
-                };
-                added.push(NewAsk {
-                    thread,
-                    kind,
-                    digest: token,
-                    reference: crate::approval_ref::ask_ref(&ask.token),
-                    done: rx,
-                });
-                tx
-            });
-            current.insert(token, sender);
+            let kind = if ask.questions.is_empty() {
+                NotificationKind::Approval
+            } else {
+                NotificationKind::Question
+            };
+            match previous.remove(&token) {
+                Some(mut tracked) => {
+                    // The alert waited while a parent agent could answer. Now
+                    // that the host lifted the hold, announce it once.
+                    if tracked.held && !ask.held_for_parent {
+                        tracked.held = false;
+                        added.push(NewAsk {
+                            thread,
+                            kind,
+                            digest: token,
+                            reference: crate::approval_ref::ask_ref(&ask.token),
+                            done: tracked.done.subscribe(),
+                        });
+                    } else {
+                        tracked.held = ask.held_for_parent;
+                    }
+                    current.insert(token, tracked);
+                }
+                None => {
+                    let (tx, rx) = watch::channel(());
+                    if !ask.held_for_parent {
+                        added.push(NewAsk {
+                            thread,
+                            kind,
+                            digest: token,
+                            reference: crate::approval_ref::ask_ref(&ask.token),
+                            done: rx,
+                        });
+                    }
+                    current.insert(
+                        token,
+                        TrackedAsk {
+                            done: tx,
+                            held: ask.held_for_parent,
+                        },
+                    );
+                }
+            }
         }
         if !current.is_empty() {
             self.0.insert(scope.clone(), current);
@@ -1242,6 +1276,10 @@ struct NoticeAsk {
     token: String,
     #[serde(default)]
     questions: Vec<serde::de::IgnoredAny>,
+    /// The host is giving the parent agent time to answer; list but do not
+    /// alert until a later listing lifts it. Absent on older hosts.
+    #[serde(default)]
+    held_for_parent: bool,
 }
 #[derive(Deserialize)]
 struct NoticeChange {
@@ -1412,6 +1450,7 @@ mod tests {
                 } else {
                     vec![]
                 },
+                held_for_parent: false,
             };
             let item = TimelineItem {
                 turn: "turn".into(),

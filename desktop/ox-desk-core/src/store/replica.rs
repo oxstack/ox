@@ -1181,6 +1181,7 @@ mod local_command_tests {
                     title: "Start a Codex worker in YOLO?".into(),
                     detail: String::new(),
                     questions: vec![],
+                    held_for_parent: false,
                 }],
             })
             .unwrap();
@@ -1231,6 +1232,7 @@ mod local_command_tests {
             title: "Run command".into(),
             detail: String::new(),
             questions: vec![],
+            held_for_parent: false,
         };
         store
             .apply_change(Change::Asks {

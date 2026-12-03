@@ -719,6 +719,10 @@
         "detail": {
           "type": "string"
         },
+        "held_for_parent": {
+          "description": "True while the host is giving the parent agent time to answer this\nworker request before alerting the operator. Clients list the request\nand may answer it, but do not alert for it yet. Absent on older hosts.",
+          "type": "boolean"
+        },
         "id": {
           "$ref": "#/$defs/RequestId"
         },

@@ -581,6 +581,7 @@ mod tests {
             detail: String::new(),
             choices: vec![],
             questions: vec![],
+            held_for_parent: false,
         };
         ScopeState {
             scope: Scope {
