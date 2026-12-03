@@ -526,131 +526,8 @@ fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
             get(|| async { asset("text/css", include_bytes!("../cutover/migration.css")) }),
         )
         .route(
-            "/composer-tools.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/composer-tools.js"),
-                )
-            }),
-        )
-        .route(
-            "/activity.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/activity.js")) }),
-        )
-        .route(
-            "/app.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/app.js")) }),
-        )
-        .route(
-            "/wire.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/wire.js")) }),
-        )
-        .route(
-            "/settings.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/settings.js")) }),
-        )
-        .route(
-            "/settings.css",
-            get(|| async { asset("text/css", include_bytes!("../assets/settings.css")) }),
-        )
-        .route(
-            "/sky.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/sky.js")) }),
-        )
-        .route(
-            "/controls.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/controls.js")) }),
-        )
-        .route(
-            "/move-controls.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/move-controls.js"),
-                )
-            }),
-        )
-        .route(
-            "/model.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/model.js")) }),
-        )
-        .route(
-            "/pair-camera.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/pair-camera.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/marked-18.3.0.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/vendor/marked-18.3.0.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/jsQR-1.4.0.js",
-            get(|| async {
-                asset(
-                    "text/javascript",
-                    include_bytes!("../assets/vendor/jsQR-1.4.0.js"),
-                )
-            }),
-        )
-        .route(
-            "/vendor/jsQR.LICENSE",
-            get(|| async {
-                asset(
-                    "text/plain",
-                    include_bytes!("../assets/vendor/jsQR.LICENSE"),
-                )
-            }),
-        )
-        .route(
-            "/device.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/device.js")) }),
-        )
-        .route(
-            "/style.css",
-            get(|| async { asset("text/css", crate::cartridges::stylesheet()) }),
-        )
-        .route(
             "/sw.js",
             get(|| async { asset("text/javascript", include_bytes!("../cutover/sw.js")) }),
-        )
-        .route(
-            "/marquee.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/marquee.png")) }),
-        )
-        .route(
-            "/horizon.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/horizon.png")) }),
-        )
-        .route(
-            "/cartridges.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/cartridges.png")) }),
-        )
-        .route(
-            "/icon.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/icon.png")) }),
-        )
-        .route(
-            "/icon-192.png",
-            get(|| async { asset("image/png", include_bytes!("../assets/icon-192.png")) }),
-        )
-        .route(
-            "/manifest.webmanifest",
-            get(|| async {
-                asset(
-                    "application/manifest+json",
-                    include_bytes!("../assets/manifest.json"),
-                )
-            }),
         )
         .route(
             "/api/settings",
@@ -697,10 +574,6 @@ fn start_listener(app: App, origin: String, backend: Backend) -> Listener {
         .route("/api/push", post(subscribe))
         .route("/api/weather", post(weather::weather))
         .route("/api/operator", get(operator::upgrade))
-        .route(
-            "/operator.js",
-            get(|| async { asset("text/javascript", include_bytes!("../assets/operator.js")) }),
-        )
         .route("/api/socket", get(upgrade))
         .layer(DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn_with_state(origin, guard))

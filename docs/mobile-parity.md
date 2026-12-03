@@ -178,10 +178,11 @@ Once the device gates above are closed, make the cutover in small releases:
    Go offline, return online, then reopen the install and verify that it
    reaches the migration page. Keep the small page and replacement worker
    available so installs that skipped the migration release can still update.
-3. Remove legacy Web Push code and any remaining browser-only assets and tests.
-   Remove the [shell revision build hook](../desktop/ox-host-web/build.rs) when
-   deleting the assets it reads. Keep the signed HTTP and WebSocket endpoints
-   used by native apps and linked hosts, together with their Tailscale checks.
+3. Stop serving the original shell assets and manifest, and remove the shell
+   revision build hook. Remove legacy Web Push code and the browser-only assets
+   and tests once the offline upgrade fixture no longer needs them. Keep the
+   signed HTTP and WebSocket endpoints used by native apps and linked hosts,
+   together with their Tailscale checks.
    Preserve the ability to read existing host state and verify that upgrading
    a host leaves existing native pairings usable. Keep the
    [signed native integration suite](../desktop/ox-host-web/tests/native_client.py)
@@ -190,11 +191,10 @@ Once the device gates above are closed, make the cutover in small releases:
 ### Prepared stage 2 cutover
 
 [`desktop/ox-host-web/cutover/`](../desktop/ox-host-web/cutover/) holds the
-stage 2 migration page and replacement worker. Nothing in `server.rs` serves
-them yet, so the current PWA routes, shell revision and checks are unchanged.
-The stage 2 patch serves the migration page at `/`, its same-origin stylesheet
-at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
-the legacy assets.
+migration page, its same-origin stylesheet, and the retiring worker. The host
+serves them at `/`, `/mobile-migration.css`, and `/sw.js`. Hosts that skipped
+the migration release still serve the same worker URL after the original shell
+assets and manifest routes are removed.
 
 `python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
 loopback-only Chromium profile and runs in
@@ -211,11 +211,10 @@ The page links only to the TestFlight invitation confirmed in
 the host operator's Google Play internal-testing invitation; the Android link
 is validated when the cutover merge runs, not by this rehearsal.
 
-The browser [assets directory](../desktop/ox-host-web/assets/) contains about
-676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
-the executable and serves them on demand. The macOS and Linux desktop packages
-include that host executable. The iPhone and Android apps already exclude these
-server assets. The [stylesheet](../desktop/ox-host-web/src/cartridges.rs)
-allocates its generated CSS on the first stylesheet request. Measure the
-`ox-host` executable, desktop package, and idle host memory before and after
-removal with matching release builds. The raw asset total measures source bytes.
+The original browser [assets directory](../desktop/ox-host-web/assets/) remains
+available to the offline upgrade fixture. Removing the static routes also removes
+their asset copies and the lazily generated stylesheet from `ox-host`. The macOS
+and Linux desktop packages include that executable. The iPhone and Android apps
+already exclude these server assets. Compare the `ox-host` executable, desktop
+package, and idle host memory using matching release builds. The raw asset total
+measures source bytes.
