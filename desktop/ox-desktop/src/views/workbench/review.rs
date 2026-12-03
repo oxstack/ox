@@ -555,42 +555,50 @@ impl Workbench {
                     });
                     let gutter = if let Some(location) = line.location {
                         let number = location.label();
-                        let base = div()
+                        if selecting.is_some() {
+                            let description = location.description();
+                            let source = location.source(&patches).clone();
+                            let selection_key = key.clone();
+                            crate::kit::toolbar_button(
+                                p,
+                                SharedString::from(format!("review-line-{index}-{line_index}")),
+                                number,
+                                true,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(selection) = s
+                                        .review
+                                        .selection
+                                        .as_mut()
+                                        .filter(|selection| selection.key == selection_key)
+                                    {
+                                        selection.range = Some(Selection::select(
+                                            selection.range.take(),
+                                            source.clone(),
+                                            location.clone(),
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .w(px(46.))
                             .h(px(21.))
                             .px_1()
                             .flex_shrink_0()
                             .font_family("monospace")
                             .text_size(p.text(Step::Meta))
-                            .text_color(rgb(p.muted));
-                        if selecting.is_some() {
-                            let description = location.description();
-                            let source = location.source(&patches).clone();
-                            let selection_key = key.clone();
-                            base.id(SharedString::from(format!(
-                                "review-line-{index}-{line_index}"
-                            )))
-                            .cursor_pointer()
-                            .aria_label(description)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(selection) = s
-                                    .review
-                                    .selection
-                                    .as_mut()
-                                    .filter(|selection| selection.key == selection_key)
-                                {
-                                    selection.range = Some(Selection::select(
-                                        selection.range.take(),
-                                        source.clone(),
-                                        location.clone(),
-                                    ));
-                                    cx.notify();
-                                }
-                            }))
-                            .child(number)
+                            .accessibility_label(description)
                             .into_any_element()
                         } else {
-                            base.child(number).into_any_element()
+                            div()
+                                .w(px(46.))
+                                .h(px(21.))
+                                .px_1()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .text_size(p.text(Step::Meta))
+                                .text_color(rgb(p.muted))
+                                .child(number)
+                                .into_any_element()
                         }
                     } else {
                         div().w(px(46.)).flex_shrink_0().into_any_element()
