@@ -1412,6 +1412,7 @@ mod tests {
                 } else {
                     vec![]
                 },
+                lock_screen: None,
             };
             let item = TimelineItem {
                 turn: "turn".into(),

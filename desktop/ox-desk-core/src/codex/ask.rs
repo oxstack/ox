@@ -76,7 +76,7 @@ impl Ask {
         if let Some(v) = p["_meta"].get("tool_params") {
             lines.push(v.to_string());
         }
-        let decisions = match method {
+        let (decisions, lock_screen) = match method {
             ServerMethod::Command | ServerMethod::Files => {
                 let fallback = [json!("accept"), json!("decline"), json!("cancel")];
                 let offered = match p.get("availableDecisions") {
@@ -84,15 +84,21 @@ impl Ask {
                     Some(Value::Array(values)) => values.as_slice(),
                     Some(_) => &[],
                 };
-                offered.iter().map(Decision::command).collect()
+                (
+                    offered.iter().map(Decision::command).collect::<Vec<_>>(),
+                    stock_pair(offered),
+                )
             }
-            ServerMethod::Permissions if p["permissions"].is_object() => vec![
-                Decision::new(
-                    "Allow for this turn",
-                    json!({"permissions":p["permissions"],"scope":"turn"}),
-                ),
-                Decision::new("Decline", json!({"permissions":{},"scope":"turn"})),
-            ],
+            ServerMethod::Permissions if p["permissions"].is_object() => (
+                vec![
+                    Decision::new(
+                        "Allow for this turn",
+                        json!({"permissions":p["permissions"],"scope":"turn"}),
+                    ),
+                    Decision::new("Decline", json!({"permissions":{},"scope":"turn"})),
+                ],
+                None,
+            ),
             ServerMethod::Elicit
                 if p["mode"] == "form"
                     && p["_meta"]["codex_approval_kind"] == "mcp_tool_call"
@@ -100,12 +106,15 @@ impl Ask {
                         .as_object()
                         .is_some_and(|fields| fields.is_empty()) =>
             {
-                vec![
-                    Decision::new("Allow tool call", json!({"action":"accept","content":{}})),
-                    Decision::new("Decline", json!({"action":"decline","content":null})),
-                ]
+                (
+                    vec![
+                        Decision::new("Allow tool call", json!({"action":"accept","content":{}})),
+                        Decision::new("Decline", json!({"action":"decline","content":null})),
+                    ],
+                    None,
+                )
             }
-            _ => vec![],
+            _ => (vec![], None),
         };
         let mut questions = Vec::new();
         if method == ServerMethod::Question
@@ -116,6 +125,8 @@ impl Ask {
                 questions = parsed;
             }
         }
+        let lock_screen =
+            lock_screen.and_then(|pair| pair.validate(decisions.len(), questions.len()));
         let command = (method == ServerMethod::Command)
             .then(|| {
                 Some(CommandApproval {
@@ -144,8 +155,26 @@ impl Ask {
             detail: lines.join("\n"),
             questions,
             decisions,
+            lock_screen,
         }
     }
+}
+
+/// The exact stock two-decision form: one literal `"accept"` and one literal
+/// `"decline"`, in either order, and nothing else. Labels never participate.
+fn stock_pair(offered: &[Value]) -> Option<LockScreenDecisions> {
+    if offered.len() != 2 {
+        return None;
+    }
+    let at = |decision: &str| {
+        offered
+            .iter()
+            .position(|value| value.as_str() == Some(decision))
+    };
+    Some(LockScreenDecisions {
+        allow_once: at("accept")?,
+        deny: at("decline")?,
+    })
 }
 
 #[cfg(test)]
@@ -192,6 +221,84 @@ mod decision_tests {
             assert_eq!(decision.label, label);
             assert_eq!(decision.detail.as_deref(), Some(scope));
             assert_eq!(decision.answer.0, json!({"decision":raw}));
+        }
+    }
+
+    #[test]
+    fn only_the_exact_literal_accept_and_decline_pair_gets_a_lock_screen_metadata() {
+        let decode = |method, offered: Value| {
+            Ask::decode(
+                RequestId::Number(1),
+                method,
+                json!({"command":"id","cwd":"/project","availableDecisions":offered}),
+            )
+        };
+        let pair = |ask: &Ask| ask.lock_screen().map(|p| (p.allow_once, p.deny));
+
+        for (offered, indices) in [
+            (json!(["accept", "decline"]), (0, 1)),
+            (json!(["decline", "accept"]), (1, 0)),
+        ] {
+            let ask = decode(ServerMethod::Command, offered);
+            assert_eq!(pair(&ask), Some(indices));
+            assert_eq!(
+                ask.decisions()[indices.0].answer.0,
+                json!({"decision":"accept"})
+            );
+            assert_eq!(
+                ask.decisions()[indices.1].answer.0,
+                json!({"decision":"decline"})
+            );
+        }
+        for offered in [
+            // The stock fallback adds cancel, so it is not the two-decision form.
+            json!(null),
+            json!(["cancel", "accept", "decline"]),
+            json!(["accept", "acceptForSession", "decline"]),
+            json!(["accept", "decline", "cancel"]),
+            json!(["accept"]),
+            json!(["accept", "decline", {"decision":"accept"}]),
+            json!([{"decision":"accept"}, "decline"]),
+            json!(["accept", "decline", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["cargo"]}}]),
+            json!("accept"),
+        ] {
+            assert!(
+                pair(&decode(ServerMethod::Command, offered.clone())).is_none(),
+                "offered {offered}"
+            );
+        }
+        let missing = Ask::decode(
+            RequestId::Number(1),
+            ServerMethod::Command,
+            json!({"command":"id","cwd":"/project"}),
+        );
+        assert_eq!(
+            pair(&missing),
+            None,
+            "missing metadata keeps the cancel default"
+        );
+        let files = decode(ServerMethod::Files, json!(["accept", "decline"]));
+        assert_eq!(pair(&files), Some((0, 1)));
+
+        for (method, params) in [
+            (
+                ServerMethod::Permissions,
+                json!({"permissions":{"read":["/tmp"]}}),
+            ),
+            (
+                ServerMethod::Elicit,
+                json!({"mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call"},"requestedSchema":{"properties":{}}}),
+            ),
+            (
+                ServerMethod::Question,
+                json!({"questions":[{"id":"q","question":"Which file?","header":"File"}]}),
+            ),
+        ] {
+            let ask = Ask::decode(RequestId::Number(2), method, params);
+            assert!(
+                pair(&ask).is_none(),
+                "{method:?} never gets a lock-screen pair"
+            );
         }
     }
 }
