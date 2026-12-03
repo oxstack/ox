@@ -24,7 +24,7 @@ if [[ -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
     OX_TEST_PARENT_HARNESS=$(desktop/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
     export OX_TEST_PARENT_HARNESS
 fi
-OX_TEST_HOST_BIN="$host" python3 desktop/ox-host-web/tests/browser.py "$harness"
+python3 desktop/ox-host-web/tests/pwa_migration.py "$host" "$OX_TEST_SETTINGS_OX"
 python3 desktop/ox-host-web/tests/pwa_cutover.py
 set -- "$host" "$OX_TEST_SETTINGS_OX" "$harness"
 if [[ -n "${CODEOX_TEST_CODEX_BIN:-}" && -n "${OX_TEST_CLAUDE_BIN:-}" ]]; then
