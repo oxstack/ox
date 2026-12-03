@@ -116,20 +116,6 @@ fn change_request(event: &'static str, value: bool) -> Value {
     json!({"action": "push_preferences", "change": {"event": event, "value": value}})
 }
 
-/// One signed per-kind preference change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Change {
-    Event(Event, bool),
-}
-
-impl Change {
-    fn request(self) -> Value {
-        match self {
-            Self::Event(event, value) => change_request(event.key(), value),
-        }
-    }
-}
-
 /// The host's answer to `native_fcm_session_alerts`: whether this phone can
 /// enable typed session alerts right now, and the stored per-phone opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,19 +144,6 @@ impl SessionAlerts {
             (true, false) => Self::Off,
             (true, true) => Self::On,
             (false, _) => Self::Unsupported,
-        }
-    }
-
-    /// Apply a successful change. An enable honours the host's refusal. An
-    /// explicit disable keeps the control available: the host stores it even
-    /// when it could not reach the relay, and the next manual check refreshes
-    /// the capability.
-    pub(crate) fn after_write(self, on: bool, reply: SessionAlertsReply) -> Self {
-        match (on, reply.support, reply.enabled) {
-            (true, true, true) => Self::On,
-            (true, false, _) => Self::Unsupported,
-            (false, _, false) => Self::Off,
-            _ => self,
         }
     }
 
@@ -242,10 +215,10 @@ fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
 /// Read this device's choices, or change one and read the result.
 pub(crate) fn preferences(
     client: &PairedClient,
-    change: Option<Change>,
+    change: Option<(Event, bool)>,
 ) -> io::Result<Preferences> {
     let request = match change {
-        Some(change) => change.request(),
+        Some((event, value)) => change_request(event.key(), value),
         None => read_request(),
     };
     parse_preferences(&client::runtime()?.block_on(client.settings(request))?)
@@ -296,7 +269,7 @@ mod tests {
             ["approval", "question", "finished", "goal_reached", "failed"]
         );
         assert_eq!(
-            Change::Event(Event::GoalReached, true).request(),
+            change_request(Event::GoalReached.key(), true),
             json!({"action": "push_preferences", "change": {"event": "goal_reached", "value": true}})
         );
     }
@@ -403,39 +376,6 @@ mod tests {
             SessionAlerts::On
         );
 
-        // A supported switch stays visible and off after disabling, even if
-        // the relay dropped away during the write.
-        assert_eq!(
-            SessionAlerts::On.after_write(
-                false,
-                SessionAlertsReply {
-                    support: false,
-                    enabled: false,
-                },
-            ),
-            SessionAlerts::Off
-        );
-        // Enabling is refused while unsupported.
-        assert_eq!(
-            SessionAlerts::Off.after_write(
-                true,
-                SessionAlertsReply {
-                    support: false,
-                    enabled: false,
-                },
-            ),
-            SessionAlerts::Unsupported
-        );
-        assert_eq!(
-            SessionAlerts::Off.after_write(
-                true,
-                SessionAlertsReply {
-                    support: true,
-                    enabled: true,
-                },
-            ),
-            SessionAlerts::On
-        );
         assert!(SessionAlerts::Unknown.needs_read());
         assert!(!SessionAlerts::Unsupported.needs_read());
     }

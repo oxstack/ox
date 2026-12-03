@@ -353,7 +353,6 @@ impl Mobile {
             .when(show_session_alerts, |card| {
                 let on = alerts.session_alerts.is_on();
                 let busy = alerts.session_alerts_busy || alerts.busy;
-                let error = alerts.session_alerts_error;
                 card.child(arcade::section_rule(p, "SESSION ALERTS", cx))
                     .child(
                         div()
@@ -392,9 +391,9 @@ impl Mobile {
                                     })),
                             ),
                     )
-                    .when_some(error, |card, error| {
-                        card.child(div().text_xs().text_color(rgb(p.error)).child(error))
-                    })
+            })
+            .when_some(alerts.session_alerts_error, |card, error| {
+                card.child(div().text_xs().text_color(rgb(p.error)).child(error))
             })
     }
 
@@ -717,21 +716,21 @@ impl Mobile {
                 app.alerts.session_alerts_busy = false;
                 match result {
                     Ok(reply) => {
-                        let next = app.alerts.session_alerts.after_write(on, reply);
-                        app.alerts.session_alerts = next;
-                        if on && !app.alerts.session_alerts.supported() {
+                        app.alerts.session_alerts = SessionAlerts::from_read(reply);
+                        if on && !reply.support {
                             app.alerts.session_alerts_error =
                                 Some("This host cannot deliver session alerts right now.");
+                        } else if reply.enabled != on {
+                            app.alerts.session_alerts_error =
+                                Some("Could not change session alerts for this host.");
                         }
-                        // A check pressed while this write was in flight is
-                        // served now rather than replacing the write.
-                        app.refresh_session_alerts(window, cx);
                     }
                     Err(_) => {
                         app.alerts.session_alerts_error =
                             Some("Could not change session alerts for this host.");
                     }
                 }
+                app.refresh_session_alerts(window, cx);
                 cx.notify();
             });
         }));
