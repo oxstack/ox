@@ -103,6 +103,10 @@ Android confirmation requires the exact version code and shared release version 
 
 The **Check delivery age** workflow runs at minute 17 each hour and supports a manual run on main. It reports the oldest relevant merge more than two hours past landing, alongside the last delivered SHA. GitHub schedules can start late. Use `git log --first-parent delivered/testflight..origin/main` to inspect the range and `desktop/ci/pr_scope.py` to see which inputs affect the channel.
 
+**Nightly release recovery** checks at 00:17 and 03:17 UTC. It defers when it sees a queued or running main CI run. When main is idle, it dispatches the normal CI workflow for the exact main commit, which checks the dev and TestFlight delivery positions and, when Play delivery is enabled, the Android position. Verified positions and pending mobile receipts suppress repeat uploads. A stale request does no release work. Android APKs continue to build on relevant pushes.
+
+To rehearse the dispatcher without starting production CI, run **Nightly release recovery** manually with **Dry run** enabled. After merge, verify a no-op when all enabled channels are current and inspect the first real recovery's main CI run, publication and delivery markers. Normal manual CI runs still allow an explicit rebuild.
+
 ## Live smoke checks
 
 The Linux ARM64 build returned a short, exact reply through both gateway

@@ -1,7 +1,7 @@
 //! Wire pump for an already negotiated host subscription on desktop or mobile.
 use crate::{
     actions::Action,
-    host_protocol::{Client, Scope, read_frame, write_frame},
+    host_protocol::{Client, Scope, read_frame, read_local_frame, write_frame},
     links::LinkEvent,
     store::{Profile, Store},
 };
@@ -19,6 +19,8 @@ use std::{
 
 pub struct ReplicaTransport {
     pub request_prefix: String,
+    /// The replica connects directly to the same-user host socket.
+    pub local: bool,
     pub native_commands: bool,
     pub worker_placement: bool,
 }
@@ -49,8 +51,13 @@ impl ReplicaTransport {
         thread::Builder::new()
             .name("ox-host-read".into())
             .spawn(move || {
+                let read = if self.local {
+                    read_local_frame
+                } else {
+                    read_frame
+                };
                 loop {
-                    match read_frame(&mut input) {
+                    match read(&mut input) {
                         Ok(frame) => receive(LinkEvent::Host(Box::new(frame))),
                         Err(error) => {
                             receive(closed(error));
@@ -125,6 +132,7 @@ mod tests {
         let (frames, receive) = mpsc::channel();
         let mut store = ReplicaTransport {
             request_prefix: "test-mobile".into(),
+            local: false,
             native_commands: true,
             worker_placement: true,
         }
