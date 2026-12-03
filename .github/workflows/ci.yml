@@ -26,6 +26,11 @@ on:
   # hand. `OX merge check` is the one required status for both.
   merge_group:
   workflow_dispatch:
+    inputs:
+      recovery_sha:
+        description: Recover outstanding dev and TestFlight deliveries for this exact main SHA
+        required: false
+        type: string
   schedule:
     - cron: "27 6 * * *"
 
@@ -43,7 +48,7 @@ concurrency:
   # cancelled by the next merge and no release was published for hours. A
   # run on main now finishes and publishes, the next merge waits behind it,
   # and only a run that is still waiting is replaced by a newer one.
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.recovery_sha && inputs.recovery_sha != github.sha && 'stale-recovery' || github.event_name == 'schedule' && 'nightly' || 'change' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -58,7 +63,9 @@ jobs:
       contents: read
       actions: read
       statuses: read
-    if: github.event_name != 'schedule'
+    if: >-
+      github.event_name != 'schedule' &&
+      (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -82,9 +89,9 @@ jobs:
       RUN_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.recovery_sha
         with:
-          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
+          fetch-depth: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' || inputs.recovery_sha) && '0' || '2' }}
           persist-credentials: false
       - name: Select tests for the proposed merge commit
         id: scope
@@ -98,9 +105,10 @@ jobs:
           python3 desktop/ci/pr_scope.py
       - name: Select outstanding deliveries on main
         id: delivery
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
         env:
-          BEFORE: ${{ github.event.before }}
+          # Recovery covers channels with delivery markers, not this push's Android build.
+          BEFORE: ${{ inputs.recovery_sha || github.event.before }}
         run: python3 desktop/ci/delivery.py plan --before "$BEFORE"
       # A guard against a mistaken tag, not a security boundary: who may create
       # v* tags is set by the repository's tag ruleset.
@@ -237,6 +245,13 @@ jobs:
           cargo build --locked --offline
           OX_TEST_BINARY=target/debug/ox python3 tests/fixtures/setup_selector.py
 
+      # The three installs below fetch through desktop/ci/fetch-verified.sh,
+      # which uses a copy main kept when its SHA-256 still matches.
+      - id: downloads
+        uses: ./.github/actions/kept-downloads
+        with:
+          name: stock-${{ matrix.client_track }}
+
       - name: Install stock Codex from the official release
         timeout-minutes: 10
         run: |
@@ -271,17 +286,12 @@ jobs:
           binary="${destination}/codex-${target}"
           archive="${RUNNER_TEMP}/${asset}"
           mkdir -p "${destination}"
-          echo "Downloading Codex ${version}"
-          if [ "${use_release_origin}" = true ] &&
-            curl --proto '=https' --fail --silent --show-error --location \
-              --connect-timeout 10 --max-time 120 --retry 2 \
-              --output "${archive}" "${release_origin}/releases/${version}/${asset}"; then
-            echo "Downloaded from OpenAI's release origin"
-          else
-            echo "Downloading from GitHub Releases"
-            curl --proto '=https' --fail --silent --show-error --location \
-              --connect-timeout 10 --max-time 120 --retry 2 --output "${archive}" "${url}"
+          echo "Fetching Codex ${version}"
+          sources=("${url}")
+          if [ "${use_release_origin}" = true ]; then
+            sources=("${release_origin}/releases/${version}/${asset}" "${url}")
           fi
+          desktop/ci/fetch-verified.sh "${expected_sha256}" "${archive}" "${sources[@]}"
           echo "${expected_sha256}  ${archive}" | sha256sum --check --strict
           tar --extract --gzip --file "${archive}" --directory "${destination}"
           chmod 0755 "${binary}"
@@ -370,7 +380,7 @@ jobs:
           archive="${RUNNER_TEMP}/claude-${version}.zst"
           binary="${RUNNER_TEMP}/claude-${version}"
           if [ -n "${compressed_sha256}" ]; then
-            curl --fail --silent --show-error --location --retry 3 --output "${archive}" \
+            desktop/ci/fetch-verified.sh "${compressed_sha256}" "${archive}" \
               "${base}/${version}/${platform}/claude.zst"
             echo "${compressed_sha256}  ${archive}" | sha256sum --check --strict
             # The official installer extracts the manifest's byte length.
@@ -378,8 +388,7 @@ jobs:
             zstd --quiet --decompress --stdout "${archive}" |
               head -c "${size}" > "${binary}" || true
           else
-            curl --fail --silent --show-error --location --retry 3 --output "${binary}" \
-              "${base}/${version}/${platform}/claude"
+            desktop/ci/fetch-verified.sh "${sha256}" "${binary}" "${base}/${version}/${platform}/claude"
           fi
           echo "${sha256}  ${binary}" | sha256sum --check --strict
           chmod 0755 "${binary}"
@@ -416,7 +425,8 @@ jobs:
           ' <<< "${metadata}")"
           destination="$(mktemp -d "${RUNNER_TEMP}/opencode.XXXXXX")"
           archive="${destination}/${asset}"
-          gh release download "${tag}" --repo "${repo}" --pattern "${asset}" --dir "${destination}"
+          desktop/ci/fetch-verified.sh "${sha256}" "${archive}" \
+            "https://github.com/${repo}/releases/download/${tag}/${asset}"
           test "$(stat -c %s "${archive}")" = "${size}"
           echo "${sha256}  ${archive}" | sha256sum --check --strict
           tar --extract --gzip --file "${archive}" --directory "${destination}" opencode
@@ -424,6 +434,16 @@ jobs:
           actual_version="$("${binary}" --version)"
           echo "OX_TEST_OPENCODE_BIN=${binary}" >> "${GITHUB_ENV}"
           echo "- OpenCode (${OX_CI_CLIENT_TRACK}, ${tag}) — ${actual_version}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - id: kept
+        name: Drop downloads this run did not use
+        run: desktop/ci/fetch-verified.sh --finish
+      - name: Keep this set of downloads for later runs
+        if: github.ref == 'refs/heads/main' && steps.kept.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.downloads.outputs.path }}
+          key: ${{ steps.downloads.outputs.key }}
 
       - name: Build the hosted OpenCode fixture's session host
         timeout-minutes: 10
@@ -853,22 +873,29 @@ jobs:
             xcrun -sdk macosx metal --version
           fi
           cargo test --release --locked --manifest-path desktop/Cargo.toml -p ox-desktop
-      - name: Prepare matching Chromium and ChromeDriver
-        if: runner.os == 'Linux'
-        run: |
-          if ! command -v convert && ! command -v magick; then
-            desktop/ci/apt-update.sh
-            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
-          fi
-          desktop/ci/browser-runtime.sh
-      - name: Exercise the browser, server and CLI together
+      - name: Exercise the Rust host, CLI and signed native client
         if: runner.os == 'Linux'
         env:
           OX_TEST_CARGO_PROFILE: release
           OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
         run: |
           cargo build --locked --release --bin ox
-          desktop/ox-host-web/tests/check.sh
+          desktop/ox-host-web/tests/check.sh native
+      - name: Prepare matching Chromium and ChromeDriver
+        if: runner.os == 'Linux' && !cancelled()
+        id: browser
+        run: |
+          if ! command -v convert && ! command -v magick; then
+            desktop/ci/apt-update.sh
+            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
+          fi
+          desktop/ci/browser-runtime.sh
+      - name: Exercise the mobile PWA in Chromium
+        if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
+        env:
+          OX_TEST_CARGO_PROFILE: release
+          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
+        run: desktop/ox-host-web/tests/check.sh browser
 
   desktop-release:
     name: Build matching desktop packages
@@ -889,18 +916,38 @@ jobs:
       pr_macos: ${{ needs.version.outputs.mac_package == 'true' }}
       full: ${{ needs.version.outputs.full == 'true' }}
 
+  # The package jobs compile third-party crates with a read-only token, so
+  # the token that may delete caches lives here. This job runs no build and
+  # only the script from main.
+  stock-client-downloads:
+    name: Remove stock-client downloads older than yesterday
+    needs: desktop-release
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 desktop/ci/stock_client_downloads.py
+
   mobile:
     name: Check and deliver OX Mobile
     needs: version
     if: >-
       needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
-      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
+      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha)
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
     with:
       build_android: ${{ needs.version.outputs.android != 'false' }}
       build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
-      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha) }}
 
   testflight-position:
     name: Record TestFlight processing result

@@ -19,15 +19,19 @@ export const MAX_BODY_BYTES_CEILING = 64 * 1024;
 /** How far ahead of the relay clock an approval may expire by default. */
 export const DEFAULT_MAX_NOTIFICATION_LIFETIME_MS = 10 * 60_000;
 
+const CAPABILITIES_PATH = '/v1/capabilities';
+
 const ROUTES = new Map([
   ['/v1/registrations', Object.freeze(['PUT', 'DELETE'])],
   ['/v1/notifications', Object.freeze(['POST'])],
+  [CAPABILITIES_PATH, Object.freeze(['GET'])],
 ]);
 
 const REGISTRATION_FIELDS = new Set([
   'installationId',
   'provider',
   'routingToken',
+  'approvalActions',
   'version',
   'operationExpiresAt',
 ]);
@@ -59,15 +63,19 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  * The endpoints are:
  *
  * - `PUT /v1/registrations`   `{ installationId, provider, routingToken,
- *                               version?, operationExpiresAt? }`
+ *                               version?, operationExpiresAt?,
+ *                               approvalActions? }`
  * - `DELETE /v1/registrations` `{ installationId, version?,
  *                                operationExpiresAt? }`
  * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }` with
  *   an optional `kind` for a typed FCM session alert
+ * - `GET /v1/capabilities`    no body
  *
- * Each requires `Authorization: Bearer <credential>` and
- * `Content-Type: application/json`. Bodies are bounded flat JSON objects with
- * exactly the fields the store takes, minus `hostId`.
+ * Each requires `Authorization: Bearer <credential>`. The registration and
+ * notification endpoints also require `Content-Type: application/json`, and
+ * their bodies are bounded flat JSON objects with exactly the fields the store
+ * takes, minus `hostId`. The capability read takes no body and no request
+ * content type.
  *
  * A registration request may carry the ordering envelope: `version` and
  * `operationExpiresAt` together or not at all. A versioned success echoes the
@@ -75,6 +83,12 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  * loss is always the fixed `409 {"error":"stale"}` and a full fence set is
  * `429 {"error":"fence_capacity"}`, with `Retry-After` only when a revoke
  * fence will actually age out.
+ *
+ * An optional boolean `approvalActions` records that the installation can
+ * render an approval's action buttons. Omitted or `false` is the legacy alert;
+ * `true` needs the ordering envelope, the `fcm` provider and a canonical
+ * 32-byte base64url installation id, or the request is `400
+ * {"error":"bad_request"}`. The capability never appears in a response.
  *
  * The OX host pairs and authenticates the phone locally. It alone decides when
  * an installation is registered or revoked; this API has no phone-facing
@@ -88,7 +102,8 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *   deployment can deliver. Defaults to both, which keeps a standalone handler
  *   compatible with a configuration that has both adapters. A registration
  *   for any other provider is refused with `422 provider_unavailable` before
- *   the store is touched.
+ *   the store is touched, and `GET /v1/capabilities` reports `sessionAlerts`
+ *   from this same set.
  * @param {number} [options.maxBodyBytes]
  * @param {number} [options.maxNotificationLifetimeMs]
  * @param {() => number} [options.now]
@@ -135,6 +150,16 @@ export function createHostApi({
         reject(request, response, 405, { error: 'method_not_allowed' }, {
           allow: methods.join(', '),
         });
+        return;
+      }
+
+      if (request.url === CAPABILITIES_PATH) {
+        // A deployment-wide read of what this relay can deliver, derived from
+        // the same provider set that narrows registration. It needs no request
+        // body or content type and answers no host-specific data. Drain any
+        // unexpected body so the connection can carry another request.
+        request.resume();
+        respond(response, 200, capabilitiesBody(supportedProviders));
         return;
       }
 
@@ -254,8 +279,12 @@ async function register(store, hostId, input, providers) {
     return { status: 422, body: { error: 'provider_unavailable' } };
   }
   const routingToken = readString(input.routingToken);
+  const approvalActions = input.approvalActions === undefined
+    ? undefined
+    : readBoolean(input.approvalActions, 'approvalActions');
   const envelope = readVersionEnvelope(input);
   const request = { hostId, installationId, provider, routingToken };
+  if (approvalActions !== undefined) request.approvalActions = approvalActions;
   if (envelope) Object.assign(request, envelope);
   await store.registerInstallation(request);
   const body = { status: 'registered' };
@@ -279,6 +308,16 @@ async function revoke(store, hostId, input) {
     status: 200,
     body: { status: result.status === 'revoked' ? 'revoked' : 'not_registered' },
   };
+}
+
+/**
+ * The fixed capability answer for this deployment. `sessionAlerts` is `1`
+ * exactly when an FCM adapter was configured, because a typed session alert is
+ * rendered and sent only by the FCM adapter. It is a deployment fact, not a
+ * probe of a host, an installation or a credential.
+ */
+function capabilitiesBody(providers) {
+  return { sessionAlerts: providers.has(Provider.FCM) ? 1 : 0 };
 }
 
 async function notify(store, hostId, input, now, lifetimeLimit) {
@@ -562,6 +601,11 @@ function rejectUnknown(input, allowed) {
 
 function readString(value) {
   if (typeof value !== 'string') throw new InvalidInputError('field');
+  return value;
+}
+
+function readBoolean(value, field) {
+  if (typeof value !== 'boolean') throw new InvalidInputError(field);
   return value;
 }
 

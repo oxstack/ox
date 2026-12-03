@@ -4,6 +4,7 @@ use ox_desk_core::host_protocol::{Client as Frame, Server, VERSION};
 use std::{
     env, fs,
     io::{BufRead, Write},
+    os::unix::fs::OpenOptionsExt as _,
     path::PathBuf,
 };
 
@@ -11,6 +12,29 @@ fn read(stream: &mut std::io::BufReader<UnixStream>) -> Server {
     let mut text = String::new();
     stream.read_line(&mut text).unwrap();
     serde_json::from_str(&text).unwrap()
+}
+
+fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>) {
+    let socket = runtime().unwrap().block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host),
+        version: VERSION,
+        ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    (host.id.unwrap(), stream)
 }
 
 #[test]
@@ -23,28 +47,7 @@ fn native_desktop() {
     let rt = runtime().unwrap();
     let credential = rt.block_on(register(invite, "Native fixture")).unwrap();
     let client = PairedClient::new(&origin, &credential).unwrap();
-    let handshake = || {
-        let socket = rt.block_on(client.session()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut stream = std::io::BufReader::new(socket);
-        writeln!(
-            stream.get_mut(),
-            "{}",
-            serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
-        )
-        .unwrap();
-        let Server::Hello {
-            host: Some(host),
-            version: VERSION,
-            ..
-        } = read(&mut stream)
-        else {
-            panic!("expected compatible host");
-        };
-        (host.id.unwrap(), stream)
-    };
+    let handshake = || handshake(&client);
     let (id, mut stream) = handshake();
     assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
     writeln!(
@@ -217,6 +220,202 @@ fn native_desktop() {
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
+}
+
+/// Copy one reviewed key from a real source host to an already verified
+/// destination through the same signed settings calls the phone uses. The
+/// source host reaches the destination through the disposable TLS forwarder,
+/// so this covers the peer-to-peer certificate path without Chromium.
+#[test]
+#[ignore = "launched by the isolated native key transfer fixture"]
+fn native_key_copy() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let fixture: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("keys.json")).unwrap()).unwrap();
+    let destination: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("destination.json")).unwrap()).unwrap();
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt.block_on(register(invite, "Native key copy")).unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let settings = |action| rt.block_on(client.settings(action));
+    let transfer = &fixture["transfer"];
+    let unrelated = &fixture["unrelated"];
+    let name = transfer["name"].as_str().unwrap();
+    let scope = transfer["scope"].as_str().unwrap();
+    let value = transfer["value"].as_str().unwrap();
+
+    assert!(
+        settings(json!({"action":"key_destinations"})).unwrap()["hosts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the source starts without a key destination"
+    );
+
+    // A foreign-owned peer is refused before it is saved, with the same
+    // destination control the web controls use.
+    let refused = settings(json!({
+        "action":"pair_key_destination",
+        "address":destination["foreign_url"],
+        "code":""
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("owned by your Tailscale login"),
+        "{refused}"
+    );
+    assert!(
+        settings(json!({"action":"key_destinations"})).unwrap()["hosts"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a refused destination is not saved"
+    );
+
+    // Pair the real destination. This is the already verified destination the
+    // review and send below use; the host identity is the receiver's own.
+    let paired = settings(json!({
+        "action":"pair_key_destination",
+        "address":destination["address"],
+        "code":""
+    }))
+    .unwrap();
+    assert_eq!(paired["id"], destination["id"], "{paired}");
+    assert_eq!(paired["origin"], destination["origin"], "{paired}");
+    let host = paired["id"].as_str().unwrap().to_owned();
+    let destinations = settings(json!({"action":"key_destinations"})).unwrap();
+    let saved = destinations["hosts"].as_array().unwrap();
+    assert_eq!(saved.len(), 1, "{destinations}");
+    assert_eq!(saved[0]["id"], destination["id"]);
+
+    let review = settings(json!({"action":"review_key_transfer","host":host})).unwrap();
+    assert!(
+        !review.to_string().contains(value),
+        "the review reply must not expose the credential value"
+    );
+    let row = review["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"]["name"] == name && row["key"]["scope"] == scope)
+        .expect("the selected credential is reviewable");
+    assert_eq!(row["available"], true);
+    assert_eq!(row["selected"], true);
+    let pairing = review["pairing"].as_str().unwrap().to_owned();
+    let source = review["source"].as_str().unwrap().to_owned();
+    let target = review["target"].as_str().unwrap().to_owned();
+    assert!(!pairing.is_empty() && !source.is_empty() && !target.is_empty());
+
+    // A source revision change between review and send is refused rather than
+    // copying an unreviewed set. The unrelated key is rotated through the same
+    // signed settings path.
+    let snapshot = settings(json!({"action":"read_rows"})).unwrap();
+    let edit = settings(json!({
+        "action":"edit_key",
+        "name":unrelated["name"],
+        "scope":unrelated["scope"],
+        "value":"fixture-native-source-rotated",
+        "revision":snapshot["revisions"]["keys"]
+    }))
+    .unwrap();
+    assert_eq!(edit["status"], "applied", "{edit}");
+    let selected = json!([{"name":name,"scope":scope}]);
+    let stale = settings(json!({
+        "action":"send_key_transfer",
+        "host":host,
+        "pairing":pairing,
+        "source":source,
+        "target":target,
+        "selected":selected
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(stale.contains("Review the transfer again"), "{stale}");
+    assert!(
+        !stale.contains(value),
+        "a refused send must not expose the credential value"
+    );
+
+    // Review the new source revision and send the same single key.
+    let review = settings(json!({"action":"review_key_transfer","host":host})).unwrap();
+    let sent = settings(json!({
+        "action":"send_key_transfer",
+        "host":host,
+        "pairing":review["pairing"],
+        "source":review["source"],
+        "target":review["target"],
+        "selected":[{"name":name,"scope":scope}]
+    }))
+    .unwrap();
+    assert_eq!(sent["sent"], 1, "{sent}");
+    let message = sent["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("Sent 1 key to "),
+        "unexpected receipt: {sent}"
+    );
+    assert!(
+        !sent.to_string().contains(value),
+        "the send receipt must not expose the credential value"
+    );
+    // The exact replies survive the harness so the Python fixture can check
+    // them beside the persisted source and receiver state.
+    fs::write(
+        root.join("review.json"),
+        serde_json::to_vec(&review).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("sent.json"), serde_json::to_vec(&sent).unwrap()).unwrap();
+
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+#[test]
+#[ignore = "launched on either side of a restart by the native client fixture"]
+fn native_pairing_restart() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let phase = env::var("OX_TEST_NATIVE_RESTART_PHASE").unwrap();
+    let saved = root.join("fixture-credential.json");
+    let rt = runtime().unwrap();
+    let credential = match phase.as_str() {
+        "pair" => {
+            let invite =
+                Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap())
+                    .unwrap();
+            let credential = rt.block_on(register(invite, "Restart fixture")).unwrap();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&saved)
+                .unwrap();
+            serde_json::to_writer(file, &credential).unwrap();
+            credential
+        }
+        "reconnect" => serde_json::from_reader(fs::File::open(&saved).unwrap()).unwrap(),
+        _ => panic!("unknown native restart fixture phase"),
+    };
+
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let (id, catalog) = handshake(&client);
+    assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
+    drop(catalog);
+    let response = rt
+        .block_on(client.settings(json!({"action":"devices"})))
+        .unwrap();
+    assert_eq!(response["devices"][0]["class"], "desktop");
+    if phase == "reconnect" {
+        rt.block_on(client.revoke_self()).unwrap();
+        assert!(rt.block_on(client.session()).is_err());
+        credential.discard_key().unwrap();
+        fs::remove_file(saved).unwrap();
+    }
 }
 
 #[test]

@@ -67,6 +67,9 @@ export const EnqueueStatus = Object.freeze({
  * @property {'apns'|'fcm'} provider
  * @property {number} generation Incremented whenever the token rotates.
  * @property {'active'|'revoked'} state
+ * @property {boolean} approvalActions Whether the installation can render the
+ *   approval's action buttons. Always false for an installation registered by
+ *   a client that omits the capability.
  * @property {number} createdAt Epoch milliseconds.
  * @property {number} updatedAt Epoch milliseconds.
  */
@@ -134,15 +137,21 @@ export class RelayStore {
    * `operationExpiresAt` must be strictly after the store clock inside the
    * write transaction and no more than five minutes ahead.
    *
-   * Throws `StaleOperationError` for an older version, a same-version request
-   * with a different operation, provider or token, an unversioned request on a
-   * binding that has ever been versioned, and a versioned register on a final
-   * revoked binding. Throws `FenceCapacityError` when the host's bounded fence
-   * set is full and no revoke fence is prunable; that error carries
-   * `retryAfterMs` only when a revoke fence will age out. Neither error
-   * carries an identifier or token.
+   * `approvalActions` is optional and defaults to false, which is the legacy
+   * alert. `true` is accepted only with the ordering envelope, the `fcm`
+   * provider and a canonical 32-byte base64url installation id. A changed
+   * capability on a newer version starts a generation like a token change, so
+   * a downgrade cannot deliver a delivery queued for the other format.
    *
-   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, version?: number, operationExpiresAt?: number }} request
+   * Throws `StaleOperationError` for an older version, a same-version request
+   * with a different operation, provider, token or approval-actions
+   * capability, an unversioned request on a binding that has ever been
+   * versioned, and a versioned register on a final revoked binding. Throws
+   * `FenceCapacityError` when the host's bounded fence set is full and no
+   * revoke fence is prunable; that error carries `retryAfterMs` only when a
+   * revoke fence will age out. Neither error carries an identifier or token.
+   *
+   * @param {{ hostId: string, installationId: string, provider: 'apns'|'fcm', routingToken: string, approvalActions?: boolean, version?: number, operationExpiresAt?: number }} request
    * @returns {Promise<{ created: boolean, rotated: boolean, invalidatedDeliveries: number, registration: Registration, version?: number }>}
    */
   async registerInstallation(_request) {

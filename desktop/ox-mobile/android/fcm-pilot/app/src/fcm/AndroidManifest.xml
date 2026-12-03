@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Both opt-in APK variants register for Messaging only after user opt-in. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- The pilot is the only build that asks for alert display. The normal
          no-config APK keeps its existing permission set. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -16,16 +17,33 @@
             android:name="firebase_messaging_installation_id_enabled"
             android:value="true" />
 
-        <!-- A cold notification tap starts the existing exported GPUI activity
-             through the relay's click_action. This overlay adds only that
-             action filter; the base manifest keeps its launcher filter and
-             the normal no-config APK never sees this file. -->
-        <activity android:name="dev.gpui.mobile.GpuiInputActivity">
+        <!-- Keep the installed launcher component name. Use one GPUI
+             activity for launcher and alert intents, and deliver an alert
+             to an existing instance after Firebase's CLEAR_TOP. -->
+        <activity android:name="dev.gpui.mobile.GpuiInputActivity" tools:node="remove" />
+        <activity
+            android:name="dev.ox.mobile.OXAlertActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="ox_mobile" />
+        </activity>
+        <activity-alias
+            android:name="dev.gpui.mobile.GpuiInputActivity"
+            android:exported="true"
+            android:targetActivity="dev.ox.mobile.OXAlertActivity">
+            <!-- GPUI reads native library metadata on the launcher component. -->
+            <meta-data android:name="android.app.lib_name" android:value="ox_mobile" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="dev.ox.mobile.action.APPROVAL" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <!-- The subclass receives onRegistered(String) only after an explicit
              register() call. It never displays a notification. -->

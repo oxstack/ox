@@ -246,8 +246,18 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **An outside download in a merge candidate fails every candidate behind it.**
+  On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
+  queue runs, none caused by its pull request. Stock clients install through
+  `desktop/ci/npm.sh`, which reads the downloads `main` saved today or
+  yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
+- **A pinned download is fetched once, not on every run.** A required job
+  failed on 2026-12-03 downloading a pinned Claude Code release; `curl
+  --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
+  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  tries each source with `--retry-all-errors`.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every

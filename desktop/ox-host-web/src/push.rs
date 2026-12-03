@@ -6,6 +6,7 @@ use crate::{
     state::now,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ox_desk_core::asks::LockScreenDecisions;
 use ox_desk_core::host_protocol::{Client, Cursor, NotificationKind, Scope, Server, VERSION};
 use p256::{
     PublicKey, SecretKey,
@@ -477,6 +478,10 @@ async fn deliveries(
 struct NativeAsk {
     scope: Scope,
     reference: String,
+    /// The exact allow-once/deny pair the host proved for this ask, when a
+    /// lock-screen approval action may send it. Revalidated from the frame's
+    /// own decisions and questions, so a third choice cannot inherit it.
+    lock_screen: Option<LockScreenDecisions>,
     /// Only finished, failed and goal alerts open a session without an ask.
     session: Option<String>,
     /// What happened. A phone is sent it only if its preferences allow it.
@@ -537,6 +542,12 @@ const NATIVE_QUEUE: usize = 32;
 /// [`push_relay::Client`]; tests use a local fake with no network.
 trait QueueRelay: Send + Sync {
     fn lifetime(&self) -> Duration;
+    /// Whether the far end is a stateless worker: no registration at the far
+    /// end and the route sent with each alert. Only such a worker can be
+    /// asked for the fixed lock-screen approval actions.
+    fn stateless(&self) -> bool {
+        self.session_events()
+    }
     /// Whether the far end has copy for session events. A relay with a host
     /// credential only knows the approval alert.
     fn session_events(&self) -> bool {
@@ -578,6 +589,13 @@ impl QueueRelay for ConfiguredQueueRelay {
         self.client.lock().unwrap().max_notification_lifetime()
     }
 
+    /// The credential is what decides this, not the session-event copy: a
+    /// relay with a credential may also carry session events, but it holds
+    /// the registration and is never sent the route.
+    fn stateless(&self) -> bool {
+        self.client.lock().unwrap().is_stateless()
+    }
+
     fn session_events(&self) -> bool {
         self.client.lock().unwrap().is_stateless()
     }
@@ -610,6 +628,40 @@ fn ask_is_live(done: &watch::Receiver<()>) -> bool {
 fn live_phone(app: &App, device: &str) -> bool {
     let state = app.state.lock().unwrap();
     state.alive(device) && state.device_class(device) == Some(DeviceClass::Phone)
+}
+
+/// Whether this phone currently allows notification decisions on its own
+/// signed opt-in. Enrollment and the ordinary alert preferences are separate.
+fn approval_actions_allowed(app: &App, device: &str) -> bool {
+    app.state
+        .lock()
+        .unwrap()
+        .approval_actions(device, None)
+        .ok()
+        .flatten()
+        == Some(true)
+}
+
+/// Whether this alert may ask a stateless APNs worker for the fixed
+/// lock-screen approval actions. It needs an exact approval whose lock-screen
+/// pair the host proved, and the canonical opaque reference and pairing hint
+/// the worker accepts. The recipient's own opt-in is checked separately, so
+/// it can be reconfirmed before a retry. Anything else keeps the ordinary
+/// tap-through alert.
+fn lock_screen_enqueue_eligible(
+    event: Event,
+    provider: push_relay::Provider,
+    relay: &dyn QueueRelay,
+    lock_screen: Option<LockScreenDecisions>,
+    reference: &str,
+    hint: &str,
+) -> bool {
+    relay.stateless()
+        && provider == push_relay::Provider::Apns
+        && event == Event::Session(NotificationKind::Approval)
+        && lock_screen.is_some()
+        && crate::approval_ref::is_ref(reference)
+        && crate::approval_ref::is_ref(hint)
 }
 
 fn epoch_ms() -> i64 {
@@ -747,49 +799,87 @@ async fn native_notifications<F>(
                     epoch_ms(),
                 );
             }
+            // Only a stateless APNs worker gets the one fixed approval action
+            // category, and only for a live exact approval whose lock-screen
+            // pair and canonical reference the host proved.
+            let mut actionable = lock_screen_enqueue_eligible(
+                event,
+                delivery.provider(),
+                relay.as_ref(),
+                ask.lock_screen,
+                &ask.reference,
+                &hint,
+            ) && approval_actions_allowed(&app, &target.device);
             // Only a stateless worker is sent the route; a relay with a
             // credential already holds it and the client leaves it out.
-            let notification = notification.with_route(
+            let mut notification = notification.with_route(
                 delivery.provider(),
                 delivery.routing_token().clone(),
                 Some(hint),
                 native_kind(event),
             );
-            for attempt in 0..3 {
+            if actionable {
+                notification = notification.with_approval_actions();
+            }
+            let mut attempt = 0;
+            loop {
                 let result = tokio::select! { biased;
                     _ = answered(ask.done.clone()) => break,
                     result = relay.queue(&notification) => result,
                 };
                 let Err(error) = result else { break };
-                let delay = match error {
-                    push_relay::Error::RateLimited { retry_after } => {
-                        retry_after.unwrap_or(Duration::from_secs(2))
-                    }
-                    push_relay::Error::StoreUnavailable | push_relay::Error::Internal => {
-                        Duration::from_secs(1 << attempt)
-                    }
-                    // A credentialed relay deduplicates the reference. A stateless send
-                    // whose response was lost might already have reached the phone.
-                    push_relay::Error::Timeout | push_relay::Error::Transport
-                        if !relay.session_events() =>
-                    {
-                        Duration::from_secs(1 << attempt)
-                    }
-                    _ => {
-                        eprintln!("ox: native push delivery failed: {error}");
-                        break;
+                // A worker that predates the field refuses the whole body
+                // before it reaches APNs. Retry once without it so the
+                // ordinary tap-through alert still arrives. Never do this for
+                // a timeout, transport failure or any other status: those may
+                // already have delivered the alert.
+                let refused_actions =
+                    actionable && error == push_relay::Error::ApprovalActionsUnsupported;
+                let delay = if refused_actions {
+                    actionable = false;
+                    notification = notification.without_approval_actions();
+                    Duration::ZERO
+                } else {
+                    match error {
+                        push_relay::Error::RateLimited { retry_after } => {
+                            retry_after.unwrap_or(Duration::from_secs(2))
+                        }
+                        push_relay::Error::StoreUnavailable | push_relay::Error::Internal => {
+                            Duration::from_secs(1 << attempt)
+                        }
+                        // A credentialed relay deduplicates the reference. A stateless send
+                        // whose response was lost might already have reached the phone.
+                        push_relay::Error::Timeout | push_relay::Error::Transport
+                            if !relay.session_events() =>
+                        {
+                            Duration::from_secs(1 << attempt)
+                        }
+                        _ => {
+                            eprintln!("ox: native push delivery failed: {error}");
+                            break;
+                        }
                     }
                 };
-                if attempt == 2
+                // The worker rejected the request before dispatch, so the
+                // one-time downgrade does not spend a delivery attempt.
+                if !refused_actions {
+                    attempt += 1;
+                }
+                if attempt == 3
                     || delay.as_millis() >= expires_at.saturating_sub(epoch_ms()).max(0) as u128
                 {
                     eprintln!("ox: native push delivery exhausted retries: {error}");
                     break;
                 }
-                tokio::select! { biased;
-                    _ = answered(ask.done.clone()) => break,
-                    _ = tokio::time::sleep(delay) => {}
+                if !delay.is_zero() {
+                    tokio::select! { biased;
+                        _ = answered(ask.done.clone()) => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
+                // A rotation or a revoked pairing between attempts drops it.
+                // A phone that turned its action opt-in off meanwhile gets
+                // the ordinary alert instead of another actionable one.
                 if !live_phone(&app, &target.device)
                     || ask.event_for(&app, &target.device).is_none()
                     || !service
@@ -801,6 +891,10 @@ async fn native_notifications<F>(
                         })
                 {
                     break;
+                }
+                if actionable && !approval_actions_allowed(&app, &target.device) {
+                    actionable = false;
+                    notification = notification.without_approval_actions();
                 }
             }
         }
@@ -1013,6 +1107,9 @@ struct NewAsk {
     thread: String,
     kind: NotificationKind,
     digest: [u8; 32],
+    /// The lock-screen pair this ask may use, revalidated against the frame's
+    /// own decisions and questions.
+    lock_screen: Option<LockScreenDecisions>,
     /// The opaque alert reference, derived only from the exact live ask token.
     /// `None` for a token outside the host's native approval reference format.
     reference: Option<String>,
@@ -1035,6 +1132,11 @@ impl ActiveAsks {
                 .as_ref()
                 .try_into()
                 .unwrap();
+            // The projected pair stands only when the frame itself still
+            // offers exactly its two decisions and no questions.
+            let lock_screen = ask
+                .lock_screen
+                .and_then(|pair| pair.validate(ask.choices.len(), ask.questions.len()));
             let sender = previous.remove(&token).unwrap_or_else(|| {
                 let (tx, rx) = watch::channel(());
                 let kind = if ask.questions.is_empty() {
@@ -1046,6 +1148,7 @@ impl ActiveAsks {
                     thread,
                     kind,
                     digest: token,
+                    lock_screen,
                     reference: crate::approval_ref::ask_ref(&ask.token),
                     done: rx,
                 });
@@ -1121,6 +1224,7 @@ where
                 Some(NativeAsk {
                     scope: scope.clone(),
                     reference: ask.reference.clone()?,
+                    lock_screen: ask.lock_screen,
                     session: None,
                     event: Event::Session(ask.kind),
                     goal: false,
@@ -1149,6 +1253,7 @@ where
             native.push(NativeAsk {
                 scope: scope.clone(),
                 reference,
+                lock_screen: None,
                 session: Some(thread.clone()),
                 event: Event::Session(kind),
                 goal: change.goal_reached && kind == NotificationKind::Finished,
@@ -1242,6 +1347,13 @@ struct NoticeAsk {
     token: String,
     #[serde(default)]
     questions: Vec<serde::de::IgnoredAny>,
+    /// The number of decisions the ask offered. A lock-screen pair is only
+    /// usable when it is exactly the two it names.
+    #[serde(default)]
+    choices: Vec<serde::de::IgnoredAny>,
+    /// The exact allow-once/deny pair the host proved, if any.
+    #[serde(default)]
+    lock_screen: Option<LockScreenDecisions>,
 }
 #[derive(Deserialize)]
 struct NoticeChange {
