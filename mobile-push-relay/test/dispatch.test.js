@@ -8,7 +8,12 @@ import { DispatchCode, DispatchStatus, PushDispatcher } from '../src/dispatch.js
 import { InvalidInputError, StoreError } from '../src/errors.js';
 import { FcmPushAdapter } from '../src/fcm/adapter.js';
 import { Status } from '../src/outcome.js';
-import { DeliveryState, EnqueueStatus, Provider } from '../src/store/relay-store.js';
+import {
+  DeliveryKind,
+  DeliveryState,
+  EnqueueStatus,
+  Provider,
+} from '../src/store/relay-store.js';
 import { SqliteRelayStore } from '../src/store/sqlite-store.js';
 import {
   DEVICE_TOKEN,
@@ -218,6 +223,51 @@ test('derives the host wire vector from a validated FCM lease and settles it', a
   );
 });
 
+test('dispatches a typed FCM session with the derived hint and no approval field', async (t) => {
+  const { open, clock } = workspace(t);
+  const store = open();
+  const installationId = PAIRING_HINT_INSTALLATION;
+  await register(store, {
+    installationId,
+    provider: Provider.FCM,
+    routingToken: FCM_TOKEN,
+  });
+  const suffix = Buffer.alloc(32, 1).toString('base64url');
+  const ref = `s1_${suffix}`;
+  const target = { installationId, kind: DeliveryKind.FINISHED };
+  await enqueue(store, ref, target);
+
+  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
+  const fcm = new FcmPushAdapter({
+    projectId: FCM_PROJECT,
+    accessTokenProvider: async () => ({
+      accessToken: FCM_ACCESS_TOKEN,
+      expiresAtMs: NOW + 3_600_000,
+    }),
+    transport,
+    now: () => clock.now,
+  });
+  const dispatcher = new PushDispatcher({ store, adapters: { fcm } });
+
+  const result = await dispatcher.dispatchBatch();
+  assert.equal(result.delivered, 1);
+  const data = JSON.parse(transport.calls[0].body).message.data;
+  assert.deepEqual(data, {
+    kind: DeliveryKind.FINISHED,
+    session_ref: suffix,
+    pairing_hint: PAIRING_HINT,
+  });
+  assert.equal('approval_ref' in data, false);
+  for (const value of [HOST, PAIRING_HINT_INSTALLATION, FCM_ACCESS_TOKEN]) {
+    assert.ok(!transport.calls[0].body.includes(value));
+  }
+
+  const duplicate = await enqueue(store, ref, target);
+  assert.equal(duplicate.status, EnqueueStatus.DUPLICATE);
+  assert.equal(duplicate.delivery.state, DeliveryState.DELIVERED);
+  assert.equal(duplicate.delivery.kind, DeliveryKind.FINISHED);
+});
+
 test('dispatches a legacy 43-character installation ID without a hint', async (t) => {
   const { open } = workspace(t);
   const store = open();
@@ -230,6 +280,30 @@ test('dispatches a legacy 43-character installation ID without a hint', async (t
 
   assert.equal((await dispatcher.dispatchBatch()).delivered, 1);
   assert.deepEqual(apns.calls, [{ routingToken: TOKEN_A, approvalRef: ref, expiresAt: NOW + 60_000 }]);
+});
+
+test('fails a misrouted typed session without contacting APNs', async (t) => {
+  const { open } = workspace(t);
+  const base = open();
+  await register(base);
+  const ref = eventRef('apns-approval-only');
+  await enqueue(base, ref);
+  const [lease] = await base.claimDeliveries();
+
+  // SQLite never claims this combination. An inconsistent store must not
+  // turn a typed session into a legacy approval.
+  const store = delegate(base, {
+    async claimDeliveries() {
+      return [{ ...lease, kind: DeliveryKind.FINISHED }];
+    },
+  });
+  const apns = stubAdapter([outcome(Status.DELIVERED)]);
+  const dispatcher = new PushDispatcher({ store, adapters: { apns } });
+
+  const result = await dispatcher.dispatchBatch();
+  assert.equal(result.sent, 0);
+  assert.deepEqual(apns.calls, []);
+  assert.equal((await enqueue(base, ref)).delivery.state, DeliveryState.FAILED);
 });
 
 test('revalidates the lease before the send and skips a rotated registration', async (t) => {

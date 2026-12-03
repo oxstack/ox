@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { InvalidInputError, StoreError } from './errors.js';
 import { Status } from './outcome.js';
-import { isCanonicalBase64Url32 } from './values.js';
+import { DeliveryKind, Provider } from './store/relay-store.js';
+import { isCanonicalBase64Url32, isSessionKind } from './values.js';
 
 const DEFAULT_BATCH_LIMIT = 10;
 const MAX_BATCH_LIMIT = 100;
@@ -234,6 +235,13 @@ export class PushDispatcher {
       return result(deliveryId, DispatchStatus.SKIPPED, DispatchCode.NO_ADAPTER);
     }
 
+    const session = lease.kind !== undefined && lease.kind !== DeliveryKind.APPROVAL;
+    if (session && (lease.provider !== Provider.FCM || !isSessionKind(lease.kind))) {
+      return this.#settle(deliveryId, () =>
+        this.#store.failDelivery({ leaseId: lease.leaseId, retryable: false }),
+      );
+    }
+
     onSend();
     let outcome;
     try {
@@ -241,12 +249,23 @@ export class PushDispatcher {
       const pairingHint = isCanonicalBase64Url32(installationId)
         ? createHash('sha256').update(PAIRING_HINT_DOMAIN).update(installationId).digest('base64url')
         : undefined;
-      outcome = await adapter.send({
+      const base = {
         routingToken: lease.routingToken,
-        approvalRef: lease.eventRef,
         expiresAt: lease.expiresAt,
         ...(pairingHint === undefined ? {} : { pairingHint }),
-      });
+      };
+      // Only a typed FCM delivery carries `kind`; the legacy approval request
+      // keeps `approvalRef`, and an APNs delivery never gains a session field.
+      outcome = await adapter.send(session
+        ? {
+            ...base,
+            kind: lease.kind,
+            eventRef: lease.eventRef,
+          }
+        : {
+            ...base,
+            approvalRef: lease.eventRef,
+          });
     } catch {
       // The provider may or may not have accepted the alert. At-least-once
       // delivery means the lease is left to expire and be reclaimed, not

@@ -176,7 +176,8 @@ fn serve(
 ) -> io::Result<()> {
     same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    match frame(&mut socket, 16384)? {
+    // An 8 KiB peer message can grow up to sixfold when JSON escapes its text.
+    match frame(&mut socket, 128 * 1024)? {
         Request::WorkerPlacement => socket.write_all(&[1])?,
         Request::Lease { id, parent } => {
             groups.lock().unwrap().register(&id, parent, &socket)?;
@@ -210,14 +211,27 @@ fn serve(
             parent,
             call,
         } => {
-            let parent = ox_desk_core::helper_identity::verify(&token, &scope, parent.as_deref())?;
+            use ox_desk_core::origin::ParentCall;
+
+            let bound = ox_desk_core::helper_identity::verify(&token, &scope, parent.as_deref())?;
+            let request = crate::workers::parent_call(call);
+            // Peer tools can use the calling thread from stock MCP metadata on
+            // a shared Codex app-server. The credential still fixes its scope,
+            // and the actor verifies that the hinted thread has an active turn.
+            let hint = if matches!(
+                request,
+                Ok(ParentCall::ListSessions | ParentCall::MessageSession { .. })
+            ) {
+                bound.or_else(|| parent.filter(|id| crate::workers::valid_session(id)))
+            } else {
+                bound
+            };
             let caller = Caller::Hosted {
                 scope,
-                hint: parent,
+                hint,
                 launch,
             };
-            let request = crate::workers::parent_call(call).map(Gateway::Call);
-            match request {
+            match request.map(Gateway::Call) {
                 // Transcript loading and live peer discovery can outlast a local call.
                 Ok(
                     request @ Gateway::Call(
