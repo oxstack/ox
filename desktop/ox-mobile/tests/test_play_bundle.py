@@ -30,6 +30,10 @@ class FakePublisher:
         self.calls.append(("read", track))
         return [dict(release) for release in self.track_state]
 
+    def read_tracks(self):
+        self.calls.append(("read-all",))
+        return {"internal": [dict(release) for release in self.track_state]}
+
     def create_edit(self):
         self.calls.append(("create",))
         return "edit-1"
@@ -66,26 +70,37 @@ class DeliveryTests(unittest.TestCase):
         publisher = FakePublisher([release("1.2.3-dev.40", 40001)], uploaded_code=40002)
         with patch("builtins.print"):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
-        self.assertEqual(publisher.calls, [("read", "internal")])
+        self.assertEqual(publisher.calls, [("read-all",)])
 
     def test_a_code_already_on_the_track_under_another_name_is_refused(self):
         publisher = FakePublisher([release("1.2.3-dev.39", 40001)], uploaded_code=40001)
         with self.assertRaisesRegex(play.PlayError, "1.2.3-dev.39"):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
-        self.assertEqual(publisher.calls, [("read", "internal")])
+        self.assertEqual(publisher.calls, [("read-all",)])
 
     def test_a_late_retry_cannot_replace_a_newer_build(self):
         publisher = FakePublisher([release("1.2.4-dev.41", 41001)], uploaded_code=40002)
         with self.assertRaisesRegex(play.PlayError, "not higher than 41001"):
             play.deliver(publisher, "bundle.aab", "internal", 40002, "1.2.3-dev.40")
-        self.assertEqual(publisher.calls, [("read", "internal")])
+        self.assertEqual(publisher.calls, [("read-all",)])
+
+    def test_a_higher_code_on_another_track_also_blocks_a_late_build(self):
+        class MultiTrack(FakePublisher):
+            def read_tracks(self):
+                self.calls.append(("read-all",))
+                return {"internal": [], "production": [release("1.0.0", 41001)]}
+
+        publisher = MultiTrack(uploaded_code=40002)
+        with self.assertRaisesRegex(play.PlayError, "not higher than 41001"):
+            play.deliver(publisher, "bundle.aab", "internal", 40002, "1.2.3-dev.40")
+        self.assertEqual(publisher.calls, [("read-all",)])
 
     def test_upload_commit_and_a_second_read_must_show_the_exact_build(self):
         publisher = FakePublisher(uploaded_code=40001)
         with patch("builtins.print"):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
         self.assertEqual(publisher.calls, [
-            ("read", "internal"),
+            ("read-all",),
             ("create",),
             ("upload", "edit-1", "bundle.aab"),
             ("track", "edit-1", "internal", "1.2.3-dev.40", 40001),
@@ -98,7 +113,7 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(play.PlayError, "version code 40002"):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
         self.assertEqual(publisher.calls, [
-            ("read", "internal"),
+            ("read-all",),
             ("create",),
             ("upload", "edit-1", "bundle.aab"),
             ("delete", "edit-1"),
@@ -114,6 +129,14 @@ class DeliveryTests(unittest.TestCase):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
         self.assertTrue(raised.exception.retryable)
         self.assertEqual(publisher.calls[-1], ("read", "internal"))
+
+    def test_a_draft_or_halted_release_does_not_count_as_delivered(self):
+        draft = {"name": "1.2.3-dev.40", "status": "draft", "version_codes": ["40001"]}
+        publisher = FakePublisher([draft], uploaded_code=40001)
+        with self.assertRaisesRegex(play.PlayError, "not higher than 40001"):
+            play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
+        self.assertEqual(play.verify(FakePublisher([draft]), "internal", 40001, "1.2.3-dev.40")[0],
+                         "PENDING")
 
 
 class VerificationTests(unittest.TestCase):
@@ -168,6 +191,29 @@ class SafetyTests(unittest.TestCase):
             f"{prefix}/123/tracks/internal",
             f"{prefix}/123:commit",
             f"{prefix}/123",
+        ])
+
+    def test_track_listing_reads_every_track_through_one_edit(self):
+        calls = []
+
+        def fake(host, method, path, headers, body, timeout=60):
+            calls.append((method, path))
+            if path.endswith("/edits"):
+                return 200, b'{"id":"123"}'
+            if path.endswith("/tracks"):
+                return 200, b'{"tracks":[{"track":"internal","releases":[]}]}'
+            return 200, b"{}"
+
+        publisher = play.Publisher("unused", "dev.ox.mobile")
+        publisher._token = "fixture-token-000000"
+        publisher._expires = time.time() + 600
+        with patch.object(play, "https_request", side_effect=fake):
+            self.assertEqual(publisher.read_tracks(), {"internal": []})
+        prefix = f"{play.API_PREFIX}/dev.ox.mobile/edits"
+        self.assertEqual(calls, [
+            ("POST", prefix),
+            ("GET", f"{prefix}/123/tracks"),
+            ("DELETE", f"{prefix}/123"),
         ])
 
     def test_the_signed_assertion_is_verifiable_rs256(self):

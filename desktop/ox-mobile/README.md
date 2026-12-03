@@ -449,8 +449,8 @@ commit (`X.Y.Z`, or `X.Y.Z-dev.<run number>`). Its Android version code is a
 separate sequence, `workflow run number * 1000 + workflow attempt`, so it only
 rises and does not depend on the semantic version. Every run and attempt gets
 its own block of 1,000 codes; the publisher also refuses a code that is not
-higher than the code already on the track, so a late retry cannot replace a
-newer build.
+higher than any code already used by the app on any Play track, so a late
+retry cannot replace a newer build.
 
 Signing uses the release keystore from the APK path. The upload is the Play
 upload key; Google Play App Signing signs the APKs served to testers. The build

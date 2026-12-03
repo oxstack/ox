@@ -44,13 +44,13 @@ GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
 APP_ID = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 EDIT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-TRACK = re.compile(r"[a-z][a-z0-9_-]{1,40}")
+TRACK = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 VERSION_CODE = re.compile(r"[1-9][0-9]{0,9}")
 VERSION_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,127}")
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._-]{16,4096}")
 SA_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 REASON = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-MAX_JSON = 256 * 1024
+MAX_JSON = 1024 * 1024
 MAX_SERVICE_ACCOUNT = 64 * 1024
 MAX_UPLOAD = 1024 * 1024 * 1024
 MAX_VERSION_CODE = 2_100_000_000
@@ -291,11 +291,7 @@ class Publisher:
         except PlayError as error:
             note(f"could not discard Play edit ({error})")
 
-    def track(self, edit, track):
-        document = self.call("GET", f"/{edit}/tracks/{track}")
-        if document is None:
-            return []
-        releases = document.get("releases", [])
+    def releases(self, track, releases):
         if not isinstance(releases, list):
             raise PlayError("the Play API returned an unexpected track")
         result = []
@@ -322,6 +318,12 @@ class Publisher:
             })
         return result
 
+    def track(self, edit, track):
+        document = self.call("GET", f"/{edit}/tracks/{track}")
+        if document is None:
+            return []
+        return self.releases(track, document.get("releases", []))
+
     def read_track(self, track):
         edit = self.create_edit()
         try:
@@ -329,8 +331,34 @@ class Publisher:
         finally:
             self.delete_edit(edit)
 
+    def read_tracks(self):
+        """Return every track's releases, so a code is checked against all."""
+        edit = self.create_edit()
+        try:
+            document = self.call("GET", f"/{edit}/tracks")
+            if document is None:
+                return {}
+            tracks = document.get("tracks", [])
+            if not isinstance(tracks, list):
+                raise PlayError("the Play API returned an unexpected track list")
+            result = {}
+            for track in tracks:
+                if not isinstance(track, dict):
+                    raise PlayError("the Play API returned an unexpected track")
+                name = track.get("track")
+                if not isinstance(name, str) or not TRACK.fullmatch(name):
+                    raise PlayError("the Play API returned an unexpected track name")
+                result[name] = self.releases(name, track.get("releases", []))
+            return result
+        finally:
+            self.delete_edit(edit)
+
     def upload_bundle(self, edit, bundle):
-        with open(bundle, "rb") as handle:
+        try:
+            handle = open(bundle, "rb")
+        except OSError as error:
+            raise PlayError("cannot read the app bundle") from error
+        with handle:
             document = self.call("POST", f"/{edit}/bundles?uploadType=media", upload=handle)
         code = document.get("versionCode")
         if isinstance(code, str) and code.isdigit():
@@ -354,10 +382,12 @@ class Publisher:
         self.call("POST", f"/{edit}:commit")
 
 
-def code_on_track(releases, version_code):
+def code_on_track(releases, version_code, *, active=False):
     wanted = str(version_code)
     for release in releases:
-        if wanted in release["version_codes"]:
+        if wanted in release["version_codes"] and (
+            not active or release["status"] in ("completed", "inProgress")
+        ):
             return release
     return None
 
@@ -370,13 +400,14 @@ def highest_code(releases):
 
 
 def delivered(publisher, track, version_code, version_name):
-    release = code_on_track(publisher.read_track(track), version_code)
+    release = code_on_track(publisher.read_track(track), version_code, active=True)
     return release is not None and release["name"] == version_name
 
 
 def deliver(publisher, bundle, track, version_code, version_name):
-    releases = publisher.read_track(track)
-    current = code_on_track(releases, version_code)
+    tracks = publisher.read_tracks()
+    releases = tracks.get(track, [])
+    current = code_on_track(releases, version_code, active=True)
     if current is not None:
         if current["name"] != version_name:
             raise PlayError(
@@ -385,10 +416,10 @@ def deliver(publisher, bundle, track, version_code, version_name):
             )
         print(f"Version code {version_code} ({version_name}) is already on {track}.")
         return
-    newer = highest_code(releases)
+    newer = max((highest_code(track_releases) for track_releases in tracks.values()), default=0)
     if newer >= version_code:
         raise PlayError(
-            f"version code {version_code} is not higher than {newer} already on {track}"
+            f"version code {version_code} is not higher than {newer} already used by the app"
         )
 
     edit = publisher.create_edit()
@@ -413,7 +444,7 @@ def deliver(publisher, bundle, track, version_code, version_name):
 
 def verify(publisher, track, version_code, version_name, uploaded_at=None):
     releases = publisher.read_track(track)
-    current = code_on_track(releases, version_code)
+    current = code_on_track(releases, version_code, active=True)
     if current is not None:
         if current["name"] != version_name:
             return "MISMATCH", f"version code {version_code} on {track} is {current['name'] or 'unnamed'}"
@@ -455,18 +486,23 @@ def write_receipt(path, source_sha, version_code, version_name):
         "uploaded_at": int(time.time()),
     }
     directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".android-submission.", dir=directory)
+    try:
+        os.makedirs(directory, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".android-submission.", dir=directory)
+    except OSError as error:
+        raise PlayError("cannot write the delivery receipt") from error
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(receipt, handle, separators=(",", ":"))
             handle.write("\n")
         os.replace(temporary, path)
-    except BaseException:
+    except BaseException as error:
         try:
             os.unlink(temporary)
         except OSError:
             pass
+        if isinstance(error, OSError):
+            raise PlayError("cannot write the delivery receipt") from error
         raise
 
 
@@ -496,7 +532,7 @@ def main():
         raise TimeoutError()
 
     signal.signal(signal.SIGALRM, timed_out)
-    signal.alarm(180)
+    signal.alarm(600)
     try:
         publisher = Publisher(args.service_account, args.app_id)
         if args.command == "deliver":
