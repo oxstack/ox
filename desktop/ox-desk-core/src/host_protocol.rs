@@ -901,7 +901,7 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
     );
 }
 
-use std::io::{self, BufRead as _};
+use std::io;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
 pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Result<()> {
@@ -910,8 +910,14 @@ pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Resul
     out.flush()
 }
 pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
+    read_local_frame(&mut std::io::Read::take(input, MAX_FRAME))
+}
+
+// The same-user desktop replica reads authoritative snapshots assembled by its
+// local host. A long transcript can exceed the remote transport's frame limit.
+pub(crate) fn read_local_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
     let mut bytes = Vec::new();
-    let n = std::io::Read::take(input, MAX_FRAME).read_until(b'\n', &mut bytes)?;
+    let n = input.read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -925,6 +931,42 @@ pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
         ));
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_local_replica_can_read_frames_over_the_remote_limit() {
+    use std::io::{BufReader, Read};
+
+    let input = || {
+        let mut frames = serde_json::to_vec(&Server::Snapshot {
+            cursor: Cursor {
+                epoch: "test".into(),
+                seq: 1,
+            },
+            scopes: vec![],
+        })
+        .unwrap();
+        frames.extend_from_slice(b"\n{\"type\":\"ack\",\"id\":\"next\"}\n");
+        BufReader::new(
+            std::io::repeat(b' ')
+                .take(MAX_FRAME)
+                .chain(std::io::Cursor::new(frames)),
+        )
+    };
+    assert_eq!(
+        read_frame(&mut input()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let mut input = input();
+    assert!(matches!(
+        read_local_frame(&mut input).unwrap(),
+        Server::Snapshot { cursor, .. } if cursor.seq == 1
+    ));
+    assert!(matches!(
+        read_local_frame(&mut input).unwrap(),
+        Server::Ack { id } if id == "next"
+    ));
 }
 
 #[cfg(test)]

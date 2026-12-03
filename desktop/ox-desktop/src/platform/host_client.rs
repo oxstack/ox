@@ -518,6 +518,7 @@ impl HostLink {
         let client = getrandom::u64().map_err(io::Error::other)?;
         replica::ReplicaTransport {
             request_prefix: format!("desktop-{client:016x}"),
+            local: matches!(self, Self::Local),
             native_commands: self.remote().is_some(),
             worker_placement: placement,
         }
