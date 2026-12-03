@@ -482,6 +482,7 @@ jobs:
           desktop/ox-mobile/sign-android-bundle.sh \
             "$RUNNER_TEMP/ox-android-unsigned-bundle/OXMobile-unsigned.aab" \
             "$RUNNER_TEMP/ox-android-signed/OXMobile.aab"
+          unset OX_ANDROID_SIGNING_STORE_PASSWORD OX_ANDROID_SIGNING_KEY_PASSWORD
           status=0
           python3 desktop/ox-mobile/play_bundle.py \
             --service-account "$account" \
