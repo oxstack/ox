@@ -910,6 +910,7 @@ impl Host {
                 crate::preferences::Preferences::new(self.link.clone(), project, window, cx)
             });
             Self::listen_for_settings_continue(&view, window, cx);
+            Self::listen_for_settings_close(&view, window, cx);
             self.preferences = Some(view);
         }
         let front = self.preferences.is_none();
@@ -1260,14 +1261,16 @@ impl Host {
                 let project = owner.read(cx).project.clone();
                 s.before_settings = window.focused(cx);
                 owner.update(cx, |p, cx| p.set_front(false, cx));
-                s.preferences = Some(cx.new(|cx| {
+                let view = cx.new(|cx| {
                     crate::preferences::Preferences::worker_hosts(
                         s.link.clone(),
                         project,
                         window,
                         cx,
                     )
-                }));
+                });
+                Self::listen_for_settings_close(&view, window, cx);
+                s.preferences = Some(view);
                 cx.notify();
             },
         )
@@ -1351,6 +1354,24 @@ impl Host {
         .detach();
     }
 
+    /// Settings asks to close from its Back control or Escape.
+    fn listen_for_settings_close(
+        view: &Entity<crate::preferences::Preferences>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            view,
+            window,
+            |host, owner, _: &crate::preferences::ClosePreferences, window, cx| {
+                if host.preferences.as_ref() == Some(owner) {
+                    host.show_settings(window, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn open_providers(
         &mut self,
         owner: &Entity<Workbench>,
@@ -1363,6 +1384,7 @@ impl Host {
             crate::preferences::Preferences::providers(self.link.clone(), project, window, cx)
         });
         Self::listen_for_settings_continue(&view, window, cx);
+        Self::listen_for_settings_close(&view, window, cx);
         self.preferences = Some(view);
         cx.notify();
     }

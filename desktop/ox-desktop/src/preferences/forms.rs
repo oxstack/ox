@@ -347,7 +347,7 @@ impl Fields {
                         "manual" => "Fixed budget",
                         other => other,
                     };
-                    choices = choices.child(crate::kit::button(
+                    choices = choices.child(super::rail::segmented_button(
                         p,
                         SharedString::from(format!("{prefix}-{}-{option}", spec.key.name())),
                         caption,

@@ -62,6 +62,11 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// The host's last process count, or `None` before its first listing.
+    pub(crate) fn process_count(&self) -> Option<usize> {
+        self.processes.as_ref().map(Vec::len)
+    }
+
     fn set_processes(&mut self, processes: Vec<ProcessView>) {
         self.idle_count = session_end::idle_targets(&processes).len();
         self.has_idle = processes.iter().any(|row| Target::idle(row).is_some());

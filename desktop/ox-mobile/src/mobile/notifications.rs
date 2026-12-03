@@ -283,7 +283,7 @@ impl Mobile {
                     div()
                         .text_sm()
                         .text_color(rgb(p.muted))
-                        .child("Choose which ones later in Host settings."),
+                        .child("Choose which ones later in Settings."),
                 )
                 .child(
                     div()

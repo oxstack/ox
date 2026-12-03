@@ -25,6 +25,7 @@ use crate::{
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
     route_picker, running,
+    settings_ui::{self, SettingsUi},
     terminal::Terminal,
     turn_review, updates,
 };
@@ -156,6 +157,9 @@ enum Screen {
     Claude,
     Antigravity,
     Providers,
+    /// Only the debug build opens this fixture screen; keep the variant in the
+    /// release binary without a dead-code warning.
+    #[cfg_attr(not(any(debug_assertions, target_os = "ios")), allow(dead_code))]
     InputTest,
     ArcadeGallery,
     ProviderKeys,
@@ -486,6 +490,9 @@ pub(crate) struct Mobile {
     /// Where the pair screen came from, so adding a host can be abandoned
     /// without losing the host list.
     pair_back: Option<Screen>,
+    /// Where the Paired hosts screen returns. It is Settings when the host was
+    /// changed from Settings, Projects otherwise.
+    hosts_back: Screen,
     /// True while a host switch or pairing request has already been sent and
     /// its reply is pending. The header Back is held for that wait so the
     /// screen the reply belongs to cannot be left underneath it.
@@ -520,6 +527,9 @@ pub(crate) struct Mobile {
     route_picker: route_selector::RoutePickerWidget,
     favorite_models: Vec<String>,
     favorites_task: Option<Task<()>>,
+    /// Inline confirmation state for Settings rows. The rows themselves stay in
+    /// `settings_screen`, so nothing else has to know about it.
+    settings_ui: SettingsUi,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -974,6 +984,7 @@ impl Mobile {
             pairing: None,
             hosts: Vec::new(),
             pair_back: None,
+            hosts_back: Screen::Projects,
             navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
@@ -995,6 +1006,7 @@ impl Mobile {
             route_picker,
             favorite_models: Vec::new(),
             favorites_task: None,
+            settings_ui: SettingsUi::default(),
             browsing_unavailable: false,
             project: None,
             scope: None,
@@ -2146,6 +2158,11 @@ impl Mobile {
             self.catalog.clear_pending();
         }
         self.projects_ui.navigate(screen);
+        // An armed removal belongs to the Settings screen. Leaving it, including
+        // through Switch host, cannot leave the confirm waiting for a later tap.
+        if screen != Screen::Settings {
+            self.settings_ui.remove_paired_host.cancel();
+        }
         if screen == Screen::Projects {
             // A scratch folder whose route was never chosen opens like any folder.
             self.start_thread_in = None;
@@ -2682,6 +2699,7 @@ impl Mobile {
         self.key_transfer.reset();
         self.cancel_invitation_open();
         self.open_note = None;
+        self.settings_ui.remove_paired_host.cancel();
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
@@ -2773,6 +2791,13 @@ impl Mobile {
     fn open_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
+        }
+        if self.screen != Screen::Hosts {
+            self.hosts_back = if self.screen == Screen::Pair {
+                Screen::Projects
+            } else {
+                self.screen
+            };
         }
         self.navigate(Screen::Hosts, window, cx);
         self.refresh_hosts(window, cx);
@@ -5340,7 +5365,7 @@ impl Render for Mobile {
             Screen::MoveDestinations => "Move destinations",
             Screen::WorkerLinks => "Worker links",
             Screen::LinkedWorkers => "Workers",
-            Screen::Settings => "Host settings",
+            Screen::Settings => "Settings",
             Screen::Connection => "Host connection",
             Screen::ChatGpt => "Sign in to ChatGPT",
             Screen::KeyTransfer => "Review key transfer",
@@ -6100,7 +6125,15 @@ impl Mobile {
             Screen::Projects => None,
             // Without an open host the list came from removing one, so there
             // is no project screen to go back to; every row still opens.
-            Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
+            // Settings opens the host list, so it gets its own screen back.
+            // Other callers keep the established return to the project list.
+            Screen::Hosts => {
+                if self.client.is_some() && self.hosts_back == Screen::Settings {
+                    Some(Screen::Settings)
+                } else {
+                    self.client.is_some().then_some(Screen::Projects)
+                }
+            }
             Screen::Folders => Some(self.folders_back()),
             Screen::Routes => Some(self.route_pick.back()),
             Screen::Project | Screen::NewProject | Screen::AddToProject | Screen::Sessions => {
@@ -6135,6 +6168,7 @@ impl Mobile {
         }
     }
 
+    #[cfg_attr(not(any(debug_assertions, target_os = "ios")), allow(dead_code))]
     fn open_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.interrupt_tap();
         self.before_test = self.screen;
@@ -6285,10 +6319,12 @@ impl Mobile {
             .child(self.appearance_button(cx))
             .child(self.reduce_motion_setting("pair-reduce-motion", cx))
             .child(self.enter_key_button(cx))
-            .child(
-                button("pair-input-test", "Input test")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            );
+            .when(cfg!(debug_assertions), |card| {
+                card.child(
+                    button("pair-input-test", "Input test")
+                        .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+                )
+            });
         let form = scroll("pair-form")
             .child(hero)
             .when(self.unreadable_storage, |view| {
@@ -7684,6 +7720,57 @@ impl Mobile {
         self.navigate(Screen::AdvancedConfiguration, window, cx);
     }
 
+    /// One grouped disclosure row on Settings: title, live subtitle, optional
+    /// status pill and a right-aligned chevron.
+    fn settings_disclosure(
+        id: impl Into<gpui::ElementId>,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+        pill: Option<(&'static str, Tone)>,
+        enabled: bool,
+        palette: Palette,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
+        let title: SharedString = title.into();
+        let subtitle: SharedString = subtitle.into();
+        let mut top = div().flex().items_center().gap_2().min_w_0().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(title),
+        );
+        if let Some((label, tone)) = pill {
+            top = top.child(arcade::status_pill(palette, tone, label, cx));
+        }
+        top = top.child(
+            div()
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_sm()
+                .text_color(rgb(palette.muted))
+                .child("›"),
+        );
+        let row = if enabled {
+            arcade::tappable_card(id, palette, false)
+        } else {
+            arcade::selectable_card(palette, false).id(id)
+        };
+        row.when(!enabled, |row| row.opacity(0.55))
+            .child(top)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(subtitle),
+            )
+    }
+
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -7705,142 +7792,239 @@ impl Mobile {
             .filter(|name| !name.trim().is_empty())
             .unwrap_or(self.origin.as_str())
             .to_owned();
+        let busy = self.busy;
+        let connected = self.client.is_some();
+        let running_count = self.running.process_count();
+        let (devices_paired, devices_pending) =
+            self.devices.snapshot.as_ref().map_or((None, 0), |reply| {
+                (Some(reply.devices.len()), reply.pending.len())
+            });
+        let updates_subtitle = settings_ui::updates_summary(
+            self.updates
+                .status
+                .as_ref()
+                .map(|status| status.installed.as_str()),
+            self.updates.busy,
+            self.updates
+                .status
+                .as_ref()
+                .is_some_and(|status| status.scheduled),
+        );
+        let update_pill = self
+            .updates
+            .status
+            .as_ref()
+            .is_some_and(|status| status.scheduled)
+            .then_some(("PENDING", Tone::Warning));
+        let routes_subtitle = settings_ui::routes_summary(self.directory.routes.len());
+        let starred_subtitle = settings_ui::starred_summary(self.favorite_models.len());
+        let devices_subtitle = settings_ui::devices_summary(devices_paired, devices_pending);
+        let devices_pill = (devices_pending > 0).then_some(("PENDING", Tone::Warning));
+        let running_pill = running_count
+            .filter(|count| *count > 0)
+            .map(|_| ("RUNNING", Tone::Success));
+        let mut codex_account = self.chatgpt_account();
+        let mut claude_account = self.claude_account();
+        let mut antigravity_account = self.antigravity_account();
+        if !connected {
+            for account in [
+                &mut codex_account,
+                &mut claude_account,
+                &mut antigravity_account,
+            ] {
+                account.unavailable = true;
+                account.checking = false;
+            }
+        }
+        let codex_pill = settings_ui::account_status(&codex_account);
+        let claude_pill = settings_ui::account_status(&claude_account);
+        let antigravity_pill = settings_ui::account_status(&antigravity_account);
+        let account_error = self.account_error().map(str::to_owned);
 
-        let host_card = arcade::card(palette)
+        let switch_host = arcade::tappable_card("settings-switch-host", palette, false)
+            .on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_hosts(window, cx);
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(arcade::status_pill(palette, Tone::Success, "HOST", cx))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(host_label),
-                    ),
-            )
-            .when(!self.origin.is_empty(), |card| {
-                card.child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .truncate()
-                        .text_color(rgb(palette.muted))
-                        .child(self.origin.clone()),
-                )
-            })
-            .child(
-                button("host-terminal", "Host terminal")
-                    .w_full()
-                    .disabled(self.busy || terminal_pairing.is_none())
-                    .accessibility_label("Open the reviewed shell in the host home folder")
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.open_host_terminal(terminal_pairing.as_deref(), window, cx);
-                    })),
-            )
-            .child(
-                button("host-details", "Host details")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::HostDetails, window, cx);
-                        host_details::refresh(app, window, cx);
-                    })),
-            )
-            .child(
-                button("host-connection", "Host connection")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::Connection, window, cx);
-                        host_connection::refresh(app, window, cx);
-                    })),
-            )
-            .child(
-                button("host-running", "Running processes")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::Running, window, cx);
-                        running::refresh(app, window, cx);
-                    })),
-            )
-            .child(
-                button("host-updates", "Host updates")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::Updates, window, cx);
-                        updates::refresh(app, window, cx);
-                    })),
-            );
-
-        let chatgpt_card = arcade::card(palette)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(arcade::cartridge(
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(host_label.clone()),
+                            )
+                            .when(host_label != self.origin, |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(rgb(palette.muted))
+                                        .child(self.origin.clone()),
+                                )
+                            }),
+                    )
+                    .child(arcade::status_pill(
                         palette,
-                        ox_desk_core::cartridge::Cartridge::Codex,
-                        true,
+                        if connected { Tone::Accent } else { Tone::Error },
+                        if connected { "HOST" } else { "OFFLINE" },
+                        cx,
                     ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("ChatGPT · Codex"),
-                    ),
-            )
-            .child(
-                div()
-                    .pl(px(22.))
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child(self.chatgpt_status()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button("chatgpt-sign-in", "Sign in with ChatGPT")
-                            .flex_1()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.navigate(Screen::ChatGpt, window, cx);
-                                app.refresh_sign_in_status(window, cx);
-                            })),
-                    )
-                    .child(
-                        button("refresh-chatgpt", "Refresh")
-                            .accessibility_label("Refresh ChatGPT account")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.refresh_sign_in_status(window, cx)
-                            })),
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Switch ›"),
                     ),
             );
 
-        let claude_card = arcade::card(palette)
+        let host_details_row = Self::settings_disclosure(
+            "settings-host-details",
+            "Host details",
+            host_label.clone(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::HostDetails, window, cx);
+            host_details::refresh(app, window, cx);
+        }));
+        let host_connection_row = Self::settings_disclosure(
+            "settings-host-connection",
+            "Host connection",
+            "Check the paired link",
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Connection, window, cx);
+            host_connection::refresh(app, window, cx);
+        }));
+        let running_row = Self::settings_disclosure(
+            "settings-running",
+            "Running processes",
+            settings_ui::running_summary(running_count),
+            running_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Running, window, cx);
+            running::refresh(app, window, cx);
+        }));
+        let updates_row = Self::settings_disclosure(
+            "settings-host-updates",
+            "Host updates",
+            updates_subtitle,
+            update_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Updates, window, cx);
+            updates::refresh(app, window, cx);
+        }));
+        let paired_devices = Self::settings_disclosure(
+            "settings-paired-devices",
+            "Paired devices",
+            devices_subtitle,
+            devices_pill,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::Devices, window, cx);
+            devices::refresh(app, window, cx);
+        }));
+        let worker_links_enabled = !busy && connected;
+        let worker_links = Self::settings_disclosure(
+            "settings-worker-links",
+            "Worker links",
+            "Hosts this phone can start workers on",
+            None,
+            worker_links_enabled,
+            palette,
+            cx,
+        );
+        let worker_links = if worker_links_enabled {
+            worker_links.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_worker_links(window, cx);
+            }))
+        } else {
+            worker_links
+        };
+        let host_terminal_enabled = !busy && terminal_pairing.is_some();
+        let host_terminal = Self::settings_disclosure(
+            "settings-host-terminal",
+            "Host terminal",
+            "Reviewed shell in the host home folder",
+            None,
+            host_terminal_enabled,
+            palette,
+            cx,
+        );
+        let host_terminal = if host_terminal_enabled {
+            host_terminal.on_click(cx.listener(move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_host_terminal(terminal_pairing.as_deref(), window, cx);
+            }))
+        } else {
+            host_terminal
+        };
+
+        let account_row = |id: &'static str,
+                           kind: ox_desk_core::cartridge::Cartridge,
+                           label: &'static str,
+                           pill: (&'static str, Tone),
+                           screen: Screen|
+         -> gpui::Stateful<gpui::Div> {
+            arcade::tappable_card(
+                SharedString::from(format!("settings-account-{id}")),
+                palette,
+                false,
+            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.navigate(screen, window, cx);
+                app.refresh_sign_in_status(window, cx);
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap_2()
                     .min_w_0()
-                    .child(arcade::cartridge(
-                        palette,
-                        ox_desk_core::cartridge::Cartridge::Claude,
-                        true,
-                    ))
+                    .child(arcade::cartridge(palette, kind, true))
                     .child(
                         div()
                             .flex_1()
@@ -7848,232 +8032,294 @@ impl Mobile {
                             .truncate()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("Claude Code"),
-                    ),
-            )
-            .child(
-                div()
-                    .pl(px(22.))
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child(self.claude_status()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button("claude-sign-in", "Sign in with Claude")
-                            .flex_1()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.navigate(Screen::Claude, window, cx);
-                                app.refresh_sign_in_status(window, cx);
-                            })),
+                            .child(label),
                     )
-                    .child(
-                        button("refresh-claude", "Refresh")
-                            .accessibility_label("Refresh Claude account")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.refresh_sign_in_status(window, cx)
-                            })),
-                    ),
-            );
-
-        let antigravity_card = arcade::card(palette)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(arcade::cartridge(
-                        palette,
-                        ox_desk_core::cartridge::Cartridge::Antigravity,
-                        true,
-                    ))
+                    .child(arcade::status_pill(palette, pill.1, pill.0, cx))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("Antigravity · Google ACP"),
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("›"),
                     ),
             )
-            .child(
-                div()
-                    .pl(px(22.))
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child(self.antigravity_status()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button("antigravity-sign-in", "Sign in with Google")
-                            .flex_1()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.navigate(Screen::Antigravity, window, cx);
-                                app.refresh_sign_in_status(window, cx);
-                            })),
-                    )
-                    .child(
-                        button("refresh-antigravity", "Refresh")
-                            .accessibility_label("Refresh Antigravity account")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.refresh_sign_in_status(window, cx)
-                            })),
-                    ),
-            );
+        };
+        let chatgpt_row = account_row(
+            "chatgpt",
+            ox_desk_core::cartridge::Cartridge::Codex,
+            "ChatGPT · Codex",
+            codex_pill,
+            Screen::ChatGpt,
+        );
+        let claude_row = account_row(
+            "claude",
+            ox_desk_core::cartridge::Cartridge::Claude,
+            "Claude Code",
+            claude_pill,
+            Screen::Claude,
+        );
+        let antigravity_row = account_row(
+            "antigravity",
+            ox_desk_core::cartridge::Cartridge::Antigravity,
+            "Antigravity · Google ACP",
+            antigravity_pill,
+            Screen::Antigravity,
+        );
 
-        let models_card = arcade::card(palette)
-            .child(
-                button("host-providers", "Providers")
-                    .w_full()
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_providers(window, cx))),
-            )
-            .child(
-                button("host-starred-models", "Starred models")
-                    .w_full()
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.open_starred_models(window, cx)),
-                    ),
-            )
-            .child(
-                button("provider-keys", "API keys")
-                    .w_full()
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_provider_keys(window, cx))),
-            )
-            .child(
-                button("key-transfer", "Review key transfer")
-                    .w_full()
-                    .disabled(self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_key_transfer(window, cx))),
-            );
+        let providers_enabled = !busy && connected;
+        let providers = Self::settings_disclosure(
+            "settings-providers",
+            "Providers",
+            routes_subtitle,
+            None,
+            providers_enabled,
+            palette,
+            cx,
+        );
+        let providers = if providers_enabled {
+            providers.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_providers(window, cx);
+            }))
+        } else {
+            providers
+        };
+        let starred_enabled = !busy && connected;
+        let starred_models = Self::settings_disclosure(
+            "settings-starred-models",
+            "Starred models",
+            starred_subtitle,
+            None,
+            starred_enabled,
+            palette,
+            cx,
+        );
+        let starred_models = if starred_enabled {
+            starred_models.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_starred_models(window, cx);
+            }))
+        } else {
+            starred_models
+        };
+        let api_keys_enabled = !busy && connected;
+        let api_keys = Self::settings_disclosure(
+            "settings-api-keys",
+            "API keys",
+            "Provider keys stored on the host",
+            None,
+            api_keys_enabled,
+            palette,
+            cx,
+        );
+        let api_keys = if api_keys_enabled {
+            api_keys.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_provider_keys(window, cx);
+            }))
+        } else {
+            api_keys
+        };
+        let key_transfer = Self::settings_disclosure(
+            "settings-key-transfer",
+            "Review key transfer",
+            "Move provider keys to this host",
+            None,
+            connected,
+            palette,
+            cx,
+        );
+        let key_transfer = if connected {
+            key_transfer.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_key_transfer(window, cx);
+            }))
+        } else {
+            key_transfer
+        };
 
-        let fleet_card = arcade::card(palette)
-            .child(
-                button("paired-devices", "Paired devices")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.navigate(Screen::Devices, window, cx);
-                        devices::refresh(app, window, cx);
-                    })),
-            )
-            .child(
-                button("worker-links", "Worker links")
-                    .w_full()
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| app.open_worker_links(window, cx))),
-            )
-            .child(
-                button("host-advanced-configuration", "Advanced configuration")
-                    .w_full()
-                    .disabled(self.busy || self.client.is_none())
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.open_advanced_configuration(window, cx);
-                    })),
-            );
-
-        #[cfg(target_os = "ios")]
-        let fleet_card = fleet_card
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .child(
-                        Switch::new("terminal-protection")
-                            .label("Require Face ID or passcode for terminal")
-                            .checked(device_auth::required_for_terminal())
-                            .disabled(self.device_protection_request.is_some())
-                            .on_change(cx.listener(|app, required: &bool, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.change_device_protection(
-                                    device_auth::Protection::Terminal,
-                                    *required,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .child(
-                        Switch::new("key-transfer-protection")
-                            .label("Require Face ID or passcode for key transfer")
-                            .checked(device_auth::Protection::KeyTransfer.required())
-                            .disabled(self.device_protection_request.is_some())
-                            .on_change(cx.listener(|app, required: &bool, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.change_device_protection(
-                                    device_auth::Protection::KeyTransfer,
-                                    *required,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
+        let advanced_enabled = !busy && connected;
+        let advanced = Self::settings_disclosure(
+            "settings-advanced",
+            "Advanced configuration",
+            "Raw host configuration documents",
+            None,
+            advanced_enabled,
+            palette,
+            cx,
+        );
+        let advanced = if advanced_enabled {
+            advanced.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_advanced_configuration(window, cx);
+            }))
+        } else {
+            advanced
+        };
 
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
             .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
-            .child(
-                button("settings-input-test", "Input test")
-                    .w_full()
-                    .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-            );
+            .when(cfg!(debug_assertions), |card| {
+                card.child(
+                    button("settings-input-test", "Input test")
+                        .w_full()
+                        .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
+                )
+            });
 
-        let danger_card = arcade::card(palette)
-            .border_color(rgb(palette.error))
-            .child(
-                button("forget-pairing", "Remove paired host")
-                    .w_full()
-                    .danger()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                        app.forget(window, cx);
-                    })),
-            );
+        #[cfg(target_os = "ios")]
+        let security_controls = Some(
+            arcade::card(palette)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .child(
+                            Switch::new("terminal-protection")
+                                .label("Require Face ID or passcode for terminal")
+                                .checked(device_auth::required_for_terminal())
+                                .disabled(self.device_protection_request.is_some())
+                                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.change_device_protection(
+                                        device_auth::Protection::Terminal,
+                                        *required,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .child(
+                            Switch::new("key-transfer-protection")
+                                .label("Require Face ID or passcode for key transfer")
+                                .checked(device_auth::Protection::KeyTransfer.required())
+                                .disabled(self.device_protection_request.is_some())
+                                .on_change(cx.listener(|app, required: &bool, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.change_device_protection(
+                                        device_auth::Protection::KeyTransfer,
+                                        *required,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        );
+        #[cfg(not(target_os = "ios"))]
+        let security_controls: Option<AnyElement> = None;
+
+        let danger_card = if self.settings_ui.remove_paired_host.is_armed() {
+            arcade::card(palette)
+                .border_color(rgb(palette.error))
+                .child(arcade::banner(
+                    palette,
+                    Tone::Error,
+                    "REVOKES PAIRING",
+                    "Removing this host revokes its pairing on this phone and clears local drafts for it. Sessions stay on the host.",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("forget-pairing-cancel", "Cancel")
+                                .flex_1()
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.settings_ui.remove_paired_host.cancel();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("forget-pairing-confirm", "Confirm remove")
+                                .danger()
+                                .flex_1()
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    if !app.settings_ui.remove_paired_host.take() {
+                                        return;
+                                    }
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                    app.forget(window, cx);
+                                })),
+                        ),
+                )
+        } else {
+            arcade::card(palette)
+                .border_color(rgb(palette.error))
+                .child(
+                    button("forget-pairing", "Remove paired host")
+                        .w_full()
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                            app.settings_ui.remove_paired_host.arm();
+                            cx.notify();
+                        })),
+                )
+        };
 
         // Keep each section a flat child of the scroll container so iOS stays
-        // well within the main-thread stack budget while scrolling.
-        scroll("host-settings")
-            .child(host_card)
-            .child(arcade::section_rule(palette, "ACCOUNTS", cx))
-            .child(chatgpt_card)
-            .child(claude_card)
-            .child(antigravity_card)
-            .child(arcade::section_rule(palette, "MODELS & PROVIDERS", cx))
-            .child(models_card)
+        // well within the main-thread stack budget while scrolling. Rows are
+        // direct children, never nested inside a second card.
+        let mut view = scroll("host-settings")
+            .child(switch_host)
+            .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+            .child(host_details_row)
+            .child(host_connection_row)
+            .child(running_row)
+            .child(updates_row)
+            .child(paired_devices)
+            .child(worker_links)
+            .child(host_terminal)
+            .child(arcade::section_rule(palette, "ACCOUNTS & MODELS", cx))
+            .child(chatgpt_row)
+            .child(claude_row)
+            .child(antigravity_row)
+            .child(
+                button("refresh-sign-ins", "Refresh")
+                    .w_full()
+                    .accessibility_label("Refresh the host's saved agent accounts")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.refresh_sign_in_status(window, cx)
+                    })),
+            )
+            .when_some(account_error, |view, error| {
+                view.child(arcade::banner(palette, Tone::Error, "ACCOUNT", error, cx))
+            })
+            .child(providers)
+            .child(starred_models)
+            .child(api_keys)
+            .child(key_transfer)
+            .child(arcade::section_rule(palette, "WORKSPACE", cx))
             .children(self.new_threads_setting(cx))
-            .child(arcade::section_rule(palette, "DEVICES & SECURITY", cx))
-            .child(fleet_card)
-            .children(android_alert_controls)
-            .children(notification_controls)
-            .child(arcade::section_rule(palette, "DISPLAY & INPUT", cx))
             .child(app_card)
-            .child(arcade::section_rule(palette, "DANGER ZONE", cx))
+            .children(android_alert_controls)
+            .children(notification_controls);
+        if let Some(security_controls) = security_controls {
+            view = view
+                .child(arcade::section_rule(palette, "SECURITY & DEVICE", cx))
+                .child(security_controls);
+        }
+        view.child(arcade::section_rule(palette, "ADVANCED", cx))
+            .child(advanced)
             .child(danger_card)
     }
 

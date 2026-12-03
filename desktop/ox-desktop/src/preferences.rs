@@ -10,6 +10,7 @@ mod memory;
 mod new_threads;
 mod weather;
 pub(crate) use hosts::{HostDirectory, Hosts};
+mod rail;
 mod remote;
 mod sessions;
 use crate::{
@@ -23,7 +24,12 @@ use crate::{
 };
 use forms::{CONNECTION, Fields, LEGACY, MODEL, Provider, Registry, SEARCH};
 use gpui::{prelude::*, *};
+use gpui_component::WindowExt as _;
 use gpui_component::input::InputState;
+use gpui_component::scroll::ScrollableElement as _;
+use rail::{
+    rail_heading, settings_loading_text, settings_save_pill, settings_status_pill, visible_rail,
+};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,11 +70,20 @@ struct Legacy {
 pub(crate) struct ContinueSetup(pub Option<String>);
 impl EventEmitter<ContinueSetup> for Preferences {}
 
+/// The header's Back control and Escape ask the host to close Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosePreferences;
+impl EventEmitter<ClosePreferences> for Preferences {}
+
 pub struct Preferences {
     pub(crate) top_chrome: bool,
     link: platform::HostLink,
     hosts: Entity<hosts::Hosts>,
     focus: FocusHandle,
+    /// Escape closes Settings from any focused control, except a text field.
+    /// A keystroke interceptor survives focus moving to a button or switch;
+    /// the subscription ends with this view.
+    _key_interceptor: Subscription,
     about: Entity<about::About>,
     remote: Option<Entity<remote::Remote>>,
     advanced: Option<advanced::Advanced>,
@@ -76,6 +91,7 @@ pub struct Preferences {
     project: PathBuf,
     prefer_providers: bool,
     settings: Settings,
+    rail_filter: Entity<InputState>,
     weather_coordinates: Entity<InputState>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
     page: Page,
@@ -87,7 +103,13 @@ pub struct Preferences {
     favorites: Vec<String>,
     alias: Entity<InputState>,
     keys: Vec<KeyField>,
-    busy: bool,
+    /// The first settings read has not returned, so the page may show its
+    /// loading line. Later reloads and saves never wipe the page.
+    initial_loading: bool,
+    /// A background save or reload is in flight.
+    saving: bool,
+    /// The last background save succeeded and the SYNCING pill became SAVED.
+    saved: bool,
     /// A starred-models autosave arrived while another save was running.
     resave: bool,
     message: String,
@@ -113,8 +135,34 @@ impl Preferences {
             cx.notify()
         })
         .detach();
+        let rail_filter = forms::input("", "Filter settings…", window, cx);
+        cx.subscribe(
+            &rail_filter,
+            |_, _, _: &gpui_component::input::InputEvent, cx| cx.notify(),
+        )
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let window_id = window.window_handle().window_id();
+        let weak = cx.weak_entity();
+        let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != window_id
+                || window.default_prevented()
+                || event.keystroke.key != "escape"
+                || event.keystroke.modifiers != Modifiers::default()
+            {
+                return;
+            }
+            let close = !window.has_focused_input(cx)
+                && weak
+                    .read_with(cx, |view, cx| !view.text_input_focused(window, cx))
+                    .unwrap_or(false);
+            if close {
+                let _ = weak.update(cx, |_, cx| cx.emit(ClosePreferences));
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         let mut ui = Self {
@@ -122,6 +170,7 @@ impl Preferences {
             link,
             hosts: cx.new(|cx| hosts::Hosts::new(window, cx)),
             focus,
+            _key_interceptor: key_interceptor,
             advanced: None,
             memory: None,
             about: cx.new(about::About::new),
@@ -129,6 +178,7 @@ impl Preferences {
             project,
             prefer_providers: false,
             settings: Settings::default(),
+            rail_filter,
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
             remote_behavior: None,
             page: Page::Providers,
@@ -140,7 +190,9 @@ impl Preferences {
             favorites: vec![],
             alias,
             keys: vec![],
-            busy: false,
+            initial_loading: true,
+            saving: false,
+            saved: false,
             resave: false,
             message: String::new(),
             error: false,
@@ -208,6 +260,7 @@ impl Preferences {
         self.remote = (page == Page::Remote)
             .then(|| cx.new(|cx| remote::Remote::new(self.project.clone(), cx)));
         self.page = page;
+        self.saved = false;
         if page == Page::Accounts && self.link.remote().is_some() {
             self.refresh_remote_behavior(cx);
         }
@@ -217,6 +270,37 @@ impl Preferences {
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
+
+    fn rail_page_available(&self, page: Page) -> bool {
+        if self.link.remote().is_some()
+            && matches!(
+                page,
+                Page::Behavior | Page::Sessions | Page::Remote | Page::Memory
+            )
+        {
+            return false;
+        }
+        if page == Page::Legacy && self.legacy.is_none() {
+            return false;
+        }
+        if page == Page::NewThreads && !self.has_new_threads() {
+            return false;
+        }
+        true
+    }
+
+    /// Settings closes on Escape from any focused control, but not while the
+    /// keyboard belongs to a text field. `WindowExt` tracks the shared input
+    /// and textarea states; `KeyField` is the one editor it does not.
+    fn text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        self.keys
+            .iter()
+            .any(|key| key.input.read(cx).focus_handle(cx) == focused)
+    }
+
     pub(crate) fn worker_hosts(
         link: platform::HostLink,
         project: PathBuf,
@@ -240,16 +324,18 @@ impl Preferences {
             }
             Err(e) => {
                 self.message = e;
-                self.error = true
+                self.error = true;
+                self.saved = false;
             }
         }
         cx.notify();
     }
     fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.saving {
             return;
         }
-        self.busy = true;
+        self.saving = true;
+        self.saved = false;
         cx.notify();
         let link = self.link.clone();
         cx.spawn_in(w, async move |view, cx| {
@@ -258,7 +344,8 @@ impl Preferences {
                 .spawn(async move { link.settings() })
                 .await;
             let _ = view.update_in(cx, |s, w, cx| {
-                s.busy = false;
+                s.saving = false;
+                s.initial_loading = false;
                 match result {
                     Ok(data) => {
                         s.conflict = None;
@@ -384,7 +471,7 @@ impl Preferences {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.saving {
             // Star edits autosave; one made during a save is saved right after it.
             if self.page == Page::Favorites && matches!(request, Request::Edit { .. }) {
                 self.resave = true;
@@ -400,7 +487,8 @@ impl Preferences {
             })
             .flatten();
         let link = self.link.clone();
-        self.busy = true;
+        self.saving = true;
+        self.saved = false;
         self.message.clear();
         cx.notify();
         cx.spawn_in(w, async move |view, cx| {
@@ -409,7 +497,7 @@ impl Preferences {
                 (request, result)
             }).await;
             let _ = view.update_in(cx, |s, w, cx| {
-                s.busy = false;
+                s.saving = false;
                 let resave = std::mem::take(&mut s.resave) && s.page == Page::Favorites;
                 let local = resave.then(|| s.favorites.clone());
                 if !matches!(&result, Ok(Ok(_))) {
@@ -427,8 +515,15 @@ impl Preferences {
                             s.tested_provider = None;
                         }
                         if !s.error {
-                            let success = if page == Page::Credentials { "Credential updated." } else { "Changes saved." };
-                            s.report(Ok(()), success, cx);
+                            s.saved = true;
+                            if page == Page::Credentials {
+                                // A key write is worth naming; the SAVED pill already
+                                // covers a routine preference save without moving the form.
+                                s.report(Ok(()), "Credential updated.", cx);
+                            } else {
+                                s.message.clear();
+                                s.error = false;
+                            }
                         }
                     }
                     Ok(Err(revision)) => {
@@ -572,7 +667,7 @@ impl Preferences {
         self.goto(Page::Providers, cx);
     }
     fn key(&mut self, i: usize, remove: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.saving {
             return;
         }
         let Some(k) = self.keys.get(i) else { return };
@@ -603,7 +698,8 @@ impl Preferences {
         let revision = self.settings.revisions.registry.clone();
         let link = self.link.clone();
         let continuing = self.credential_provider.as_ref() == Some(&id);
-        self.busy = true;
+        self.saving = true;
+        self.saved = false;
         self.tested_provider = None;
         self.message.clear();
         cx.notify();
@@ -626,7 +722,7 @@ impl Preferences {
                 })
                 .await;
             let _ = view.update(cx, |s, cx| {
-                s.busy = false;
+                s.saving = false;
                 match result {
                     Ok(n) => {
                         let models = if continuing && n > 0 && model.is_none() {
@@ -692,39 +788,52 @@ impl Preferences {
                         .child(sub.to_owned()),
                 )
         };
+        let computer = self
+            .link
+            .remote()
+            .map_or_else(|| "this computer".to_owned(), |host| host.name.clone());
         let codex = match self.settings.chatgpt_account.as_deref() {
-            Some("configured_keyring") => "Codex checks your system keyring when a session opens.",
-            Some(_) => "A native Codex sign-in is saved on this computer.",
-            None => "Use your ChatGPT plan with stock Codex.",
+            Some("configured_keyring") => {
+                format!("Codex checks the system keyring on {computer} when a session opens.")
+            }
+            Some(_) => format!("A native Codex sign-in is saved on {computer}."),
+            None => "Use your ChatGPT plan with stock Codex.".to_owned(),
+        };
+        let claude = if self.settings.claude_account {
+            format!("A native Claude sign-in is saved on {computer}.")
+        } else {
+            "Use your Claude subscription in the installed Claude Code terminal.".to_owned()
         };
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(card("ChatGPT", codex).child(div().child(crate::kit::button(
-                p,
-                "chatgpt-sign-in",
-                "Sign in with ChatGPT",
-                true,
-                true,
-                cx.listener(|s, _, _, cx| {
-                    let result = s.link.remote().map_or_else(
-                        || platform::launch_chatgpt_login(&s.project),
-                        |h| {
-                            crate::terminal::open_remote(
-                                h.clone(),
-                                ox_host_web::terminal_protocol::OpenTerminal::CodexLogin,
-                                cx,
-                            )
-                        },
-                    );
-                    s.report(
-                        result,
-                        "Complete sign-in in the terminal, then return to your session.",
-                        cx,
-                    );
-                }),
-            ))))
+            .child(
+                card("ChatGPT", &codex).child(div().child(crate::kit::button(
+                    p,
+                    "chatgpt-sign-in",
+                    "Sign in with ChatGPT",
+                    true,
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        let result = s.link.remote().map_or_else(
+                            || platform::launch_chatgpt_login(&s.project),
+                            |h| {
+                                crate::terminal::open_remote(
+                                    h.clone(),
+                                    ox_host_web::terminal_protocol::OpenTerminal::CodexLogin,
+                                    cx,
+                                )
+                            },
+                        );
+                        s.report(
+                            result,
+                            "Complete sign-in in the terminal, then return to your session.",
+                            cx,
+                        );
+                    }),
+                ))),
+            )
             .child(
                 card(
                     "API provider",
@@ -743,15 +852,7 @@ impl Preferences {
                 ))),
             )
             .child(
-                card(
-                    "Claude Code",
-                    if self.settings.claude_account {
-                        "A native Claude sign-in is saved on this computer."
-                    } else {
-                        "Use your Claude subscription in the installed Claude Code terminal."
-                    },
-                )
-                .child(div().child(crate::kit::button(
+                card("Claude Code", &claude).child(div().child(crate::kit::button(
                     p,
                     "claude-sign-in",
                     "Sign in with Claude",
@@ -825,7 +926,7 @@ impl Preferences {
                 if s == Section::Options && provider.wire_fields(cx).is_empty() {
                     continue;
                 }
-                sections = sections.child(crate::kit::button(
+                sections = sections.child(rail::segmented_button(
                     p,
                     title,
                     title,
@@ -861,7 +962,7 @@ impl Preferences {
                             "save-provider",
                             "Save provider",
                             true,
-                            true,
+                            !self.saving,
                             cx.listener(|s, _, w, cx| s.save(w, cx)),
                         )),
                 )
@@ -871,7 +972,9 @@ impl Preferences {
                     "test-provider",
                     "Test saved connection",
                     false,
-                    provider.original.is_some() && matches!(provider.edit(cx), Ok(None)),
+                    !self.saving
+                        && provider.original.is_some()
+                        && matches!(provider.edit(cx), Ok(None)),
                     cx.listener(move |s, _, _, cx| s.test_provider(i, cx)),
                 )));
             match self.section {
@@ -987,7 +1090,7 @@ impl Preferences {
                             "save-routes",
                             "Save changes",
                             true,
-                            true,
+                            !self.saving,
                             cx.listener(|s, _, w, cx| s.save(w, cx)),
                         )),
                 );
@@ -997,7 +1100,7 @@ impl Preferences {
                     "save-empty",
                     "Save changes",
                     true,
-                    true,
+                    !self.saving,
                     cx.listener(|s, _, w, cx| s.save(w, cx)),
                 )));
             }
@@ -1148,7 +1251,7 @@ impl Preferences {
                         ("key-save", i),
                         "Save key",
                         true,
-                        true,
+                        !self.saving,
                         cx.listener(move |s, _, w, cx| s.key(i, false, w, cx)),
                     ));
             }
@@ -1158,7 +1261,7 @@ impl Preferences {
                     ("key-remove", i),
                     "Remove",
                     false,
-                    true,
+                    !self.saving,
                     cx.listener(move |s, _, w, cx| s.key(i, true, w, cx)),
                 ));
             }
@@ -1307,15 +1410,16 @@ impl Preferences {
         );
         let filter = self.alias.read(cx).value().to_lowercase();
         // The entry is both a filter and a way to add valid models absent from a catalog.
-        for (i, alias) in self
+        let matches: Vec<(usize, String)> = self
             .settings
             .models
             .iter()
             .enumerate()
             .filter(|(_, m)| m.to_lowercase().contains(&filter) && !self.favorites.contains(m))
-            .take(50)
-        {
-            let alias = alias.clone();
+            .map(|(i, m)| (i, m.clone()))
+            .collect();
+        let total = matches.len();
+        for (i, alias) in matches.into_iter().take(50) {
             view = view.child(crate::kit::button(
                 p,
                 ("star-model", i),
@@ -1330,6 +1434,14 @@ impl Preferences {
                 }),
             ));
         }
+        if total > 50 {
+            view = view.child(
+                div()
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child(format!("Showing 50 of {total} — type to filter")),
+            );
+        }
         view
     }
 }
@@ -1342,6 +1454,7 @@ fn input_row(label: &'static str, input: &Entity<InputState>, p: Palette) -> Div
         .child(
             div()
                 .w(px(162.))
+                .flex_shrink_0()
                 .text_size(p.text(Step::Ui))
                 .text_color(rgb(p.muted))
                 .child(label),
@@ -1374,9 +1487,10 @@ impl Preferences {
             .remote()
             .map_or_else(|| "Settings".into(), |h| format!("Settings · {}", h.name))
             .into();
+        let save_pill = settings_save_pill(p, self.saving && !self.initial_loading, self.saved);
         let top_bar = self.top_chrome.then(|| {
             let trailing = crate::chrome::trailing_controls(p, window, cx);
-            crate::chrome::drag_strip("settings-titlebar", window, cx)
+            let mut bar = crate::chrome::drag_strip("settings-titlebar", window, cx)
                 .flex_shrink_0()
                 .h(px(44.))
                 .w_full()
@@ -1386,6 +1500,14 @@ impl Preferences {
                 .border_b_1()
                 .border_color(rgb(crate::appearance::mix(p.bg, p.line, 45)))
                 .rounded_tr(radii.top_right)
+                .child(crate::kit::button(
+                    p,
+                    "settings-back",
+                    "← Back",
+                    false,
+                    true,
+                    cx.listener(|_, _, _, cx| cx.emit(ClosePreferences)),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -1395,86 +1517,105 @@ impl Preferences {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if window_active { p.fg } else { p.muted }))
                         .child(settings_title.clone()),
-                )
-                .children(trailing)
+                );
+            if let Some((label, color)) = save_pill {
+                bar = bar.child(settings_status_pill(p, label, color));
+            }
+            bar.children(trailing)
         });
-        let mut header = div()
-            .p_5()
-            .pb_3()
+        let mut header = div().flex().flex_col().gap_3();
+        if !self.top_chrome {
+            let mut title_row = crate::kit::row().gap_3().child(crate::kit::button(
+                p,
+                "settings-back",
+                "← Back",
+                false,
+                true,
+                cx.listener(|_, _, _, cx| cx.emit(ClosePreferences)),
+            ));
+            title_row = title_row
+                .child(
+                    div()
+                        .text_size(p.text(Step::Display))
+                        .child(settings_title.clone()),
+                )
+                .child(div().flex_1());
+            if let Some((label, color)) = save_pill {
+                title_row = title_row.child(settings_status_pill(p, label, color));
+            }
+            header = header
+                .p_5()
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(p.line))
+                .child(title_row);
+        }
+        if !self.message.is_empty() {
+            header = header
+                .when(self.top_chrome, |notice| {
+                    notice.px_5().py_2().border_b_1().border_color(rgb(p.line))
+                })
+                .child(
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .text_color(rgb(if self.error { p.error } else { p.muted }))
+                        .child(self.message.clone())
+                        .when(self.error, |notice| {
+                            notice.child(crate::kit::copy_message(
+                                p,
+                                "copy-settings-error",
+                                &self.message,
+                            ))
+                        }),
+                )
+        }
+        let filter = self.rail_filter.read(cx).value().to_lowercase();
+        let groups = visible_rail(&filter, self.page, |page| self.rail_page_available(page));
+        let mut rail_list = div()
+            .id("settings-rail-list")
             .flex()
             .flex_col()
-            .gap_3()
-            .border_b_1()
-            .border_color(rgb(p.line))
-            .when(!self.top_chrome, |d| {
-                d.child(div().text_size(p.text(Step::Display)).child(settings_title))
-            });
-        let mut tabs = div().flex().flex_wrap().gap_1();
-        for (page, title) in [
-            (Page::Accounts, "Accounts"),
-            (Page::Hosts, "Hosts"),
-            (Page::Remote, "Remote access"),
-            (Page::Providers, "Providers & models"),
-            (Page::Credentials, "API keys"),
-            (Page::Search, "Web search"),
-            (Page::Favorites, "Starred models"),
-            (Page::Behavior, "Appearance & input"),
-            (Page::Notifications, "Notifications"),
-            (Page::Sessions, "Sessions"),
-            (Page::NewThreads, "New threads"),
-            (Page::Legacy, "Legacy Codex provider"),
-            (Page::Advanced, "Advanced configuration"),
-            (Page::Memory, "Memory"),
-        ] {
-            if self.link.remote().is_some()
-                && matches!(
-                    page,
-                    Page::Behavior | Page::Sessions | Page::Remote | Page::Memory
-                )
-            {
-                continue;
-            }
-            if page == Page::Legacy && self.legacy.is_none() {
-                continue;
-            }
-            if page == Page::NewThreads && !self.has_new_threads() {
-                continue;
-            }
-            tabs = tabs.child(crate::kit::button(
-                p,
-                title,
-                title,
-                page == self.page,
-                true,
-                cx.listener(move |s, _, w, cx| {
-                    if page == Page::Advanced {
-                        s.open_advanced(w, cx)
-                    } else if page == Page::Memory {
-                        s.open_memory(w, cx)
-                    } else {
-                        s.goto(page, cx)
-                    }
-                }),
-            ));
-        }
-        header = header.child(tabs);
-        if !self.message.is_empty() {
-            header = header.child(
-                div()
-                    .text_size(p.text(Step::Ui))
-                    .text_color(rgb(if self.error { p.error } else { p.muted }))
-                    .child(self.message.clone())
-                    .when(self.error, |notice| {
-                        notice.child(crate::kit::copy_message(
-                            p,
-                            "copy-settings-error",
-                            &self.message,
-                        ))
+            .gap_1()
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scrollbar()
+            .pt_2();
+        for (group, items) in groups {
+            rail_list = rail_list.child(rail_heading(p, group));
+            for item in items {
+                rail_list = rail_list.child(rail::nav_rail_item(
+                    p,
+                    item.title,
+                    item.title,
+                    item.page == self.page,
+                    true,
+                    cx.listener(move |s, _, w, cx| {
+                        if item.page == Page::Advanced {
+                            s.open_advanced(w, cx)
+                        } else if item.page == Page::Memory {
+                            s.open_memory(w, cx)
+                        } else {
+                            s.goto(item.page, cx)
+                        }
                     }),
-            )
+                ));
+            }
         }
-        let content = if self.busy {
-            div().child("Loading settings…")
+        let rail = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .w(px(220.))
+            .h_full()
+            .border_r_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.nav))
+            .p_3()
+            .child(crate::kit::input(&self.rail_filter).w_full())
+            .child(rail_list);
+        let mut content = if let Some(loading) = settings_loading_text(self.initial_loading) {
+            div().child(loading)
         } else {
             match self.page {
                 Page::Hosts => div().child(self.hosts.clone()),
@@ -1503,7 +1644,7 @@ impl Preferences {
                                 "save-search",
                                 "Save search settings",
                                 true,
-                                true,
+                                !self.saving,
                                 cx.listener(|s, _, w, cx| s.save(w, cx)),
                             )))
                     }
@@ -1525,7 +1666,7 @@ impl Preferences {
                                 "save-legacy",
                                 "Save connection",
                                 true,
-                                true,
+                                !self.saving,
                                 cx.listener(|s, _, w, cx| s.save(w, cx)),
                             )));
                     }
@@ -1533,26 +1674,34 @@ impl Preferences {
                 }
             }
         };
-        let mut body = div()
-            .id("settings-body")
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
-            .min_h_0()
-            .flex_1()
-            .p_5()
-            .child(content);
-        if self.error && !self.busy && self.page != Page::Advanced {
-            body = body.child(div().mt_4().child(crate::kit::button(
+        if self.error && !self.initial_loading && self.page != Page::Advanced {
+            content = content.child(div().mt_4().child(crate::kit::button(
                 p,
                 "reload-settings",
                 "Discard drafts and reload",
                 false,
                 true,
                 cx.listener(|s, _, w, cx| s.reload(w, cx)),
-            )))
+            )));
         }
+        let body = div()
+            .id("settings-body")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex_1()
+            .p_5()
+            .child(div().w_full().max_w(px(720.)).child(content));
         div()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                // Escape closes Settings from the page itself, not while a field
+                // has the keyboard.
+                if e.keystroke.key == "escape" && s.focus.is_focused(window) {
+                    cx.emit(ClosePreferences);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
@@ -1560,6 +1709,13 @@ impl Preferences {
             .flex_col()
             .children(top_bar)
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rail)
+                    .child(div().flex().flex_1().min_w_0().min_h_0().child(body)),
+            )
     }
 }

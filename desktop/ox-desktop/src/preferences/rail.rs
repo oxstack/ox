@@ -1,0 +1,343 @@
+//! The fixed Settings rail: four arcade groups, the label filter, and the save
+//! status the header shows while a background save runs.
+use super::Page;
+use crate::appearance::{Palette, Step};
+use crate::kit::{CONTROL_RADIUS, ICON_SIZE, SPACE_S};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable,
+    button::{Button, ButtonVariants},
+};
+
+/// A segmented choice with one height for every state. The selected item is a
+/// raised surface with an accent border; the others stay quiet. Unlike a pair of
+/// primary and secondary buttons, selecting one does not move the row by 4 px.
+pub(super) const SEGMENTED_HEIGHT: f32 = ICON_SIZE;
+
+fn segmented_background(p: Palette, selected: bool) -> Option<Rgba> {
+    selected.then(|| rgb(p.raised))
+}
+
+fn segmented_border(p: Palette, selected: bool) -> u32 {
+    if selected { p.accent } else { p.line }
+}
+
+pub(super) fn segmented_button(
+    p: Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    enabled: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let (id, label) = (id.into(), label.into());
+    let button = Button::new(id.clone())
+        .ghost()
+        .label(label.clone())
+        .h(px(SEGMENTED_HEIGHT))
+        .px(px(SPACE_S + 2.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(rgb(segmented_border(p, selected)))
+        .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
+        .text_color(rgb(if selected { p.fg } else { p.muted }))
+        .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
+        .disabled(!enabled)
+        .tab_stop(enabled)
+        .on_click(click);
+    crate::platform::layout_probe::mark(button, &id, &label, enabled)
+}
+
+/// A fixed-width rail item: full width, selected with a raised surface and an
+/// accent keyline on its leading edge.
+pub(super) fn nav_rail_item(
+    p: Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    enabled: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let (id, label) = (id.into(), label.into());
+    let button = Button::new(id.clone())
+        .ghost()
+        .label(label.clone())
+        .w_full()
+        .h(px(SEGMENTED_HEIGHT))
+        .px(px(SPACE_S + 2.))
+        .justify_start()
+        .flex_shrink_0()
+        .rounded(px(CONTROL_RADIUS))
+        .border_l_2()
+        .border_color(if selected {
+            Hsla::from(rgb(p.accent))
+        } else {
+            transparent_black()
+        })
+        .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
+        .text_color(rgb(if selected { p.fg } else { p.muted }))
+        .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
+        .accessibility_label(label.clone())
+        .disabled(!enabled)
+        .tab_stop(enabled)
+        .on_click(click);
+    crate::platform::layout_probe::mark(button, &id, &label, enabled)
+}
+
+/// One entry in the fixed Settings rail, with words that find it in the filter.
+#[derive(Clone, Copy)]
+pub(super) struct RailEntry {
+    pub(super) page: Page,
+    pub(super) title: &'static str,
+    pub(super) keywords: &'static str,
+}
+
+const fn rail(page: Page, title: &'static str, keywords: &'static str) -> RailEntry {
+    RailEntry {
+        page,
+        title,
+        keywords,
+    }
+}
+
+pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
+    (
+        "HOST & FLEET",
+        &[
+            rail(Page::Hosts, "Hosts", "hosts fleet pairing computers"),
+            rail(Page::Remote, "Remote access", "remote phone access"),
+            rail(
+                Page::Sessions,
+                "Sessions",
+                "sessions idle processes workers",
+            ),
+        ],
+    ),
+    (
+        "ACCOUNTS & MODELS",
+        &[
+            rail(
+                Page::Accounts,
+                "Accounts",
+                "accounts sign in chatgpt claude antigravity agents",
+            ),
+            rail(
+                Page::Providers,
+                "Providers & models",
+                "providers models endpoints routes",
+            ),
+            rail(
+                Page::Credentials,
+                "API keys",
+                "api keys credentials secrets",
+            ),
+            rail(
+                Page::Favorites,
+                "Starred models",
+                "starred favorites models catalog",
+            ),
+            rail(Page::Search, "Web search", "web search brave"),
+        ],
+    ),
+    (
+        "WORKSPACE",
+        &[
+            rail(
+                Page::Behavior,
+                "Appearance & input",
+                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter",
+            ),
+            rail(Page::Notifications, "Notifications", "notifications alerts"),
+            rail(Page::NewThreads, "New threads", "new threads default route"),
+            rail(Page::Memory, "Memory", "memory project"),
+        ],
+    ),
+    (
+        "ADVANCED",
+        &[
+            rail(
+                Page::Advanced,
+                "Advanced configuration",
+                "advanced configuration config file",
+            ),
+            rail(
+                Page::Legacy,
+                "Legacy Codex provider",
+                "legacy codex provider",
+            ),
+        ],
+    ),
+];
+
+fn rail_matches(item: RailEntry, filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    filter.is_empty()
+        || item.title.to_lowercase().contains(&filter)
+        || item.keywords.contains(&filter)
+}
+
+/// The rail groups that survive the filter. The active page stays reachable even
+/// when its own words do not match, so filtering cannot hide where you are.
+pub(super) fn visible_rail(
+    filter: &str,
+    active: Page,
+    available: impl Fn(Page) -> bool,
+) -> Vec<(&'static str, Vec<RailEntry>)> {
+    RAIL_GROUPS
+        .iter()
+        .filter_map(|(group, items)| {
+            let items: Vec<RailEntry> = items
+                .iter()
+                .copied()
+                .filter(|item| available(item.page))
+                .filter(|item| item.page == active || rail_matches(*item, filter))
+                .collect();
+            (!items.is_empty()).then_some((*group, items))
+        })
+        .collect()
+}
+
+pub(super) fn settings_loading_text(initial_loading: bool) -> Option<&'static str> {
+    initial_loading.then_some("Loading settings…")
+}
+
+pub(super) fn settings_save_pill(
+    p: Palette,
+    saving: bool,
+    saved: bool,
+) -> Option<(&'static str, u32)> {
+    if saving {
+        Some(("SYNCING", p.warning))
+    } else if saved {
+        Some(("SAVED", p.success))
+    } else {
+        None
+    }
+}
+
+pub(super) fn rail_heading(p: Palette, title: &'static str) -> Div {
+    crate::kit::row()
+        .flex_shrink_0()
+        .gap_2()
+        .pt_2()
+        .pb_1()
+        .child(div().w(px(12.)).h(px(2.)).flex_shrink_0().bg(rgb(p.accent)))
+        .child(
+            div()
+                .font_family(crate::appearance::LABEL_FONT)
+                .text_size(p.text(Step::Label))
+                .text_color(rgb(p.quiet()))
+                .child(title),
+        )
+}
+
+pub(super) fn settings_status_pill(p: Palette, label: &'static str, color: u32) -> Div {
+    crate::kit::row()
+        .gap(px(6.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(crate::kit::CONTROL_RADIUS))
+        .bg(rgb(crate::appearance::mix(p.panel, color, 16)))
+        .border_1()
+        .border_color(rgb(crate::appearance::mix(p.line, color, 45)))
+        .child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded(px(1.))
+                .bg(rgb(color)),
+        )
+        .child(
+            div()
+                .font_family(crate::appearance::LABEL_FONT)
+                .text_size(p.text(Step::Label))
+                .text_color(rgb(color))
+                .child(label),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Page, RailEntry, settings_loading_text, settings_save_pill, visible_rail};
+
+    fn all(_: Page) -> bool {
+        true
+    }
+
+    fn without_legacy(page: Page) -> bool {
+        page != Page::Legacy
+    }
+
+    fn item_titles(groups: &[(&'static str, Vec<RailEntry>)]) -> String {
+        groups
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|item| item.title))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn group_names(groups: &[(&'static str, Vec<RailEntry>)]) -> String {
+        groups
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    #[test]
+    fn rail_groups_keep_the_four_arcade_sections_in_order() {
+        let groups = visible_rail("", Page::Hosts, all);
+        assert_eq!(
+            group_names(&groups),
+            "HOST & FLEET | ACCOUNTS & MODELS | WORKSPACE | ADVANCED"
+        );
+        assert_eq!(
+            item_titles(&groups),
+            "Hosts | Remote access | Sessions | Accounts | Providers & models | API keys | \
+             Starred models | Web search | Appearance & input | Notifications | New threads | \
+             Memory | Advanced configuration | Legacy Codex provider"
+        );
+    }
+
+    #[test]
+    fn rail_filter_matches_labels_and_keywords_and_keeps_the_active_page() {
+        let brave = visible_rail("brave", Page::Hosts, all);
+        assert_eq!(group_names(&brave), "HOST & FLEET | ACCOUNTS & MODELS");
+        assert_eq!(item_titles(&brave), "Hosts | Web search");
+
+        let provider = visible_rail("provider", Page::Hosts, all);
+        assert_eq!(
+            group_names(&provider),
+            "HOST & FLEET | ACCOUNTS & MODELS | ADVANCED"
+        );
+        assert_eq!(
+            item_titles(&provider),
+            "Hosts | Providers & models | Legacy Codex provider"
+        );
+
+        let active = visible_rail("nothing", Page::Memory, all);
+        assert_eq!(group_names(&active), "WORKSPACE");
+        assert_eq!(item_titles(&active), "Memory");
+    }
+
+    #[test]
+    fn rail_omits_pages_the_host_does_not_offer() {
+        let groups = visible_rail("", Page::Hosts, without_legacy);
+        assert!(
+            !groups
+                .iter()
+                .flat_map(|(_, items)| items)
+                .any(|item| item.page == Page::Legacy)
+        );
+    }
+
+    #[test]
+    fn saving_never_wipes_the_page_and_reports_a_status_pill() {
+        let p = crate::appearance::Palette::house(false);
+        assert!(settings_loading_text(true).is_some());
+        assert!(settings_loading_text(false).is_none());
+        assert!(settings_save_pill(p, false, false).is_none());
+        assert_eq!(settings_save_pill(p, true, false).unwrap().0, "SYNCING");
+        assert_eq!(settings_save_pill(p, false, true).unwrap().0, "SAVED");
+    }
+}
