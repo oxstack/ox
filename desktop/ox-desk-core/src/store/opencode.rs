@@ -553,6 +553,19 @@ impl Store {
 }
 
 fn as_ask(view: &AskView) -> Ask {
+    let decisions = view
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let mut decision = Decision::new(label.clone(), Value::Null);
+            decision.detail = view.choice_details.get(index).cloned().flatten();
+            decision
+        })
+        .collect::<Vec<_>>();
+    let lock_screen = view
+        .lock_screen
+        .and_then(|pair| pair.validate(decisions.len(), view.questions.len()));
     Ask {
         command: view.command.clone(),
         id: view.id.clone(),
@@ -562,16 +575,8 @@ fn as_ask(view: &AskView) -> Ask {
         title: view.title.clone(),
         detail: view.detail.clone(),
         questions: view.questions.clone(),
-        decisions: view
-            .choices
-            .iter()
-            .enumerate()
-            .map(|(index, label)| {
-                let mut decision = Decision::new(label.clone(), Value::Null);
-                decision.detail = view.choice_details.get(index).cloned().flatten();
-                decision
-            })
-            .collect(),
+        decisions,
+        lock_screen,
     }
 }
 

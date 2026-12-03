@@ -9,7 +9,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 from claude_stock_session import setup
 from host_fixture import session_host
@@ -116,6 +115,11 @@ def local_tool_terminal(window, provider, root, project):
     print("PASS real approval and failed tool handoffs, tty, argv, cwd, exactly one manual execution, private output.", flush=True)
 
 
+def approval_written(marker):
+    # Shell redirection may create the file before echo writes the witness.
+    return marker.read_text().strip() == "accepted"
+
+
 def native_event(process, witness, event):
     if witness.exists() and event in witness.read_text().splitlines():
         return True
@@ -162,7 +166,7 @@ def live_session(window, provider, env, root, harness):
         assert not marker.exists()
         window.key("ctrl+alt+1")
         wait(lambda: seen("approved"), 30)
-        assert marker.read_text().strip()=="accepted"
+        wait(lambda: approval_written(marker), 30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "completed signed-native thread")
         window.prompt("LIVE-SPLIT desktop message")
         wait(lambda: seen("first"), 30)
@@ -188,7 +192,7 @@ def live_session(window, provider, env, root, harness):
         wait(lambda: seen_stop("yolo"), 30)
         chip("YOLO · bypass permissions")
         wait(lambda: seen_stop("yolo-approved"), 30)
-        assert marker.read_text().strip()=="accepted"
+        wait(lambda: approval_written(marker), 30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "confirmed YOLO allowed native tool")
         default_gate.touch()
         wait(lambda: seen_stop("default"), 30)
@@ -254,10 +258,7 @@ def run(gui, claude, root, harness, capture=None):
                     Path(env["OX_HOST_STATE_DIR"]), root / "native-approval", env, harness,
                     thread, project.resolve(), ROUTE, native,
                 )
-            deadline = time.monotonic() + 15
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(.05)
-            assert marker.read_text().strip() == "accepted"
+            wait(lambda: approval_written(marker), 15)
             with desktop_window(gui,root,env,project,"reopened") as restored:
                 snap = restored.snapshot()
                 if snap["selected_thread"] != thread:
