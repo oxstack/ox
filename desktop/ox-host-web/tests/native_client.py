@@ -22,11 +22,15 @@ def certificate(root, hostname="studio.fixture.ts.net"):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
             "/CN=OX native fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
             "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={hostname}",
             "-keyout", "server.key", "-out", "server.csr")
     (root / "extensions").write_text("basicConstraints=critical,CA:FALSE\n"
                                      f"subjectAltName=DNS:{hostname}\n"
+                                     "authorityKeyIdentifier=keyid,issuer\n"
+                                     "subjectKeyIdentifier=hash\n"
                                      "extendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "server.pem")
@@ -240,9 +244,14 @@ if __name__ == "__main__":
     for name in ["host", "cli", "harness"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("--stock", nargs=2, type=Path, metavar=("CODEX", "CLAUDE"))
+    parser.add_argument("--key-copy-host", type=Path,
+                        help="ox-host test binary that enables the disposable peer transport")
     parser.add_argument("--previous-host", type=Path,
                         help="start the restart check with this older host binary")
     args = parser.parse_args()
     host, cli, harness = (path.resolve() for path in (args.host, args.cli, args.harness))
     run(host, cli, harness, [path.resolve() for path in args.stock] if args.stock else None)
     check_pairing_restart((args.previous_host or host).resolve(), host, cli, harness)
+    if args.key_copy_host:
+        from native_key_copy import run as run_key_copy
+        run_key_copy(host, cli, harness, args.key_copy_host.resolve())

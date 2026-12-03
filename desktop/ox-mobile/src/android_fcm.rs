@@ -696,8 +696,8 @@ mod android {
         }
     }
 
-    /// Capture only a typed notification intent on the activity that the tap
-    /// starts or recreates. An FCM notification tap carries the relay's exact
+    /// Capture the typed alert on activity creation or when Android delivers
+    /// a new intent to the running activity. An FCM tap carries the relay's exact
     /// `android.notification.click_action` and either its
     /// `android.data.approval_ref` extra or a session envelope with
     /// `session_ref`, `kind` and the exact `pairing_hint`. The Java side
@@ -714,6 +714,14 @@ mod android {
             Some(AlertTap::Session(alert)) => hub().publish(Event::SessionAlert(alert)),
             None => {}
         }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_ox_mobile_OXAlertActivity_nativeCaptureAlert(
+        _env: EnvUnowned<'_>,
+        _class: JClass<'_>,
+    ) {
+        capture_launch_intent();
     }
 
     pub fn show_approval_notice(message: &'static str) {

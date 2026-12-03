@@ -16,18 +16,26 @@ const SESSION_FIELDS = new Set(['routingToken', 'kind', 'eventRef', 'expiresAt',
  * so no caller-supplied title, body or prompt can reach a provider.
  *
  * @param {unknown} input
- * @returns {{ routingToken: string, approvalRef: string, expiresAtMs: number, pairingHint?: string }}
+ * @returns {{
+ *   routingToken: string,
+ *   approvalRef: string,
+ *   expiresAtMs: number,
+ *   pairingHint?: string,
+ *   approvalActions?: boolean,
+ * }}
  */
-export function readApprovalRequest(input) {
+export function readApprovalRequest(input, { allowApprovalActions = false } = {}) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new InvalidInputError('approval request');
   }
   for (const field of Object.keys(input)) {
     // The field name itself is caller input and is never repeated back.
-    if (!FIELDS.has(field)) throw new InvalidInputError('field');
+    if (!FIELDS.has(field) && !(allowApprovalActions && field === 'approvalActions')) {
+      throw new InvalidInputError('field');
+    }
   }
 
-  const { routingToken, approvalRef, expiresAt, pairingHint } = input;
+  const { routingToken, approvalRef, expiresAt, pairingHint, approvalActions } = input;
   if (typeof routingToken !== 'string' || !PROVIDER_TOKEN_PATTERN.test(routingToken)) {
     throw new InvalidInputError('routingToken');
   }
@@ -37,12 +45,19 @@ export function readApprovalRequest(input) {
   if (pairingHint !== undefined && !isCanonicalBase64Url32(pairingHint)) {
     throw new InvalidInputError('pairingHint');
   }
+  if (Object.hasOwn(input, 'approvalActions') && (
+    typeof approvalActions !== 'boolean' ||
+    (approvalActions && (!isCanonicalBase64Url32(approvalRef) || pairingHint === undefined))
+  )) {
+    throw new InvalidInputError('approvalActions');
+  }
 
   return Object.freeze({
     routingToken,
     approvalRef,
     expiresAtMs: readExpiresAtMs(expiresAt),
     ...(pairingHint === undefined ? {} : { pairingHint }),
+    ...(approvalActions === true ? { approvalActions } : {}),
   });
 }
 
