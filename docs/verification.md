@@ -166,6 +166,32 @@ The fixture checks model listing, streamed Messages, Responses and Chat
 Completions, a stock read tool call, resume, and interrupt. It uses a temporary
 project and separate XDG roots. No live vendor account is required.
 
+The fixture asks the supplied client what it offers and holds the launch to
+that. It was run against OpenCode 1.19.5 and 2.4.4, which differ in four ways
+that matter to the launcher:
+
+- **Server.** OpenCode 2 commands share a background service that outlives
+  them. OX reads the help of the user's own command and adds `--standalone`
+  when that command offers it, so each launch has a private server with its
+  own relay address. A launch that already names `--standalone` or `--server`
+  is left alone. The fixture fails if a launch leaves the service's
+  `service.json` in the OX profile.
+- **Configuration order.** OpenCode 1 reads `OPENCODE_CONFIG_DIR` after the
+  project config and OpenCode 2 reads it before. Both read
+  `OPENCODE_CONFIG_CONTENT` last, so OX sends its route there as well. A
+  catalog above 96 KiB stays on disk and only the provider, credential
+  reference and default model go inline.
+- **Model list.** OpenCode 2 ignores a provider `whitelist`, so it also lists
+  a model that the project declares under the `ox` provider. The OX gateway
+  refuses such a model, and the fixture checks that it reaches no provider.
+  `ox opencode models` remains the list of models OX serves.
+- **Arguments.** `opencode models` takes a provider argument only in
+  OpenCode 1, and the stock read tool names its path `filePath` in OpenCode 1
+  and `path` in OpenCode 2. These are stock arguments that OX passes through.
+
+The Local Desktop route needs the OpenCode 1 session API and stays closed with
+OpenCode 2. [Hosted route verification](design/desktop/opencode-host-runtime.md#verification)
+
 ## Client updates
 
 ox launches `codex`, `claude`, or `opencode` from `PATH` with launch-scoped
