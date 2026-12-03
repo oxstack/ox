@@ -725,10 +725,12 @@ The paired device needs terminal access. Enable it with
 `ox host terminal <device> on` or pair with `ox host pair --terminal`. The
 terminal shows the host's 24×80 screen and wraps long lines on the phone.
 
-On iPhone, enable **Require Face ID or passcode for terminal** in Settings.
-iOS verifies the device owner before each open or reconnect and before
-changing the setting. The host still checks the phone's terminal grant and
-shows its command review. Set up a device passcode in iOS Settings first.
+On iPhone, set a device passcode in iOS Settings and enable **Require Face ID
+or passcode for terminal** in OX.
+On Android, set a screen lock in Android Settings and enable **Require
+device lock for terminal** in OX. Phone protection verifies the device owner
+before each open or reconnect and before changing the setting. The host still
+checks the phone's terminal grant and shows its command review.
 
 ## Send selected keys to another host
 
@@ -739,7 +741,9 @@ key store can use the copies.
 
 On iPhone, transfer requires Face ID or your device passcode by default. Use
 **Require Face ID or passcode for key transfer** in Host settings to change
-this preference after verifying the device owner.
+this preference after verifying the device owner. On Android, enable
+**Require device lock for key transfer** to verify the device owner before
+sending selected keys.
 
 ## Parity and retirement
 
