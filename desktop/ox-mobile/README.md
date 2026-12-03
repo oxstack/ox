@@ -40,6 +40,16 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+The relay may mark an approval alert with the fixed `OX_APPROVAL_ACTIONS`
+category. If such an alert returns the fixed `AllowOnce` or `Deny` action
+identifiers, the bridge accepts them only as the exact approval envelope: an
+approval reference with no session reference or `kind` field, a canonical
+43-character reference and its canonical pairing hint. Those responses become
+a typed `AlertIntent` on the buffered tap. This slice registers no
+notification actions, so it cannot create the buttons, and it dispatches no
+decision: the existing review path opens as it does for an ordinary tap.
+Question and session alerts never produce an action intent.
+
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts
 on. The card also chooses which kinds arrive (approvals, questions, finished,

@@ -121,6 +121,7 @@ fn debug_output_redacts_tokens_and_alert_refs() {
     let hint = "AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ";
     let tap = PushEvent::Tap(AlertTap {
         kind: AlertKind::Approval,
+        intent: AlertIntent::AllowOnce,
         reference: alert_ref.clone(),
         pairing_hint: TapHint::present(Some(hint)),
     });
@@ -355,6 +356,7 @@ fn authorization_options_are_explicit_bits() {
 fn legacy_tap(alert_ref: AlertRef) -> AlertTap {
     AlertTap {
         kind: AlertKind::Approval,
+        intent: AlertIntent::Default,
         reference: alert_ref,
         pairing_hint: TapHint::Legacy,
     }
@@ -365,13 +367,100 @@ fn a_session_tap_requires_a_canonical_reference_and_a_paired_hint() {
     let reference = "A".repeat(43);
     let hint = "AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ";
     let routed = TapHint::present(Some(hint));
-    let tap = AlertTap::parse(AlertKind::Session, &reference, routed.clone()).unwrap();
+    let default =
+        |kind, value: &str, hint| AlertTap::parse(kind, AlertIntent::Default, value, hint);
+    let tap = default(AlertKind::Session, &reference, routed.clone()).unwrap();
     assert_eq!(tap.kind, AlertKind::Session);
     assert_eq!(tap.reference.as_str(), reference);
-    assert!(AlertTap::parse(AlertKind::Session, &reference, TapHint::Legacy).is_none());
-    assert!(AlertTap::parse(AlertKind::Session, &reference, TapHint::present(None)).is_none());
-    assert!(AlertTap::parse(AlertKind::Session, &"a".repeat(43), routed).is_none());
-    assert!(
-        AlertTap::parse(AlertKind::Approval, "AbCdEfGhIjKlMnOpQrSt", TapHint::Legacy).is_some()
+    assert!(default(AlertKind::Session, &reference, TapHint::Legacy).is_none());
+    assert!(default(AlertKind::Session, &reference, TapHint::present(None)).is_none());
+    assert!(default(AlertKind::Session, &"a".repeat(43), routed).is_none());
+    assert!(default(AlertKind::Approval, "AbCdEfGhIjKlMnOpQrSt", TapHint::Legacy).is_some());
+}
+
+#[test]
+fn alert_intent_codes_are_explicit_and_default_is_zero() {
+    assert_eq!(
+        AlertIntent::from_code(ALERT_INTENT_DEFAULT),
+        Some(AlertIntent::Default)
     );
+    assert_eq!(
+        AlertIntent::from_code(ALERT_INTENT_ALLOW_ONCE),
+        Some(AlertIntent::AllowOnce)
+    );
+    assert_eq!(
+        AlertIntent::from_code(ALERT_INTENT_DENY),
+        Some(AlertIntent::Deny)
+    );
+    assert_eq!(AlertIntent::from_code(-1), None);
+    assert_eq!(AlertIntent::from_code(3), None);
+}
+
+#[test]
+fn a_lock_screen_intent_needs_a_canonical_approval_reference_and_hint() {
+    let reference = "A".repeat(43);
+    let hint = "AotRyyBJqaA9SJpj5QmKEth9c6Q0fAgK1whvlSmTBmQ";
+    for intent in [AlertIntent::AllowOnce, AlertIntent::Deny] {
+        let routed = TapHint::present(Some(hint));
+        let tap = AlertTap::parse(AlertKind::Approval, intent, &reference, routed.clone())
+            .expect("the exact approval envelope is accepted");
+        assert_eq!(tap.intent, intent);
+        assert_eq!(tap.kind, AlertKind::Approval);
+        assert_eq!(tap.reference.as_str(), reference);
+
+        for (kind, value, hint) in [
+            // A decision never arrives on a session alert.
+            (AlertKind::Session, reference.clone(), routed.clone()),
+            // The pairing hint is mandatory and must be the canonical form.
+            (AlertKind::Approval, reference.clone(), TapHint::Legacy),
+            (
+                AlertKind::Approval,
+                reference.clone(),
+                TapHint::present(None),
+            ),
+            // A short legacy reference is not the canonical approval form.
+            (
+                AlertKind::Approval,
+                "AbCdEfGhIjKlMnOpQrSt".to_owned(),
+                routed.clone(),
+            ),
+            (
+                AlertKind::Approval,
+                format!("{}=", &reference[..42]),
+                routed.clone(),
+            ),
+            (
+                AlertKind::Approval,
+                format!("{}B", &reference[..42]),
+                routed.clone(),
+            ),
+            (AlertKind::Approval, "a".repeat(43), routed.clone()),
+        ] {
+            assert!(
+                AlertTap::parse(kind, intent, &value, hint).is_none(),
+                "{intent:?} accepted {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_default_tap_keeps_its_legacy_approval_envelope() {
+    let default =
+        |kind, value: &str, hint| AlertTap::parse(kind, AlertIntent::Default, value, hint);
+    let tap = default(AlertKind::Approval, "AbCdEfGhIjKlMnOpQrSt", TapHint::Legacy)
+        .expect("a legacy approval tap still opens the review");
+    assert_eq!(tap.intent, AlertIntent::Default);
+    for intent in [AlertIntent::AllowOnce, AlertIntent::Deny] {
+        assert!(
+            AlertTap::parse(
+                AlertKind::Approval,
+                intent,
+                "AbCdEfGhIjKlMnOpQrSt",
+                TapHint::Legacy
+            )
+            .is_none(),
+            "a lock-screen intent cannot use a legacy tap envelope"
+        );
+    }
 }
