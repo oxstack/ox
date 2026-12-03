@@ -220,6 +220,7 @@ you call it done.
 | Publishing | `publish-dev` and `publish` in `ci.yml` | The upload and the swap cannot be rehearsed. Keep changes small and watch the first `main` run. The "is a newer commit already released" test is one API call you can run by hand: `gh api repos/oxstack/ox/compare/<this commit>...<dev tag commit> --jq .status`. |
 | Tagged release | `publish` in `ci.yml` | Has never run. Rehearse before the first `v*` tag. |
 | Intel desktop package | `package (macos-26-intel)` | `full-ci`, or a manual OX Desktop run with `intel`. |
+| Google Play internal-track upload | `desktop/ox-mobile/play_bundle.py`, `publish-android` in `mobile.yml`, the Play recheck in `delivery-watch.yml` | The unit tests and `check-android-play.sh` use fakes and need no credential. A real upload needs the `android-release` service account: watch the first `main` run, then `play_bundle.py verify` with that version code confirms the exact build without uploading it again. |
 | Push worker deployment | `deploy` in `mobile-push-worker.yml`, `mobile-push-worker/deploy.sh` | Pull requests run the unit tests only. Ask the maintainer to admit the branch to the `push-relay` environment and add it to the workflow's push trigger for that run; the script ends by requiring Apple's `BadDeviceToken` from the deployed worker. |
 | Automatic merging | `auto-queue.yml`, `desktop/ci/auto-queue.sh` | The triggers run `main`'s copy, never the pull request's. Before merge: `desktop/ci/test_auto_queue.py`, and the script against a real pull request with `AUTO_QUEUE_DRY_RUN=1`, which reads GitHub and changes nothing. After merge: watch the first requested pull request. |
 
@@ -253,6 +254,11 @@ you call it done.
   yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
+- **A pinned download is fetched once, not on every run.** A required job
+  failed on 2026-12-03 downloading a pinned Claude Code release; `curl
+  --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
+  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  tries each source with `--retry-all-errors`.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every

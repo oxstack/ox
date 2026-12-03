@@ -29,13 +29,15 @@ mod catalog;
 mod composer_caret;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod composer_mentions;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod conversation_options;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod credentials_store;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod defined_projects;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod device_auth;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod device_invitation;

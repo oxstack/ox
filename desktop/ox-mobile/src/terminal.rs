@@ -3,7 +3,7 @@
 //! This view only speaks the typed operator protocol the paired client already
 //! opens for the web phone. The host authorizes the terminal, shows its explicit
 //! command review and owns the PTY; the screen here is the host's last frame,
-//! and input is one command line sent to that reviewed process.
+//! and input is a command line or a terminal key sent to that reviewed process.
 use crate::{
     arcade::{self, Palette, Tone},
     remote,
@@ -11,7 +11,8 @@ use crate::{
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TextInputAction, Window, div, prelude::FluentBuilder, px, rgb,
+    Styled as _, Subscription, Task, TextInputAction, Window, div, prelude::FluentBuilder, px,
+    relative, rgb,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -24,6 +25,14 @@ use ox_host_web::{
     terminal_protocol::{Event, OpenTerminal},
 };
 use std::{io, path::PathBuf, sync::Arc};
+
+const TERMINAL_KEYS: [(&str, &str, &str, &str); 5] = [
+    ("terminal-eof", "Ctrl+D", "End of input, Control D", "\x04"),
+    ("terminal-tab", "Tab", "Tab", "\t"),
+    ("terminal-escape", "Esc", "Escape", "\x1b"),
+    ("terminal-up", "↑", "Up arrow", "\x1b[A"),
+    ("terminal-down", "↓", "Down arrow", "\x1b[B"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -169,15 +178,14 @@ impl Terminal {
         let client = self.client.clone();
         let request = self.request.clone();
         let executor = cx.background_executor().clone();
-        #[cfg(target_os = "ios")]
-        let authentication = crate::device_auth::required_for_terminal()
+        let authentication = crate::device_auth::Protection::Terminal
+            .required()
             .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
         self.opening = Some(cx.spawn_in(window, async move |this, cx| {
-            #[cfg(target_os = "ios")]
             if let Some(authentication) = authentication {
                 use crate::device_auth::Outcome;
 
-                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let result = authentication.await;
                 if !matches!(result, Outcome::Allowed) {
                     let _ = this.update_in(cx, |terminal, _, cx| {
                         terminal.phase = Phase::Closed;
@@ -330,17 +338,10 @@ impl Terminal {
         if self.phase != Phase::Running {
             return;
         }
-        let Some(operator) = self.operator.clone() else {
-            return;
-        };
         let mut line = input.read(cx).value().to_string();
         line.push('\r');
-        match operator.keys(&line) {
-            Ok(()) => {
-                self.clear_command(window, cx);
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        if self.send_keys(&line) {
+            self.clear_command(window, cx);
         }
         input.read(cx).focus_handle(cx).focus(window, cx);
         gpui_mobile::show_keyboard();
@@ -351,16 +352,24 @@ impl Terminal {
         if self.phase != Phase::Running {
             return;
         }
-        if let Some(operator) = self.operator.clone()
-            && let Err(error) = operator.keys("\u{3}")
-        {
-            self.error = Some(error.to_string());
+        if self.send_keys("\x03") {
+            // Ctrl+C cancels the shell's current line and its local draft.
+            self.clear_command(window, cx);
         }
-        // Ctrl-C cancels the line the shell is reading, so drop it here too.
-        self.clear_command(window, cx);
         self.command.read(cx).focus_handle(cx).focus(window, cx);
         gpui_mobile::show_keyboard();
         cx.notify();
+    }
+
+    fn send_keys(&mut self, keys: &str) -> bool {
+        if self.phase != Phase::Running {
+            return false;
+        }
+        let Some(operator) = &self.operator else {
+            return false;
+        };
+        self.error = operator.keys(keys).err().map(|error| error.to_string());
+        self.error.is_none()
     }
 
     /// Drop the socket without leaving the screen, so the host reaps the shell.
@@ -396,7 +405,7 @@ impl Terminal {
         }
     }
 
-    fn review_card(&self, review: Review, cx: &mut Context<Self>) -> impl IntoElement {
+    fn review_card(&self, review: Review, cx: &mut Context<Self>) -> gpui::Div {
         let palette = Palette::get(cx);
         arcade::card(palette)
             .child(arcade::eyebrow(
@@ -405,6 +414,7 @@ impl Terminal {
                 "REVIEW COMMAND",
                 cx,
             ))
+            .child(div().text_sm().child(self.context.clone()))
             .child(
                 arcade::mono_well(palette, cx)
                     .child(arcade::eyebrow(
@@ -416,15 +426,6 @@ impl Terminal {
                     .child(review.cwd.display().to_string())
                     .child(arcade::eyebrow(palette, Tone::Accent, "COMMAND", cx))
                     .child(review.command),
-            )
-            .child(
-                arcade::primary_keycap(button("terminal-run", "Run"), palette)
-                    .w_full()
-                    .accessibility_label("Run the reviewed command")
-                    .on_click(cx.listener(|terminal, _, _, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
-                        terminal.run(cx);
-                    })),
             )
     }
 }
@@ -444,136 +445,190 @@ impl Render for Terminal {
         }
         let palette = Palette::get(cx);
         let (status, danger) = self.status();
-        let (badge_tone, badge_label) = match self.phase {
-            Phase::Running => (Tone::Success, "CONNECTED"),
-            Phase::Review => (Tone::Warning, "REVIEW"),
-            Phase::Connecting | Phase::Starting => (Tone::Accent, "STARTING"),
-            Phase::Exited(_) => (Tone::Muted, "EXITED"),
-            Phase::Failed | Phase::Closed => (Tone::Error, "CLOSED"),
-        };
         let running = self.phase == Phase::Running;
         let reconnect = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
         let active = !reconnect;
-        let review = self.review.clone();
+        let review = self.review.clone().filter(|_| self.phase == Phase::Review);
+        let reviewing = review.is_some();
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap_2()
-            .child(
-                arcade::card(palette)
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(rgb(palette.muted))
-                                    .child(self.context.clone()),
-                            )
-                            .child(arcade::status_pill(palette, badge_tone, badge_label, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("terminal-status")
-                            .text_sm()
-                            .role(gpui::Role::Status)
-                            .text_color(rgb(if danger { palette.error } else { palette.muted }))
-                            .child(status),
-                    ),
-            )
+            .when(!reviewing, |view| {
+                view.child(
+                    arcade::card(palette)
+                        .gap_2()
+                        .when(running, |card| card.flex_row().items_center())
+                        .child(
+                            div()
+                                .when(running, |context| context.flex_1())
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(self.context.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-status")
+                                .text_sm()
+                                .role(gpui::Role::Status)
+                                .text_color(rgb(if danger { palette.error } else { palette.muted }))
+                                .child(status),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |view, error| {
                 view.child(arcade::banner(palette, Tone::Error, "ERROR", error, cx))
             })
             .when_some(review, |view, review| {
-                view.child(self.review_card(review, cx))
+                view.child(
+                    self.review_card(review, cx)
+                        .id("terminal-review")
+                        .max_h(relative(0.75))
+                        .overflow_y_scroll(),
+                )
+            })
+            .when(!reviewing, |view| {
+                view.child(
+                    div()
+                        .id("terminal-screen")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .p(px(12.))
+                        .rounded(px(arcade::CARD_RADIUS))
+                        .bg(rgb(palette.nav))
+                        .border_1()
+                        .border_color(rgb(palette.line_strong))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
+                        .text_color(rgb(palette.fg))
+                        .role(gpui::Role::Terminal)
+                        .aria_label("Terminal screen")
+                        .child(self.screen.clone()),
+                )
+                .child(crate::keyboard_on_tap(
+                    Input::new(&self.command)
+                        .aria_label("Terminal command")
+                        .disabled(!running),
+                    self.command.read(cx).focus_handle(cx),
+                ))
             })
             .child(
                 div()
-                    .id("terminal-screen")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .p(px(12.))
-                    .rounded(px(arcade::CARD_RADIUS))
-                    .bg(rgb(palette.nav))
-                    .border_1()
-                    .border_color(rgb(palette.line_strong))
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(cx.theme().mono_font_size)
-                    .text_color(rgb(palette.fg))
-                    .role(gpui::Role::Terminal)
-                    .aria_label("Terminal screen")
-                    .child(self.screen.clone()),
-            )
-            .child(crate::keyboard_on_tap(
-                Input::new(&self.command)
-                    .aria_label("Terminal command")
-                    .disabled(!running),
-                self.command.read(cx).focus_handle(cx),
-            ))
-            .child(
-                div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .when(running, |row| {
-                        row.child(
-                            arcade::primary_keycap(button("terminal-send", "Send"), palette)
-                                .accessibility_label("Send the command line")
-                                .on_click(cx.listener(|terminal, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    let command = terminal.command.clone();
-                                    terminal.send_line(&command, window, cx);
-                                })),
-                        )
-                        .child(
-                            button("terminal-interrupt", "Interrupt")
-                                .danger()
-                                .accessibility_label("Interrupt the running command")
-                                .on_click(cx.listener(|terminal, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                                    terminal.interrupt(window, cx);
-                                })),
-                        )
-                    })
-                    .when(active, |row| {
-                        row.child(
-                            button("terminal-disconnect", "Disconnect")
-                                .accessibility_label("Close the socket and end the terminal")
-                                .on_click(cx.listener(|terminal, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                                    terminal.disconnect(window, cx);
-                                })),
+                    .when(running, |view| {
+                        view.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(TERMINAL_KEYS.map(|(id, label, accessible, keys)| {
+                                    button(id, label)
+                                        .min_w(px(arcade::TOUCH_TARGET))
+                                        .accessibility_label(accessible)
+                                        .on_click(cx.listener(move |terminal, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            terminal.send_keys(keys);
+                                            cx.notify();
+                                        }))
+                                }))
+                                .flex_shrink_0(),
                         )
                     })
-                    .when(reconnect, |row| {
-                        row.child(
-                            arcade::primary_keycap(
-                                button("terminal-reconnect", "Reconnect"),
-                                palette,
-                            )
-                            .accessibility_label("Open a new terminal on this host")
-                            .on_click(cx.listener(
-                                |terminal, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
-                                    terminal.reconnect(window, cx);
-                                },
-                            )),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(2.))
+                            .when(reviewing, |row| {
+                                row.child(
+                                    arcade::primary_keycap(button("terminal-run", "Run"), palette)
+                                        .accessibility_label("Run the reviewed command")
+                                        .on_click(cx.listener(|terminal, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Medium,
+                                            );
+                                            terminal.run(cx);
+                                        })),
+                                )
+                            })
+                            .when(running, |row| {
+                                row.child(
+                                    arcade::primary_keycap(
+                                        button("terminal-send", "Send"),
+                                        palette,
+                                    )
+                                    .accessibility_label("Send the command line")
+                                    .on_click(cx.listener(
+                                        |terminal, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            let command = terminal.command.clone();
+                                            terminal.send_line(&command, window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    button("terminal-interrupt", "Ctrl+C")
+                                        .danger()
+                                        .accessibility_label("Interrupt, Control C")
+                                        .on_click(cx.listener(|terminal, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Warning,
+                                            );
+                                            terminal.interrupt(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(active, |row| {
+                                row.child(
+                                    button("terminal-disconnect", "Close")
+                                        .accessibility_label(
+                                            "Close the socket and end the terminal",
+                                        )
+                                        .on_click(cx.listener(|terminal, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Warning,
+                                            );
+                                            terminal.disconnect(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(reconnect, |row| {
+                                row.child(
+                                    arcade::primary_keycap(
+                                        button("terminal-reconnect", "Reconnect"),
+                                        palette,
+                                    )
+                                    .accessibility_label("Open a new terminal on this host")
+                                    .on_click(cx.listener(
+                                        |terminal, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Medium,
+                                            );
+                                            terminal.reconnect(window, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .flex_shrink_0(),
+                    )
+                    .max_h(relative(0.60))
+                    .id("terminal-controls")
+                    .overflow_y_scroll()
+                    .flex_shrink_0(),
             )
     }
 }

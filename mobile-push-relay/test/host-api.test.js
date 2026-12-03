@@ -1234,6 +1234,100 @@ test('versioned registration echoes the version and rejects reordering', async (
   }
 });
 
+test('records approval actions only for a canonical versioned FCM registration', async (t) => {
+  const ws = workspace(t);
+  const { call } = await ws.start();
+  const credential = ws.credentials.a;
+  const fcmToken = `fcm:${'c'.repeat(40)}`;
+  const body = (overrides = {}) =>
+    versionedRegisterBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+      ...overrides,
+    });
+
+  // The capability needs the ordering envelope, FCM and a canonical id.
+  for (const request of [
+    registerBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+    }),
+    body({ provider: Provider.APNS }),
+    versionedRegisterBody({
+      provider: Provider.FCM,
+      routingToken: fcmToken,
+      approvalActions: true,
+    }),
+    body({ approvalActions: 'true' }),
+  ]) {
+    const refused = await register({ call }, credential, request);
+    assert.equal(refused.status, 400, request);
+    assert.deepEqual(refused.json, { error: 'bad_request' });
+  }
+
+  const registered = await register({ call }, credential, body());
+  assert.equal(registered.status, 200);
+  // The capability is stored, never echoed, and adds no field to the wire.
+  assert.deepEqual(registered.json, { status: 'registered', version: 1 });
+  assert.ok(!registered.text.includes(PAIRING_HINT_INSTALLATION));
+  assert.ok(!registered.text.includes(fcmToken));
+
+  // Omitted is false, so the same version without the capability is a
+  // different operation and shares the fixed stale answer.
+  const downgraded = await register(
+    { call },
+    credential,
+    body({ approvalActions: false }),
+  );
+  assert.equal(downgraded.status, 409);
+  assert.deepEqual(downgraded.json, { error: 'stale' });
+  const omitted = await register(
+    { call },
+    credential,
+    body({ approvalActions: undefined }),
+  );
+  assert.equal(omitted.status, 409);
+  assert.deepEqual(omitted.json, { error: 'stale' });
+
+  // A newer version may change the capability; the success body is unchanged.
+  const legacy = await register(
+    { call },
+    credential,
+    body({ version: 2, approvalActions: false }),
+  );
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(legacy.json, { status: 'registered', version: 2 });
+
+  // The downgrade invalidated the old generation: its version is stale even
+  // though its installation row is still active.
+  const stale = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      registrationVersion: 1,
+    }),
+  });
+  assert.equal(stale.status, 409);
+  assert.deepEqual(stale.json, { error: 'stale' });
+  const queued = await call({
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(credential),
+    body: notifyBody({
+      installationId: PAIRING_HINT_INSTALLATION,
+      registrationVersion: 2,
+    }),
+  });
+  assert.equal(queued.status, 202);
+  assert.deepEqual(queued.json, { status: 'queued' });
+});
+
 test('versioned revoke of a missing installation records a tombstone', async (t) => {
   const ws = workspace(t);
   const { call } = await ws.start();

@@ -111,6 +111,72 @@ test('sends a Firebase installation ID as the only FCM destination', async () =>
   });
 });
 
+test('an explicitly actionable approval uses only the versioned data payload', async () => {
+  const installationId = 'c123456789AbCDef_-mnoP';
+  const approvalRef = Buffer.alloc(32, 42).toString('base64url');
+  const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
+  const outcome = await adapter(transport, { targetField: 'fid' }).send(approvalRequest({
+    routingToken: installationId,
+    approvalRef,
+    pairingHint: PAIRING_HINT,
+    approvalActions: true,
+  }));
+
+  assert.equal(outcome.status, Status.DELIVERED);
+  assert.deepEqual(JSON.parse(transport.calls[0].body), {
+    message: {
+      fid: installationId,
+      data: {
+        ox_format: 'ox_approval_actions_v1',
+        approval_ref: approvalRef,
+        pairing_hint: PAIRING_HINT,
+      },
+      android: { priority: 'high', ttl: '600s' },
+    },
+  });
+});
+
+test('false approvalActions keeps the Firebase tray payload byte for byte', async () => {
+  const response = { status: 200, headers: {}, bodyText: '{}' };
+  const transport = scriptedTransport([response, response]);
+  const fcm = adapter(transport);
+  await fcm.send(approvalRequest({ pairingHint: PAIRING_HINT }));
+  await fcm.send(approvalRequest({ pairingHint: PAIRING_HINT, approvalActions: false }));
+  assert.equal(transport.calls[0].body, transport.calls[1].body);
+});
+
+test('refuses an actionable format without a canonical approval and pairing', async () => {
+  const transport = scriptedTransport([]);
+  const fcm = adapter(transport, {
+    accessTokenProvider: async () => assert.fail('unexpected token request'),
+  });
+  const input = approvalRequest({
+    approvalRef: Buffer.alloc(32, 42).toString('base64url'),
+    pairingHint: PAIRING_HINT,
+    approvalActions: true,
+  });
+  for (const overrides of [
+    { approvalActions: 'true' },
+    { approvalRef: APPROVAL_REF },
+    { pairingHint: undefined },
+  ]) {
+    await assert.rejects(fcm.send({ ...input, ...overrides }), { field: 'approvalActions' });
+  }
+  assert.equal(transport.calls.length, 0);
+});
+
+test('does not submit an actionable message with a zero-second Firebase ttl', async () => {
+  const transport = scriptedTransport([]);
+  const outcome = await adapter(transport).send(approvalRequest({
+    approvalRef: Buffer.alloc(32, 42).toString('base64url'),
+    pairingHint: PAIRING_HINT,
+    approvalActions: true,
+    expiresAt: NOW + 999,
+  }));
+  assert.equal(outcome.status, Status.EXPIRED);
+  assert.equal(transport.calls.length, 0);
+});
+
 test('caps the ttl at the FCM maximum', async () => {
   const transport = scriptedTransport([{ status: 200, headers: {}, bodyText: '{}' }]);
   await adapter(transport).send(approvalRequest({ expiresAt: NOW + 60 * 24 * 3_600_000 }));
