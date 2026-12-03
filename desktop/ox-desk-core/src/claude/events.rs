@@ -1,7 +1,7 @@
 //! Claude Code's stdio control protocol and model-independent transcript updates.
 use super::{invalid, required};
 use crate::{
-    asks::{Ask, Choice, Decision, Question},
+    asks::{Ask, Choice, Decision, LockScreenDecisions, Question},
     runtime::RequestId,
     transcript::item::Item,
 };
@@ -236,6 +236,21 @@ impl Permission {
             detail.push('\n');
             detail.push_str(&serde_json::to_string_pretty(&self.input).unwrap_or_default());
         }
+        // The two decisions are built here, in this order, for every stock tool
+        // request. Questions take a different path and never get a pair.
+        let decisions = if self.questions.is_empty() {
+            vec![
+                Decision::new("Allow once", self.allow()),
+                Decision::new("Deny", self.deny("Denied by user")),
+            ]
+        } else {
+            vec![Decision::new("Deny", self.deny("Denied by user"))]
+        };
+        let lock_screen = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        }
+        .validate(decisions.len(), self.questions.len());
         Ask {
             command: (self.tool == "Bash")
                 .then(|| self.input["command"].as_str())
@@ -257,14 +272,8 @@ impl Permission {
             .into(),
             detail,
             questions: self.questions.clone(),
-            decisions: if self.questions.is_empty() {
-                vec![
-                    Decision::new("Allow once", self.allow()),
-                    Decision::new("Deny", self.deny("Denied by user")),
-                ]
-            } else {
-                vec![Decision::new("Deny", self.deny("Denied by user"))]
-            },
+            decisions,
+            lock_screen,
         }
     }
 }

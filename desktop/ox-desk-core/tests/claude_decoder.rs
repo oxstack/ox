@@ -88,10 +88,23 @@ fn approved_input_and_multiselect_answers_match_the_native_tool_result() {
     let write = asks.next().unwrap();
     assert_eq!(write.allow()["updatedInput"], *write.input);
     assert_eq!(write.deny("No"), json!({"behavior":"deny","message":"No"}));
+    let sheet = write.as_ask(RequestId::Text("write/request".into()), "display".into());
+    assert_eq!(
+        sheet.lock_screen().map(|pair| (pair.allow_once, pair.deny)),
+        Some((0, 1)),
+        "a stock questionless Claude tool request has exactly allow once and deny"
+    );
+    assert_eq!(sheet.decisions()[0].label, "Allow once");
+    assert_eq!(sheet.decisions()[1].label, "Deny");
     let form = asks.find(|p| p.tool == "AskUserQuestion").unwrap();
     let sheet = form.as_ask(RequestId::Text("proc/request".into()), "display".into());
     assert_eq!(sheet.decisions().len(), 1);
     assert_eq!(sheet.decisions()[0].label, "Deny");
+    assert_eq!(
+        sheet.lock_screen(),
+        None,
+        "questions have no lock-screen pair"
+    );
     let q = &sheet.questions[0];
     assert!(q.multi_select && q.is_other);
     assert_eq!(q.id, "Select features?");

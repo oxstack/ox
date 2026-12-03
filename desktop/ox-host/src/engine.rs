@@ -5704,6 +5704,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -5891,6 +5892,7 @@ mod tests {
                 detail: "cargo test".into(),
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -7315,6 +7317,7 @@ mod tests {
                 detail: String::new(),
                 choices: vec!["Allow".into()],
                 questions: vec![],
+                lock_screen: None,
             };
             engine.running.insert(
                 source.clone(),
