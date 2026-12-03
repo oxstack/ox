@@ -91,6 +91,35 @@ pub(crate) fn run_ps(args: &[OsString]) -> Result<u8, RelayError> {
     Ok(0)
 }
 
+pub(crate) fn run_send(args: &[OsString]) -> Result<u8, RelayError> {
+    const USAGE: &str = "Usage: ox send <thread-id-or-prefix> \"message\"";
+    let [thread, message] = args else {
+        return Err(USAGE.into());
+    };
+    let thread = thread.to_str().ok_or(USAGE)?;
+    let message = message.to_str().ok_or(USAGE)?;
+    let mut host = Host::connect()?.ok_or(NOT_RUNNING)?;
+    let id = host.next_id();
+    host.send(&json!({"type": "message_session", "id": id, "thread": thread, "text": message}))?;
+    loop {
+        let frame = host.read_frame()?;
+        if answers(&frame, &id) {
+            match frame["type"].as_str() {
+                Some("worker_reply") => {
+                    if let Some(error) = frame["error"].as_str() {
+                        return Err(error.to_owned().into());
+                    }
+                    let result = &frame["result"];
+                    println!("Queued for {}", result["thread"].as_str().unwrap_or(thread));
+                    return Ok(0);
+                }
+                Some("error") => return Err(error_message(&frame).into()),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(crate) fn run_end(args: &[OsString]) -> Result<u8, RelayError> {
     let args = parse_end_args(args)?;
     let Some(mut host) = Host::connect()? else {

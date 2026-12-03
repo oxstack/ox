@@ -1,9 +1,13 @@
 //! Search message text already present in the phone's transcript.
 
-use ox_desk_core::transcript::{
-    ItemKey, Row, Transcript,
-    item::{Item, reasoning_parts},
+use ox_desk_core::{
+    session_message,
+    transcript::{
+        ItemKey, Row, Transcript,
+        item::{Item, reasoning_parts},
+    },
 };
+use std::borrow::Cow;
 
 pub(crate) const RESULTS_PER_PAGE: usize = 100;
 const PREVIEW_CHARS: usize = 120;
@@ -11,7 +15,7 @@ const PREVIEW_CHARS: usize = 120;
 pub(crate) struct Match<'a> {
     pub(crate) key: &'a ItemKey,
     pub(crate) index: usize,
-    pub(crate) label: &'static str,
+    pub(crate) label: Cow<'static, str>,
     pub(crate) preview: String,
 }
 
@@ -40,21 +44,23 @@ pub(crate) fn match_row<'a>(
         return None;
     };
     let (label, preview) = match &transcript.entry(key)?.item {
-        Item::UserMessage { content } => (
-            "You",
-            content
-                .iter()
-                .find_map(|part| preview(part.text.as_deref()?, needle))?,
-        ),
+        Item::UserMessage { content } => {
+            let mut parts = content.iter().filter_map(|part| part.text.as_deref());
+            if let Some(message) = parts.clone().next().and_then(session_message::received) {
+                (message.from_label().into(), preview(&message.text, needle)?)
+            } else {
+                ("You".into(), parts.find_map(|part| preview(part, needle))?)
+            }
+        }
         Item::AgentMessage { text, is_update } => (
-            if *is_update { "Progress" } else { "Agent" },
+            if *is_update { "Progress" } else { "Agent" }.into(),
             preview(text, needle)?,
         ),
         Item::Reasoning { summary } => (
-            "Reasoning summary",
+            "Reasoning summary".into(),
             reasoning_parts(summary).find_map(|part| preview(part, needle))?,
         ),
-        Item::Plan { text } => ("Plan", preview(text, needle)?),
+        Item::Plan { text } => ("Plan".into(), preview(text, needle)?),
         _ => return None,
     };
     Some(Match {

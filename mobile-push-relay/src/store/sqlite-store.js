@@ -6,9 +6,27 @@ import {
   StaleOperationError,
   StoreError,
 } from '../errors.js';
-import { EVENT_REF_PATTERN, OPAQUE_ID_PATTERN, PROVIDER_TOKEN_PATTERN } from '../values.js';
-import { DeliveryState, EnqueueStatus, Provider, RelayStore } from './relay-store.js';
-import { MIGRATION_1_TO_2_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.js';
+import {
+  EVENT_REF_PATTERN,
+  OPAQUE_ID_PATTERN,
+  PROVIDER_TOKEN_PATTERN,
+  isCanonicalBase64Url32,
+  isSessionKind,
+  sessionRefSuffix,
+} from '../values.js';
+import {
+  DeliveryKind,
+  DeliveryState,
+  EnqueueStatus,
+  Provider,
+  RelayStore,
+} from './relay-store.js';
+import {
+  MIGRATION_1_TO_2_SQL,
+  MIGRATION_2_TO_3_SQL,
+  SCHEMA_SQL,
+  SCHEMA_VERSION,
+} from './schema.js';
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 export const DEFAULT_LEASE_MS = 30_000;
@@ -48,7 +66,14 @@ const REVOCATION_FIELDS = new Set([
   'version',
   'operationExpiresAt',
 ]);
-const DELIVERY_FIELDS = new Set(['hostId', 'installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
+const DELIVERY_FIELDS = new Set([
+  'hostId',
+  'installationId',
+  'eventRef',
+  'expiresAt',
+  'kind',
+  'registrationVersion',
+]);
 const CLAIM_FIELDS = new Set(['limit', 'hostId']);
 const COMPLETION_FIELDS = new Set(['leaseId']);
 const FAILURE_FIELDS = new Set(['leaseId', 'retryable', 'retryAfterMs']);
@@ -75,21 +100,21 @@ WHERE host_id = ? AND installation_id = ?
 `;
 
 const SELECT_DELIVERY = `
-SELECT delivery_id, host_id, registration_id, event_ref, state, attempts,
+SELECT delivery_id, host_id, registration_id, event_ref, kind, state, attempts,
        max_attempts, expires_at, next_attempt_at, created_at, updated_at
 FROM deliveries
 WHERE delivery_id = ?
 `;
 
 const FIND_DELIVERY = `
-SELECT delivery_id, host_id, registration_id, event_ref, state, attempts,
+SELECT delivery_id, host_id, registration_id, event_ref, kind, state, attempts,
        max_attempts, expires_at, next_attempt_at, created_at, updated_at
 FROM deliveries
 WHERE host_id = ? AND registration_id = ? AND event_ref = ?
 `;
 
 const CLAIM_SQL = `
-SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.expires_at,
+SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.expires_at,
        d.attempts, d.max_attempts, r.installation_id, r.provider, r.routing_token
 FROM deliveries d
 JOIN registrations r ON r.registration_id = d.registration_id
@@ -106,7 +131,7 @@ LIMIT ?
 `;
 
 const CLAIM_HOST_SQL = `
-SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.expires_at,
+SELECT d.delivery_id, d.host_id, d.registration_id, d.event_ref, d.kind, d.expires_at,
        d.attempts, d.max_attempts, r.installation_id, r.provider, r.routing_token
 FROM deliveries d
 JOIN registrations r ON r.registration_id = d.registration_id
@@ -477,6 +502,22 @@ export class SqliteRelayStore extends RelayStore {
     const installationId = readOpaqueId(input.installationId, 'installationId');
     const eventRef = readEventRef(input.eventRef);
     const expiresAtMs = readExpiresAt(input.expiresAt);
+    const kind = input.kind === undefined
+      ? DeliveryKind.APPROVAL
+      : readDeliveryKind(input.kind);
+    if (kind !== DeliveryKind.APPROVAL) {
+      // A session alert can only become the fixed FCM payload when the
+      // dispatcher can derive the pairing hint from a canonical installation
+      // id and the adapter can read the canonical `s1_` reference. Refuse it
+      // before the enqueue transaction instead of leaving a delivery that can
+      // never dispatch.
+      if (sessionRefSuffix(eventRef) === undefined) {
+        throw new InvalidInputError('eventRef');
+      }
+      if (!isCanonicalBase64Url32(installationId)) {
+        throw new InvalidInputError('installationId');
+      }
+    }
     const registrationVersion = input.registrationVersion === undefined
       ? undefined
       : positiveInteger(input.registrationVersion, 'registrationVersion');
@@ -505,6 +546,12 @@ export class SqliteRelayStore extends RelayStore {
       }
 
       if (registration.state !== 'active') return { status: EnqueueStatus.REVOKED };
+      if (kind !== DeliveryKind.APPROVAL && registration.provider !== Provider.FCM) {
+        // APNs carries the legacy approval payload only. The check is after
+        // the active-state answer so a revoked binding keeps its existing
+        // status.
+        return { status: EnqueueStatus.KIND_UNAVAILABLE };
+      }
       if (expiresAtMs <= now) return { status: EnqueueStatus.EXPIRED };
 
       const reservation = this.#reserveEnqueue(hostId, now);
@@ -520,9 +567,9 @@ export class SqliteRelayStore extends RelayStore {
         .prepare(
           `INSERT INTO deliveries
              (delivery_id, host_id, registration_id, registration_generation,
-              event_ref, state, attempts, max_attempts, expires_at,
+              event_ref, kind, state, attempts, max_attempts, expires_at,
               next_attempt_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
         )
         .run(
           deliveryId,
@@ -530,6 +577,7 @@ export class SqliteRelayStore extends RelayStore {
           registration.registration_id,
           registration.generation,
           eventRef,
+          kind,
           this.#maxAttempts,
           expiresAtMs,
           now,
@@ -574,6 +622,7 @@ export class SqliteRelayStore extends RelayStore {
             provider: row.provider,
             routingToken: row.routing_token,
             eventRef: row.event_ref,
+            kind: row.kind,
             expiresAt: row.expires_at,
             attempt: row.attempts + 1,
             maxAttempts: row.max_attempts,
@@ -757,10 +806,19 @@ export class SqliteRelayStore extends RelayStore {
           return;
         }
         if (version === 1) {
-          // Known version 1: add the fence table only. Existing registrations
-          // and deliveries are not read, rewritten or given an invented
-          // fence, so an old relay keeps its exact rows.
+          // Known version 1: bring it through version 2 and then version 3.
+          // Existing registrations and deliveries are not read, rewritten or
+          // given an invented fence or kind, so an old relay keeps its exact
+          // rows and every existing delivery stays a legacy approval.
           this.#db.exec(MIGRATION_1_TO_2_SQL);
+          this.#db.exec(MIGRATION_2_TO_3_SQL);
+          this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+          return;
+        }
+        if (version === 2) {
+          // Only the delivery kind column is added. State, attempts, leases,
+          // next-attempt times, dedup keys and ordering fences are untouched.
+          this.#db.exec(MIGRATION_2_TO_3_SQL);
           this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
           return;
         }
@@ -1113,6 +1171,7 @@ function deliveryFrom(row) {
     hostId: row.host_id,
     registrationId: row.registration_id,
     eventRef: row.event_ref,
+    kind: row.kind,
     state: row.state,
     attempts: row.attempts,
     maxAttempts: row.max_attempts,
@@ -1161,6 +1220,13 @@ function readRoutingToken(value) {
 function readEventRef(value) {
   if (typeof value !== 'string' || !EVENT_REF_PATTERN.test(value)) {
     throw new InvalidInputError('eventRef');
+  }
+  return value;
+}
+
+function readDeliveryKind(value) {
+  if (value !== DeliveryKind.APPROVAL && !isSessionKind(value)) {
+    throw new InvalidInputError('kind');
   }
   return value;
 }

@@ -20,6 +20,7 @@ If something is off
   ox setup           Add a provider, paste a key, sign in, or enable web search
   ox help settings   Find providers, accounts and remote access in the apps
   ox ps              List the live sessions and workers the OX host runs
+  ox send <id> \"msg\"  Send information to a live session on this OX host
   ox end <id>        End a session (or --idle, --all); ox ps shows the ids
   ox weather [--json]  Weather for your timezone's city (MET Norway; OX_WEATHER=0 turns it off)
   ox memory <cmd>    Inspect, search, pin, or edit persistent OX memories
@@ -355,6 +356,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
             Some("setup") => return Some(crate::setup::print_setup_help()),
             Some("login") => println!("{SUBSCRIPTIONS}"),
             Some("ps") => println!("{PS_USAGE}"),
+            Some("send") => println!("Usage: ox send <thread-id-or-prefix> \"message\""),
             Some("end") => println!("{END_USAGE}"),
             Some("opencode") => println!("{OPENCODE}"),
             Some(client @ ("codex" | "claude")) => {

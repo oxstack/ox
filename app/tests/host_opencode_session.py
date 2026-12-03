@@ -93,7 +93,8 @@ def route_worker_switches(pid):
                 continue
             return int(next(line.split()[-1] for line in (task / "status").read_text().splitlines()
                             if line.startswith("voluntary_ctxt_switches:")))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A thread may exit after readdir, including during the procfs read.
             continue
     return None
 

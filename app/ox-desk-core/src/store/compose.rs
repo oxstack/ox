@@ -154,7 +154,10 @@ impl Store {
 
     pub(super) fn worker_notice_id(&self) -> Option<u64> {
         match self.sender {
-            Some(crate::surface::Sender::WorkerNotice { id }) => Some(id),
+            Some(
+                crate::surface::Sender::WorkerNotice { id }
+                | crate::surface::Sender::PeerNotice { id },
+            ) => Some(id),
             _ => None,
         }
     }
@@ -496,7 +499,16 @@ impl Store {
             },
         );
         match self.submit(owner.as_deref()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // A peer message may wake a session while its user is writing.
+                if matches!(self.sender, Some(crate::surface::Sender::PeerNotice { .. }))
+                    && let Some(previous) = previous
+                    && let Some(current) = self.drafts.get_mut(&owner)
+                {
+                    previous.restore_before(current);
+                }
+                Ok(())
+            }
             Err(error) => {
                 self.drafts.remove(&owner);
                 if let Some(d) = previous {

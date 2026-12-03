@@ -1,9 +1,13 @@
 //! A bounded reader for message text already loaded in the selected transcript.
 
-use ox_desk_core::transcript::{Row, Transcript, item::Item};
+use ox_desk_core::{
+    session_message::{self, Message},
+    transcript::{Row, Transcript, item::Item},
+};
 use std::collections::VecDeque;
 
 const MAX_MESSAGES: usize = 24;
+const MAX_OUTGOING: usize = 6;
 const MAX_SCANNED_ROWS: usize = MAX_MESSAGES * 8;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 
@@ -16,7 +20,7 @@ pub(crate) fn has_draft_input(text: &str, attachments: usize) -> bool {
     !text.trim().is_empty() || attachments != 0
 }
 
-pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
+pub(crate) fn snapshot(transcript: &Transcript, sent: Vec<Message>) -> Snapshot {
     let first = transcript.len().saturating_sub(MAX_SCANNED_ROWS);
     let mut limited = first > 0 || transcript.has_older();
     let mut messages = Vec::new();
@@ -28,10 +32,16 @@ pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
             continue;
         };
         let message = match &entry.item {
-            Item::UserMessage { content } => excerpt(
-                "You",
-                content.iter().filter_map(|part| part.text.as_deref()),
-            ),
+            Item::UserMessage { content } => {
+                let mut parts = content.iter().filter_map(|part| part.text.as_deref());
+                match parts.next().and_then(session_message::received) {
+                    Some(message) => excerpt(&message.from_label(), [message.text.as_str()]),
+                    None => excerpt(
+                        "You",
+                        content.iter().filter_map(|part| part.text.as_deref()),
+                    ),
+                }
+            }
             Item::AgentMessage { text, is_update } => excerpt(
                 if *is_update { "Progress" } else { "Agent" },
                 [text.as_str()],
@@ -51,6 +61,13 @@ pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
         }
     }
     messages.reverse();
+    limited |= sent.len() > MAX_OUTGOING;
+    for message in sent.iter().skip(sent.len().saturating_sub(MAX_OUTGOING)) {
+        if let Some((text, clipped)) = excerpt(&message.to_label(), [message.text.as_str()]) {
+            messages.push(text);
+            limited |= clipped;
+        }
+    }
     Snapshot { messages, limited }
 }
 
@@ -439,6 +456,10 @@ mod tests {
     use serde_json::{Value, json};
 
     fn snapshot_from(items: Vec<TimelineItem>) -> Snapshot {
+        snapshot_with_outgoing(items, vec![])
+    }
+
+    fn snapshot_with_outgoing(items: Vec<TimelineItem>, sent: Vec<Message>) -> Snapshot {
         let scope = Scope {
             project: "/fixture".into(),
             route: Route::CODEX_SUBSCRIPTION,
@@ -473,7 +494,7 @@ mod tests {
                 detail: Value::Null,
             }],
         })));
-        snapshot(store.transcript("open-thread").unwrap())
+        snapshot(store.transcript("open-thread").unwrap(), sent)
     }
 
     fn item(id: &str, role: &str, text: &str, detail: Value) -> TimelineItem {
@@ -513,6 +534,31 @@ mod tests {
             ["You\nFirst\nSecond", "Agent\nLatest answer"]
         );
         assert!(!shown.limited);
+    }
+
+    #[test]
+    fn outgoing_peer_messages_leave_room_for_recent_conversation() {
+        let sent = (0..MAX_MESSAGES + 1)
+            .map(|index| Message {
+                from: "codex sender".into(),
+                to: "claude recipient".into(),
+                text: format!("Message {index}"),
+            })
+            .collect();
+        let shown = snapshot_with_outgoing(
+            vec![item("last", "assistant", "Latest answer", Value::Null)],
+            sent,
+        );
+        assert_eq!(shown.messages.len(), 1 + MAX_OUTGOING);
+        assert_eq!(shown.messages[0], "Agent\nLatest answer");
+        assert!(
+            shown
+                .messages
+                .last()
+                .unwrap()
+                .ends_with(&format!("Message {MAX_MESSAGES}"))
+        );
+        assert!(shown.limited);
     }
 
     #[test]

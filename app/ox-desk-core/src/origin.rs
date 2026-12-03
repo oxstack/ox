@@ -463,6 +463,11 @@ pub fn model_line(report: &serde_json::Value) -> Option<String> {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ParentCall {
     ListHosts,
+    ListSessions,
+    MessageSession {
+        thread: String,
+        text: String,
+    },
     List,
     Status {
         job_id: u64,

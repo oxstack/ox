@@ -119,7 +119,7 @@ How to continue (any agent or a human):
 - Worktree `~/Work/ox-wt-dogfood`, branch `fix/ox-thread-dogfood`, one PR for all waves. Rebase on
   `origin/main` before starting a wave; never work in `~/Work/ox` (live agents use it).
 - Build/test with shared caches: root `CARGO_TARGET_DIR=~/Work/ox/target cargo test -q`;
-  desktop `cd desktop && CARGO_TARGET_DIR=~/Work/ox/app/target cargo test -q -p ox-desk-core -p ox-host`
+  desktop `cd app && CARGO_TARGET_DIR=~/Work/ox/app/target cargo test -q -p ox-desk-core -p ox-host`
   (add `-p ox-desktop -p ox-host-web --features ox-host-web/server` when those change), plus `cargo clippy --all-targets` and `cargo fmt --all` in both.
 - Per wave: implement → self-review the diff (correctness against the finding's scenario, a regression
   test per bug) → fix review findings → tests green → one commit per wave → update this log.

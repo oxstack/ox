@@ -5197,6 +5197,7 @@ dependencies = [
  "gpui-mobile",
  "gpui-pre",
  "jni",
+ "libc",
  "log",
  "ox-desk-core",
  "ox-host-web",
