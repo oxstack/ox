@@ -363,6 +363,36 @@ test('refuses a registration for a provider this service did not configure', asy
   }
 });
 
+test('advertises session alerts from the adapters the service built', async (t) => {
+  for (const [configured, sessionAlerts] of [
+    [Provider.APNS, 0],
+    [Provider.FCM, 1],
+  ]) {
+    const ws = workspace(t);
+    const { address } = await ws.start({
+      adapters: {
+        [configured]: {
+          send: async () => ({ provider: configured, status: 'delivered' }),
+        },
+      },
+    });
+
+    // The service passes `PushDispatcher.providers()` to the host API, so the
+    // advertised bit follows exactly the adapter set it built. The read needs
+    // no request body or content type, and reveals no deployment secret.
+    const answer = await call(address.port, {
+      method: 'GET',
+      path: '/v1/capabilities',
+      headers: { authorization: `Bearer ${ws.credential}` },
+    });
+    assert.equal(answer.status, 200, configured);
+    assert.equal(answer.text, `{"sessionAlerts":${sessionAlerts}}`);
+    assert.deepEqual(answer.json, { sessionAlerts });
+    assert.equal(answer.headers['cache-control'], 'no-store');
+    assert.ok(!answer.text.includes(ws.credential));
+  }
+});
+
 test('contains a failing dispatch store and never writes its error', async (t) => {
   const ws = workspace(t);
   const base = ws.openStore();
