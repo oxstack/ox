@@ -249,14 +249,15 @@ public service discovery point.
    docker compose up -d
    ```
 
-This image uses SQLite schema version 2. On first startup, it creates a new
-version-2 database or migrates a version-1 database in one transaction. A
+This image uses SQLite schema version 3. On first startup, it creates a new
+version-3 database or migrates a version-1 or version-2 database in one
+transaction. A
 database with an unsupported version causes
 `ox-push-relay: startup failed (store:schema)`.
 
-To roll back to an image that only accepts version 1, stop the new image and
-restore the pre-upgrade backup using the steps below before starting the old
-image. Keep one relay process per state directory during upgrades and
+To roll back to an image that accepts only an older schema, stop the new image
+and restore the pre-upgrade backup using the steps below before starting the
+old image. Keep one relay process per state directory during upgrades and
 rollbacks.
 
 ### Backup and restore

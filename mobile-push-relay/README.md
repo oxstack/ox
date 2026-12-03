@@ -103,6 +103,23 @@ existing request fields. The hint is stable for an enrollment and gives the
 phone a local pairing selector. Approval lookup and decisions remain on the
 authenticated paired path. [Derivation and shared test vector](../docs/mobile-push-relay-host.md#paired-phone-settings)
 
+### Session alerts
+
+`POST /v1/notifications` may carry `"kind"` set to `finished`, `failed` or
+`goal_reached`. Leaving it out is the existing approval: the event keeps its
+approval reference and the wire payload is unchanged. A typed kind is accepted
+only for an FCM registration whose installation id is the canonical 32-byte
+base64url value, so the dispatcher can derive the pairing hint the session
+payload requires. Its `eventRef` must be the host's canonical `s1_`-prefixed
+session reference.
+
+The delivery stores the kind. The dispatcher passes it only to the FCM adapter,
+which renders the fixed copy and data `{kind, session_ref, pairing_hint}` with
+no approval reference. APNs never receives a session kind. A typed kind for an
+APNs registration is `422 {"error":"kind_unavailable"}` before a delivery or
+an enqueue slot is created. This server slice does not change the host's
+enrollment, opt-in or capability surfaces.
+
 ## Durable event storage
 
 `SqliteRelayStore` is the pilot storage implementation. It uses the built-in
@@ -188,8 +205,8 @@ function. Tests move `now` forward instead of sleeping.
 The schema holds the opaque host id, the opaque paired-installation id, the
 provider (`apns` or `fcm`), the provider routing token while the registration
 is active, a registration generation, the opaque event reference, the event
-expiry, delivery state and attempts, and one fixed-window enqueue counter per
-host. The version-2 schema adds `registration_fences`, one row per
+expiry, the fixed alert kind, delivery state and attempts, and one fixed-window
+enqueue counter per host. The version-2 schema adds `registration_fences`, one row per
 `(host_id, installation_id)` with the newest versioned operation. A fence row
 holds only the operation (`register` or `revoke`), the version and the
 retention timestamps. A same-version `PUT` compares its provider and routing
@@ -198,8 +215,10 @@ A revoke fence may exist without a registration row: it is the tombstone for a
 versioned revoke of a missing binding. The registration row also gains an
 `ordered` marker, default `0` for a migrated version-1 row, that records that
 the binding has seen a versioned operation. It has no column for a prompt,
-session content, pairing private key or approval decision. Unknown input fields
-are refused, so a caller cannot smuggle content through the store API.
+session content, pairing private key or approval decision. The version-3 schema
+adds a `kind` column on deliveries, default `approval` and constrained to the
+fixed approval and session values. Unknown input fields are refused, so a
+caller cannot smuggle content through the store API.
 
 The database file contains provider routing tokens. Protect it like any other
 credential store, and do not put it in logs or a shared backup. Errors carry a
@@ -215,11 +234,14 @@ WAL frame, a free page or a backup taken before the revocation, so treat the
 whole file and its backups as credentials until they are destroyed under the
 retention policy below.
 
-A version-1 database is migrated by adding `registration_fences` and setting
-the schema version to 2. No existing registration, delivery, generation or
-timestamp is read or rewritten, and no fence is invented for a binding that
-existed before the migration. The first versioned operation for such a binding
-starts its fence at the version that operation carries.
+A version-1 database is migrated through version 2 to version 3: it gains
+`registration_fences` and then the delivery kind column. No existing
+registration, delivery, generation or timestamp is read or rewritten, no fence
+is invented for a binding that existed before the migration, and every
+delivery that predates the column reads as `approval`. The first versioned
+operation for such a binding starts its fence at the version that operation
+carries. A version-2 database adds only the delivery kind column; state,
+attempts, leases, next-attempt times, dedup keys and ordering fences are kept.
 
 ### Delivery semantics
 
@@ -377,7 +399,7 @@ is read.
 | --- | --- | --- | --- |
 | `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` plus the optional envelope | `200 {"status":"registered"}` |
 | `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
-| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+| `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `kind` or `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
 
 `provider` is `apns` or `fcm`. A deployment creates adapters only for the
 providers it configured, so a registration (`PUT`) for the other
@@ -509,6 +531,7 @@ a value copied from the request.
 | `413` | `{"error":"payload_too_large"}` | body over `maxBodyBytes` |
 | `415` | `{"error":"unsupported_media_type"}` | not `application/json` |
 | `422` | `{"error":"provider_unavailable"}` | this deployment configured no adapter for the registration's provider |
+| `422` | `{"error":"kind_unavailable"}` | a session kind for an installation whose provider or identifier cannot carry it |
 | `429` | `{"error":"fence_capacity"}` | host fence set full; `Retry-After` only when a revoke fence will age out |
 | `429` | `{"error":"rate_limited"}` | host enqueue window full; see `Retry-After` |
 | `500` | `{"error":"internal"}` | unexpected handler failure |
