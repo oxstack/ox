@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from browser import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from host_fixture import session_host
 
