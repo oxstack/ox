@@ -1605,6 +1605,31 @@ impl Workbench {
                             },
                         )
                         .children(transcript)
+                        .when_some(
+                            self.store.as_ref().and_then(|store| {
+                                store.session_mark(store.selected()?, "session_messages")
+                            }),
+                            |view, messages| {
+                                view.child(
+                                    col()
+                                        .id("sent-session-messages")
+                                        .max_h(px(140.))
+                                        .flex_shrink_0()
+                                        .overflow_y_scroll()
+                                        .gap_2()
+                                        .px_3()
+                                        .children(
+                                            ox_desk_core::session_message::recorded(messages)
+                                                .into_iter()
+                                                .map(|message| {
+                                                    col()
+                                                        .child(crate::small(p, message.to_label()))
+                                                        .child(div().child(message.text))
+                                                }),
+                                        ),
+                                )
+                            },
+                        )
                         .map(|view| {
                             // One centred column holds the composer and what belongs to it:
                             // 680 px under the empty-state greeting, 760 px docked.

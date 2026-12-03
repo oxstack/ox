@@ -5,6 +5,11 @@ import {
   StoreError,
 } from '../errors.js';
 import { Provider } from '../store/relay-store.js';
+import {
+  isCanonicalBase64Url32,
+  isSessionKind,
+  sessionRefSuffix,
+} from '../values.js';
 import { createHostAuthenticator } from './host-auth.js';
 
 /** Largest accepted request body. A provider token fits far below this. */
@@ -31,7 +36,13 @@ const REVOCATION_FIELDS = new Set([
   'version',
   'operationExpiresAt',
 ]);
-const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
+const NOTIFICATION_FIELDS = new Set([
+  'installationId',
+  'eventRef',
+  'expiresAt',
+  'kind',
+  'registrationVersion',
+]);
 const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
 /**
@@ -51,7 +62,8 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *                               version?, operationExpiresAt? }`
  * - `DELETE /v1/registrations` `{ installationId, version?,
  *                                operationExpiresAt? }`
- * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }`
+ * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }` with
+ *   an optional `kind` for a typed FCM session alert
  *
  * Each requires `Authorization: Bearer <credential>` and
  * `Content-Type: application/json`. Bodies are bounded flat JSON objects with
@@ -274,6 +286,19 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
   const installationId = readString(input.installationId);
   const eventRef = readString(input.eventRef);
   const expiresAt = readInteger(input.expiresAt);
+  const kind = input.kind === undefined ? undefined : readSessionKind(input.kind);
+  if (kind !== undefined) {
+    // A session alert is rendered only from the FCM adapter's fixed copy. The
+    // dispatcher derives the required pairing hint from a canonical
+    // installation id, and the adapter reads the canonical `s1_` reference.
+    // Refuse an incompatible pair before it consumes an enqueue slot.
+    if (sessionRefSuffix(eventRef) === undefined) {
+      throw new InvalidInputError('eventRef');
+    }
+    if (!isCanonicalBase64Url32(installationId)) {
+      throw new InvalidInputError('installationId');
+    }
+  }
   const registrationVersion = input.registrationVersion === undefined
     ? {}
     : { registrationVersion: readPositiveInteger(input.registrationVersion, 'registrationVersion') };
@@ -293,6 +318,7 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
     installationId,
     eventRef,
     expiresAt,
+    ...(kind === undefined ? {} : { kind }),
     ...registrationVersion,
   });
 
@@ -309,6 +335,8 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
       return { status: 410, body: { error: 'revoked' } };
     case 'stale_registration':
       return { status: 409, body: { error: 'stale' } };
+    case 'kind_unavailable':
+      return { status: 422, body: { error: 'kind_unavailable' } };
     case 'rate_limited':
       return {
         status: 429,
@@ -534,6 +562,11 @@ function rejectUnknown(input, allowed) {
 
 function readString(value) {
   if (typeof value !== 'string') throw new InvalidInputError('field');
+  return value;
+}
+
+function readSessionKind(value) {
+  if (!isSessionKind(value)) throw new InvalidInputError('kind');
   return value;
 }
 

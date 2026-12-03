@@ -22,6 +22,14 @@ export function isCanonicalBase64Url32(value) {
 /** A session alert reference is `s1_` plus one canonical 32-byte base64url value. */
 export const SESSION_REF_PREFIX = 's1_';
 
+/** The fixed session alert kinds the FCM adapter can render. */
+export const SESSION_KINDS = Object.freeze(['finished', 'failed', 'goal_reached']);
+
+/** Whether `value` is one of the fixed session alert kinds. */
+export function isSessionKind(value) {
+  return typeof value === 'string' && SESSION_KINDS.includes(value);
+}
+
 /**
  * The canonical 43-character suffix of a session event reference, or
  * `undefined` when the value is not exactly `s1_` followed by one canonical

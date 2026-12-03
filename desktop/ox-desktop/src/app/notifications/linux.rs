@@ -1,4 +1,5 @@
 //! One session-bus connection for all Linux alerts and activation signals.
+use super::Button;
 use flume::{Receiver, Sender};
 use futures_lite::{StreamExt, future};
 use std::collections::HashMap;
@@ -11,11 +12,25 @@ pub(super) enum Command {
         tag: String,
         title: String,
         body: String,
+        /// Offer "Allow once" and "Deny" when the server can show action buttons.
+        actions: bool,
+        /// Stay until answered instead of expiring after ten seconds.
+        persistent: bool,
     },
     Close(String),
 }
 
-pub(super) fn start(clicks: Sender<String>) -> Sender<Command> {
+/// The button a server action key names. The default action is the body.
+fn button(action: &str) -> Option<Button> {
+    match action {
+        "default" => Some(Button::Open),
+        "allow" => Some(Button::Allow),
+        "deny" => Some(Button::Deny),
+        _ => None,
+    }
+}
+
+pub(super) fn start(clicks: Sender<(String, Button)>) -> Sender<Command> {
     let (tx, rx) = flume::unbounded();
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
@@ -29,7 +44,7 @@ pub(super) fn start(clicks: Sender<String>) -> Sender<Command> {
 async fn serve(
     first: Command,
     commands: &Receiver<Command>,
-    clicks: &Sender<String>,
+    clicks: &Sender<(String, Button)>,
 ) -> zbus::Result<()> {
     let bus = Connection::session().await?;
     let service = Proxy::new(&bus, SERVICE, PATH, SERVICE).await?;
@@ -62,7 +77,7 @@ async fn run(
     dbus: &DBusProxy<'_>,
     first: Command,
     commands: &Receiver<Command>,
-    clicks: &Sender<String>,
+    clicks: &Sender<(String, Button)>,
     signals: Receiver<Message>,
 ) -> zbus::Result<()> {
     let mut ids: HashMap<String, u32> = HashMap::new();
@@ -87,7 +102,13 @@ async fn run(
                 }
                 let peer = Proxy::new(bus, current, PATH, SERVICE).await?;
                 match cmd {
-                    Command::Show { tag, title, body } => {
+                    Command::Show {
+                        tag,
+                        title,
+                        body,
+                        actions,
+                        persistent,
+                    } => {
                         let body = if capabilities.iter().any(|c| c == "body-markup") {
                             body.replace('&', "&amp;")
                                 .replace('<', "&lt;")
@@ -95,6 +116,12 @@ async fn run(
                         } else {
                             body
                         };
+                        let mut buttons = vec!["default", "Open"];
+                        if actions && capabilities.iter().any(|c| c == "actions") {
+                            buttons.extend(["allow", "Allow once", "deny", "Deny"]);
+                        }
+                        // An expiry of zero keeps the alert until it is dismissed.
+                        let expire = if persistent { 0 } else { 10_000i32 };
                         let hints =
                             HashMap::from([("desktop-entry", Value::from("dev.ox.desktop"))]);
                         let id: u32 = peer
@@ -106,9 +133,9 @@ async fn run(
                                     "dev.ox.desktop",
                                     title,
                                     body,
-                                    ["default", "Open"],
+                                    buttons,
                                     hints,
-                                    10_000i32,
+                                    expire,
                                 ),
                             )
                             .await?;
@@ -126,10 +153,10 @@ async fn run(
                 match header.member().map(|m| m.as_str()) {
                     Some("ActionInvoked") => {
                         if let Ok((id, action)) = msg.body().deserialize::<(u32, String)>()
-                            && action == "default"
+                            && let Some(button) = button(&action)
                             && let Some((tag, _)) = ids.iter().find(|(_, n)| **n == id)
                         {
-                            let _ = clicks.send(tag.clone());
+                            let _ = clicks.send((tag.clone(), button));
                         }
                     }
                     Some("NotificationClosed") => {
@@ -158,5 +185,18 @@ async fn run(
             },
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_server_action_key_names_one_button() {
+        assert_eq!(button("default"), Some(Button::Open));
+        assert_eq!(button("allow"), Some(Button::Allow));
+        assert_eq!(button("deny"), Some(Button::Deny));
+        assert_eq!(button("unknown"), None);
     }
 }

@@ -26,12 +26,16 @@ pub(super) struct Find {
 
 fn entry_text(entry: &Entry) -> Cow<'_, str> {
     match &entry.item {
-        Item::UserMessage { content } => content
-            .iter()
-            .filter_map(|c| c.text.as_deref().or(c.path.as_deref()))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into(),
+        Item::UserMessage { content } => {
+            let text = content
+                .iter()
+                .filter_map(|c| c.text.as_deref().or(c.path.as_deref()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ox_desk_core::session_message::received(&text)
+                .map_or(text, |message| message.text)
+                .into()
+        }
         Item::Reasoning { summary } => summary.join("\n\n").into(),
         Item::Plan { text } | Item::AgentMessage { text, .. } => text.as_str().into(),
         _ => cards::full_text(entry).into(),

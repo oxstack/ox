@@ -415,6 +415,7 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod session_messages;
 mod source_moves;
 mod target_moves;
 
@@ -1001,6 +1002,18 @@ impl Engine {
                     Ok(project) => self.query_hosts(project, HostQuery::List(reply, false)),
                     Err(e) => self.answer(reply, Err(e.to_string())),
                 }
+            }
+            Client::MessageSession {
+                id: key,
+                thread,
+                text,
+            } => {
+                let reply = Replier::Client(id, key);
+                if !key_ok(&reply) {
+                    return self.answer(reply, Err("Invalid session message request.".into()));
+                }
+                let result = self.message_session(None, &thread, text);
+                self.answer(reply, result)
             }
             Client::ListProcesses { id: key } => {
                 let processes = self.processes();
@@ -2137,12 +2150,7 @@ impl Engine {
                 entry.marks.steered += 1;
             } else if operator_turn {
                 entry.marks.continued += 1;
-                entry.marks.cancelled = false;
-                // A new run: the earlier answer is superseded and the runtime budget
-                // starts over, so an old finished worker is not expired at once.
-                entry.marks.expired = false;
-                entry.marks.last = None;
-                entry.marks.run_started_at = crate::durable::unix_now();
+                entry.marks.begin_run();
             }
             if access.is_some() {
                 entry.marks.access = access;
@@ -2453,6 +2461,10 @@ impl Engine {
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {
+                let messages = self.ledger.data.worker_notices.outgoing(scope, &row.id);
+                if !messages.is_null() {
+                    row.detail["session_messages"] = messages;
+                }
                 self.move_send.project_row(
                     &self.source_moves.ledger,
                     &self.state_dir,
@@ -2649,6 +2661,7 @@ impl Engine {
                 }
             }
         }
+        bind_approval_alerts(&mut changes, &live.state.asks);
         let save_scope = changes.iter().any(|c| {
             matches!(
                 c,
@@ -3339,6 +3352,18 @@ impl Engine {
                 }
                 return Ok(json!({ "bound": bound }));
             }
+            ParentCall::ListSessions | ParentCall::MessageSession { .. } => {
+                let crate::workers::Resolved::Hosted { scope, session } = me else {
+                    return Err("Peer tools require a session on this OX host.".into());
+                };
+                let sender = (scope, session);
+                return match call {
+                    ParentCall::MessageSession { thread, text } => {
+                        self.message_session(Some(sender), &thread, text)
+                    }
+                    _ => Ok(self.list_peer_sessions(&sender)),
+                };
+            }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
@@ -3411,6 +3436,8 @@ impl Engine {
         match call {
             ParentCall::List
             | ParentCall::ListHosts
+            | ParentCall::ListSessions
+            | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }
             | ParentCall::Status { .. }
             | ParentCall::ReadThread { .. } => self.job_status(job_id),
@@ -4321,6 +4348,35 @@ fn annotate(
         store.annotate_session(&id, parent, Value::Object(detail));
     }
 }
+/// Give each approval alert the opaque reference of the ask generation it answers.
+///
+/// The host mints a fresh token for every ask generation, so a reference derived
+/// from that token cannot open a later ask that reuses the request id. An alert
+/// whose ask, thread or token cannot be found loses its approval: a button
+/// without a reference could answer a different request.
+fn bind_approval_alerts(changes: &mut [Change], asks: &[wire::AskView]) {
+    for change in changes {
+        let Change::Notification {
+            thread, approval, ..
+        } = change
+        else {
+            continue;
+        };
+        let reference = approval.as_ref().and_then(|pending| {
+            asks.iter()
+                .find(|ask| ask.id == pending.id && ask.thread.as_deref() == Some(thread.as_str()))
+                .and_then(|ask| ox_host_web::approval_ref::ask_ref(&ask.token))
+        });
+        match reference {
+            Some(reference) => {
+                if let Some(pending) = approval.as_mut() {
+                    pending.reference = reference;
+                }
+            }
+            None => *approval = None,
+        }
+    }
+}
 fn caller_scope(caller: &Caller) -> Option<&Scope> {
     match caller {
         Caller::Hosted { scope, .. } | Caller::Operator { scope, .. } => Some(scope),
@@ -4364,6 +4420,7 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
         "worker_marks",
         "origin",
         "worker_notice",
+        "session_messages",
         "last_result",
         "memory_attachment",
         "memory_activity",
@@ -5093,6 +5150,8 @@ mod tests {
                         title: "Title".into(),
                         event: ox_desk_core::host_protocol::NotificationKind::Finished,
                         goal_reached: false,
+                        detail: String::new(),
+                        approval: None,
                     },
                 ],
             )
@@ -5142,6 +5201,296 @@ mod tests {
             scoped[0]
                 .iter()
                 .any(|c| matches!(c, Change::Transcript { .. }))
+        );
+    }
+
+    #[test]
+    fn a_catalog_watcher_gets_an_approval_reference_and_never_the_asks() {
+        // The desktop shows an approval's buttons from the alert alone: the reference
+        // must survive the catalog filter, and the asks stay out of the watch stream.
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().to_owned(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: true,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let id = ox_desk_core::runtime::RequestId::Number(7);
+        let decisions = ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let ask = wire::AskView {
+            command: None,
+            id: id.clone(),
+            token: "token-7".into(),
+            thread: Some("t".into()),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run".into(),
+            detail: "cargo test".into(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            lock_screen: Some(decisions),
+        };
+        let approval = wire::ApprovalRef {
+            id,
+            decisions,
+            reference: ox_host_web::approval_ref::ask_ref(&"7a".repeat(16)).unwrap(),
+        };
+        engine
+            .broadcast(
+                &scope,
+                vec![
+                    Change::Asks { asks: vec![ask] },
+                    Change::Notification {
+                        thread: "t".into(),
+                        title: "Run".into(),
+                        event: ox_desk_core::host_protocol::NotificationKind::Approval,
+                        goal_reached: false,
+                        detail: "cargo test".into(),
+                        approval: Some(approval.clone()),
+                    },
+                ],
+            )
+            .unwrap();
+        let packets: Vec<_> = frames.try_iter().collect();
+        let [packet] = packets.as_slice() else {
+            panic!("expected one catalog delta, got {}", packets.len());
+        };
+        let Server::Delta { changes, .. } = serde_json::from_slice(packet).unwrap() else {
+            panic!("expected a delta");
+        };
+        assert!(
+            changes.iter().all(|c| !matches!(c, Change::Asks { .. })),
+            "{changes:?}"
+        );
+        let carried: Vec<_> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Notification { approval, .. } => Some(approval.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carried, [Some(approval)]);
+    }
+
+    /// Every approval alert in the frames a catalog watcher received, in order.
+    fn approval_alerts(frames: &Receiver<crate::transport::Packet>) -> Vec<wire::ApprovalRef> {
+        frames
+            .try_iter()
+            .flat_map(|packet| {
+                let Server::Delta { changes, .. } = serde_json::from_slice(&packet).unwrap() else {
+                    return vec![];
+                };
+                changes
+                    .into_iter()
+                    .filter_map(|change| match change {
+                        Change::Notification { approval, .. } => approval,
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_approval_alert_is_bound_to_its_ask_generation_and_a_reused_id_gets_none_of_it() {
+        use ox_desk_core::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().to_owned(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: store.host_snapshot(&scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: true,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let read = |line: &[u8]| LinkEvent::Frame(Frame::decode(line, |_| None).unwrap());
+        // The exact accept and decline pair, so the alert carries a proven pair.
+        let ask = || {
+            read(br#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"t","itemId":"i","command":"test","availableDecisions":["accept","decline"]}}"#)
+        };
+        engine.process(&scope, vec![ask()], false).unwrap();
+        let first = engine.running[&scope].state.asks[0].token.clone();
+        let alerts = approval_alerts(&frames);
+        let [alert] = alerts.as_slice() else {
+            panic!("expected one approval alert, got {alerts:?}");
+        };
+        assert_eq!(
+            alert.decisions,
+            ox_desk_core::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1
+            }
+        );
+        assert_eq!(
+            alert.reference,
+            ox_host_web::approval_ref::ask_ref(&first).unwrap(),
+            "the alert names the generation the host minted, never the token"
+        );
+
+        // The same request id is resolved and asked again in one batch: a new generation.
+        engine
+            .process(
+                &scope,
+                vec![
+                    read(br#"{"method":"serverRequest/resolved","params":{"requestId":7}}"#),
+                    ask(),
+                ],
+                false,
+            )
+            .unwrap();
+        let second = engine.running[&scope].state.asks[0].token.clone();
+        assert_ne!(second, first);
+        assert!(
+            !ox_host_web::approval_ref::matches(&second, &alert.reference),
+            "the earlier alert must not answer the replacement"
+        );
+        for replacement in approval_alerts(&frames) {
+            assert!(
+                ox_host_web::approval_ref::matches(&second, &replacement.reference),
+                "an alert for the replacement names its own generation"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_alert_without_its_own_ask_and_token_loses_its_buttons() {
+        use ox_desk_core::{asks::LockScreenDecisions, host_protocol::NotificationKind as Kind};
+        let ask = |id: i64, thread: Option<&str>, token: &str| wire::AskView {
+            command: None,
+            id: RequestId::Number(id),
+            token: token.into(),
+            thread: thread.map(str::to_owned),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            lock_screen: None,
+        };
+        // Request 7 has a live token; request 8 has none yet.
+        let asks = vec![ask(7, Some("t"), &"ab".repeat(16)), ask(8, Some("t"), "")];
+        let alert = |thread: &str, id: i64| Change::Notification {
+            thread: thread.into(),
+            title: "Run".into(),
+            event: Kind::Approval,
+            goal_reached: false,
+            detail: String::new(),
+            approval: Some(wire::ApprovalRef {
+                id: RequestId::Number(id),
+                decisions: LockScreenDecisions {
+                    allow_once: 0,
+                    deny: 1,
+                },
+                reference: String::new(),
+            }),
+        };
+        let mut changes = vec![
+            alert("t", 7),
+            alert("t", 8),
+            alert("t", 9),
+            alert("other", 7),
+            Change::Notification {
+                thread: "t".into(),
+                title: "Finished".into(),
+                event: Kind::Finished,
+                goal_reached: false,
+                detail: String::new(),
+                approval: None,
+            },
+        ];
+        bind_approval_alerts(&mut changes, &asks);
+        let approvals: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { approval, .. } => Some(approval.clone()),
+                _ => None,
+            })
+            .collect();
+        let bound = approvals[0]
+            .as_ref()
+            .expect("the ask with its token is bound");
+        assert_eq!(
+            bound.reference,
+            ox_host_web::approval_ref::ask_ref(&"ab".repeat(16)).unwrap()
+        );
+        assert!(
+            approvals[1..].iter().all(Option::is_none),
+            "no ask, no token or another thread leaves no buttons: {approvals:?}"
         );
     }
 
@@ -8643,6 +8992,232 @@ mod tests {
                 .find(|s| s.id == lead)
                 .unwrap();
             assert_eq!(row.detail["worker_notice"]["job_id"], job);
+        }
+
+        #[test]
+        fn hosted_codex_and_claude_exchange_session_messages_at_turn_boundaries() {
+            use ox_desk_core::codex::{
+                activity::{Activity, Change as ActivityChange},
+                frame::RequestId,
+                reply::{Reply, TurnStatus},
+            };
+            use ox_desk_core::session_message::GUIDANCE;
+
+            let root = tempfile::tempdir().unwrap();
+            let (claude, claude_id, mut engine, rx) = warm_claude(root.path());
+            let codex = Scope {
+                project: claude.project.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let codex_id = "codex-peer";
+            let frame = |id, reply| {
+                LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(id),
+                    result: Ok(reply),
+                })
+            };
+            let account = || {
+                Reply::Account(
+                    serde_json::from_value(json!({
+                        "account":{"type":"chatgpt","email":"fixture@example.test"}
+                    }))
+                    .unwrap(),
+                )
+            };
+            let mut live = local_live(&codex);
+            live.store.apply(frame(1, Reply::Acknowledged));
+            live.store.apply(frame(2, account()));
+            live.store
+                .dispatch(Action::SendText(None, "codex first turn".into()))
+                .unwrap();
+            live.store.apply(frame(
+                4,
+                Reply::Opened(
+                    serde_json::from_value(json!({
+                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
+                        "modelProvider":"openai","model":"stock-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                        "approvalsReviewer":"user","activePermissionProfile":null
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            live.store.apply(frame(5, account()));
+            live.store.apply(frame(
+                6,
+                Reply::Turn(TurnStatus {
+                    id: "working".into(),
+                    status: "inProgress".into(),
+                }),
+            ));
+            assert!(live.store.thread_busy(codex_id));
+            engine.running.insert(codex.clone(), live);
+            engine.process(&codex, vec![], true).unwrap();
+
+            let claude_access = engine.running[&claude]
+                .store
+                .applied_access(Some(&claude_id));
+            engine
+                .running
+                .get_mut(&claude)
+                .unwrap()
+                .store
+                .dispatch(Action::SendText(
+                    Some(claude_id.clone()),
+                    "claude working".into(),
+                ))
+                .unwrap();
+            let peers = engine
+                .parent_call(&thread(&codex, codex_id), ParentCall::ListSessions)
+                .unwrap();
+            assert_eq!(peers["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(peers["sessions"][0]["thread"], claude_id);
+            assert_eq!(peers["sessions"][0]["runtime"], "claude");
+            assert_eq!(peers["sessions"][0]["busy"], true);
+
+            let send =
+                |engine: &mut Engine, scope: &Scope, sender: &str, target: &str, text: &str| {
+                    engine.parent_call(
+                        &thread(scope, sender),
+                        ParentCall::MessageSession {
+                            thread: target.into(),
+                            text: text.into(),
+                        },
+                    )
+                };
+            send(
+                &mut engine,
+                &codex,
+                codex_id,
+                &claude_id[..8],
+                "Check the rename",
+            )
+            .unwrap();
+            let pending = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(pending.len(), 1);
+            assert!(!pending[0].submitted, "Claude is busy");
+            let request = pending[0].text.clone();
+            assert!(request.contains(GUIDANCE));
+            assert!(request.contains(&format!("thread {codex_id}")));
+            let completed = || {
+                LinkEvent::Frame(Frame::Activity(Activity {
+                    thread: codex_id.into(),
+                    turn: "working".into(),
+                    change: ActivityChange::TurnCompleted {
+                        error: None,
+                        interrupted: false,
+                    },
+                }))
+            };
+            engine.process(&codex, vec![completed()], false).unwrap();
+            assert!(!engine.running[&codex].store.thread_busy(codex_id));
+            engine
+                .running
+                .get_mut(&codex)
+                .unwrap()
+                .store
+                .edit(Some(codex_id), "unfinished user draft".into());
+            while !engine.ledger.data.worker_notices.pending[0].submitted {
+                engine
+                    .process(
+                        &claude,
+                        vec![rx.recv_timeout(Duration::from_secs(3)).unwrap()],
+                        false,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                engine.running[&claude]
+                    .store
+                    .transcript(&claude_id)
+                    .unwrap()
+                    .user_messages(&request, &[]),
+                1
+            );
+            // This idle session was a worker whose previous run started long ago.
+            engine.workers.stamp(
+                &codex,
+                codex_id,
+                Origin {
+                    by_operator: true,
+                    route: codex.route.clone(),
+                    ..origin(workers_parent(&claude, &claude_id), Ceiling::Read)
+                },
+            );
+            let marks = &mut engine.workers.get_mut(&codex, codex_id).unwrap().marks;
+            let old_start = crate::durable::unix_now() - 120;
+            marks.run_started_at = old_start;
+            marks.max_minutes = Some(1);
+
+            send(&mut engine, &claude, &claude_id, codex_id, "Rename checked").unwrap();
+            let marks = &engine.workers.get(&codex, codex_id).unwrap().marks;
+            assert!(marks.run_started_at > old_start);
+            assert_eq!(
+                marks.continued, 0,
+                "a peer wake is not an operator continuation"
+            );
+            let pending = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(pending.len(), 2);
+            assert!(
+                pending[1].submitted,
+                "the reply wakes idle Codex immediately"
+            );
+            assert!(pending[1].text.contains("Rename checked"));
+            assert_eq!(
+                engine.running[&codex].store.draft(Some(codex_id)),
+                "unfinished user draft"
+            );
+            engine
+                .process(
+                    &codex,
+                    vec![
+                        frame(7, account()),
+                        frame(
+                            8,
+                            Reply::Turn(TurnStatus {
+                                id: "reply".into(),
+                                status: "inProgress".into(),
+                            }),
+                        ),
+                    ],
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                engine.running[&codex]
+                    .store
+                    .transcript(codex_id)
+                    .unwrap()
+                    .active_turn(),
+                Some("reply")
+            );
+            engine.expire_workers().unwrap();
+            assert!(!engine.workers.get(&codex, codex_id).unwrap().marks.expired);
+            pump_engine(&mut engine, &claude, &rx, &|engine| {
+                engine.ledger.data.worker_notices.pending.is_empty()
+            });
+            assert_eq!(
+                engine.running[&claude]
+                    .store
+                    .applied_access(Some(&claude_id)),
+                claude_access
+            );
+            assert_eq!(
+                engine.running[&codex].store.applied_access(Some(codex_id)),
+                Some(ox_desk_core::runtime::Access::ReadOnly)
+            );
+            for (scope, id, text) in [
+                (&codex, codex_id, "Check the rename"),
+                (&claude, claude_id.as_str(), "Rename checked"),
+            ] {
+                let session = engine.running[scope]
+                    .state
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                assert_eq!(session.detail["session_messages"][0]["text"], text);
+            }
         }
 
         #[test]
