@@ -73,6 +73,8 @@ struct FileSelection {
 #[derive(Default)]
 pub(super) struct ReviewPane {
     pub(super) open: bool,
+    close_button: Option<FocusHandle>,
+    previous_focus: Option<FocusHandle>,
     pinned: HashMap<String, String>,
     expanded: HashMap<FileKey, Vec<Cursor>>,
     selection: Option<FileSelection>,
@@ -90,13 +92,23 @@ impl Workbench {
     pub(super) fn review_layout_changed(&self, cx: &mut Context<Self>) {
         cx.emit(super::CatalogChanged);
     }
-    pub(in crate::views) fn toggle_review(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::views) fn toggle_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .store
             .as_ref()
             .is_some_and(|s| s.selected().and_then(|id| s.transcript(id)).is_some())
         {
             self.review.open = !self.review.open;
+            if self.review.open {
+                self.review.previous_focus = window.focused(cx);
+                let close = self
+                    .review
+                    .close_button
+                    .get_or_insert_with(|| cx.focus_handle());
+                close.focus(window, cx);
+            } else if let Some(previous) = self.review.previous_focus.take() {
+                previous.focus(window, cx);
+            }
             self.review.selection = None;
             self.review_layout_changed(cx);
             cx.notify();
@@ -119,8 +131,8 @@ impl Workbench {
                 },
                 "Changes & plan",
                 true,
-                cx.listener(|s, _, _, cx| {
-                    s.toggle_review(cx);
+                cx.listener(|s, _, window, cx| {
+                    s.toggle_review(window, cx);
                 }),
             )
             .when(open, |b| b.bg(rgb(p.hover)).text_color(rgb(p.fg)))
@@ -223,6 +235,28 @@ impl Workbench {
     }
 
     pub(super) fn review_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let body = self.review_body(cx)?;
+        Some(
+            div()
+                .size_full()
+                .tab_group()
+                .on_key_down(|event, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        match event.keystroke.modifiers {
+                            mods if mods == Modifiers::default() => window.focus_next(cx),
+                            mods if mods == Modifiers::shift() => window.focus_prev(cx),
+                            _ => return,
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                })
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    fn review_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.review.open {
             return None;
         }
@@ -230,32 +264,31 @@ impl Workbench {
         let owner = store.selected()?;
         let transcript = store.transcript(owner)?;
         let p = Palette::get(cx);
-        let mut pane =
-            col()
-                .id(SharedString::from(format!("turn-review-{owner}")))
-                .overflow_y_scroll()
-                .h_full()
-                .min_w_0()
-                .gap_3()
-                .p_3()
-                .bg(rgb(p.panel))
-                .text_color(rgb(p.fg))
-                .border_l_1()
-                .border_color(rgb(p.line))
-                .child(row().justify_between().child("Changes & plan").child(
+        let mut pane = col()
+            .id(SharedString::from(format!("turn-review-{owner}")))
+            .overflow_y_scroll()
+            .h_full()
+            .min_w_0()
+            .gap_3()
+            .p_3()
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.fg))
+            .border_l_1()
+            .border_color(rgb(p.line))
+            .child(
+                row().justify_between().child("Changes & plan").child(
                     crate::kit::icon_button(
                         p,
                         "close-review",
                         "×",
                         "Close changes and plan",
-                        cx.listener(|s, _, _, cx| {
-                            s.review.open = false;
-                            s.review.selection = None;
-                            s.review_layout_changed(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ));
+                        cx.listener(|s, _, window, cx| s.toggle_review(window, cx)),
+                    )
+                    .when_some(self.review.close_button.as_ref(), |button, focus| {
+                        button.track_focus(focus)
+                    }),
+                ),
+            );
         let workers = self.review_workers(store, owner, p, cx);
         if transcript.has_older() {
             let id = owner.to_owned();
@@ -655,16 +688,14 @@ impl Workbench {
             pane = pane.child(file);
         }
         let pane = pane.children(workers);
-        Some(if let Some(bar) = selection_bar {
+        Some(
             col()
                 .size_full()
                 .min_h_0()
                 .child(pane.flex_1().min_h_0())
-                .child(bar)
-                .into_any_element()
-        } else {
-            pane.into_any_element()
-        })
+                .children(selection_bar)
+                .into_any_element(),
+        )
     }
 
     fn review_selection_bar(
