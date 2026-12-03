@@ -1,4 +1,3 @@
-use ox_host_web::client::Invitation;
 use std::{cell::RefCell, slice};
 
 pub(crate) enum Event {
@@ -35,11 +34,8 @@ unsafe fn copy_text(payload: *const u8, len: usize) -> Option<String> {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ox_mobile_is_pairing_qr(payload: *const u8, len: usize) -> bool {
-    unsafe { copy_text(payload, len) }.is_some_and(|text| {
-        text.starts_with("https://")
-            && text.contains("#pair=")
-            && Invitation::parse(&text, "").is_ok()
-    })
+    unsafe { copy_text(payload, len) }
+        .is_some_and(|text| crate::device_invitation::is_pairing_invitation(&text))
 }
 
 unsafe extern "C" fn receive(result: i32, payload: *const u8, len: usize) {

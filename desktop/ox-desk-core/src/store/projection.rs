@@ -183,6 +183,7 @@ impl Store {
                 detail: a.detail.clone(),
                 choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
                 questions: a.questions.clone(),
+                lock_screen: a.lock_screen(),
             })
             .collect()
     }
@@ -372,6 +373,7 @@ impl Store {
                         || a.choices != b.choices
                         || a.questions != b.questions
                         || a.detail != b.detail
+                        || a.lock_screen != b.lock_screen
                 })
             {
                 for ask in &asks {
@@ -809,6 +811,70 @@ mod session_change_tests {
                 complete("failed", "failed")
             ]),
             [(Failed, false)],
+        );
+    }
+
+    #[test]
+    fn host_projection_carries_only_a_validated_lock_screen_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        store.asks.push(Ask {
+            command: None,
+            id: RequestId::Number(1),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            title: "Run command".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![
+                Decision::new("Allow once", json!({})),
+                Decision::new("Deny", json!({})),
+            ],
+            lock_screen: Some(pair),
+        });
+        assert_eq!(store.host_snapshot(&scope).asks[0].lock_screen, Some(pair));
+
+        store.asks[0]
+            .decisions
+            .push(Decision::new("Cancel turn", json!({})));
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "a third decision is never projected with a two-decision pair"
+        );
+        store.asks[0].decisions.pop();
+        store.asks[0].lock_screen = Some(LockScreenDecisions {
+            allow_once: 2,
+            deny: 1,
+        });
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "an out-of-bounds pair is never projected"
         );
     }
 }

@@ -81,6 +81,8 @@ use crate::{
 #[cfg(target_os = "ios")]
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+use crate::push::AlertKind;
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 mod attachment_picker;
 #[cfg(target_os = "ios")]
@@ -195,15 +197,21 @@ enum SessionOpen {
     Normal,
     Recover,
     Catalog(catalog::PendingOpen),
+    Invitation {
+        origin: String,
+        thread: String,
+    },
     Moved(MovedOpen),
     LinkedWorker(Box<linked_worker::Opening>),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
         generation: u64,
-        thread: Option<String>,
+        thread: tap::Thread,
         destination: Option<Box<remote::ApprovalPairing>>,
     },
 }
+
+const INVITATION_OPEN_NOTE: &str = "Paired with this host, but that conversation could not be opened. It may have moved or closed. You can open it from Activity.";
 
 #[derive(Clone)]
 struct MoveSource {
@@ -280,12 +288,12 @@ impl SuggestionRow {
     }
 }
 
-/// The address one tapped approval named on the paired host.
+/// The address found for a notification on the paired host.
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 #[derive(Clone)]
-struct TappedApproval {
+struct TappedAlert {
     scope: Scope,
-    thread: Option<String>,
+    thread: tap::Thread,
     destination: Option<remote::ApprovalPairing>,
 }
 
@@ -549,6 +557,12 @@ pub(crate) struct Mobile {
     /// displayed.
     damaged_pairing: Option<remote::DamagedPairing>,
     pub(crate) notice: Option<String>,
+    /// Pairing succeeded but the invited conversation could not be opened.
+    /// Kept separate from a host error because nothing about the pairing failed.
+    invitation_note: Option<String>,
+    /// A new pairing's conversation target, consumed after the directory read.
+    invitation_pending: crate::pairing_open::Pending,
+    invitation_opening: bool,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
@@ -581,7 +595,7 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "ios")]
     _notification_events: Task<()>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-    tap: Taps<TappedApproval>,
+    tap: Taps<TappedAlert>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     opened_ask: Option<tap::OpenedAsk>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -828,6 +842,7 @@ impl Mobile {
                                     app.pending_android_tap = Some(reference);
                                 } else {
                                     app.follow_tap(
+                                        AlertKind::Approval,
                                         reference.as_str(),
                                         reference.pairing_hint(),
                                         window,
@@ -1006,6 +1021,9 @@ impl Mobile {
             unreadable_storage: false,
             damaged_pairing: None,
             notice: None,
+            invitation_note: None,
+            invitation_pending: Default::default(),
+            invitation_opening: false,
             request: None,
             events: None,
             recovery: Recovery::default(),
@@ -1135,7 +1153,9 @@ impl Mobile {
             app.screen = Screen::Projects;
             // Exercise a fast offline result during a cold launch.
             let pairing = "simulator-pairing";
-            let generation = app.tap.begin("simulator-approval", pairing);
+            let generation = app
+                .tap
+                .begin("simulator-approval", pairing, AlertKind::Approval);
             app.tap_looked_up(
                 generation,
                 pairing.to_owned(),
@@ -1182,7 +1202,7 @@ impl Mobile {
                 }
                 match result {
                     Ok(Some((pairing, origin, client, identity))) => {
-                        app.connected(pairing, origin, client, identity, window, cx)
+                        app.connected(pairing, origin, client, identity, None, window, cx)
                     }
                     Ok(None) => {
                         #[cfg(any(
@@ -1210,7 +1230,13 @@ impl Mobile {
                         app.tapped(window, cx);
                         #[cfg(all(target_os = "android", feature = "android-fcm"))]
                         if let Some(tap) = app.pending_android_tap.take() {
-                            app.follow_tap(tap.as_str(), tap.pairing_hint(), window, cx);
+                            app.follow_tap(
+                                AlertKind::Approval,
+                                tap.as_str(),
+                                tap.pairing_hint(),
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -2069,6 +2095,9 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if screen != Screen::Projects {
+            self.cancel_invitation_open();
+        }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
             self.interrupt_tap();
@@ -2329,6 +2358,7 @@ impl Mobile {
         self.navigation_locked = true;
         self.error = None;
         self.notice = None;
+        self.invitation_note = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2337,7 +2367,7 @@ impl Mobile {
                 app.busy = false;
                 app.navigation_locked = false;
                 match result {
-                    Ok((pairing, origin, client, identity)) => {
+                    Ok(paired) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -2347,7 +2377,15 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(pairing, origin, client, identity, window, cx);
+                        app.connected(
+                            paired.pairing,
+                            paired.origin,
+                            paired.client,
+                            paired.identity,
+                            paired.target,
+                            window,
+                            cx,
+                        );
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
@@ -2440,13 +2478,19 @@ impl Mobile {
         origin: String,
         client: PairedClient,
         identity: String,
+        invitation: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let binding = client.local_pairing_id().to_owned();
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-        let alert_pairing = client.local_pairing_id().to_owned();
+        let alert_pairing = binding.clone();
         self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
+        if let Some(target) = invitation {
+            self.invitation_pending
+                .arm(target, self.origin.clone(), binding, self.pairing_epoch);
+        }
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
@@ -2459,9 +2503,84 @@ impl Mobile {
         {
             self.bind_android_alerts(window, cx);
             if let Some(reference) = self.pending_android_tap.take() {
-                self.follow_tap(reference.as_str(), reference.pairing_hint(), window, cx);
+                self.follow_tap(
+                    AlertKind::Approval,
+                    reference.as_str(),
+                    reference.pairing_hint(),
+                    window,
+                    cx,
+                );
             }
         }
+    }
+
+    fn cancel_invitation_open(&mut self) {
+        self.invitation_pending.clear();
+        if std::mem::take(&mut self.invitation_opening) {
+            self.request = None;
+            self.busy = false;
+        }
+    }
+
+    /// Resolve an invitation's conversation after its pairing is already saved.
+    ///
+    /// The user may leave Projects while this one-shot catalog read is
+    /// in flight. Leaving, switching hosts or replacing the pairing wins; the
+    /// saved credential and the host's projects remain available.
+    fn open_invitation(
+        &mut self,
+        target: String,
+        origin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let epoch = self.pairing_epoch;
+        let pairing = client.local_pairing_id().to_owned();
+        let resolving_origin = origin.clone();
+        self.invitation_opening = true;
+        self.busy = true;
+        let task = cx
+            .background_spawn(async move { remote::resolve_invitation(&client, &origin, &target) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.invitation_opening = false;
+                app.busy = false;
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing)
+                    || app.origin != resolving_origin.as_str()
+                    || app.screen != Screen::Projects
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(resolved) => app.connect(
+                        resolved.scope,
+                        SessionOpen::Invitation {
+                            origin: resolved.origin,
+                            thread: resolved.thread,
+                        },
+                        window,
+                        cx,
+                    ),
+                    Err(_) => {
+                        app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn adopt_host(
@@ -2515,6 +2634,8 @@ impl Mobile {
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
+        self.cancel_invitation_open();
+        self.invitation_note = None;
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
@@ -2664,7 +2785,7 @@ impl Mobile {
                 app.navigation_locked = false;
                 match result {
                     Ok((origin, client, identity)) => {
-                        app.connected(selected.clone(), origin, client, identity, window, cx)
+                        app.connected(selected.clone(), origin, client, identity, None, window, cx)
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -2756,6 +2877,16 @@ impl Mobile {
                         app.projects_loaded(_window, cx);
                     }
                     Err(error) => app.failure(error, cx),
+                }
+                let invitation = app.invitation_pending.after_directory(
+                    app.busy,
+                    app.pairing_epoch,
+                    app.screen == Screen::Projects,
+                    app.client.as_ref().map(|client| client.local_pairing_id()),
+                    &app.origin,
+                );
+                if let Some((target, origin)) = invitation {
+                    app.open_invitation(target, origin, _window, cx);
                 }
                 #[cfg(any(
                     target_os = "ios",
@@ -2857,6 +2988,14 @@ impl Mobile {
         #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let cross_tap: Option<PairedClient> = None;
         let switching_for_tap = cross_tap.is_some();
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let exact_session_tap = matches!(
+            &intent,
+            SessionOpen::Tap {
+                thread: tap::Thread::Session(_),
+                ..
+            }
+        );
         let Some(client) = cross_tap.or_else(|| self.client.clone()) else {
             return;
         };
@@ -2880,11 +3019,22 @@ impl Mobile {
             SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
             _ => None,
         };
+        let invitation = match &intent {
+            SessionOpen::Invitation { origin, thread } => Some((origin.clone(), thread.clone())),
+            _ => None,
+        };
+        self.invitation_opening = invitation.is_some();
+        let invitation_task = invitation.clone();
         let task = cx.background_spawn(async move {
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             if switching_for_tap {
                 return remote::subscribe_approval(&client, subscribing)
                     .map(|(session, directory)| (session, Some((client, directory))));
+            }
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            if exact_session_tap {
+                return remote::resubscribe(&client, subscribing)
+                    .map(|subscription| (subscription, None));
             }
             if recovering {
                 return remote::read_with_retry(executor, || {
@@ -2892,6 +3042,11 @@ impl Mobile {
                 })
                 .await
                 .map(|subscription| (subscription, None));
+            }
+            if let Some((origin, thread)) = invitation_task {
+                return remote::subscribe_invitation(&client, &origin, subscribing, thread)
+                    .map(|verified| (verified.session, None))
+                    .map_err(|_| remote::invitation_unavailable());
             }
             if let Some((receipt, saved)) = target {
                 remote::subscribe_move(&receipt, &saved)
@@ -2956,6 +3111,15 @@ impl Mobile {
                     return;
                 }
                 app.busy = false;
+                if invitation.is_some() {
+                    app.invitation_opening = false;
+                }
+                if invitation.as_ref().is_some_and(|(origin, _)| {
+                    app.origin != origin.as_str() || app.screen != Screen::Projects
+                }) {
+                    cx.notify();
+                    return;
+                }
                 if moved.is_some_and(|moved| {
                     moved.generation != app.move_offer_generation
                         || app.move_source().as_ref() != Some(&moved.source)
@@ -2988,6 +3152,11 @@ impl Mobile {
                         }
                         if from_catalog {
                             app.catalog.clear_pending();
+                        }
+                        if invitation.is_some() {
+                            app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                            cx.notify();
+                            return;
                         }
                         // A tapped approval that cannot be opened says so
                         // calmly; it is not a red host error the user caused.
@@ -3046,40 +3215,46 @@ impl Mobile {
                         cx.notify();
                         return;
                     };
-                    let expected_scope = if switching_for_tap { &scope } else { &resolved };
+                    let expected_scope =
+                        if switching_for_tap || matches!(thread, tap::Thread::Session(_)) {
+                            &scope
+                        } else {
+                            &resolved
+                        };
                     let Some(reference) = app.tap.reference(*generation) else {
                         return;
                     };
-                    let live = match tap::snapshot_ask(
-                        &first,
-                        expected_scope,
-                        thread.as_deref(),
-                        reference,
-                        switching_for_tap,
-                    ) {
-                        Ok(live) => live,
-                        Err(notice) => {
-                            app.tap.settle(*generation, notice);
-                            app.pump_tap(window, cx);
-                            cx.notify();
-                            return;
-                        }
-                    };
+                    let live =
+                        match thread.verify(&first, expected_scope, reference, switching_for_tap) {
+                            Ok(live) => live,
+                            Err(notice) => {
+                                app.tap.settle(*generation, notice);
+                                app.pump_tap(window, cx);
+                                cx.notify();
+                                return;
+                            }
+                        };
                     if !app.tap.advance(*generation, TapPhase::Verifying) {
                         app.tap.settle(*generation, tap::Notice::Unreachable);
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
                     }
-                    let reference = live.as_ref().and_then(tap::OpenAsk::reference);
-                    let confirmed = app.tap.confirm(*generation, reference.as_deref());
-                    let (Some(true), Some(live)) = (confirmed, live) else {
-                        // Superseded, cancelled or the ask is gone: drop the
-                        // provisional connection and keep the original screen.
+                    let confirmed = match &live {
+                        Some(tap::Verified::Approval(_, ask)) => {
+                            app.tap.confirm(*generation, ask.reference().as_deref()) == Some(true)
+                        }
+                        Some(tap::Verified::Session(_)) => app.tap.confirm_session(*generation),
+                        None => {
+                            app.tap.settle(*generation, tap::Notice::Gone);
+                            false
+                        }
+                    };
+                    if !confirmed {
                         app.pump_tap(window, cx);
                         cx.notify();
                         return;
-                    };
+                    }
                     if let (Some(destination), Some((client, directory))) =
                         (destination, target.take())
                     {
@@ -3099,7 +3274,7 @@ impl Mobile {
                     if let Some(destination) = destination {
                         app.bind_tapped_alerts(&destination.identity);
                     }
-                    (Some(first), Some(live))
+                    (Some(first), live)
                 } else {
                     (None, None)
                 };
@@ -3146,6 +3321,16 @@ impl Mobile {
                     } else {
                         None
                     };
+                let invitation_snapshot = if invitation.is_some() {
+                    let Ok(first) = incoming.try_recv() else {
+                        app.invitation_note = Some(INVITATION_OPEN_NOTE.into());
+                        cx.notify();
+                        return;
+                    };
+                    Some(first)
+                } else {
+                    None
+                };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                     app.projects_ui.invalidate_home();
@@ -3198,7 +3383,7 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
-                let first = moved_snapshot.or(worker_snapshot);
+                let first = moved_snapshot.or(worker_snapshot).or(invitation_snapshot);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let first = first.or(tap_snapshot);
                 let draft_changed = first.is_some_and(|first| {
@@ -3256,8 +3441,12 @@ impl Mobile {
                     app.navigate(Screen::Sessions, window, cx);
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-                if let (Some((_, thread, _)), Some(ask)) = (tap, exact) {
-                    app.show_tapped(thread.clone(), ask, window, cx);
+                match exact {
+                    Some(tap::Verified::Approval(thread, ask)) => {
+                        app.show_tapped(thread, ask, window, cx);
+                    }
+                    Some(tap::Verified::Session(thread)) => app.open_thread(thread, window, cx),
+                    None => {}
                 }
                 app.events = Some(cx.spawn_in(window, async move |app, cx| {
                     while let Ok(first) = incoming.recv_async().await {
@@ -3385,6 +3574,9 @@ impl Mobile {
                 }));
                 if let Some(moved) = moved {
                     app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
+                if let Some((_, thread)) = invitation {
+                    app.open_thread(thread, window, cx);
                 }
                 app.refresh_conversation(window, cx);
                 #[cfg(any(
@@ -4362,7 +4554,7 @@ impl Mobile {
         crate::android_fcm::discard_pending_taps();
     }
 
-    /// Follow buffered approval taps once the pairing and host UI can take one.
+    /// Follow buffered notification taps once the pairing and host UI can take one.
     ///
     /// A tap that arrives before a host is paired stays in the bounded push
     /// inbox: this returns without sending anything.
@@ -4374,7 +4566,13 @@ impl Mobile {
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        self.follow_tap(tap.approval_ref.as_str(), &tap.pairing_hint, window, cx);
+        self.follow_tap(
+            tap.kind,
+            tap.reference.as_str(),
+            &tap.pairing_hint,
+            window,
+            cx,
+        );
     }
 
     fn save_alert_routing_hint(&self, hint: Option<crate::approval_routing::PairingHint>) {
@@ -4385,6 +4583,7 @@ impl Mobile {
 
     fn follow_tap(
         &mut self,
+        kind: AlertKind,
         reference: &str,
         hint: &crate::approval_routing::TapHint,
         window: &mut Window,
@@ -4400,28 +4599,28 @@ impl Mobile {
         let destination = match hint {
             TapHint::Routed(hint) => match remote::ApprovalPairing::open(hint) {
                 Ok(Some(destination)) => Some(destination),
-                _ => return self.tap_needs_pairing(cx),
+                _ => return self.tap_needs_pairing(kind, cx),
             },
-            TapHint::Legacy if !self.temporary_host => None,
-            _ => return self.tap_needs_pairing(cx),
+            TapHint::Legacy if kind == AlertKind::Approval && !self.temporary_host => None,
+            _ => return self.tap_needs_pairing(kind, cx),
         };
         let client = match &destination {
             Some(destination) => destination.client.clone(),
             None => {
                 let Some(client) = self.client.clone() else {
-                    return self.tap_needs_pairing(cx);
+                    return self.tap_needs_pairing(kind, cx);
                 };
                 if !self.pairing.as_ref().is_some_and(|saved| {
                     crate::credentials::accepts_approval_tap(saved, client.local_pairing_id(), hint)
                         .unwrap_or(false)
                 }) {
-                    return self.tap_needs_pairing(cx);
+                    return self.tap_needs_pairing(kind, cx);
                 }
                 client
             }
         };
         let identity = client.local_pairing_id().to_owned();
-        let generation = self.tap.begin(reference, &identity);
+        let generation = self.tap.begin(reference, &identity, kind);
         self.opening_cross_host_tap = destination
             .as_ref()
             .is_some_and(|destination| !self.is_tap_host_current(destination));
@@ -4435,7 +4634,7 @@ impl Mobile {
         let reference = reference.to_owned();
         if let Some(destination) = destination {
             if !destination.still_eligible() {
-                return self.tap_needs_pairing(cx);
+                return self.tap_needs_pairing(kind, cx);
             }
             let checking = destination.clone();
             let check = cx.background_spawn(async move { checking.host_confirms() });
@@ -4448,10 +4647,9 @@ impl Mobile {
                     match status {
                         Ok(true) if destination.still_eligible() => {
                             app.lookup_tap(
-                                client,
-                                reference,
+                                (client, Some(destination)),
+                                (kind, reference),
                                 generation,
-                                Some(destination),
                                 window,
                                 cx,
                             );
@@ -4473,30 +4671,47 @@ impl Mobile {
             }));
             cx.notify();
         } else {
-            self.lookup_tap(client, reference, generation, None, window, cx);
+            self.lookup_tap((client, None), (kind, reference), generation, window, cx);
         }
     }
 
-    fn tap_needs_pairing(&mut self, cx: &mut Context<Self>) {
+    fn tap_needs_pairing(&mut self, kind: AlertKind, cx: &mut Context<Self>) {
         self.opening_cross_host_tap = false;
         self.tap.cancel();
         drop(self.tap_task.take());
-        self.tap.warn(tap::Notice::ChoosePairedHost);
+        self.tap.warn(tap::Notice::ChoosePairedHost.for_kind(kind));
         cx.notify();
     }
 
     fn lookup_tap(
         &mut self,
-        client: PairedClient,
-        reference: String,
+        (client, destination): (PairedClient, Option<remote::ApprovalPairing>),
+        (kind, reference): (AlertKind, String),
         generation: u64,
-        destination: Option<remote::ApprovalPairing>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let identity = client.local_pairing_id().to_owned();
         let lookup = cx.background_spawn(async move {
-            host_client::runtime()?.block_on(client.lookup_approval(&reference))
+            host_client::runtime()?.block_on(async {
+                match kind {
+                    AlertKind::Approval => Ok(match client.lookup_approval(&reference).await? {
+                        ApprovalLookup::Available { scope, thread } => {
+                            Some((scope, tap::Thread::Approval(thread)))
+                        }
+                        ApprovalLookup::Unavailable => None,
+                    }),
+                    AlertKind::Session => {
+                        let reply = client
+                            .settings(serde_json::json!({
+                                "action": "lookup_session_alert",
+                                "reference": reference,
+                            }))
+                            .await?;
+                        tap::session_lookup_address(reply)
+                    }
+                }
+            })
         });
         self.tap_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
@@ -4512,19 +4727,17 @@ impl Mobile {
         generation: u64,
         pairing: String,
         destination: Option<remote::ApprovalPairing>,
-        result: io::Result<ApprovalLookup>,
+        result: io::Result<Option<(Scope, tap::Thread)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lookup = match result {
-            Ok(ApprovalLookup::Available { scope, thread }) => {
-                tap::Lookup::Available(TappedApproval {
-                    scope,
-                    thread,
-                    destination,
-                })
-            }
-            Ok(ApprovalLookup::Unavailable) => tap::Lookup::Unavailable,
+            Ok(Some((scope, thread))) => tap::Lookup::Available(TappedAlert {
+                scope,
+                thread,
+                destination,
+            }),
+            Ok(None) => tap::Lookup::Unavailable,
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => tap::Lookup::Malformed,
             Err(_) => tap::Lookup::Offline,
         };
@@ -4579,6 +4792,10 @@ impl Mobile {
             .is_none_or(|destination| self.is_tap_host_current(destination));
         let same_scope = same_host && self.scope.as_ref() == Some(&target.scope);
         let state = self.store().map(Store::state);
+        if matches!(target.thread, tap::Thread::Session(_)) {
+            self.subscribe_tap(generation, target, window, cx);
+            return;
+        }
         match self.tap.phase() {
             // Only a store whose snapshot has been applied can answer for the
             // live ask. A store that is still connecting waits for its event
@@ -4605,7 +4822,7 @@ impl Mobile {
     fn open_tap(
         &mut self,
         generation: u64,
-        target: TappedApproval,
+        target: TappedAlert,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4617,11 +4834,13 @@ impl Mobile {
     fn subscribe_tap(
         &mut self,
         generation: u64,
-        target: TappedApproval,
+        target: TappedAlert,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tap.advance(generation, TapPhase::Subscribing) {
+        if self.tap.phase() == Some(TapPhase::Resolved)
+            && self.tap.advance(generation, TapPhase::Subscribing)
+        {
             let scope = target.scope;
             self.connect(
                 scope,
@@ -4644,23 +4863,26 @@ impl Mobile {
     fn open_tapped(
         &mut self,
         generation: u64,
-        target: TappedApproval,
+        target: TappedAlert,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tap::Thread::Approval(thread) = target.thread else {
+            return;
+        };
         let Some(reference) = self.tap.reference(generation) else {
             return;
         };
         let live = self
             .store()
-            .and_then(|store| tap::replica_ask(store, target.thread.as_deref(), reference));
+            .and_then(|store| tap::replica_ask(store, thread.as_deref(), reference));
         let reference = live.as_ref().and_then(tap::OpenAsk::reference);
         match (self.tap.confirm(generation, reference.as_deref()), live) {
             (Some(true), Some(ask)) => {
                 if let Some(destination) = &target.destination {
                     self.bind_tapped_alerts(&destination.identity);
                 }
-                self.show_tapped(target.thread, ask, window, cx);
+                self.show_tapped(thread, ask, window, cx);
             }
             _ => cx.notify(),
         }
@@ -5287,6 +5509,24 @@ impl Render for Mobile {
                     .pl(insets.left + padding)
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                    })
+                    .when_some(self.invitation_note.as_ref(), |root, note| {
+                        root.child(
+                            arcade::banner(palette, Tone::Warning, "PAIRED", note.clone(), cx)
+                                .child(
+                                    div().flex().items_center().pr(px(8.)).child(
+                                        button("dismiss-invitation-note", "Dismiss")
+                                            .ghost()
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.invitation_note = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                                ),
+                        )
                     })
                     .when_some(
                         self.session_actions.feedback().map(str::to_owned),

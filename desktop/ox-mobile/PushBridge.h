@@ -56,7 +56,7 @@ void ox_ios_push_bridge_authorization(uint64_t sequence,
                                       int64_t error_code);
 void ox_ios_push_bridge_registration_token(const uint8_t *bytes, uintptr_t length);
 void ox_ios_push_bridge_registration_failed(int64_t error_code);
-void ox_ios_push_bridge_tap(const uint8_t *bytes, uintptr_t length,
+void ox_ios_push_bridge_tap(int32_t session, const uint8_t *bytes, uintptr_t length,
                            int32_t has_hint, const uint8_t *_Nullable hint_bytes,
                            uintptr_t hint_length);
 void ox_ios_push_bridge_activated(void);
