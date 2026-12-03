@@ -1,16 +1,17 @@
-//! The one approval tap the phone is following.
+//! The one notification tap the phone is following.
 //!
-//! A notification tap names exactly one opaque `ox.approval_ref`. It is
-//! captured together with the pairing it arrived under and a generation:
+//! A tap names one opaque reference. It is bound to the pairing it arrived
+//! under and a generation:
 //! a newer tap replaces an older one, a lookup that finishes for a superseded
 //! tap has no effect, and a completion from before a pairing change or an
 //! explicit unpair cannot open anything.
 //!
 //! A tap carries no decision, prompt text, token or command. It only says
 //! which address to open. Once the ordinary subscription has the scope, the
-//! caller matches the captured reference to one live request and opens that
-//! request for review.
+//! caller verifies the exact conversation or matches the reference to a live
+//! request before opening anything.
 
+use crate::push::AlertKind;
 use ox_desk_core::{
     asks::Ask,
     host_protocol::{Scope, ScopeState, Server},
@@ -19,6 +20,8 @@ use ox_desk_core::{
     store::{Store, replica},
 };
 use ox_host_web::approval_ref;
+use serde_json::Value;
+use std::io;
 
 /// An exact request in the open conversation, pinned while reviewing a tap.
 pub(crate) struct OpenAsk {
@@ -147,6 +150,75 @@ pub(crate) fn snapshot_ask(
     }))
 }
 
+#[derive(Clone)]
+pub(crate) enum Thread {
+    Approval(Option<String>),
+    Session(String),
+}
+
+pub(crate) enum Verified {
+    Approval(Option<String>, OpenAsk),
+    Session(String),
+}
+
+impl Thread {
+    pub(crate) fn verify(
+        &self,
+        event: &LinkEvent,
+        scope: &Scope,
+        reference: &str,
+        cross_host: bool,
+    ) -> Result<Option<Verified>, Notice> {
+        match self {
+            Self::Approval(thread) => {
+                snapshot_ask(event, scope, thread.as_deref(), reference, cross_host)
+                    .map(|ask| ask.map(|ask| Verified::Approval(thread.clone(), ask)))
+            }
+            Self::Session(thread) => verify_session(event, scope, thread),
+        }
+    }
+}
+
+fn verify_session(
+    event: &LinkEvent,
+    scope: &Scope,
+    thread: &str,
+) -> Result<Option<Verified>, Notice> {
+    let LinkEvent::Host(frame) = event else {
+        return Err(Notice::Unreachable);
+    };
+    let Server::Snapshot { scopes, .. } = frame.as_ref() else {
+        return Err(Notice::Unreachable);
+    };
+    let [snapshot] = scopes.as_slice() else {
+        return Err(Notice::Unreachable);
+    };
+    if snapshot.connection != "ready" || !crate::move_open::same_scope(&snapshot.scope, scope) {
+        return Err(Notice::Unreachable);
+    }
+    Ok(openable_session(snapshot, thread).then(|| Verified::Session(thread.to_owned())))
+}
+
+pub(crate) fn session_lookup_address(reply: Value) -> io::Result<Option<(Scope, Thread)>> {
+    match reply["status"].as_str() {
+        Some("available") => {
+            let invalid = || io::Error::other("Invalid session alert address");
+            let thread = reply["thread"]
+                .as_str()
+                .filter(|thread| {
+                    !thread.is_empty()
+                        && thread.len() <= 256
+                        && !thread.chars().any(char::is_control)
+                })
+                .ok_or_else(invalid)?;
+            let scope = serde_json::from_value(reply["scope"].clone()).map_err(|_| invalid())?;
+            Ok(Some((scope, Thread::Session(thread.into()))))
+        }
+        Some("unavailable") => Ok(None),
+        _ => Err(io::Error::other("Unexpected session alert lookup response")),
+    }
+}
+
 fn openable_session(snapshot: &ScopeState, id: &str) -> bool {
     // The replica indexes rows using the inner ID. An aliased projection
     // could otherwise overwrite the matching row when the snapshot is applied.
@@ -192,9 +264,23 @@ pub(crate) enum Notice {
     Unreachable,
     /// The alert could not be bound to the currently open paired host.
     ChoosePairedHost,
+    SessionGone,
+    SessionOffline,
+    SessionUnreachable,
+    SessionChoosePairedHost,
 }
 
 impl Notice {
+    pub(crate) fn for_kind(self, kind: AlertKind) -> Self {
+        match (kind, self) {
+            (AlertKind::Session, Self::Gone) => Self::SessionGone,
+            (AlertKind::Session, Self::Offline) => Self::SessionOffline,
+            (AlertKind::Session, Self::Unreachable) => Self::SessionUnreachable,
+            (AlertKind::Session, Self::ChoosePairedHost) => Self::SessionChoosePairedHost,
+            _ => self,
+        }
+    }
+
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Gone => "That approval is no longer waiting on the host.",
@@ -203,6 +289,14 @@ impl Notice {
             Self::Unreachable => "That approval could not be opened. Check the host connection.",
             Self::ChoosePairedHost => {
                 "Open the alert’s host in Paired hosts to review pending approvals."
+            }
+            Self::SessionGone => "That session alert is no longer available.",
+            Self::SessionOffline => "That session could not be checked. The host may be offline.",
+            Self::SessionUnreachable => {
+                "That session could not be opened. Check the host connection."
+            }
+            Self::SessionChoosePairedHost => {
+                "Open the alert’s host in Paired hosts to find the session."
             }
         }
     }
@@ -247,11 +341,12 @@ struct Pending<T> {
     generation: u64,
     pairing: String,
     reference: String,
+    kind: AlertKind,
     phase: Phase,
     target: Option<T>,
 }
 
-/// The approval tap state machine, generic over the app's address type.
+/// The notification tap state machine, generic over the app's address type.
 pub(crate) struct Taps<T> {
     sequence: u64,
     pending: Option<Pending<T>>,
@@ -270,7 +365,7 @@ impl<T: Clone> Taps<T> {
     /// Capture one tapped reference for the pairing that received it.
     ///
     /// Any older tap is replaced, so only the newest tap can open anything.
-    pub(crate) fn begin(&mut self, reference: &str, pairing: &str) -> u64 {
+    pub(crate) fn begin(&mut self, reference: &str, pairing: &str, kind: AlertKind) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         if self.sequence == 0 {
             self.sequence = 1;
@@ -281,6 +376,7 @@ impl<T: Clone> Taps<T> {
             generation,
             pairing: pairing.to_owned(),
             reference: reference.to_owned(),
+            kind,
             phase: Phase::Looking,
             target: None,
         });
@@ -332,6 +428,7 @@ impl<T: Clone> Taps<T> {
             return Resolution::Superseded;
         }
         if let Some(notice) = lookup.notice() {
+            let notice = notice.for_kind(pending.kind);
             self.pending = None;
             self.notice = Some(notice);
             return Resolution::Settled(notice);
@@ -364,13 +461,31 @@ impl<T: Clone> Taps<T> {
     /// means it is gone or its token has rotated, so the tap settles calmly.
     /// `None` means this tap was already superseded.
     pub(crate) fn confirm(&mut self, generation: u64, live: Option<&str>) -> Option<bool> {
-        if self.phase() != Some(Phase::Verifying) {
+        if !self.verifying(generation, AlertKind::Approval) {
             return None;
         }
         let matched = live == Some(self.reference(generation)?);
         self.pending = None;
         self.notice = (!matched).then_some(Notice::Gone);
         Some(matched)
+    }
+
+    /// Finish a session tap after the signed snapshot verified its exact row.
+    pub(crate) fn confirm_session(&mut self, generation: u64) -> bool {
+        if !self.verifying(generation, AlertKind::Session) {
+            return false;
+        }
+        self.pending = None;
+        self.notice = None;
+        true
+    }
+
+    fn verifying(&self, generation: u64, kind: AlertKind) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.generation == generation
+                && pending.phase == Phase::Verifying
+                && pending.kind == kind
+        })
     }
 
     /// Settle the current tap with calm feedback. `false` when superseded.
@@ -381,6 +496,7 @@ impl<T: Clone> Taps<T> {
         if pending.generation != generation {
             return false;
         }
+        let notice = notice.for_kind(pending.kind);
         self.pending = None;
         self.notice = Some(notice);
         true
@@ -465,6 +581,7 @@ mod tests {
             detail: String::new(),
             choices: vec![],
             questions: vec![],
+            lock_screen: None,
         };
         ScopeState {
             scope: Scope {
@@ -496,6 +613,64 @@ mod tests {
     }
 
     #[test]
+    fn session_alert_checks_an_exact_unambiguous_openable_row_on_its_route() {
+        let state = approved_thread_snapshot();
+        let scope = state.scope.clone();
+        let thread = Thread::Session("thread".into());
+        assert!(matches!(
+            thread.verify(&snapshot(state.clone()), &scope, "", false),
+            Ok(Some(Verified::Session(id))) if id == "thread"
+        ));
+        let mut wrong_route = state.clone();
+        wrong_route.scope.route = Route::codex_api("other/model".into());
+        assert!(matches!(
+            thread.verify(&snapshot(wrong_route), &scope, "", false),
+            Err(Notice::Unreachable)
+        ));
+        let mut aliased = state.clone();
+        let mut duplicate = aliased.sessions[0].clone();
+        duplicate.id = "different".into();
+        aliased.sessions.push(duplicate);
+        assert!(matches!(
+            thread.verify(&snapshot(aliased), &scope, "", false),
+            Ok(None)
+        ));
+        let mut closed = state.clone();
+        closed.sessions[0].capabilities.clear();
+        assert!(matches!(
+            thread.verify(&snapshot(closed), &scope, "", false),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn a_session_lookup_requires_a_thread_and_cannot_confirm_a_superseded_tap() {
+        let scope = approved_thread_snapshot().scope;
+        let mut reply = json!({"status":"available","scope":scope,"thread":"thread"});
+        assert!(session_lookup_address(reply.clone()).unwrap().is_some());
+        reply["thread"] = Value::Null;
+        assert!(session_lookup_address(reply).is_err());
+        assert!(
+            session_lookup_address(json!({"status":"unavailable"}))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut taps = Taps::<()>::new();
+        let session = taps.begin("session", "pair", AlertKind::Session);
+        assert!(taps.advance(session, Phase::Verifying));
+        assert_eq!(taps.confirm(session, Some("session")), None);
+        let next = taps.begin("approval", "pair", AlertKind::Approval);
+        assert!(!taps.confirm_session(session));
+        assert!(taps.advance(next, Phase::Verifying));
+        assert_eq!(taps.confirm(next, Some("approval")), Some(true));
+
+        let session = taps.begin("session", "pair", AlertKind::Session);
+        assert!(taps.settle(session, Notice::Gone));
+        assert_eq!(taps.notice(), Some(Notice::SessionGone));
+    }
+
+    #[test]
     fn notification_opens_the_exact_later_question() {
         let mut state = approved_thread_snapshot();
         state.asks[1].choices = vec!["Allow".into(), "Decline".into()];
@@ -513,9 +688,14 @@ mod tests {
         let scope = state.scope.clone();
         let owner = Some("thread");
         let first = snapshot(state.clone());
-        let verified = snapshot_ask(&first, &scope, owner, &expected, true)
-            .unwrap()
-            .unwrap();
+        let Some(Verified::Approval(address, verified)) =
+            Thread::Approval(owner.map(str::to_owned))
+                .verify(&first, &scope, &expected, true)
+                .unwrap()
+        else {
+            panic!("the verified notification must still open an approval");
+        };
+        assert_eq!(address.as_deref(), owner);
         let forwarded = Arc::new(Mutex::new(Vec::new()));
         let out = forwarded.clone();
         let mut store = Store::remote_client(
@@ -657,7 +837,7 @@ mod tests {
             (approval_ref::ask_ref(&"ab".repeat(16)).unwrap(), false),
             (live.clone().unwrap(), true),
         ] {
-            let generation = taps.begin(&reference, "destination");
+            let generation = taps.begin(&reference, "destination", AlertKind::Approval);
             assert_eq!(
                 taps.resolve(generation, "destination", Lookup::Available(scope.clone())),
                 Resolution::Open
@@ -716,7 +896,7 @@ mod tests {
         );
 
         let mut taps = Taps::new();
-        let generation = taps.begin(&reference, "destination");
+        let generation = taps.begin(&reference, "destination", AlertKind::Approval);
         assert_eq!(
             taps.resolve(generation, "destination", Lookup::Available(scope)),
             Resolution::Open
@@ -738,7 +918,7 @@ mod tests {
     #[test]
     fn a_lookup_is_bound_to_the_pairing_that_captured_the_tap() {
         let mut taps = Taps::<Address>::new();
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         assert!(taps.bound_to(generation, "pair-a"));
         assert!(!taps.bound_to(generation, "pair-b"));
         assert!(!taps.bound_to(generation + 1, "pair-a"));
@@ -755,7 +935,7 @@ mod tests {
         assert_eq!(taps.target(), None);
         assert_eq!(taps.notice(), None, "a host change is not the user's error");
 
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         assert_eq!(
             taps.resolve(
                 generation,
@@ -774,8 +954,8 @@ mod tests {
     #[test]
     fn a_newer_tap_replaces_an_older_one_and_its_result_is_ignored() {
         let mut taps = Taps::<Address>::new();
-        let older = taps.begin("ref-older", "pair-a");
-        let newer = taps.begin("ref-newer", "pair-a");
+        let older = taps.begin("ref-older", "pair-a", AlertKind::Approval);
+        let newer = taps.begin("ref-newer", "pair-a", AlertKind::Approval);
         assert_ne!(older, newer);
 
         assert_eq!(
@@ -814,7 +994,7 @@ mod tests {
             (Lookup::Malformed, Notice::Gone),
         ] {
             let mut taps = Taps::<Address>::new();
-            let generation = taps.begin("ref-one", "pair-a");
+            let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
             assert_eq!(
                 taps.resolve(generation, "pair-a", lookup),
                 Resolution::Settled(notice)
@@ -828,7 +1008,7 @@ mod tests {
     #[test]
     fn confirmation_requires_the_exact_live_reference() {
         let mut taps = Taps::<Address>::new();
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         taps.resolve(
             generation,
             "pair-a",
@@ -850,7 +1030,7 @@ mod tests {
         assert_eq!(taps.notice(), None);
 
         for live in [None, Some("ref-other")] {
-            let generation = taps.begin("ref-one", "pair-a");
+            let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
             taps.resolve(
                 generation,
                 "pair-a",
@@ -870,7 +1050,7 @@ mod tests {
     #[test]
     fn a_pairing_change_or_unpair_drops_the_tap_and_its_completion() {
         let mut taps = Taps::<Address>::new();
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         taps.host_changed("pair-a");
         assert_eq!(taps.phase(), Some(Phase::Looking));
         taps.host_changed("pair-b");
@@ -885,7 +1065,7 @@ mod tests {
             Resolution::Superseded
         );
 
-        let generation = taps.begin("ref-one", "pair-b");
+        let generation = taps.begin("ref-one", "pair-b", AlertKind::Approval);
         taps.cancel();
         assert_eq!(taps.phase(), None);
         assert_eq!(
@@ -901,7 +1081,7 @@ mod tests {
     #[test]
     fn the_users_own_navigation_drops_a_late_tap() {
         let mut taps = Taps::<Address>::new();
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         taps.cancel();
         assert_eq!(
             taps.resolve(
@@ -917,7 +1097,7 @@ mod tests {
     #[test]
     fn an_older_open_cannot_settle_the_newer_tap() {
         let mut taps = Taps::<Address>::new();
-        let older = taps.begin("ref-older", "pair-a");
+        let older = taps.begin("ref-older", "pair-a", AlertKind::Approval);
         taps.resolve(
             older,
             "pair-a",
@@ -925,7 +1105,7 @@ mod tests {
         );
         taps.advance(older, Phase::Subscribing);
 
-        let newer = taps.begin("ref-newer", "pair-a");
+        let newer = taps.begin("ref-newer", "pair-a", AlertKind::Approval);
         assert!(!taps.settle(older, Notice::Unreachable));
         assert!(!taps.advance(older, Phase::Verifying));
         assert_eq!(taps.phase(), Some(Phase::Looking));
@@ -939,7 +1119,7 @@ mod tests {
     #[test]
     fn a_warning_never_clears_the_tap_in_flight() {
         let mut taps = Taps::<Address>::new();
-        let generation = taps.begin("ref-one", "pair-a");
+        let generation = taps.begin("ref-one", "pair-a", AlertKind::Approval);
         taps.warn(Notice::Unreachable);
         assert_eq!(taps.phase(), Some(Phase::Looking));
         assert_eq!(taps.notice(), Some(Notice::Unreachable));

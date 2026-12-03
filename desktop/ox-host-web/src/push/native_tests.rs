@@ -64,10 +64,15 @@ fn app(dir: &Path, state: State, service: Arc<Service>) -> App {
 }
 
 fn enroll_active(dir: &Path, device: &str, token: &str) -> InstallationId {
-    enroll_active_with(dir, device, Provider::Apns, token)
+    enroll_active_provider(dir, device, token, Provider::Apns)
 }
 
-fn enroll_active_with(dir: &Path, device: &str, provider: Provider, token: &str) -> InstallationId {
+fn enroll_active_provider(
+    dir: &Path,
+    device: &str,
+    token: &str,
+    provider: Provider,
+) -> InstallationId {
     let mut store = Store::open(dir).unwrap();
     let device = DeviceId::new(device).unwrap();
     store
@@ -548,6 +553,7 @@ async fn native_sender_queues_one_generic_alert_for_each_live_phone_only() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference.clone(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -652,6 +658,7 @@ async fn native_sender_rechecks_the_pairing_immediately_before_each_send() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -694,6 +701,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -720,6 +728,7 @@ async fn cancelled_asks_are_not_sent_and_a_failed_enqueue_is_not_retried() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -780,6 +789,7 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: reference(),
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -941,6 +951,7 @@ async fn a_sent_session_alert_resolves_for_its_recipient_on_the_exact_live_route
     tx.send(NativeAsk {
         scope: scope.clone(),
         reference,
+        lock_screen: None,
         session: Some("thread-with-exact-route".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: false,
@@ -1017,6 +1028,7 @@ async fn kinds_sent(
         tx.send(NativeAsk {
             scope: fixture_scope(),
             reference: format!("session-event-reference-{index}"),
+            lock_screen: None,
             session: None,
             event,
             goal,
@@ -1144,12 +1156,13 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     let off = paired_phone(&mut state, "Off");
     let apple = paired_phone(&mut state, "Apple");
     let first_installation =
-        enroll_active_with(dir.path(), &first, Provider::Fcm, "routing-token-first");
+        enroll_active_provider(dir.path(), &first, "routing-token-first", Provider::Fcm);
     let second_installation =
-        enroll_active_with(dir.path(), &second, Provider::Fcm, "routing-token-second");
-    let off_installation = enroll_active_with(dir.path(), &off, Provider::Fcm, "routing-token-off");
+        enroll_active_provider(dir.path(), &second, "routing-token-second", Provider::Fcm);
+    let off_installation =
+        enroll_active_provider(dir.path(), &off, "routing-token-off", Provider::Fcm);
     let apple_installation =
-        enroll_active_with(dir.path(), &apple, Provider::Apns, "routing-token-apple");
+        enroll_active_provider(dir.path(), &apple, "routing-token-apple", Provider::Apns);
     // The new opt-in is explicit and per phone. The APNs phone sets it too, to
     // show that a durable APNs session path sends nothing.
     for device in [&first, &second, &apple] {
@@ -1193,6 +1206,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: goal_reference.clone(),
+        lock_screen: None,
         session: Some("goal-thread".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: true,
@@ -1203,6 +1217,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: failed_reference.clone(),
+        lock_screen: None,
         session: Some("failed-thread".into()),
         event: Event::Session(NotificationKind::Failed),
         goal: false,
@@ -1213,6 +1228,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: finished_reference.clone(),
+        lock_screen: None,
         session: Some("finished-thread".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: false,
@@ -1226,6 +1242,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: approval_reference,
+        lock_screen: None,
         session: None,
         event: Event::Session(NotificationKind::Approval),
         goal: false,
@@ -1322,8 +1339,8 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
         .unwrap();
     let off = paired_phone(&mut state, "Off");
     let apple = paired_phone(&mut state, "Apple");
-    enroll_active_with(dir.path(), &off, Provider::Fcm, "routing-token-off");
-    enroll_active_with(dir.path(), &apple, Provider::Apns, "routing-token-apple");
+    enroll_active_provider(dir.path(), &off, "routing-token-off", Provider::Fcm);
+    enroll_active_provider(dir.path(), &apple, "routing-token-apple", Provider::Apns);
     // Only the APNs phone opts in; the FCM phone keeps the default of false.
     state
         .push_preferences(
@@ -1349,6 +1366,7 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: session_alert::new_reference().unwrap(),
+        lock_screen: None,
         session: Some("thread".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: false,
@@ -1372,7 +1390,7 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
         .set_origin(Some("https://test.tail.ts.net".into()), 0)
         .unwrap();
     let phone = paired_phone(&mut state, "Phone");
-    enroll_active_with(dir.path(), &phone, Provider::Fcm, "routing-token-phone");
+    enroll_active_provider(dir.path(), &phone, "routing-token-phone", Provider::Fcm);
     state
         .push_preferences(
             &phone,
@@ -1396,6 +1414,7 @@ async fn durable_fcm_session_alerts_send_nothing_when_off_or_unsupported() {
     tx.send(NativeAsk {
         scope: fixture_scope(),
         reference: session_alert::new_reference().unwrap(),
+        lock_screen: None,
         session: Some("thread".into()),
         event: Event::Session(NotificationKind::Finished),
         goal: false,
@@ -1428,4 +1447,321 @@ async fn a_service_changed_while_the_feed_is_open_decides_the_next_session_event
     )
     .await;
     assert_eq!(kinds, [Some(Kind::Finished)]);
+}
+
+/// Run one native alert through the sender and report, per enqueue, whether
+/// it asked the worker for the fixed lock-screen approval actions.
+async fn approval_action_requests(
+    lock_screen: Option<LockScreenDecisions>,
+    event: Event,
+    opt_in: bool,
+    provider: Provider,
+    queue: Queue,
+) -> Vec<bool> {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    assert_eq!(
+        state.approval_actions(&phone, Some(opt_in)).unwrap(),
+        Some(opt_in)
+    );
+    enroll_active_provider(dir.path(), &phone, "routing-token-phone", provider);
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service.clone());
+    let queue = Arc::new(queue);
+    let (tx, rx) = mpsc::channel(8);
+    // Keeping the sender alive means nothing answers the ask.
+    let (keep, done) = watch::channel(());
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.send(NativeAsk {
+        scope: fixture_scope(),
+        reference: reference(),
+        lock_screen,
+        session: None,
+        event,
+        goal: false,
+        done: Some(done),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    task.await.unwrap();
+    drop(keep);
+    queue
+        .calls()
+        .iter()
+        .map(Notification::requests_approval_actions)
+        .collect()
+}
+
+#[tokio::test]
+async fn only_an_opted_in_apns_approval_on_a_stateless_worker_asks_for_lock_screen_actions() {
+    let pair = LockScreenDecisions {
+        allow_once: 0,
+        deny: 1,
+    };
+    let approval = Event::Session(NotificationKind::Approval);
+    let question = Event::Session(NotificationKind::Question);
+    // The one eligible case.
+    assert_eq!(
+        approval_action_requests(
+            Some(pair),
+            approval,
+            true,
+            Provider::Apns,
+            Queue::stateless()
+        )
+        .await,
+        [true]
+    );
+    // No opt-in, no metadata, not an approval, not APNs and not stateless all
+    // keep the ordinary alert.
+    for (lock_screen, event, opt_in, provider, queue) in [
+        (
+            Some(pair),
+            approval,
+            false,
+            Provider::Apns,
+            Queue::stateless(),
+        ),
+        (None, approval, true, Provider::Apns, Queue::stateless()),
+        (
+            Some(pair),
+            question,
+            true,
+            Provider::Apns,
+            Queue::stateless(),
+        ),
+        (
+            Some(pair),
+            approval,
+            true,
+            Provider::Fcm,
+            Queue::stateless(),
+        ),
+        (Some(pair), approval, true, Provider::Apns, Queue::new()),
+    ] {
+        assert_eq!(
+            approval_action_requests(lock_screen, event, opt_in, provider, queue).await,
+            [false]
+        );
+    }
+}
+
+#[test]
+fn only_the_frames_own_two_decision_questionless_pair_reaches_the_native_ask() {
+    let token = "0a".repeat(16);
+    let ask = |choices: serde_json::Value, questions: serde_json::Value, lock_screen| {
+        let frame = json!({
+            "type": "delta",
+            "cursor": {"epoch": "e", "seq": 1},
+            "scope": {"project": "/p", "route": {"runtime": "claude", "billing": "subscription"}},
+            "changes": [{"kind": "asks", "asks": [{
+                "thread": "t",
+                "token": token,
+                "choices": choices,
+                "questions": questions,
+                "lock_screen": lock_screen,
+            }]}]
+        });
+        let (_, native) = notices_native(
+            &serde_json::to_vec(&frame).unwrap(),
+            None,
+            &mut ActiveAsks::default(),
+            |_| true,
+        )
+        .unwrap();
+        native.into_iter().next().and_then(|ask| ask.lock_screen)
+    };
+    let pair = json!({"allow_once": 0, "deny": 1});
+    let two = json!(["Allow once", "Deny"]);
+    assert_eq!(
+        ask(two.clone(), json!([]), pair.clone()),
+        Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1
+        })
+    );
+    // A third choice, a question or a repeated decision cannot inherit it.
+    assert_eq!(
+        ask(
+            json!(["Allow once", "Deny", "Cancel"]),
+            json!([]),
+            pair.clone()
+        ),
+        None
+    );
+    assert_eq!(
+        ask(two.clone(), json!([{"question": "private"}]), pair.clone()),
+        None
+    );
+    assert_eq!(
+        ask(two, json!([]), json!({"allow_once": 0, "deny": 0})),
+        None
+    );
+}
+
+struct ActionableSender {
+    app: App,
+    phone: String,
+    #[allow(dead_code)]
+    dir: tempfile::TempDir,
+}
+
+/// A paired, opted-in phone with one active APNs enrollment.
+async fn actionable_parts() -> ActionableSender {
+    let dir = state_dir();
+    let mut state = State::load(dir.path()).unwrap();
+    state
+        .set_origin(Some("https://test.tail.ts.net".into()), 0)
+        .unwrap();
+    let phone = paired_phone(&mut state, "Phone");
+    assert_eq!(
+        state.approval_actions(&phone, Some(true)).unwrap(),
+        Some(true)
+    );
+    enroll_active(dir.path(), &phone, "routing-token-phone");
+    let service = Arc::new(Service::new(dir.path().to_path_buf()));
+    let app = app(dir.path(), state, service);
+    ActionableSender { app, phone, dir }
+}
+
+/// Send one live, lock-screen eligible approval and return the sender task.
+fn start_actionable(
+    app: App,
+    queue: Arc<Queue>,
+) -> (tokio::task::JoinHandle<()>, watch::Sender<()>) {
+    let service = app.push_relay.clone().unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    let (keep, done) = watch::channel(());
+    let task = tokio::spawn(native_notifications(
+        app,
+        service,
+        queue.clone() as Arc<dyn QueueRelay>,
+        rx,
+        |_, _| std::future::ready(true),
+    ));
+    tx.try_send(NativeAsk {
+        scope: fixture_scope(),
+        reference: reference(),
+        lock_screen: Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        }),
+        session: None,
+        event: Event::Session(NotificationKind::Approval),
+        goal: false,
+        done: Some(done),
+    })
+    .unwrap();
+    (task, keep)
+}
+
+#[tokio::test]
+async fn an_explicit_invalid_request_falls_back_once_to_the_ordinary_alert() {
+    let parts = actionable_parts().await;
+    let queue = Queue::stateless();
+    queue
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Err(push_relay::Error::ApprovalActionsUnsupported));
+    let queue = Arc::new(queue);
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 2).await;
+    task.await.unwrap();
+    drop(keep);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].requests_approval_actions());
+    assert!(!calls[1].requests_approval_actions());
+    // The same alert, reference and kind; only the opt-in field is gone.
+    assert_eq!(calls[0].event_ref(), calls[1].event_ref());
+    assert_eq!(calls[0].kind(), calls[1].kind());
+}
+
+#[tokio::test]
+async fn a_legacy_worker_can_fall_back_after_two_rate_limits() {
+    let parts = actionable_parts().await;
+    let queue = Arc::new(Queue::stateless());
+    queue.results.lock().unwrap().extend([
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::ApprovalActionsUnsupported),
+    ]);
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 4).await;
+    task.await.unwrap();
+    drop(keep);
+    assert!(
+        calls[..3]
+            .iter()
+            .all(Notification::requests_approval_actions)
+    );
+    assert!(!calls[3].requests_approval_actions());
+    assert_eq!(calls[0].event_ref(), calls[3].event_ref());
+}
+
+#[tokio::test]
+async fn an_ambiguous_or_hard_failure_never_retries_without_the_approval_actions() {
+    for error in [
+        push_relay::Error::Timeout,
+        push_relay::Error::Transport,
+        push_relay::Error::NotDelivered,
+    ] {
+        let parts = actionable_parts().await;
+        let queue = Queue::stateless();
+        queue.results.lock().unwrap().push_back(Err(error.clone()));
+        let queue = Arc::new(queue);
+        let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+        let calls = wait_for_calls(&queue, 1).await;
+        task.await.unwrap();
+        drop(keep);
+        assert_eq!(calls.len(), 1, "{error:?}");
+        assert!(calls[0].requests_approval_actions(), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_opt_in_turned_off_between_attempts_sends_the_ordinary_alert() {
+    let parts = actionable_parts().await;
+    // The first attempt fails in a way the sender retries; the phone turns its
+    // own action opt-in off before the second attempt.
+    let queue = Queue::stateless();
+    queue
+        .results
+        .lock()
+        .unwrap()
+        .push_back(Err(push_relay::Error::StoreUnavailable));
+    let queue = Arc::new(queue);
+    queue.on_call({
+        let app = parts.app.clone();
+        let phone = parts.phone.clone();
+        move |_| {
+            app.state
+                .lock()
+                .unwrap()
+                .approval_actions(&phone, Some(false))
+                .unwrap();
+        }
+    });
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 2).await;
+    task.await.unwrap();
+    drop(keep);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].requests_approval_actions());
+    assert!(!calls[1].requests_approval_actions());
 }

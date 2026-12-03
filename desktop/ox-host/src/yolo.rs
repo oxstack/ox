@@ -79,6 +79,7 @@ pub(crate) fn view(a: &Asking) -> AskView {
             "Decline".into(),
         ],
         questions: vec![],
+        lock_screen: None,
     }
 }
 
@@ -119,6 +120,8 @@ pub(crate) fn merge(
                 title: title.into(),
                 event: NotificationKind::Approval,
                 goal_reached: false,
+                detail: String::new(),
+                approval: None,
             });
         }
     }

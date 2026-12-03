@@ -4,8 +4,17 @@
 
 static NSString *const OXApprovalContainerKey = @"ox";
 static NSString *const OXApprovalRefKey = @"approval_ref";
+static NSString *const OXSessionRefKey = @"session_ref";
+static NSString *const OXAlertKindKey = @"kind";
 static NSString *const OXPairingHintKey = @"pairing_hint";
+
+// Contract ids for lock-screen approval actions. They are fixed identifiers,
+// never localized button titles, and this bridge registers no actions yet.
+static NSString *const OXApprovalActionsCategory = @"OX_APPROVAL_ACTIONS";
+static NSString *const OXAllowOnceActionIdentifier = @"AllowOnce";
+static NSString *const OXDenyActionIdentifier = @"Deny";
 static const NSUInteger OXMaxSeenResponses = 16;
+static const NSUInteger OXMaxResponseIdentifierLength = 256;
 
 @interface OXPushBridge : NSObject <UNUserNotificationCenterDelegate>
 - (void)captureResponse:(UNNotificationResponse *)response;
@@ -89,16 +98,24 @@ static const NSUInteger OXMaxSeenResponses = 16;
 }
 
 - (void)captureResponse:(UNNotificationResponse *)response {
-    // Only a tap that opens the app. Custom actions and a dismissal are not
-    // approval taps, and this bridge registers no custom actions.
-    if (![response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
+    // The two action ids are the only custom responses this bridge understands.
+    // It registers no actions, so they can only arrive from notification
+    // content that already names this category.
+    OXPushAlertIntent intent;
+    if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
+        intent = OXPushAlertIntentDefault;
+    } else if ([response.actionIdentifier isEqualToString:OXAllowOnceActionIdentifier]) {
+        intent = OXPushAlertIntentAllowOnce;
+    } else if ([response.actionIdentifier isEqualToString:OXDenyActionIdentifier]) {
+        intent = OXPushAlertIntentDeny;
+    } else {
         return;
     }
 
     NSString *identifier = response.notification.request.identifier;
-    if ([self rememberResponse:identifier]) {
+    if (intent == OXPushAlertIntentDefault && [self rememberResponse:identifier]) {
         // A cold scene connection and the notification-center delegate can
-        // both report the same response.
+        // both report the same ordinary tap.
         return;
     }
 
@@ -106,23 +123,57 @@ static const NSUInteger OXMaxSeenResponses = 16;
     if (![container isKindOfClass:NSDictionary.class]) {
         return;
     }
-    id value = ((NSDictionary *)container)[OXApprovalRefKey];
+    NSDictionary *alert = (NSDictionary *)container;
+    id approval = alert[OXApprovalRefKey];
+    id session = alert[OXSessionRefKey];
+    id kind = alert[OXAlertKindKey];
+
+    // A lock-screen action is weaker evidence than a tap that opens the review.
+    // Accept it only when the content names the fixed category, carries exactly
+    // one approval reference and is not a question or a session alert.
+    if (intent != OXPushAlertIntentDefault) {
+        if (![response.notification.request.content.categoryIdentifier
+                isEqualToString:OXApprovalActionsCategory]) {
+            return;
+        }
+        if (![approval isKindOfClass:NSString.class] || session != nil || kind != nil) {
+            return;
+        }
+        // A custom action has no fallback if the response cannot be
+        // deduplicated. Require a bounded identifier before recording it.
+        if (identifier.length == 0 || identifier.length > OXMaxResponseIdentifierLength) {
+            return;
+        }
+        if ([self rememberResponse:identifier]) {
+            return;
+        }
+    }
+
+    if (approval != nil && session != nil) {
+        return;
+    }
+    if (session != nil) {
+        if (![kind isEqual:@"finished"] && ![kind isEqual:@"failed"] && ![kind isEqual:@"goal_reached"]) {
+            return;
+        }
+    }
+    id value = session ?: approval;
     if (![value isKindOfClass:NSString.class]) {
         return;
     }
 
-    // Read only the approval reference and the optional routing hint. Rust
-    // distinguishes an absent hint from a field with a malformed value.
+    // Rust distinguishes absent and malformed hints for legacy approval alerts.
     NSData *bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
     if (bytes.length == 0 || bytes.length > 4096) {
         return;
     }
-    id hint = ((NSDictionary *)container)[OXPairingHintKey];
+    id hint = alert[OXPairingHintKey];
     NSData *hintBytes = [hint isKindOfClass:NSString.class] && [(NSString *)hint length] == 43
         ? [(NSString *)hint dataUsingEncoding:NSUTF8StringEncoding] : nil;
-    ox_ios_push_bridge_tap((const uint8_t *)bytes.bytes, (uintptr_t)bytes.length,
-                          hint != nil, (const uint8_t *)hintBytes.bytes,
-                          (uintptr_t)hintBytes.length);
+    ox_ios_push_bridge_tap((int32_t)intent, session != nil,
+                           (const uint8_t *)bytes.bytes, (uintptr_t)bytes.length,
+                           hint != nil, (const uint8_t *)hintBytes.bytes,
+                           (uintptr_t)hintBytes.length);
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center

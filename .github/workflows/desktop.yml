@@ -106,6 +106,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 -m unittest discover -s desktop/ci -p test_apt_archives.py
+          python3 -m unittest discover -s desktop/ci -p test_apt_update.py
           echo "version=${ImageVersion}-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Restore downloaded Ubuntu package archives
         id: apt-cache
@@ -224,11 +225,20 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
           xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
+      - name: Exercise the Rust host and signed native desktop client
+        if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
+        env:
+          FIXTURE: ${{ steps.window-tests.outputs.dir }}
+          OX_TEST_CARGO_PROFILE: release
+        run: |
+          export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
+          export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
+          desktop/ox-host-web/tests/check.sh native
       - name: Prepare matched headless Chromium and ChromeDriver
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         id: browser
         run: desktop/ci/browser-runtime.sh
-      - name: Exercise the mobile PWA and signed native desktop client
+      - name: Exercise the mobile PWA in Chromium
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
@@ -236,14 +246,15 @@ jobs:
         run: |
           export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
           export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
-          desktop/ox-host-web/tests/check.sh
+          desktop/ox-host-web/tests/check.sh browser
       - name: Exercise desktop continuity through the packaged host
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
         run: |
+          harness=$(desktop/ci/test-bin.sh ox_host_web --profile release -p ox-host-web --features server,client --lib)
           xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/host_continuity_window.py \
-            "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/claude"
+            "$FIXTURE/ox-desktop/ox-desktop" "$FIXTURE/node_modules/.bin/claude" --harness "$harness"
       - name: Exercise concurrent stock sessions in the packaged Linux window
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:

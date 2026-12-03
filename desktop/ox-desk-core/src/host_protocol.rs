@@ -1,7 +1,7 @@
 //! Shared device protocol. Only this versioned projection crosses the host boundary.
 use crate::{
     actions::Action,
-    asks::Question,
+    asks::{LockScreenDecisions, Question},
     runtime::{RequestId, Route},
 };
 use serde::{Deserialize, Serialize};
@@ -172,6 +172,12 @@ pub enum Client {
         id: String,
         caller: crate::origin::ExternalCaller,
         start: crate::origin::WorkerStart,
+    },
+    /// Queue a message from the host owner on the local CLI. Answers WorkerReply.
+    MessageSession {
+        id: String,
+        thread: String,
+        text: String,
     },
     /// Ask for the live processes the host runs. Answered by `Server::Processes`.
     /// Only clients that send this receive that frame, so older clients are unaffected.
@@ -772,6 +778,11 @@ pub struct AskView {
     pub detail: String,
     pub choices: Vec<String>,
     pub questions: Vec<Question>,
+    /// The exact allow-once and deny decision indices a lock-screen action may
+    /// send, when the host proved that pair. Absent on older hosts and for
+    /// every approval that is not the stock two-decision form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_screen: Option<LockScreenDecisions>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -800,6 +811,15 @@ pub enum Change {
         event: NotificationKind,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         goal_reached: bool,
+        /// One bounded line saying what the alert is about: the request, the
+        /// question, the error, or the end of the reply. Empty when the host has
+        /// nothing to say. Phone push payloads never carry it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        /// The approval this alert is about, when the host proved its pair. The
+        /// alert answers exactly this request; it carries no token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<ApprovalRef>,
     },
     Session {
         session: SessionView,
@@ -839,6 +859,23 @@ pub enum Change {
     },
 }
 
+/// The approval an alert answers: the host's request id and the exact decision
+/// indices it proved. The approval token is never sent in a notification; a
+/// client fetches it from the catalog when the user presses a button.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ApprovalRef {
+    pub id: RequestId,
+    pub decisions: crate::asks::LockScreenDecisions,
+    /// The opaque reference of the token the host minted for this ask generation
+    /// (`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The
+    /// host fills it before it sends the notification; the projection that builds
+    /// the notification does not know tokens and leaves it empty. A client that
+    /// finds it empty or malformed shows the alert without buttons.
+    #[serde(default)]
+    pub reference: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -847,6 +884,83 @@ pub enum NotificationKind {
     Failed,
     Approval,
     Question,
+}
+
+#[cfg(test)]
+#[test]
+fn detail_is_additive_to_the_notification_change() {
+    let legacy = serde_json::json!({"kind":"notification","thread":"t","title":"Example","event":"approval"});
+    let parsed: Change = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(&parsed, Change::Notification { detail, .. } if detail.is_empty()));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let next = serde_json::to_value(Change::Notification {
+        thread: "t".into(),
+        title: "Example".into(),
+        event: NotificationKind::Approval,
+        goal_reached: false,
+        detail: "Run cargo test".into(),
+        approval: None,
+    })
+    .unwrap();
+    assert_eq!(next["detail"], "Run cargo test");
+    assert!(next.get("goal_reached").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn approval_is_additive_to_the_notification_change() {
+    let legacy = serde_json::json!({"kind":"notification","thread":"t","title":"Example","event":"approval"});
+    let parsed: Change = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(matches!(
+        &parsed,
+        Change::Notification { approval: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    let next = serde_json::to_value(Change::Notification {
+        thread: "t".into(),
+        title: "Example".into(),
+        event: NotificationKind::Approval,
+        goal_reached: false,
+        detail: String::new(),
+        approval: Some(ApprovalRef {
+            id: RequestId::Number(7),
+            decisions: crate::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+            reference: "r".repeat(43),
+        }),
+    })
+    .unwrap();
+    assert_eq!(
+        next["approval"],
+        serde_json::json!({
+            "id": 7,
+            "decisions": {"allow_once": 0, "deny": 1},
+            "reference": "r".repeat(43)
+        })
+    );
+    // An older host sends no reference: the alert still parses, with none.
+    let older = serde_json::json!({
+        "kind": "notification", "thread": "t", "title": "Example", "event": "approval",
+        "approval": {"id": 7, "decisions": {"allow_once": 0, "deny": 1}}
+    });
+    let Change::Notification { approval, .. } = serde_json::from_value(older).unwrap() else {
+        panic!("expected a notification");
+    };
+    assert_eq!(approval.unwrap().reference, "");
+    assert!(
+        !next.to_string().contains("token"),
+        "a notification never carries an approval token: {next}"
+    );
+    let back: Change = serde_json::from_value(next).unwrap();
+    assert!(matches!(
+        back,
+        Change::Notification {
+            approval: Some(_),
+            ..
+        }
+    ));
 }
 
 #[cfg(test)]
@@ -876,6 +990,8 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
         title: "Example".into(),
         event: NotificationKind::Finished,
         goal_reached: true,
+        detail: String::new(),
+        approval: None,
     })
     .unwrap();
     assert_eq!(next["goal_reached"], true);
@@ -890,7 +1006,7 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
     );
 }
 
-use std::io::{self, BufRead as _};
+use std::io;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
 pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Result<()> {
@@ -899,8 +1015,14 @@ pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Resul
     out.flush()
 }
 pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
+    read_local_frame(&mut std::io::Read::take(input, MAX_FRAME))
+}
+
+// The same-user desktop replica reads authoritative snapshots assembled by its
+// local host. A long transcript can exceed the remote transport's frame limit.
+pub(crate) fn read_local_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
     let mut bytes = Vec::new();
-    let n = std::io::Read::take(input, MAX_FRAME).read_until(b'\n', &mut bytes)?;
+    let n = input.read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -914,6 +1036,42 @@ pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
         ));
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_local_replica_can_read_frames_over_the_remote_limit() {
+    use std::io::{BufReader, Read};
+
+    let input = || {
+        let mut frames = serde_json::to_vec(&Server::Snapshot {
+            cursor: Cursor {
+                epoch: "test".into(),
+                seq: 1,
+            },
+            scopes: vec![],
+        })
+        .unwrap();
+        frames.extend_from_slice(b"\n{\"type\":\"ack\",\"id\":\"next\"}\n");
+        BufReader::new(
+            std::io::repeat(b' ')
+                .take(MAX_FRAME)
+                .chain(std::io::Cursor::new(frames)),
+        )
+    };
+    assert_eq!(
+        read_frame(&mut input()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let mut input = input();
+    assert!(matches!(
+        read_local_frame(&mut input).unwrap(),
+        Server::Snapshot { cursor, .. } if cursor.seq == 1
+    ));
+    assert!(matches!(
+        read_local_frame(&mut input).unwrap(),
+        Server::Ack { id } if id == "next"
+    ));
 }
 
 #[cfg(test)]
@@ -1153,5 +1311,41 @@ mod project_discovery_tests {
             Server::Projects { new_thread_route: Some(r), .. } if r.runtime == crate::runtime::Runtime::Antigravity
         ));
         assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+    }
+
+    #[test]
+    fn an_ask_lock_screen_pair_is_omitted_when_absent_and_read_when_present() {
+        let view = AskView {
+            command: None,
+            id: RequestId::Number(1),
+            token: "t".into(),
+            thread: None,
+            turn: None,
+            item: None,
+            choice_details: Vec::new(),
+            title: "Run command".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: Vec::new(),
+            lock_screen: None,
+        };
+        let old = serde_json::to_value(&view).unwrap();
+        assert!(
+            old.get("lock_screen").is_none(),
+            "an absent pair keeps the earlier wire shape"
+        );
+        let parsed: AskView = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.lock_screen, None);
+
+        let mut with_pair = serde_json::to_value(&view).unwrap();
+        with_pair["lock_screen"] = serde_json::json!({"allow_once":0,"deny":1});
+        let parsed: AskView = serde_json::from_value(with_pair).unwrap();
+        assert_eq!(
+            parsed.lock_screen,
+            Some(crate::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            })
+        );
     }
 }

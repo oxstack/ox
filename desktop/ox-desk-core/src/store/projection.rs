@@ -183,6 +183,7 @@ impl Store {
                 detail: a.detail.clone(),
                 choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
                 questions: a.questions.clone(),
+                lock_screen: a.lock_screen(),
             })
             .collect()
     }
@@ -372,21 +373,22 @@ impl Store {
                         || a.choices != b.choices
                         || a.questions != b.questions
                         || a.detail != b.detail
+                        || a.lock_screen != b.lock_screen
                 })
             {
                 for ask in &asks {
                     if !state.asks.iter().any(|a| a.id == ask.id)
                         && let Some(thread) = ask.thread.as_ref()
                     {
-                        out.push(self.note(
-                            thread,
-                            if ask.questions.is_empty() {
-                                NotificationKind::Approval
-                            } else {
-                                NotificationKind::Question
-                            },
-                            false,
-                        ));
+                        let (event, detail) = if ask.questions.is_empty() {
+                            (NotificationKind::Approval, approval_detail(ask))
+                        } else {
+                            (NotificationKind::Question, question_detail(ask))
+                        };
+                        let approval = (event == NotificationKind::Approval)
+                            .then(|| approval_ref(ask))
+                            .flatten();
+                        out.push(self.note(thread, event, false, detail, approval));
                     }
                 }
                 state.asks = asks.clone();
@@ -470,16 +472,37 @@ impl Store {
             if previous.detail["last_finished"] != detail["last_finished"]
                 && !detail["last_finished"].is_null()
             {
-                let event = if t.error().is_some() {
-                    NotificationKind::Failed
-                } else {
-                    NotificationKind::Finished
-                };
-                out.push(self.note(
-                    id,
-                    event,
-                    event == NotificationKind::Finished && t.finished_goal(),
-                ));
+                // The turn's own recorded result decides the alert. `error` is a
+                // sticky banner that an unrelated request or an earlier turn can
+                // still hold when this turn completed or was stopped.
+                let failed = t
+                    .last_result
+                    .as_ref()
+                    .filter(|result| Some(result.turn.as_str()) == t.last_finished())
+                    .is_some_and(|result| result.outcome == SessionOutcome::Failed);
+                // A child thread's failure is delivered to the parent agent as a
+                // tool result; the parent's own turn is what the operator hears
+                // about, so the child raises no failure alert of its own.
+                let reports_to_parent = self
+                    .catalog_row(id)
+                    .is_some_and(|row| row.parent_thread_id.is_some());
+                if !(failed && reports_to_parent) {
+                    let (event, text) = if failed {
+                        (
+                            NotificationKind::Failed,
+                            t.error().map(detail_line).unwrap_or_default(),
+                        )
+                    } else {
+                        (NotificationKind::Finished, finished_excerpt(t))
+                    };
+                    out.push(self.note(
+                        id,
+                        event,
+                        event == NotificationKind::Finished && t.finished_goal(),
+                        text,
+                        None,
+                    ));
+                }
             }
             if detail != previous.detail {
                 previous.detail = detail.clone();
@@ -546,7 +569,14 @@ impl Store {
         }
         Ok(out)
     }
-    fn note(&self, thread: &str, event: NotificationKind, goal_reached: bool) -> Change {
+    fn note(
+        &self,
+        thread: &str,
+        event: NotificationKind,
+        goal_reached: bool,
+        detail: String,
+        approval: Option<ApprovalRef>,
+    ) -> Change {
         let title = self
             .catalog_row(thread)
             .and_then(|r| r.name.as_ref().or(r.generated_title.as_ref()))
@@ -556,8 +586,87 @@ impl Store {
             title: title.into(),
             event,
             goal_reached,
+            detail,
+            approval,
         }
     }
+}
+
+/// Longest notification detail, in characters, including the ellipsis.
+const DETAIL_CHARS: usize = 240;
+
+/// One bounded display line: control characters become spaces, runs of
+/// whitespace collapse, and anything past `DETAIL_CHARS` ends in an ellipsis.
+fn detail_line(text: &str) -> String {
+    let line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= DETAIL_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(DETAIL_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The ask's title and what it asks to run: the command when there is one,
+/// otherwise the first non-empty line of its detail.
+fn approval_detail(ask: &AskView) -> String {
+    let what = match &ask.command {
+        Some(command) => command.command.as_str(),
+        None => ask
+            .detail
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default(),
+    };
+    detail_line(
+        &[ask.title.as_str(), what]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(": "),
+    )
+}
+
+/// The approval an alert of this ask answers: its id and the pair the host
+/// validated for it. Absent when the ask has no proven allow-once and deny pair.
+fn approval_ref(ask: &AskView) -> Option<ApprovalRef> {
+    let decisions = ask
+        .lock_screen?
+        .validate(ask.choices.len(), ask.questions.len())?;
+    Some(ApprovalRef {
+        id: ask.id.clone(),
+        decisions,
+        // Only the host knows the token; it fills the reference before sending.
+        reference: String::new(),
+    })
+}
+
+fn question_detail(ask: &AskView) -> String {
+    ask.questions
+        .first()
+        .map(|question| detail_line(&question.question))
+        .unwrap_or_default()
+}
+
+/// The last assistant message of the turn that just finished, if the transcript
+/// holds it.
+fn finished_excerpt(t: &Transcript) -> String {
+    let Some(turn) = t.last_finished() else {
+        return String::new();
+    };
+    keys(t)
+        .filter(|key| key.turn == turn)
+        .filter_map(|key| match &t.entry(key)?.item {
+            Item::AgentMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .last()
+        .map(detail_line)
+        .unwrap_or_default()
 }
 
 // A reopen can replace the runtime's transcript while the catalog remains live.
@@ -720,6 +829,114 @@ mod session_change_tests {
     }
 
     #[test]
+    fn a_completed_turn_is_finished_even_when_a_stale_error_is_still_set() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        let mut notices = |events: Vec<Value>| -> (Vec<NotificationKind>, bool) {
+            for event in events {
+                let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+                store.apply(codex::LinkEvent::Frame(frame));
+            }
+            let events = store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification { event, .. } => Some(event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let errored = store
+                .transcript("thread")
+                .is_some_and(|t| t.error.is_some());
+            (events, errored)
+        };
+        let complete = |turn: &str, status: &str| json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":status}}});
+        use NotificationKind::{Failed, Finished};
+        let (events, errored) = notices(vec![complete("broken", "failed")]);
+        assert_eq!(events, [Failed]);
+        assert!(errored);
+        // The failed turn leaves its error banner in place. The next turn
+        // completed, which the recorded result reports as a success.
+        let (events, errored) = notices(vec![complete("recovered", "completed")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+        // A turn the user stopped is not a failure either, with the same stale
+        // error still set.
+        let (events, errored) = notices(vec![complete("stopped", "interrupted")]);
+        assert_eq!(events, [Finished]);
+        assert!(errored);
+    }
+
+    #[test]
+    fn a_subagent_child_that_fails_raises_no_failure_alert() {
+        use crate::{links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        for (id, parent) in [("parent", None), ("child", Some("parent"))] {
+            store.catalog.insert(
+                serde_json::from_value(json!({
+                    "id":id,"cwd":scope.project,"modelProvider":"openai","name":id,
+                    "parentThreadId":parent,
+                }))
+                .unwrap(),
+            );
+            store.transcripts.entry(id.into()).or_default();
+        }
+        // Take the initial state before the turns finish, so the projection has
+        // an unfinished previous value to compare against.
+        let mut state = store.host_snapshot(&scope);
+        for id in ["parent", "child"] {
+            let transcript = store.transcripts.get_mut(id).unwrap();
+            transcript.record_result("turn", true, false);
+            transcript.last_finished = Some("turn".into());
+            transcript.error = Some("the turn failed".into());
+        }
+        let mut changed = Changed::default();
+        changed.transcript("parent");
+        changed.transcript("child");
+        let changes = store.host_project(&scope, &changed, &mut state);
+        let notified: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { thread, event, .. } => Some((thread.as_str(), *event)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notified, [("parent", NotificationKind::Failed)]);
+    }
+
+    #[test]
     fn only_a_confirmed_goal_on_the_matching_successful_turn_changes_the_alert() {
         use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
         let scope = Scope {
@@ -810,5 +1027,234 @@ mod session_change_tests {
             ]),
             [(Failed, false)],
         );
+    }
+
+    #[test]
+    fn host_projection_carries_only_a_validated_lock_screen_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        store.asks.push(Ask {
+            command: None,
+            id: RequestId::Number(1),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            title: "Run command".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![
+                Decision::new("Allow once", json!({})),
+                Decision::new("Deny", json!({})),
+            ],
+            lock_screen: Some(pair),
+        });
+        assert_eq!(store.host_snapshot(&scope).asks[0].lock_screen, Some(pair));
+
+        store.asks[0]
+            .decisions
+            .push(Decision::new("Cancel turn", json!({})));
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "a third decision is never projected with a two-decision pair"
+        );
+        store.asks[0].decisions.pop();
+        store.asks[0].lock_screen = Some(LockScreenDecisions {
+            allow_once: 2,
+            deny: 1,
+        });
+        assert_eq!(
+            store.host_snapshot(&scope).asks[0].lock_screen,
+            None,
+            "an out-of-bounds pair is never projected"
+        );
+    }
+
+    #[test]
+    fn a_new_approval_notice_names_its_request_only_with_a_proven_pair() {
+        use crate::{
+            asks::{Ask, Decision, LockScreenDecisions},
+            changed::Changed,
+            links::codex,
+            runtime::{RequestId, Route},
+            store::Profile,
+        };
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let approvals = |store: &mut Store, lock_screen: Option<LockScreenDecisions>| {
+            store.asks.clear();
+            let mut state = store.host_snapshot(&scope);
+            store.asks.push(Ask {
+                command: None,
+                id: RequestId::Number(7),
+                thread: Some("thread".into()),
+                turn: None,
+                item: None,
+                title: "Run command".into(),
+                detail: String::new(),
+                questions: vec![],
+                decisions: vec![
+                    Decision::new("Allow once", json!({})),
+                    Decision::new("Deny", json!({})),
+                ],
+                lock_screen,
+            });
+            store.changed.mark(Changed::ASK);
+            store
+                .host_project(&scope, &store.changed, &mut state)
+                .into_iter()
+                .filter_map(|change| match change {
+                    Change::Notification {
+                        event: NotificationKind::Approval,
+                        approval,
+                        ..
+                    } => Some(approval),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            approvals(&mut store, Some(pair)),
+            [Some(ApprovalRef {
+                id: RequestId::Number(7),
+                decisions: pair,
+                // The projection knows no tokens; the host fills the reference.
+                reference: String::new(),
+            })]
+        );
+        assert_eq!(
+            approvals(&mut store, None),
+            [None],
+            "an approval without a proven pair alerts without a reference"
+        );
+    }
+
+    #[test]
+    fn detail_line_is_one_bounded_line() {
+        assert_eq!(detail_line(" run\tcargo\n  test\u{7} "), "run cargo test");
+        assert_eq!(detail_line(&"é".repeat(300)).chars().count(), DETAIL_CHARS);
+        let long = detail_line(&"word ".repeat(100));
+        assert_eq!(long.chars().count(), DETAIL_CHARS);
+        assert!(long.ends_with('…') && !long.contains('\n'));
+        assert_eq!(detail_line(&"x".repeat(DETAIL_CHARS)).len(), DETAIL_CHARS);
+    }
+
+    #[test]
+    fn approval_and_question_details_name_what_is_asked() {
+        let mut ask = AskView {
+            command: Some(crate::asks::CommandApproval {
+                command: "cargo test --locked".into(),
+                cwd: None,
+                decline: 1,
+            }),
+            id: crate::runtime::RequestId::Number(1),
+            token: String::new(),
+            thread: Some("thread".into()),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run command".into(),
+            detail: "ignored when a command is set".into(),
+            choices: vec![],
+            questions: vec![],
+            lock_screen: None,
+        };
+        assert_eq!(approval_detail(&ask), "Run command: cargo test --locked");
+        ask.command = None;
+        ask.detail = "\n  Write to src/lib.rs\nsecond line".into();
+        assert_eq!(approval_detail(&ask), "Run command: Write to src/lib.rs");
+        ask.detail.clear();
+        assert_eq!(approval_detail(&ask), "Run command");
+        ask.questions = vec![crate::asks::Question {
+            id: "q".into(),
+            question: "Which branch?".into(),
+            header: "Branch".into(),
+            is_other: false,
+            is_secret: false,
+            multi_select: false,
+            options: None,
+        }];
+        assert_eq!(question_detail(&ask), "Which branch?");
+    }
+
+    #[test]
+    fn a_finished_alert_quotes_the_last_message_of_its_turn() {
+        use crate::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let scope = Scope {
+            project: "/test".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        let t = store.transcripts.entry("thread".into()).or_default();
+        t.verified = true;
+        t.ready = true;
+        let mut state = store.host_snapshot(&scope);
+        for event in [
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"first","type":"agentMessage","text":"Starting"}}}),
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"last","type":"agentMessage","text":"All tests\npass."}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+        ] {
+            let frame = Frame::decode(&serde_json::to_vec(&event).unwrap(), |_| None).unwrap();
+            store.apply(codex::LinkEvent::Frame(frame));
+        }
+        let details = store
+            .host_project(&scope, &store.changed, &mut state)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Notification { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(details, ["All tests pass."]);
     }
 }

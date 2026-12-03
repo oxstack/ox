@@ -83,6 +83,8 @@ pub(crate) struct Registered {
     pub push: Option<Subscription>,
     #[serde(default, skip_serializing_if = "Preferences::is_default")]
     push_preferences: Preferences,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    approval_actions: bool,
 }
 impl Registered {
     fn current(&self) -> bool {
@@ -838,6 +840,7 @@ impl State {
             key: key.into(),
             push: None,
             push_preferences: Preferences::default(),
+            approval_actions: false,
         };
         if self
             .disk
@@ -1113,6 +1116,26 @@ impl State {
             subscribed,
         })
     }
+
+    /// Read or change a phone's explicit opt-in for notification decisions.
+    /// Enrollment and ordinary alert preferences are independent settings.
+    pub(crate) fn approval_actions(
+        &mut self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> io::Result<Option<bool>> {
+        if !self.alive(id) || self.device_class(id) != Some(DeviceClass::Phone) {
+            return Ok(None);
+        }
+        let current = self.disk.devices[id].approval_actions;
+        if let Some(enabled) = enabled.filter(|enabled| *enabled != current) {
+            self.update(|disk| {
+                disk.devices.get_mut(id).unwrap().approval_actions = enabled;
+            })?;
+        }
+        Ok(Some(enabled.unwrap_or(current)))
+    }
+
     pub(crate) fn allows_push(&self, id: &str, event: Event) -> bool {
         self.disk
             .devices
@@ -1240,6 +1263,66 @@ mod tests {
         assert!(!s.prove(&id, Purpose::Connect, &next, &sign(&key, &next)));
         assert!(s.identity("a@example.test", &cookie).is_none());
     }
+    #[test]
+    fn notification_action_opt_in_belongs_to_one_live_phone_pairing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut state = State::load(dir.path()).unwrap();
+        state
+            .set_origin(Some("https://fixture.tail.ts.net".into()), 8443)
+            .unwrap();
+        let mut register = |label, class| {
+            state
+                .register(
+                    "fixture@example.test",
+                    "fixture-key",
+                    label,
+                    class,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .1
+        };
+        let phone = register("Phone", DeviceClass::Phone);
+        let other = register("Second phone", DeviceClass::Phone);
+        let desktop = register("Desktop", DeviceClass::Desktop);
+        assert!(
+            serde_json::to_value(&state.disk.devices[&phone])
+                .unwrap()
+                .get("approval_actions")
+                .is_none()
+        );
+        assert_eq!(state.approval_actions(&phone, None).unwrap(), Some(false));
+        assert_eq!(state.approval_actions(&desktop, Some(true)).unwrap(), None);
+        assert_eq!(
+            state.approval_actions(&phone, Some(true)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(state.approval_actions(&other, None).unwrap(), Some(false));
+
+        let mut restored = State::load(dir.path()).unwrap();
+        assert_eq!(restored.approval_actions(&phone, None).unwrap(), Some(true));
+        assert_eq!(
+            restored.approval_actions(&other, None).unwrap(),
+            Some(false)
+        );
+        assert_eq!(restored.approval_actions(&desktop, None).unwrap(), None);
+        assert_eq!(
+            restored.approval_actions(&phone, Some(false)).unwrap(),
+            Some(false)
+        );
+        let mut restored = State::load(dir.path()).unwrap();
+        assert_eq!(
+            restored.approval_actions(&phone, None).unwrap(),
+            Some(false)
+        );
+        restored.revoke(&phone).unwrap();
+        assert_eq!(restored.approval_actions(&phone, Some(true)).unwrap(), None);
+    }
+
     #[test]
     fn an_invitation_without_a_login_pairs_any_tailnet_user_under_that_login() {
         let dir = tempfile::tempdir().unwrap();
