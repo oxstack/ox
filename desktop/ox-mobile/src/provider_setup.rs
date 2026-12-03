@@ -3,10 +3,11 @@
 //!
 //! The screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
 //! the web settings page, and adds one custom endpoint with one static model
-//! through the signed typed `Edit` request. This module only builds values the
-//! protocol already defines: it accepts no key value, imports no raw document
-//! and contacts no endpoint. Existing providers keep their fields when a
-//! static model is added, edited, or removed.
+//! through the signed typed `Edit` request, and edits a provider's visible
+//! display name or API endpoint. This module only builds values the protocol
+//! already defines: it accepts no key value, imports no raw document and
+//! contacts no endpoint. Existing providers keep their fields when a static
+//! model or visible value is edited.
 
 use ox_desk_core::settings_protocol::{
     self as protocol,
@@ -15,7 +16,7 @@ use ox_desk_core::settings_protocol::{
 use std::net::IpAddr;
 use url::Url;
 
-pub(crate) mod display_name;
+pub(crate) mod provider_edit;
 
 /// The wire protocols the host accepts for a provider, in the order the screen
 /// offers them.

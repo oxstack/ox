@@ -41,14 +41,13 @@ started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
 The relay may mark an approval alert with the fixed `OX_APPROVAL_ACTIONS`
-category. If such an alert returns the fixed `AllowOnce` or `Deny` action
-identifiers, the bridge accepts them only as the exact approval envelope: an
-approval reference with no session reference or `kind` field, a canonical
-43-character reference and its canonical pairing hint. Those responses become
-a typed `AlertIntent` on the buffered tap. This slice registers no
-notification actions, so it cannot create the buttons, and it dispatches no
-decision: the existing review path opens as it does for an ordinary tap.
-Question and session alerts never produce an action intent.
+category. iOS brings OX Mobile to the foreground for **Allow once** or **Deny**
+and asks the user to unlock if needed. The app checks the canonical approval
+reference and pairing hint, reads the same phone's signed opt-in from the
+host, and verifies the exact request against the live conversation. It sends
+the selected decision only when the host supplies the current allow-once and
+deny indices for that request. Otherwise it opens the request for review when
+available. Question and session alerts use the ordinary open action.
 
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts
@@ -266,8 +265,14 @@ loopback host. The key environment variable is a name such as
 show a key value. A duplicate provider ID, a validation error from the host and
 a registry that changed on the host are reported before the list is reloaded.
 Adding a provider keeps model discovery off, so OX uses only the static model
-listed. Editing, removing, presets, connection testing and discovery remain in
-the browser settings page.
+listed. A provider with a visible name or endpoint offers **Edit provider**:
+that compact form changes only the visible display name and/or API endpoint,
+shows the current destination, and sends just the changed fields to the paired
+host. A private, malformed or missing value is not shown or edited, and the
+provider ID, protocol, options, static models and credentials stay as saved.
+The host validates the endpoint and refuses a stale revision. A saved key stays
+scoped to its previous endpoint. A key from the host's environment may be used
+for the new endpoint. Saving the change makes no connection test.
 
 ## Session permissions
 
@@ -581,14 +586,10 @@ a prompt that may never answer. The prompt runs in a small pilot-only
 transparent Activity because the shared GPUI host does not forward
 `onRequestPermissionsResult`.
 
-A cold notification tap whose FCM message sets
-`android.notification.click_action` to `dev.ox.mobile.action.APPROVAL` starts
-the existing exported GPUI activity. The pilot's debug manifest adds only an
-overlay intent filter for that exact action with the `DEFAULT` category; the
-base manifest keeps its launcher filter, the normal no-config APK never sees
-the overlay, and no new exported component is added. The pilot captures the
-typed `approval_ref` and optional `pairing_hint` extras at app start. Both
-values use the canonical 43-character base64url spelling of a 32-byte digest.
+The Firebase pilot keeps the GPUI launcher component as an alias. A tap
+with the FCM click action `dev.ox.mobile.action.APPROVAL` reaches the same
+activity as the launcher. Android can deliver a new intent to the running
+activity, which checks the same reference and pairing fields as at startup.
 The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
 app applies the same saved-pairing and signed status checks used on iOS.
 
@@ -598,12 +599,8 @@ cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
 launch reaches the shared signed follow-tap session branch. Received data
 messages and background messages are not read, and no display or tap action
-happens for them. The existing activity and capture remain in place: the
-relay's `NEW_TASK | CLEAR_TOP` click action can recreate the standard-mode
-activity for a background-warm tap, which uses the same capture path and is
-to be verified on a device. A foreground tap delivered as `onNewIntent` is
-not covered by this slice. The relay does not send a session reference yet,
-and this slice adds no Android session alert opt-in control.
+happens for them. Session alert delivery from the relay and its Android
+settings remain follow-ups.
 
 ### Opt-in approval alerts in Android Settings
 

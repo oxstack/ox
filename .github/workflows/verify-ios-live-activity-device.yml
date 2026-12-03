@@ -1,4 +1,4 @@
-name: Verify unsigned iPhone Live Activity package
+name: Verify iPhone Live Activity builds
 
 on:
   pull_request:
@@ -6,14 +6,44 @@ on:
       - .github/workflows/verify-ios-live-activity-device.yml
       - desktop/ox-mobile/build.sh
       - desktop/ox-mobile/build-testflight.sh
+      - desktop/ox-mobile/check-ios-launch.sh
       - desktop/ox-mobile/ios_provisioning.py
       - desktop/ox-mobile/sign-testflight.sh
       - desktop/ox-mobile/live-activity/**
+      - desktop/ox-mobile/src/live_activity.rs
 
 permissions:
   contents: read
 
 jobs:
+  simulator:
+    name: Launch the opt-in Live Activity app on iOS 27
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      OX_LIVE_ACTIVITY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the Swift model and request dispatcher
+        run: swift test --package-path desktop/ox-mobile/live-activity --scratch-path "$RUNNER_TEMP/ox-swift-live-activity" --build-system native --jobs 3
+      - name: Install Rust for the iPhone simulator
+        run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios-sim
+      - name: Build and launch the opt-in app
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ox-ios-live-activity-simulator"
+          desktop/ox-mobile/build.sh aarch64-apple-ios-sim
+          app="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app"
+          desktop/ox-mobile/live-activity/scripts/check-app-binary.sh "$app/OXGPUIProbe"
+          bash desktop/ox-mobile/check-ios-launch.sh "$app" "$RUNNER_TEMP/ox-live-activity-launch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: unsigned-iphone-live-activity-launch
+          path: ${{ runner.temp }}/ox-live-activity-launch
+
   device-package:
     name: Build the unsigned arm64 iPhone app and widget
     runs-on: xcode-27
