@@ -71,7 +71,7 @@ function details(label, ...children) {
   return el;
 }
 const migrationDismissKey = "ox-pwa-migration-dismissed";
-export const TESTFLIGHT_INVITATION = "https://testflight.apple.com/join/rFUxRdY8";
+const TESTFLIGHT_INVITATION = "https://testflight.apple.com/join/rFUxRdY8";
 function migrationDismissed() {
   try {
     return localStorage.getItem(migrationDismissKey) === "1";
