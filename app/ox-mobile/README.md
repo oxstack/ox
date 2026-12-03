@@ -41,14 +41,13 @@ started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
 The relay may mark an approval alert with the fixed `OX_APPROVAL_ACTIONS`
-category. If such an alert returns the fixed `AllowOnce` or `Deny` action
-identifiers, the bridge accepts them only as the exact approval envelope: an
-approval reference with no session reference or `kind` field, a canonical
-43-character reference and its canonical pairing hint. Those responses become
-a typed `AlertIntent` on the buffered tap. This slice registers no
-notification actions, so it cannot create the buttons, and it dispatches no
-decision: the existing review path opens as it does for an ordinary tap.
-Question and session alerts never produce an action intent.
+category. iOS brings OX Mobile to the foreground for **Allow once** or **Deny**
+and asks the user to unlock if needed. The app checks the canonical approval
+reference and pairing hint, reads the same phone's signed opt-in from the
+host, and verifies the exact request against the live conversation. It sends
+the selected decision only when the host supplies the current allow-once and
+deny indices for that request. Otherwise it opens the request for review when
+available. Question and session alerts use the ordinary open action.
 
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts

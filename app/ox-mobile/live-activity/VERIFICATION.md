@@ -2,6 +2,19 @@
 
 This record follows the implementation slices in order. For current packaging and device checks, see the [Live Activity guide](README.md#testflight-and-device-verification) and [mobile verification gates](../../../docs/mobile-parity.md#production-verification).
 
+## Current app verification
+
+On December 3, 2026, Swift 6.4.3 on Linux passed all ten model and dispatcher
+tests at `57c3fbd`. Run `swift test --build-system native --jobs 3` from this
+directory. The native build system runs both XCTest suites on Linux.
+
+The [Xcode build at `3caf28c`](https://github.com/oxstack/ox/actions/runs/46238610742)
+verified the opt-in simulator binary linked the Swift bridge and contained a
+widget. The [device packaging check](https://github.com/oxstack/ox/actions/runs/46256378866/job/141325812265)
+verified the unsigned arm64 app and widget. The Live Activity workflow now also
+installs and launches the opt-in build through the iOS 27 launch checks. This
+check does not validate physical lock-screen rendering or TestFlight signing.
+
 The prototype keeps just the generic phase and optional start time in the
 Live Activity state.
 
