@@ -1,0 +1,31 @@
+name: Queue gate shadow
+
+on:
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    paths:
+      - '.github/workflows/queue-shadow.yml'
+      - '.github/ci/*queue_gate_shadow.py'
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Observe a queue-script-only candidate (not required)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
+          persist-credentials: false
+      - name: Test the observer
+        run: python3 -m unittest discover -s .github/ci -p 'test_queue_gate_shadow.py'
+      - name: Measure the proposed check on this candidate
+        if: github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          CANDIDATE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: python3 .github/ci/queue_gate_shadow.py "$BASE_SHA" "$CANDIDATE_SHA"
