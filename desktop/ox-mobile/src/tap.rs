@@ -24,15 +24,16 @@ use ox_host_web::approval_ref;
 use serde_json::Value;
 use std::io;
 
-/// Without an affirmative signed setting, even an explicit action opens the
-/// request for review.
+/// Without an affirmative signed setting from a host whose relay can deliver
+/// the actions, even an explicit action opens the request for review.
 pub(crate) fn opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> AlertIntent {
-    match reply
-        .and_then(|reply| reply.get("enabled"))
-        .and_then(Value::as_bool)
-    {
-        Some(true) => intent,
-        _ => AlertIntent::Default,
+    let opted_in = reply
+        .and_then(|reply| crate::alert_settings::parse_approval_actions(reply).ok())
+        .is_some_and(|reply| reply.enabled && reply.supported);
+    if opted_in {
+        intent
+    } else {
+        AlertIntent::Default
     }
 }
 
@@ -703,15 +704,19 @@ mod tests {
         for reply in [
             None,
             Some(json!({})),
-            Some(json!({"enabled": false})),
-            Some(json!({"enabled": "true"})),
+            Some(json!({"enabled": false, "support": true})),
+            Some(json!({"enabled": "true", "support": true})),
+            Some(json!({"enabled": true})),
+            Some(json!({"enabled": true, "support": false})),
+            Some(json!({"enabled": true, "support": "true"})),
+            Some(json!({"enabled": true, "support": true, "unexpected": true})),
         ] {
             assert_eq!(
                 opted_in_intent(AlertIntent::Deny, reply.as_ref()),
                 AlertIntent::Default
             );
         }
-        let enabled = json!({"enabled": true});
+        let enabled = json!({"enabled": true, "support": true});
         assert_eq!(
             opted_in_intent(AlertIntent::Deny, Some(&enabled)),
             AlertIntent::Deny
