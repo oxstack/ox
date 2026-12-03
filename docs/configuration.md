@@ -920,13 +920,21 @@ From a local terminal, use the thread IDs shown by `ox ps`:
 ox send <thread-id-or-prefix> "Can you confirm the checkout is ready?"
 ```
 
-The host accepts up to 8 KiB per message. By default it accepts four messages
-per pair each minute, counting both directions, and 64 across the host. Those
-rates limit the API charges a looping pair can incur by automatically waking
-each other. Set `OX_ALLOW_UNLIMITED_SESSION_MESSAGE_RATE=1` in the environment
-that starts the host to disable both rates. For a managed service, set it when
-running `ox host install` to persist it in the service environment. The CLI
-identifies its messages as coming from OX CLI.
+The host defaults to 8 KiB per message, four messages per pair per minute
+counting both directions, and 64 messages across the host per minute. These
+defaults limit the charges a looping pair can incur through paid API requests.
+The host also queues up to eight pending messages per receiver and 256 across the
+host to preserve disk space for session recovery records.
+
+Set these variables in the environment that starts the host. For a managed
+service, set them when running `ox host install` to persist them in the service
+environment.
+
+- `OX_SESSION_MESSAGE_MAX_BYTES` sets the message size in bytes.
+- `OX_ALLOW_UNLIMITED_SESSION_MESSAGE_RATE=1` disables both rate limits.
+- `OX_ALLOW_UNLIMITED_SESSION_MESSAGE_QUEUE=1` disables both queue limits.
+
+The CLI identifies its messages as coming from OX CLI.
 
 ### Choose a worker host
 

@@ -49,8 +49,7 @@ pub(crate) struct Marks {
     /// transcript, which stays in the runtime's own history. Cleared when a new turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Last>,
-    /// Unix seconds when the current run began: the launch, or the operator's latest
-    /// continuation. Expiry measures this, not the original launch.
+    /// Unix seconds when the current run began. Expiry uses this timestamp.
     #[serde(default)]
     pub run_started_at: i64,
     /// The model that answered the worker's first top-level turn, as the runtime
@@ -62,6 +61,14 @@ pub(crate) struct Marks {
     pub also_answered: Vec<String>,
 }
 impl Marks {
+    /// Discard the earlier run's result and start a fresh execution budget.
+    pub(crate) fn begin_run(&mut self) {
+        self.cancelled = false;
+        self.expired = false;
+        self.last = None;
+        self.run_started_at = crate::durable::unix_now();
+    }
+
     /// Whether every one of these answering models is already recorded.
     pub fn has_models(&self, models: &[String]) -> bool {
         models

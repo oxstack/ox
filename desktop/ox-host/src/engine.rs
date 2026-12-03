@@ -2150,12 +2150,7 @@ impl Engine {
                 entry.marks.steered += 1;
             } else if operator_turn {
                 entry.marks.continued += 1;
-                entry.marks.cancelled = false;
-                // A new run: the earlier answer is superseded and the runtime budget
-                // starts over, so an old finished worker is not expired at once.
-                entry.marks.expired = false;
-                entry.marks.last = None;
-                entry.marks.run_started_at = crate::durable::unix_now();
+                entry.marks.begin_run();
             }
             if access.is_some() {
                 entry.marks.access = access;
@@ -8801,7 +8796,28 @@ mod tests {
                     .user_messages(&request, &[]),
                 1
             );
+            // This idle session was a worker whose previous run started long ago.
+            engine.workers.stamp(
+                &codex,
+                codex_id,
+                Origin {
+                    by_operator: true,
+                    route: codex.route.clone(),
+                    ..origin(workers_parent(&claude, &claude_id), Ceiling::Read)
+                },
+            );
+            let marks = &mut engine.workers.get_mut(&codex, codex_id).unwrap().marks;
+            let old_start = crate::durable::unix_now() - 120;
+            marks.run_started_at = old_start;
+            marks.max_minutes = Some(1);
+
             send(&mut engine, &claude, &claude_id, codex_id, "Rename checked").unwrap();
+            let marks = &engine.workers.get(&codex, codex_id).unwrap().marks;
+            assert!(marks.run_started_at > old_start);
+            assert_eq!(
+                marks.continued, 0,
+                "a peer wake is not an operator continuation"
+            );
             let pending = &engine.ledger.data.worker_notices.pending;
             assert_eq!(pending.len(), 2);
             assert!(
@@ -8837,6 +8853,8 @@ mod tests {
                     .active_turn(),
                 Some("reply")
             );
+            engine.expire_workers().unwrap();
+            assert!(!engine.workers.get(&codex, codex_id).unwrap().marks.expired);
             pump_engine(&mut engine, &claude, &rx, &|engine| {
                 engine.ledger.data.worker_notices.pending.is_empty()
             });

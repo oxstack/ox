@@ -76,6 +76,8 @@ fn environment() -> Vec<(&'static str, std::ffi::OsString)> {
         "XDG_CACHE_HOME",
         "OX_NO_BACKGROUND_UPDATE",
         "OX_ALLOW_UNLIMITED_SESSION_MESSAGE_RATE",
+        "OX_ALLOW_UNLIMITED_SESSION_MESSAGE_QUEUE",
+        "OX_SESSION_MESSAGE_MAX_BYTES",
     ]
     .into_iter()
     .filter_map(|key| env::var_os(key).map(|v| (key, v)))

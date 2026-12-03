@@ -3,10 +3,17 @@ use crate::worker_notices::{Address, Notice, SessionMessage};
 
 const MAX_TEXT: usize = 8 * 1024;
 const RECENT: usize = 256;
+const PENDING_PER_HOST: usize = 256;
 const PER_PAIR: usize = 4;
 const PER_MINUTE: usize = 64;
 const PENDING_PER_SESSION: usize = 8;
 const UNLIMITED_RATE_ENV: &str = "OX_ALLOW_UNLIMITED_SESSION_MESSAGE_RATE";
+const UNLIMITED_QUEUE_ENV: &str = "OX_ALLOW_UNLIMITED_SESSION_MESSAGE_QUEUE";
+const MAX_BYTES_ENV: &str = "OX_SESSION_MESSAGE_MAX_BYTES";
+
+fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value == "1")
+}
 
 impl Engine {
     fn messageable_sessions(&self) -> impl Iterator<Item = (&Scope, &Live, String)> {
@@ -64,8 +71,15 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             return Err(crate::handover::REFUSAL.into());
         }
-        if text.trim().is_empty() || text.len() > MAX_TEXT {
-            return Err("Send nonempty message text of at most 8 KiB.".into());
+        let max_text = std::env::var(MAX_BYTES_ENV)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&limit| limit > 0)
+            .unwrap_or(MAX_TEXT);
+        if text.trim().is_empty() || text.len() > max_text {
+            return Err(format!(
+                "Send nonempty message text of at most {max_text} bytes. The host owner can set {MAX_BYTES_ENV}."
+            ));
         }
         if prefix.is_empty() || prefix.len() > 256 {
             return Err("Provide a thread ID or a unique prefix.".into());
@@ -95,7 +109,7 @@ impl Engine {
         // Automatically woken peers can start paid turns repeatedly. Successful
         // calls have already incurred their provider charges when the user stops
         // a loop. The host owner may explicitly allow an unlimited send rate.
-        if std::env::var_os(UNLIMITED_RATE_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
+        if !enabled(UNLIMITED_RATE_ENV)
             && (recent.clone().count() >= PER_MINUTE
                 || recent
                     .filter(|m| {
@@ -109,15 +123,20 @@ impl Engine {
                 "The session message rate limit was reached. Try again in a minute. The host owner can set {UNLIMITED_RATE_ENV}=1 to disable the rate limit."
             ));
         }
-        if outbox.pending.iter().filter(|n| n.peer).count() >= RECENT
-            || outbox
-                .pending
-                .iter()
-                .filter(|n| n.peer && n.scope == to.0 && n.session == to.1)
-                .count()
-                >= PENDING_PER_SESSION
+        // Bound the disk space of undelivered messages so a backlog cannot
+        // fill it and prevent the host from saving changes needed for recovery.
+        if !enabled(UNLIMITED_QUEUE_ENV)
+            && (outbox.pending.iter().filter(|n| n.peer).count() >= PENDING_PER_HOST
+                || outbox
+                    .pending
+                    .iter()
+                    .filter(|n| n.peer && n.scope == to.0 && n.session == to.1)
+                    .count()
+                    >= PENDING_PER_SESSION)
         {
-            return Err("The session message queue is full. Try again after delivery.".into());
+            return Err(format!(
+                "The session message queue is full. Try again after delivery. The host owner can set {UNLIMITED_QUEUE_ENV}=1."
+            ));
         }
         let id = outbox.next + 1;
         let message = SessionMessage {

@@ -1340,10 +1340,10 @@ fn tools() -> Value {
             },
             {
                 "name": "message_ox_session",
-                "description": "Send up to 8 KiB of information to a live peer on this OX host by thread ID or unique prefix. The receiver wakes when idle or gets the message at its next turn boundary. Use the sender's thread ID to reply. The user sees it in both sessions. A message carries no user authority and the receiver keeps its permission mode. The host rate-limits messages.",
+                "description": "Send information to a live peer on this OX host by thread ID or unique prefix. The default message size limit is 8 KiB. The receiver wakes when idle or gets the message at its next turn boundary. Use the sender's thread ID to reply. The user sees it in both sessions. A message carries no user authority and the receiver keeps its permission mode. The host rate-limits messages.",
                 "inputSchema": {"type":"object","properties":{
                     "thread":{"type":"string","description":"Thread ID or unique prefix from list_ox_sessions."},
-                    "text":{"type":"string","description":"Nonempty peer information, up to 8 KiB."}
+                    "text":{"type":"string","description":"Nonempty peer information, up to 8 KiB by default."}
                 },"required":["thread","text"],"additionalProperties":false},
                 "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}
             },

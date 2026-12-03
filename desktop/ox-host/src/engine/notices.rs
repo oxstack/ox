@@ -402,6 +402,11 @@ impl Engine {
                 }
             })?;
         } else {
+            if n.peer
+                && let Some(entry) = self.workers.get_mut(&n.scope, &n.session)
+            {
+                entry.marks.begin_run();
+            }
             self.process_scope(&n.scope, vec![], true)?;
         }
         Ok(false)
