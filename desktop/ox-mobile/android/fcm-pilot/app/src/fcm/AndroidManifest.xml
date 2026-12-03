@@ -45,8 +45,7 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- The subclass receives onRegistered(String) only after an explicit
-             register() call. It never displays a notification. -->
+        <!-- Receives registration hints and marked data-only review notices. -->
         <service
             android:name="dev.ox.mobile.OXCloudMessagingService"
             android:exported="false">

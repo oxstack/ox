@@ -652,9 +652,14 @@ In a launch intent, a session alert is a `session_ref` with a known `kind`
 (`finished`, `failed` or `goal_reached`) and its exact `pairing_hint`; it
 cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
-launch reaches the shared signed follow-tap session branch. Received data
-messages and background messages are not read, and no display or tap action
-happens for them. Session alert delivery from the relay and its Android
+launch reaches the shared signed follow-tap session branch.
+
+On Android 12 or later, the Firebase service can display a review notification
+from a data-only message with exactly `ox_format: ox_approval_review_v1`,
+`approval_ref` and `pairing_hint`. Both routing values must be canonical.
+The notification uses fixed text and expires with the FCM message. Tapping
+it opens the same signed review. The relay continues to send the existing
+system tray format. Session alert delivery from the relay and its Android
 settings remain follow-ups.
 
 ### Opt-in approval alerts in Android Settings

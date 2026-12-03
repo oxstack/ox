@@ -1,6 +1,7 @@
 package dev.ox.mobile;
 
 import com.google.firebase.messaging.FirebaseMessagingService;
+import com.google.firebase.messaging.RemoteMessage;
 
 /**
  * Receives the Firebase Messaging service callbacks.
@@ -20,6 +21,13 @@ public final class OXCloudMessagingService extends FirebaseMessagingService {
         } catch (Throwable ignored) {
             // The app normally loaded the library already. A missing library
             // only drops the event; it must not crash the Firebase service.
+        }
+    }
+
+    @Override
+    public void onMessageReceived(RemoteMessage message) {
+        if (message.getNotification() == null) {
+            OXApprovalNotification.show(this, message.getData(), message.getSentTime(), message.getTtl());
         }
     }
 
