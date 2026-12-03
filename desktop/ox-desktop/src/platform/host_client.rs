@@ -3,7 +3,7 @@
 pub(super) use ox_desk_core::host_protocol::{read_frame, write_frame};
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{Client, ProcessView, Scope, ScopeState, Server, VERSION},
+    host_protocol::{ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, VERSION},
     links::LinkEvent,
     store::{Route, Store, ThreadRow, replica},
 };
@@ -266,15 +266,16 @@ impl HostLink {
     }
 }
 impl HostLink {
-    /// Answer the approval `id` of `thread` in `scope` with the button the user
+    /// Answer the approval `approval` of `thread` in `scope` with the button the user
     /// pressed, from a connection of its own and without a window. The host takes
     /// an answer only from a connection subscribed to the scope, and only with the
-    /// token it issued for that ask. Both the token and the index are read from
-    /// the host's own snapshot of that request, never from the alert.
+    /// token it issued for that ask. The token and the index are read from the
+    /// host's own snapshot, and only when the snapshot's live ask is the generation
+    /// the alert showed: a request asked again under the same id is refused.
     pub(crate) fn answer_ask(
         &self,
         scope: Scope,
-        id: ox_desk_core::runtime::RequestId,
+        approval: &ApprovalRef,
         thread: &str,
         button: crate::app::notifications::Button,
     ) -> io::Result<()> {
@@ -283,7 +284,15 @@ impl HostLink {
         // caller opens the conversation when this fails.
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
         let key = format!("alert-{:016x}", getrandom::u64().map_err(io::Error::other)?);
-        answer_on(&mut input, &mut socket, &key, scope, id, thread, button)
+        answer_on(
+            &mut input,
+            &mut socket,
+            &key,
+            scope,
+            approval,
+            thread,
+            button,
+        )
     }
 }
 /// Subscribe to the scope, read the host's snapshot of that scope to find the
@@ -294,7 +303,7 @@ fn answer_on(
     socket: &mut impl io::Write,
     key: &str,
     scope: Scope,
-    id: ox_desk_core::runtime::RequestId,
+    approval: &ApprovalRef,
     thread: &str,
     button: crate::app::notifications::Button,
 ) -> io::Result<()> {
@@ -309,7 +318,7 @@ fn answer_on(
     let (token, index) = loop {
         match read_frame(input)? {
             Server::Snapshot { scopes, .. } => {
-                break pressed_answer(&scopes, &scope, &id, thread, button)?;
+                break pressed_answer(&scopes, &scope, approval, thread, button)?;
             }
             // A refused subscription has no id to match; it ends the exchange.
             Server::Error { id: None, message } => return Err(io::Error::other(message)),
@@ -321,7 +330,7 @@ fn answer_on(
         &Client::Act {
             id: key.to_owned(),
             scope,
-            action: Action::AnswerAsk(id, index),
+            action: Action::AnswerAsk(approval.id.clone(), index),
             approval: Some(token),
         },
     )?;
@@ -337,12 +346,14 @@ fn answer_on(
     }
 }
 /// The token and decision index the pressed button sends, read from the host's
-/// snapshot of exactly this request. Anything but a validated allow or deny pair
-/// on the same thread in the same scope is an error, and nothing is sent.
+/// snapshot of exactly this request generation. The live ask must have the same id
+/// and thread and a token that produced the alert's reference; a request asked
+/// again under the same id has a new token and is not the one the alert showed.
+/// Anything but a validated allow or deny pair is an error, and nothing is sent.
 fn pressed_answer(
     scopes: &[ScopeState],
     scope: &Scope,
-    id: &ox_desk_core::runtime::RequestId,
+    approval: &ApprovalRef,
     thread: &str,
     button: crate::app::notifications::Button,
 ) -> io::Result<(String, usize)> {
@@ -350,7 +361,11 @@ fn pressed_answer(
         .iter()
         .filter(|state| &state.scope == scope)
         .flat_map(|state| &state.asks)
-        .find(|ask| &ask.id == id && ask.thread.as_deref() == Some(thread))
+        .find(|ask| {
+            ask.id == approval.id
+                && ask.thread.as_deref() == Some(thread)
+                && ox_host_web::approval_ref::matches(&ask.token, &approval.reference)
+        })
         .ok_or_else(|| io::Error::other("This approval is no longer waiting."))?;
     let decisions = ask
         .lock_screen
@@ -1065,6 +1080,23 @@ mod process_monitor_tests {
         }
     }
 
+    /// A token in the engine's format: 32 lowercase hexadecimal characters.
+    fn live_token() -> String {
+        "7a".repeat(16)
+    }
+
+    /// The alert for request 7 as the host sent it for the live token.
+    fn bound_approval() -> ApprovalRef {
+        ApprovalRef {
+            id: ox_desk_core::runtime::RequestId::Number(7),
+            decisions: ox_desk_core::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+            reference: ox_host_web::approval_ref::ask_ref(&live_token()).unwrap(),
+        }
+    }
+
     fn approval_ask(
         thread: Option<&str>,
         lock_screen: Option<ox_desk_core::asks::LockScreenDecisions>,
@@ -1072,7 +1104,7 @@ mod process_monitor_tests {
         ox_desk_core::host_protocol::AskView {
             command: None,
             id: ox_desk_core::runtime::RequestId::Number(7),
-            token: "token-7".into(),
+            token: live_token(),
             thread: thread.map(str::to_owned),
             turn: None,
             item: None,
@@ -1090,6 +1122,7 @@ mod process_monitor_tests {
     /// result and every frame the host received.
     fn answer_against(
         snapshot: Server,
+        approval: &ApprovalRef,
         reply: &'static str,
         button: crate::app::notifications::Button,
     ) -> (io::Result<()>, Vec<serde_json::Value>) {
@@ -1128,7 +1161,7 @@ mod process_monitor_tests {
                 &mut socket,
                 "alert-1",
                 scope,
-                ox_desk_core::runtime::RequestId::Number(7),
+                approval,
                 "t",
                 button,
             )
@@ -1150,7 +1183,7 @@ mod process_monitor_tests {
         };
         let ok = "{\"type\":\"ack\",\"id\":\"alert-1\"}\n";
         let snapshot = snapshot_with(&scope, approval_ask(Some("t"), Some(pair)));
-        let (sent, frames) = answer_against(snapshot, ok, Button::Allow);
+        let (sent, frames) = answer_against(snapshot, &bound_approval(), ok, Button::Allow);
         sent.unwrap();
         let [subscribe, act] = frames.as_slice() else {
             panic!("expected subscribe and act, got {frames:?}");
@@ -1160,17 +1193,18 @@ mod process_monitor_tests {
         assert_eq!(act["type"], "act");
         assert_eq!(act["id"], "alert-1");
         assert_eq!(act["scope"]["project"], "/w/ox");
-        assert_eq!(act["approval"], "token-7");
+        assert_eq!(act["approval"], live_token());
         assert_eq!(act["action"], serde_json::json!({"answer_ask":[7,1]}));
 
         let deny = snapshot_with(&scope, approval_ask(Some("t"), Some(pair)));
-        let (sent, frames) = answer_against(deny, ok, Button::Deny);
+        let (sent, frames) = answer_against(deny, &bound_approval(), ok, Button::Deny);
         sent.unwrap();
         assert_eq!(frames[1]["action"], serde_json::json!({"answer_ask":[7,0]}));
 
         let refused = "{\"type\":\"error\",\"id\":\"alert-1\",\"message\":\"Approval was already resolved or belongs to an earlier runtime\"}\n";
         let (refused, _) = answer_against(
             snapshot_with(&scope, approval_ask(Some("t"), Some(pair))),
+            &bound_approval(),
             refused,
             Button::Allow,
         );
@@ -1228,11 +1262,40 @@ mod process_monitor_tests {
             ),
         ];
         for (case, snapshot) in cases {
-            let (sent, frames) = answer_against(snapshot, "", Button::Allow);
+            let (sent, frames) = answer_against(snapshot, &bound_approval(), "", Button::Allow);
             assert!(sent.is_err(), "{case}");
             assert_eq!(frames.len(), 1, "{case}: only the subscription is sent");
             assert_eq!(frames[0]["type"], "subscribe", "{case}");
         }
+    }
+
+    #[test]
+    fn an_alert_for_an_earlier_generation_of_the_same_request_sends_nothing() {
+        use crate::app::notifications::Button;
+        let scope = Scope {
+            project: "/w/ox".into(),
+            route: ox_desk_core::store::Route::CODEX_SUBSCRIPTION,
+        };
+        let pair = ox_desk_core::asks::LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        // Request 7 was resolved and asked again on the same thread: a new token.
+        let mut replacement = approval_ask(Some("t"), Some(pair));
+        replacement.token = "8b".repeat(16);
+        let snapshot = snapshot_with(&scope, replacement);
+        let (sent, frames) = answer_against(
+            snapshot,
+            &bound_approval(),
+            "{\"type\":\"ack\",\"id\":\"alert-1\"}\n",
+            Button::Allow,
+        );
+        assert_eq!(
+            sent.unwrap_err().to_string(),
+            "This approval is no longer waiting."
+        );
+        assert_eq!(frames.len(), 1, "only the subscription is sent: {frames:?}");
+        assert_eq!(frames[0]["type"], "subscribe");
     }
 
     #[test]

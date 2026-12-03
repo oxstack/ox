@@ -861,6 +861,13 @@ pub enum Change {
 pub struct ApprovalRef {
     pub id: RequestId,
     pub decisions: crate::asks::LockScreenDecisions,
+    /// The opaque reference of the token the host minted for this ask generation
+    /// (`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The
+    /// host fills it before it sends the notification; the projection that builds
+    /// the notification does not know tokens and leaves it empty. A client that
+    /// finds it empty or malformed shows the alert without buttons.
+    #[serde(default)]
+    pub reference: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -915,13 +922,27 @@ fn approval_is_additive_to_the_notification_change() {
                 allow_once: 0,
                 deny: 1,
             },
+            reference: "r".repeat(43),
         }),
     })
     .unwrap();
     assert_eq!(
         next["approval"],
-        serde_json::json!({"id": 7, "decisions": {"allow_once": 0, "deny": 1}})
+        serde_json::json!({
+            "id": 7,
+            "decisions": {"allow_once": 0, "deny": 1},
+            "reference": "r".repeat(43)
+        })
     );
+    // An older host sends no reference: the alert still parses, with none.
+    let older = serde_json::json!({
+        "kind": "notification", "thread": "t", "title": "Example", "event": "approval",
+        "approval": {"id": 7, "decisions": {"allow_once": 0, "deny": 1}}
+    });
+    let Change::Notification { approval, .. } = serde_json::from_value(older).unwrap() else {
+        panic!("expected a notification");
+    };
+    assert_eq!(approval.unwrap().reference, "");
     assert!(
         !next.to_string().contains("token"),
         "a notification never carries an approval token: {next}"

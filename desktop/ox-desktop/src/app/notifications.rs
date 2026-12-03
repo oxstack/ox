@@ -9,7 +9,6 @@ use gpui::{SystemNotification, SystemNotificationAction};
 use ox_desk_core::{
     asks::LockScreenDecisions,
     host_protocol::{ApprovalRef, Cursor, NotificationKind, Scope},
-    runtime::RequestId,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -156,6 +155,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::runtime::RequestId;
 
     #[test]
     fn existing_desktop_alert_presets_keep_their_meaning() {
@@ -292,14 +292,22 @@ mod tests {
         }
     }
 
-    fn approval(id: i64) -> ApprovalRef {
+    /// Request `id` as the host asked it in ask generation `generation`: the reference
+    /// is the one the host derives from that generation's token.
+    fn approval_in(id: i64, generation: u8) -> ApprovalRef {
         ApprovalRef {
             id: RequestId::Number(id),
             decisions: LockScreenDecisions {
                 allow_once: 0,
                 deny: 1,
             },
+            reference: ox_host_web::approval_ref::ask_ref(&format!("{generation:02x}").repeat(16))
+                .unwrap(),
         }
+    }
+
+    fn approval(id: i64) -> ApprovalRef {
+        approval_in(id, id as u8)
     }
 
     #[test]
@@ -342,16 +350,61 @@ mod tests {
             .collect();
         assert_eq!(replies, [RequestId::Number(1), RequestId::Number(2)]);
 
-        let gone = notifications.supersede(&None, &scope, "thread", &RequestId::Number(2));
+        let current = approval(2).reference;
+        let gone = notifications.supersede(&None, &scope, "thread", &current);
         assert_eq!(gone, vec![first.clone()]);
         assert!(notifications.take_reply(&first).is_none());
         assert!(notifications.take_reply(&second).is_some());
         assert!(
             notifications
-                .supersede(&None, &scope, "thread", &RequestId::Number(2))
+                .supersede(&None, &scope, "thread", &current)
                 .is_empty(),
             "the current request keeps its alert"
         );
+    }
+
+    #[test]
+    fn a_request_id_asked_again_gets_its_own_alert_and_the_old_one_is_superseded() {
+        let scope = notice_with(None).scope;
+        let mut notifications = Notifications::default();
+        let old = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval_in(7, 1))))
+            .unwrap();
+        let replacement = notifications
+            .remember(&HostLink::Local, &notice_with(Some(approval_in(7, 2))))
+            .unwrap();
+        assert_ne!(old, replacement, "a new generation is a new alert");
+        let gone = notifications.supersede(&None, &scope, "thread", &approval_in(7, 2).reference);
+        assert_eq!(gone, vec![old.clone()]);
+        assert!(
+            notifications.take_reply(&old).is_none(),
+            "the old generation's buttons no longer answer anything"
+        );
+        assert_eq!(
+            notifications
+                .take_reply(&replacement)
+                .map(|(_, reply)| reply),
+            Some(approval_in(7, 2))
+        );
+    }
+
+    #[test]
+    fn an_approval_without_a_host_bound_reference_offers_no_reply() {
+        // "A" x 43 would be a canonical reference of 32 zero bytes, so use a short one.
+        for reference in ["", "not-a-reference", &"A".repeat(42)] {
+            let mut notifications = Notifications::default();
+            let unbound = ApprovalRef {
+                reference: reference.into(),
+                ..approval(7)
+            };
+            let tag = notifications
+                .remember(&HostLink::Local, &notice_with(Some(unbound)))
+                .unwrap();
+            assert!(
+                notifications.take_reply(&tag).is_none(),
+                "{reference:?} answered"
+            );
+        }
     }
 
     #[test]
@@ -486,9 +539,12 @@ impl Notifications {
         let host = host_of(link);
         let mut hash = DefaultHasher::new();
         (&host, &notice.scope, &notice.thread, notice.kind as u8).hash(&mut hash);
-        // An approval alert belongs to its request, so two requests on one thread never share an alert.
-        if let Some(approval) = &notice.approval {
+        let approval = notice.bound_approval();
+        // An approval alert belongs to one ask generation: a request id that is asked
+        // again gets its own alert, because its reference differs.
+        if let Some(approval) = approval {
             approval.id.hash(&mut hash);
+            approval.reference.hash(&mut hash);
         }
         let tag = format!("ox-session-{:016x}", hash.finish());
         if let Some(index) = self.targets.iter().position(|(t, _, _)| t == &tag) {
@@ -514,7 +570,7 @@ impl Notifications {
                 link: link.clone(),
                 scope: notice.scope.clone(),
                 thread: notice.thread.clone(),
-                reply: notice.approval.clone(),
+                reply: approval.cloned(),
             },
         ));
         Some(tag)
@@ -538,19 +594,20 @@ impl Notifications {
         });
         tags
     }
-    /// Forget the approval alerts of `thread` that show a request other than `current`.
+    /// Forget the approval alerts of `thread` that show an ask generation other than
+    /// `current`, the reference of the approval that just arrived.
     fn supersede(
         &mut self,
         host: &Host,
         scope: &Scope,
         thread: &str,
-        current: &RequestId,
+        current: &str,
     ) -> Vec<String> {
         self.drop_where(|t| {
             t.host == *host
                 && t.scope == *scope
                 && t.thread == thread
-                && t.reply.as_ref().is_some_and(|r| &r.id != current)
+                && t.reply.as_ref().is_some_and(|r| r.reference != current)
         })
     }
     /// Forget the approval alerts of `host` and `scope` whose thread is not in `waiting`.
@@ -582,17 +639,25 @@ pub(crate) fn answer_index(button: Button, decisions: LockScreenDecisions) -> Op
     }
 }
 impl Notice {
+    /// The approval the alert's buttons answer. Only one that carries the host's
+    /// reference for a live ask generation qualifies; an empty or malformed reference
+    /// means no buttons and no reply.
+    fn bound_approval(&self) -> Option<&ApprovalRef> {
+        self.approval
+            .as_ref()
+            .filter(|approval| ox_host_web::approval_ref::is_ref(&approval.reference))
+    }
     pub(crate) fn show(&self, link: &HostLink, cx: &mut App) {
         // A new approval makes the thread's earlier approval alerts stale, whether or not
         // the window is active.
         if self.kind == NotificationKind::Approval
-            && let Some(approval) = &self.approval
+            && let Some(approval) = self.bound_approval()
         {
             let tags = cx.default_global::<Notifications>().supersede(
                 &host_of(link),
                 &self.scope,
                 &self.thread,
-                &approval.id,
+                &approval.reference,
             );
             close_tags(cx, tags);
         }
@@ -627,8 +692,8 @@ impl Notice {
         lines.retain(|line| !line.is_empty());
         let body = lines.join("\n");
         let title = format!("{} · {event}", clean(host, 128));
-        // Only an approval carries a pair, so an alert with the pair offers buttons.
-        let actions = settings.actions && self.approval.is_some();
+        // Only an approval bound to a live ask generation offers buttons.
+        let actions = settings.actions && self.bound_approval().is_some();
         #[cfg(target_os = "linux")]
         if let Some(sender) = &cx.default_global::<Notifications>().sender {
             // An approval or question waits for an answer; a finished turn expires.
@@ -811,11 +876,12 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
             open(tag, cx);
             return forget(cx, tag);
         }
-        // The host's own snapshot of the request supplies the token and the index.
+        // The host's own snapshot of the request supplies the token and the index; the
+        // alert's reference says which ask generation it showed, so a replacement is refused.
         let answer = cx.background_spawn(async move {
             target
                 .link
-                .answer_ask(target.scope, reply.id, &target.thread, button)
+                .answer_ask(target.scope, &reply, &target.thread, button)
         });
         let open = open.clone();
         let tag = tag.to_owned();

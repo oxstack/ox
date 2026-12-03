@@ -2649,6 +2649,7 @@ impl Engine {
                 }
             }
         }
+        bind_approval_alerts(&mut changes, &live.state.asks);
         let save_scope = changes.iter().any(|c| {
             matches!(
                 c,
@@ -4321,6 +4322,35 @@ fn annotate(
         store.annotate_session(&id, parent, Value::Object(detail));
     }
 }
+/// Give each approval alert the opaque reference of the ask generation it answers.
+///
+/// The host mints a fresh token for every ask generation, so a reference derived
+/// from that token cannot open a later ask that reuses the request id. An alert
+/// whose ask, thread or token cannot be found loses its approval: a button
+/// without a reference could answer a different request.
+fn bind_approval_alerts(changes: &mut [Change], asks: &[wire::AskView]) {
+    for change in changes {
+        let Change::Notification {
+            thread, approval, ..
+        } = change
+        else {
+            continue;
+        };
+        let reference = approval.as_ref().and_then(|pending| {
+            asks.iter()
+                .find(|ask| ask.id == pending.id && ask.thread.as_deref() == Some(thread.as_str()))
+                .and_then(|ask| ox_host_web::approval_ref::ask_ref(&ask.token))
+        });
+        match reference {
+            Some(reference) => {
+                if let Some(pending) = approval.as_mut() {
+                    pending.reference = reference;
+                }
+            }
+            None => *approval = None,
+        }
+    }
+}
 fn caller_scope(caller: &Caller) -> Option<&Scope> {
     match caller {
         Caller::Hosted { scope, .. } | Caller::Operator { scope, .. } => Some(scope),
@@ -5197,7 +5227,11 @@ mod tests {
             questions: vec![],
             lock_screen: Some(decisions),
         };
-        let approval = wire::ApprovalRef { id, decisions };
+        let approval = wire::ApprovalRef {
+            id,
+            decisions,
+            reference: ox_host_web::approval_ref::ask_ref(&"7a".repeat(16)).unwrap(),
+        };
         engine
             .broadcast(
                 &scope,
@@ -5233,6 +5267,204 @@ mod tests {
             })
             .collect();
         assert_eq!(carried, [Some(approval)]);
+    }
+
+    /// Every approval alert in the frames a catalog watcher received, in order.
+    fn approval_alerts(frames: &Receiver<crate::transport::Packet>) -> Vec<wire::ApprovalRef> {
+        frames
+            .try_iter()
+            .flat_map(|packet| {
+                let Server::Delta { changes, .. } = serde_json::from_slice(&packet).unwrap() else {
+                    return vec![];
+                };
+                changes
+                    .into_iter()
+                    .filter_map(|change| match change {
+                        Change::Notification { approval, .. } => approval,
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_approval_alert_is_bound_to_its_ask_generation_and_a_reused_id_gets_none_of_it() {
+        use ox_desk_core::{codex::frame::Frame, links::codex, runtime::Route, store::Profile};
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().to_owned(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: store.host_snapshot(&scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: true,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let read = |line: &[u8]| LinkEvent::Frame(Frame::decode(line, |_| None).unwrap());
+        // The exact accept and decline pair, so the alert carries a proven pair.
+        let ask = || {
+            read(br#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"a","turnId":"t","itemId":"i","command":"test","availableDecisions":["accept","decline"]}}"#)
+        };
+        engine.process(&scope, vec![ask()], false).unwrap();
+        let first = engine.running[&scope].state.asks[0].token.clone();
+        let alerts = approval_alerts(&frames);
+        let [alert] = alerts.as_slice() else {
+            panic!("expected one approval alert, got {alerts:?}");
+        };
+        assert_eq!(
+            alert.decisions,
+            ox_desk_core::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1
+            }
+        );
+        assert_eq!(
+            alert.reference,
+            ox_host_web::approval_ref::ask_ref(&first).unwrap(),
+            "the alert names the generation the host minted, never the token"
+        );
+
+        // The same request id is resolved and asked again in one batch: a new generation.
+        engine
+            .process(
+                &scope,
+                vec![
+                    read(br#"{"method":"serverRequest/resolved","params":{"requestId":7}}"#),
+                    ask(),
+                ],
+                false,
+            )
+            .unwrap();
+        let second = engine.running[&scope].state.asks[0].token.clone();
+        assert_ne!(second, first);
+        assert!(
+            !ox_host_web::approval_ref::matches(&second, &alert.reference),
+            "the earlier alert must not answer the replacement"
+        );
+        for replacement in approval_alerts(&frames) {
+            assert!(
+                ox_host_web::approval_ref::matches(&second, &replacement.reference),
+                "an alert for the replacement names its own generation"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_alert_without_its_own_ask_and_token_loses_its_buttons() {
+        use ox_desk_core::{asks::LockScreenDecisions, host_protocol::NotificationKind as Kind};
+        let ask = |id: i64, thread: Option<&str>, token: &str| wire::AskView {
+            command: None,
+            id: RequestId::Number(id),
+            token: token.into(),
+            thread: thread.map(str::to_owned),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            lock_screen: None,
+        };
+        // Request 7 has a live token; request 8 has none yet.
+        let asks = vec![ask(7, Some("t"), &"ab".repeat(16)), ask(8, Some("t"), "")];
+        let alert = |thread: &str, id: i64| Change::Notification {
+            thread: thread.into(),
+            title: "Run".into(),
+            event: Kind::Approval,
+            goal_reached: false,
+            detail: String::new(),
+            approval: Some(wire::ApprovalRef {
+                id: RequestId::Number(id),
+                decisions: LockScreenDecisions {
+                    allow_once: 0,
+                    deny: 1,
+                },
+                reference: String::new(),
+            }),
+        };
+        let mut changes = vec![
+            alert("t", 7),
+            alert("t", 8),
+            alert("t", 9),
+            alert("other", 7),
+            Change::Notification {
+                thread: "t".into(),
+                title: "Finished".into(),
+                event: Kind::Finished,
+                goal_reached: false,
+                detail: String::new(),
+                approval: None,
+            },
+        ];
+        bind_approval_alerts(&mut changes, &asks);
+        let approvals: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Notification { approval, .. } => Some(approval.clone()),
+                _ => None,
+            })
+            .collect();
+        let bound = approvals[0]
+            .as_ref()
+            .expect("the ask with its token is bound");
+        assert_eq!(
+            bound.reference,
+            ox_host_web::approval_ref::ask_ref(&"ab".repeat(16)).unwrap()
+        );
+        assert!(
+            approvals[1..].iter().all(Option::is_none),
+            "no ask, no token or another thread leaves no buttons: {approvals:?}"
+        );
     }
 
     #[test]

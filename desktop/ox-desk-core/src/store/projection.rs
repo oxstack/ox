@@ -640,6 +640,8 @@ fn approval_ref(ask: &AskView) -> Option<ApprovalRef> {
     Some(ApprovalRef {
         id: ask.id.clone(),
         decisions,
+        // Only the host knows the token; it fills the reference before sending.
+        reference: String::new(),
     })
 }
 
@@ -1156,6 +1158,8 @@ mod session_change_tests {
             [Some(ApprovalRef {
                 id: RequestId::Number(7),
                 decisions: pair,
+                // The projection knows no tokens; the host fills the reference.
+                reference: String::new(),
             })]
         );
         assert_eq!(

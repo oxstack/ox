@@ -432,6 +432,7 @@ mod tests {
                 allow_once: 0,
                 deny: 1,
             },
+            reference: "r".repeat(43),
         };
         let events = collect_delta(
             scope("/a"),

@@ -1558,6 +1558,7 @@ mod tests {
                                 allow_once: 0,
                                 deny: 1,
                             },
+                            reference: crate::approval_ref::ask_ref(&"7a".repeat(16)).unwrap(),
                         }),
                     },
                 ],

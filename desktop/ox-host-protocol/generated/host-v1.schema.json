@@ -697,6 +697,11 @@
         },
         "id": {
           "$ref": "#/$defs/RequestId"
+        },
+        "reference": {
+          "default": "",
+          "description": "The opaque reference of the token the host minted for this ask generation\n(`ox_host_web::approval_ref::ask_ref`). It is never the token itself. The\nhost fills it before it sends the notification; the projection that builds\nthe notification does not know tokens and leaves it empty. A client that\nfinds it empty or malformed shows the alert without buttons.",
+          "type": "string"
         }
       },
       "required": [
