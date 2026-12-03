@@ -5206,6 +5206,7 @@ dependencies = [
  "security-framework-sys",
  "serde",
  "serde_json",
+ "stacksafe",
  "tempfile",
  "url",
  "uuid",

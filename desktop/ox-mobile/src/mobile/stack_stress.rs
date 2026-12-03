@@ -10,7 +10,9 @@
 //!
 //! GPUI's `stacker` feature moves `Div` layout, prepaint and paint onto a heap
 //! segment when the remaining stack runs low. Without it, this tree overflows
-//! the simulator's 512 KiB stack (see `build.sh`).
+//! the simulator's 512 KiB stack (see `build.sh`). With it but the default
+//! segment sizes, Taffy overflows a segment laying out the list's subtree; see
+//! `MINIMUM_STACK` in `lib.rs`.
 
 use super::{column, scroll};
 use gpui::{
