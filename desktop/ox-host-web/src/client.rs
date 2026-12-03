@@ -657,6 +657,10 @@ impl PairedClient {
     }
 
     /// A local storage key for this credential's per-pairing preferences.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     pub fn local_pairing_id(&self) -> &str {
         &self.local_pairing_id
     }
