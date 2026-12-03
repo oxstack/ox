@@ -1,6 +1,6 @@
 import unittest
 
-from pr_scope import documentation_only, lanes
+from pr_scope import documentation_only, lanes, validation_scope
 
 
 class PullRequestLanes(unittest.TestCase):
@@ -12,6 +12,15 @@ class PullRequestLanes(unittest.TestCase):
     def test_root_readme_selects_no_platform_lanes(self):
         flags = lanes(["README.md"], False)
         self.assertFalse(any(flags.values()))
+
+    def test_integrated_code_candidate_checks_every_unsigned_release_target(self):
+        paths = ["app/ci/claude-protocol.sh"]
+        self.assertFalse(validation_scope(paths, "pull_request", False)["full"])
+        candidate = validation_scope(paths, "merge_group", False)
+        self.assertTrue(all(candidate[k] for k in ("native", "packages", "mac_package", "full", "mobile")))
+        self.assertFalse(candidate["docs_only"])
+        self.assertTrue(validation_scope(["app/ox-mobile/README.md"], "merge_group", False)["docs_only"])
+        self.assertTrue(validation_scope(["README.md", *paths], "merge_group", False)["full"])
 
     def test_native_code_and_its_fixtures_get_native_tests(self):
         for path in ("app/ox-host/src/engine.rs", "src/workers/jobs.rs",

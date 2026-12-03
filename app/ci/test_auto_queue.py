@@ -1,4 +1,4 @@
-"""auto-queue.sh queues only a labelled, reviewed pull request with nothing blocking."""
+"""auto-queue.sh queues only an explicitly requested, reviewed pull request with nothing blocking."""
 import json
 import os
 import stat
@@ -21,7 +21,8 @@ case "$*" in
     *enqueuePullRequest*) echo "$*" >> "$dir/calls"; exit 0 ;;
     *dequeuePullRequest*) echo "$*" >> "$dir/calls"; [ "$fail" = dequeue ] || rm -f "$dir/queued"; exit 0 ;;
     *mergeQueueEntry*) if [ -f "$dir/queued" ]; then echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":{"id":"entry"}}}}'; else echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":null}}}'; fi; exit 0 ;;
-    *"/actions/runs/123/jobs"*) if [ -f "$dir/scoped" ]; then echo '{"jobs":[{"name":"Check the release asset list","conclusion":"skipped"}]}'; exit 0; fi; echo '{"jobs":[{"name":"Check the release asset list","conclusion":"success"}]}'; exit 0 ;;
+    *"/actions/workflows/ci.yml/runs"*) cat "$dir/runs.json"; exit 0 ;;
+    *REMOVED_FROM_MERGE_QUEUE_EVENT*) cat "$dir/timeline.json"; exit 0 ;;
     *"pr merge"*|*"pr comment"*|*"--method"*) echo "$*" >> "$dir/calls"; exit 0 ;;
     *graphql*) file=threads.json ;;
     */comments*) file=comments.json ;;
@@ -55,13 +56,15 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
-               event=None, reason=None, queued=False, scoped=False):
+               event=None, reason=None, queued=False, consent=True, run_head=HEAD, latest_run_id=123, removed_at=None):
         base = {"node_id": "PR_38", "auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
-                "head": {"sha": HEAD, "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
+                "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         base.update(pull or {})
         if comments is None:
             comments = [{"user": BOT_USER, "body": summary(HEAD, "completed")}]
+        if consent:
+            comments = list(comments) + [{"user": {"login": "maintainer", "type": "User"}, "body": f"/queue {HEAD}"}]
         comments = [dict({"created_at": "2026-11-27T12:00:00Z", "updated_at": "2026-11-27T12:00:00Z"}, **c)
                     for c in comments]
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,8 +74,11 @@ class AutoQueue(unittest.TestCase):
             (tmp / "threads.json").write_text(json.dumps(
                 {"data": {"repository": {"pullRequest": {"reviewThreads": {
                     "pageInfo": {"hasNextPage": more_threads}, "nodes": threads or []}}}}}))
-            if scoped:
-                (tmp / "scoped").touch()
+            latest_run = {"id": latest_run_id, "event": "pull_request", "head_sha": run_head, "status": "completed",
+                          "head_repository": {"full_name": "o/r"}, "conclusion": "success", "path": ".github/workflows/ci.yml"}
+            (tmp / "runs.json").write_text(json.dumps({"workflow_runs": [latest_run]}))
+            nodes = [{"createdAt": removed_at}] if removed_at else []
+            (tmp / "timeline.json").write_text(json.dumps({"data": {"node": {"timelineItems": {"nodes": nodes}}}}))
             if queued:
                 (tmp / "queued").touch()
             if fail:
@@ -94,7 +100,7 @@ class AutoQueue(unittest.TestCase):
             calls = (tmp / "calls").read_text() if (tmp / "calls").exists() else ""
             return run.stdout.strip(), calls
 
-    def test_a_reviewed_labelled_pull_request_is_queued_at_the_commit_that_was_judged(self):
+    def test_a_reviewed_requested_pull_request_is_queued_at_the_commit_that_was_judged(self):
         out, calls = self.decide()
         self.assertIn("queue:", out)
         self.assertIn(f"sha={HEAD}", calls)
@@ -151,17 +157,16 @@ class AutoQueue(unittest.TestCase):
         }
         # The security review was already asked for, so that is not the hold.
         asked = {"user": {"login": "maintainer", "type": "User"},
-                 "body": f"@codex security review\n\nAsked for by the `full-ci` label, for commit {HEAD}."}
+                 "body": f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}."}
         for name, comments in cases.items():
             with self.subTest(name):
                 out, calls = self.decide(comments=comments + [asked])
                 self.assertIn("hold: no finished review", out)
                 self.assertIn("--disable-auto", calls)
 
-    def test_draft_unlabelled_foreign_and_closed_pull_requests_are_never_queued(self):
+    def test_draft_foreign_and_closed_pull_requests_are_never_queued(self):
         for name, pull, word in (
             ("draft", {"draft": True}, "hold: draft"),
-            ("no label", {"labels": []}, "hold: no full-ci label"),
             ("stacked on another branch",
              {"base": {"ref": "feat/first", "repo": {"default_branch": "main"}}}, "hold: targets feat/first"),
             ("another author", {"user": {"login": "someone"}}, "skip:"),
@@ -182,10 +187,10 @@ class AutoQueue(unittest.TestCase):
             out, calls = self.decide(comments=comments)
             self.assertIn("hold:", out)
             self.assertIn("pr comment", calls)
-            self.assertIn(f"@codex security review\n\nAsked for by the `full-ci` label, for commit {HEAD}.", calls)
+            self.assertIn(f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}.", calls)
             self.assertIn("--disable-auto", calls)
             asked = {"user": {"login": "maintainer", "type": "User"},
-                     "body": f"@codex security review\n\nAsked for by the `full-ci` label, for commit {HEAD}."}
+                     "body": f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}."}
             out, calls = self.decide(comments=comments + [asked])
             self.assertNotIn("pr comment", calls)
         # Someone else's comment is not the maintainer's request.
@@ -197,7 +202,7 @@ class AutoQueue(unittest.TestCase):
         # Codex answers the request with a review of the head commit and may
         # leave its security entry at an earlier commit (seen on #39).
         asked = {"user": {"login": "maintainer", "type": "User"},
-                 "body": f"@codex security review\n\nAsked for by the `full-ci` label, for commit {HEAD}."}
+                 "body": f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}."}
         asked["created_at"] = "2026-11-27T17:00:18Z"
         for state, updated, expected in (
                 ("running", "2026-11-27T17:00:33Z", "hold: no finished review"),
@@ -230,13 +235,13 @@ class AutoQueue(unittest.TestCase):
         self.assertIn("hold:", out)
         self.assertNotIn("--auto ", calls)
 
-    def test_no_security_review_is_requested_without_the_label_or_for_a_draft(self):
+    def test_no_security_review_is_requested_without_consent_or_for_a_draft(self):
         bare = [{"user": BOT_USER, "body": summary(HEAD, "completed", security=None)}]
-        for pull in ({"labels": []}, {"draft": True}):
-            out, calls = self.decide(pull=pull, comments=bare)
+        for consent, pull in ((False, {}), (True, {"draft": True})):
+            out, calls = self.decide(consent=consent, pull=pull, comments=bare)
             self.assertNotIn("pr comment", calls)
 
-    def test_a_labelled_pull_request_says_where_it_stands_in_one_comment(self):
+    def test_a_requested_pull_request_says_where_it_stands_in_one_comment(self):
         reviewed = {"user": BOT_USER, "body": summary(HEAD, "completed")}
         out, calls = self.decide(comments=[reviewed])
         self.assertIn("--method POST repos/o/r/issues/38/comments", calls)
@@ -250,9 +255,9 @@ class AutoQueue(unittest.TestCase):
         out, calls = self.decide(comments=[reviewed, mine], threads=[thread("**![P1 Badge](x)** leak")])
         self.assertIn("--method PATCH repos/o/r/issues/comments/77", calls)
         self.assertIn("**Not in line to merge:** 1 unresolved P0/P1 or security finding(s)", calls)
-        # A pull request without the label, or a draft, gets no comment.
-        for pull in ({"labels": []}, {"draft": True}):
-            out, calls = self.decide(pull=pull, comments=[reviewed])
+        # A pull request without consent, or a draft, gets no comment.
+        for consent, pull in ((False, {}), (True, {"draft": True})):
+            out, calls = self.decide(consent=consent, pull=pull, comments=[reviewed])
             self.assertNotIn("--method", calls)
 
     def test_a_stacked_pull_request_is_told_to_change_its_base(self):
@@ -269,10 +274,30 @@ class AutoQueue(unittest.TestCase):
         out, calls = self.decide(pull={"state": "closed"}, event="dequeued")
         self.assertEqual(calls, "")
 
-    def test_a_green_scoped_run_cannot_enqueue_before_full_checks_pass(self):
-        _, calls = self.decide(scoped=True)
+    def test_scoped_checks_and_consent_do_not_need_a_label(self):
+        _, calls = self.decide(pull={"labels": []})
+        self.assertIn("enqueuePullRequest", calls)
+
+    def test_scoped_checks_on_another_head_cannot_enqueue(self):
+        _, calls = self.decide(run_head="0" * 40)
         self.assertNotIn("enqueuePullRequest", calls)
         self.assertIn("--disable-auto", calls)
+
+    def test_previous_green_run_on_the_same_head_cannot_admit_its_replacement(self):
+        _, calls = self.decide(latest_run_id=124)
+        self.assertNotIn("enqueuePullRequest", calls)
+        self.assertIn("waiting for required checks", calls)
+
+    def test_only_fresh_exact_head_consent_from_maintainer_can_queue(self):
+        for login, sha in (("someone", HEAD), ("maintainer", "0" * 40)):
+            comments = [{"user": BOT_USER, "body": summary(HEAD, "completed")},
+                        {"user": {"login": login, "type": "User"}, "body": f"/queue {sha}"}]
+            _, calls = self.decide(consent=False, comments=comments)
+            self.assertNotIn("enqueuePullRequest", calls)
+        _, calls = self.decide(removed_at="2026-11-27T12:03:00Z")
+        self.assertNotIn("enqueuePullRequest", calls)
+        _, calls = self.decide(removed_at="2026-11-27T11:59:00Z")
+        self.assertIn("enqueuePullRequest", calls)
 
     def test_a_held_pr_is_removed_from_the_queue_and_reread(self):
         for fail in (None, "dequeue"):

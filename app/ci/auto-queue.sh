@@ -11,23 +11,23 @@
 # A pull request is queued when all of these hold:
 #   - it is open, not a draft, from this repository and from the maintainer;
 #   - it targets the default branch;
-#   - it carries the full-ci label;
+#   - the maintainer has requested /queue for the current head since any dequeue;
 #   - Codex has finished a code review of its current head commit;
 #   - a security review of that commit was asked for, and Codex's state shows
 #     none of that commit still running or with findings open;
 #   - no unresolved Codex review thread is marked P0 or P1, or carries a
 #     security review marker.
 # Otherwise auto-merge is turned off. The security review runs by itself only
-# when a pull request opens, so a labelled pull request gets one asked for,
+# when a pull request opens, so a requested head gets one asked for,
 # once per head commit, in a comment from the maintainer's token. A completed security entry for the current head is required.
 # Anything this script cannot read counts
 # as "not reviewed": a failed lookup or a change in the reviewer's comment
 # format stops automatic merges; it never lets one through.
 #
-# A labelled pull request always says where it stands: the script keeps one
+# A requested pull request always says where it stands: the script keeps one
 # comment on it with the current state and what, if anything, to do. When
 # GitHub removes a pull request from the merge queue the comment says so, and
-# this run does not put it back; the next push, label or review does.
+# this run does not put it back; a fresh /queue request for the reviewed head is required.
 set -euo pipefail
 number=${1:?pass the pull request number}
 repo=${GITHUB_REPOSITORY:?}
@@ -44,10 +44,11 @@ reviewer='chatgpt-codex-connector'
 # commit the merge request is bound to.
 decision=''
 head=''
+head_ref=''
 node=''
 request=''
 comments=''
-labelled=''
+intent=''
 decide() {
     local pr summary reviewed security asked threads blocking
     if ! pr="$(gh api "repos/${repo}/pulls/${number}")" || [ -z "${pr}" ]; then
@@ -58,16 +59,33 @@ decide() {
     if [ "$(jq -r '.head.repo.full_name' <<< "${pr}")" != "${repo}" ]; then decision="skip: from another repository"; return; fi
     node="$(jq -r .node_id <<< "${pr}")"
     head="$(jq -r '.head.sha' <<< "${pr}")"
+    head_ref="$(jq -r '.head.ref' <<< "${pr}")"
     if [ "$(jq -r '.draft' <<< "${pr}")" != false ]; then decision="hold: draft"; return; fi
-    if ! jq -e '.labels | map(.name) | index("full-ci")' <<< "${pr}" > /dev/null; then decision="hold: no full-ci label"; return; fi
-    labelled=yes
-
     # The reviewer keeps one summary comment with its state as escaped JSON.
     if ! comments="$(gh api --paginate "repos/${repo}/issues/${number}/comments" \
         --jq '.[] | {id: .id, login: .user.login, type: .user.type, body: .body, created: .created_at, updated: .updated_at}' |
         jq -s .)"; then
         comments=''
         decision="hold: could not read the comments"; return
+    fi
+    local consent removed_at
+    consent=$(jq -r --arg who "${maintainer}" --arg cmd "/queue ${head}" '
+        [.[] | select(.login == $who and .type == "User" and .body == $cmd and .created == .updated)
+         | .created] | max // empty' <<< "${comments}")
+    if [ -z "${consent}" ]; then
+        if jq -e --arg who "${maintainer}" 'any(.[]; .login == $who and (.body | startswith("/queue ")))' <<< "${comments}" >/dev/null; then
+            intent=yes
+        fi
+        decision="hold: awaiting /queue ${head} from the maintainer"; return
+    fi
+    intent=yes
+    if ! removed_at=$(gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{
+        timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{createdAt}}}}}}' |
+        jq -er '.data.node.timelineItems.nodes | if type == "array" then (last.createdAt // "") else error("missing timeline") end'); then
+        decision="hold: could not read the queue history"; return
+    fi
+    if [ -n "${removed_at}" ] && [[ "${consent}" < "${removed_at}" || "${consent}" == "${removed_at}" ]]; then
+        decision="hold: previous queue request expired after removal; send /queue ${head} to retry"; return
     fi
     # Only the default branch has required checks and the merge queue. A pull
     # request stacked on another branch would merge there at once, unchecked,
@@ -142,18 +160,23 @@ queue_entry() {
     gh api graphql -f id="${node}" -f query='query($id:ID!){node(id:$id){... on PullRequest{id mergeQueueEntry{id}}}}' |
         jq -er --arg id "${node}" '.data.node | select(.id == $id and has("mergeQueueEntry")) | .mergeQueueEntry.id // "none"'
 }
-full_checks_passed() {
+required_checks_passed() {
     local checks run
     checks=$(gh pr checks "${url}" --required --json name,bucket,link) || return 1
     run=$(jq -er 'select(all(.[]; .bucket == "pass" or .bucket == "skipping"))
         | [.[] | select(.name == "OX merge check" and .bucket == "pass")]
         | select(length == 1) | .[0].link | capture("/actions/runs/(?<id>[0-9]+)/jobs?/").id' <<< "${checks}") || return 1
-    # A green scoped run can still be visible just after adding full-ci.
-    gh api --paginate "repos/${repo}/actions/runs/${run}/jobs?per_page=100" |
-        jq -es 'any(.[].jobs[]; .name == "Check the release asset list" and .conclusion == "success")' >/dev/null
+    # The required check can still point to a green preflight while its
+    # replacement runs on the same commit. Only the latest PR run can admit it.
+    gh api --method GET "repos/${repo}/actions/workflows/ci.yml/runs" \
+        -f event=pull_request -f head_sha="${head}" -f branch="${head_ref}" -F per_page=1 |
+        jq -e --arg run "${run}" --arg head "${head}" --arg repo "${repo}" \
+            '.workflow_runs[0] | (.id | tostring) == $run and .event == "pull_request" and
+            .head_sha == $head and .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml"
+            and .status == "completed" and .conclusion == "success"' >/dev/null
 }
 if [[ "${decision}" == queue:* ]] && [ -z "${removed}" ]; then
-    if full_checks_passed; then
+    if required_checks_passed; then
         entry=$(queue_entry)
         if [ "${entry}" = none ]; then
             gh api graphql -f id="${node}" -f sha="${head}" -f query='mutation($id:ID!,$sha:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$sha}){mergeQueueEntry{id}}}' > /dev/null
@@ -185,13 +208,15 @@ fi
 marker='<!-- ox-auto-queue -->'
 status=''
 if [ -n "${removed}" ]; then
-    status="**${removed}.** The run that tested it on top of \`main\` is in this pull request's checks: read the failed job there. It goes back in line with the next push, or when \`full-ci\` is removed and added again."
-elif [ "${labelled}" = yes ]; then
+    status="**${removed}.** The run that tested it on top of \`main\` is in this pull request's checks: read the failed job there. After investigating the failed check, send a fresh \`/queue ${head}\` to retry this head."
+elif [ "${intent}" = yes ]; then
     case "${decision}" in
         queue:*) status="**In line to merge.** Commit ${head:0:7} is reviewed with nothing blocking; it has entered the merge queue." ;;
         *"not the default branch") status="**Not in line to merge:** this pull request ${decision#hold: }. Change its base to \`main\` first; see \"Stacked pull requests\" in \`AGENTS.md\`." ;;
         *"finding"*) status="**Not in line to merge:** ${decision#hold: }. Fix or answer each one, resolve its thread, then comment \`@codex review\`." ;;
         "hold: could not read"*) status="**Not in line to merge:** the merge check ${decision#hold: }. See the failed Auto queue run." ;;
+        *"/queue "*) status="**Awaiting merge consent.** ${decision#hold: }." ;;
+        *"waiting for required checks"*) status="**Not in line to merge yet:** ${decision#hold: }. CI completion updates this comment." ;;
         hold:*) status="**Not in line to merge yet:** ${decision#hold: }. Nothing to do; this updates when Codex has answered." ;;
     esac
 fi
@@ -212,7 +237,7 @@ fi
 if [ "${request}" = yes ]; then
     gh pr comment "${url}" --body "@codex security review
 
-Asked for by the \`full-ci\` label, for commit ${head}."
+Asked for by the maintainer’s queue request, for commit ${head}."
 fi
 # A lookup that failed is a fault someone should see, not a quiet hold.
 case "${decision}" in

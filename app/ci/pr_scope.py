@@ -7,14 +7,17 @@ from pathlib import Path
 
 
 def documentation_only(paths):
+    guides = {"app/ox-mobile/DESIGN.md", "app/ox-mobile/Verification.txt",
+              "app/ox-mobile/live-activity/VERIFICATION.md", "mobile-push-relay/CONTAINER.md",
+              "mobile-push-relay/RUNNING.md"}
     return bool(paths) and all(
-        path.endswith(".md") and ("/" not in path or path.startswith("docs/") or path.endswith("/README.md"))
+        path in guides or (path.endswith(".md") and ("/" not in path or path.startswith("docs/") or path.endswith("/README.md")))
         for path in paths
     )
 
 
-def changed_paths(base):
-    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"])
+def changed_paths(base, head="HEAD"):
+    raw = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head, "--"])
     return [os.fsdecode(path) for path in raw.split(b"\0") if path]
 
 
@@ -77,12 +80,54 @@ def lanes(paths, full_ci):
             "mobile": full_ci or touched(mobile)}
 
 
-if __name__ == "__main__":
-    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
-    full = os.environ.get("FULL_CI") == "true"
-    docs_only = documentation_only(paths) and not full
+def delivery_channels(paths):
+    """Distribution inputs, independent of which validation matrix was requested."""
+    channels = set()
+    for path in paths:
+        if documentation_only([path]):
+            continue
+        if path.startswith("app/ox-mobile/"):
+            relative = path.removeprefix("app/ox-mobile/")
+            android_only = ("android/*", "src/android_*.rs", "src/native_pairing.rs", "src/native_transcript.rs",
+                            "src/qr_decode.rs", "*android*.sh", "gradle-release.py", "tests/android_*")
+            if not any(fnmatchcase(relative, pattern) for pattern in android_only):
+                channels.add("testflight")
+        elif path == ".github/workflows/mobile.yml":
+            channels.add("testflight")
+        elif lanes([path], False)["mobile"] or path in ("app/ci/delivery.py", ".github/workflows/delivery-watch.yml"):
+            channels.update(("dev", "testflight"))
+        elif path.startswith(("src/", "tests/", "examples/", "app/ox-desktop/", "app/ox-host/",
+                              "app/ox-desk-probe/", "app/ci/", "app/tests/", "app/packaging/")) or path in (
+                                  "install.sh", "app/package.sh", "app/gate.toml"):
+            channels.add("dev")
+        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/")):
+            continue  # Independently deployed services.
+        else:
+            channels.update(("dev", "testflight"))
+    return channels
+
+
+def android_input(path):
+    if documentation_only([path]) or not lanes([path], False)["mobile"]:
+        return False
+    ios_only = ("app/ox-mobile/*.m", "app/ox-mobile/*.h", "app/ox-mobile/*.plist",
+                "app/ox-mobile/live-activity/*", "app/ox-mobile/*testflight*",
+                "app/ox-mobile/check-ios-launch.sh", "app/ox-mobile/ios_provisioning.py",
+                "app/ox-mobile/src/ios_*.rs")
+    return not any(fnmatchcase(path, pattern) for pattern in ios_only)
+
+
+def validation_scope(paths, event, full_ci):
+    docs_only = documentation_only(paths) and not full_ci
+    full = full_ci or (event == "merge_group" and not docs_only)
     flags = lanes([] if docs_only else paths, full)
     flags["docs_only"] = docs_only
+    return flags
+
+
+if __name__ == "__main__":
+    paths = changed_paths(os.environ.get("SCOPE_BASE") or "HEAD^1")
+    flags = validation_scope(paths, os.environ["GITHUB_EVENT_NAME"], os.environ.get("FULL_CI") == "true")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in flags.items():
             print(f"{key}={json.dumps(value)}", file=out)
