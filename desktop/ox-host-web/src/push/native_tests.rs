@@ -520,7 +520,10 @@ fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
     let (Notices::Delta(_, payloads), native) = notices_native(
         &frame(
             2,
-            json!([{"thread": "t", "token": token, "questions": [], "held_for_parent": false}]),
+            json!([{
+                "thread": "t", "token": token, "questions": [], "held_for_parent": false,
+                "choices": ["Allow once", "Deny"], "lock_screen": {"allow_once": 0, "deny": 1}
+            }]),
         ),
         None,
         &mut asks,
@@ -534,6 +537,13 @@ fn a_request_held_for_the_parent_is_announced_when_the_hold_lifts() {
     assert_eq!(
         native[0].reference,
         crate::approval_ref::ask_ref(&token).unwrap()
+    );
+    assert_eq!(
+        native[0].lock_screen,
+        Some(LockScreenDecisions {
+            allow_once: 0,
+            deny: 1
+        })
     );
     assert!(native[0].live());
 
