@@ -117,7 +117,9 @@ The delivery stores the kind. The dispatcher passes it only to the FCM adapter,
 which renders the fixed copy and data `{kind, session_ref, pairing_hint}` with
 no approval reference. APNs never receives a session kind. A typed kind for an
 APNs registration is `422 {"error":"kind_unavailable"}` before a delivery or
-an enqueue slot is created. This server slice does not change the host's
+an enqueue slot is created. `GET /v1/capabilities` reports whether this
+deployment can carry a session alert at all ([Capabilities](#capabilities));
+the host does not read it yet. This server slice does not change the host's
 enrollment, opt-in or capability surfaces.
 
 ## Durable event storage
@@ -391,15 +393,18 @@ host id: a body field named `hostId` is an unknown field and is refused.
 ### Endpoints
 
 Every request to one of these endpoints needs `Authorization: Bearer
-<credential>` and `Content-Type: application/json` (`charset=utf-8` is
-accepted). Any other path, and any query string, is `404` before the credential
-is read.
+<credential>`. The registration and notification endpoints also need
+`Content-Type: application/json` (`charset=utf-8` is accepted) and a bounded
+JSON body; `GET /v1/capabilities` takes no request body and ignores the request
+content type. Any other path, and any query string, is `404` before the
+credential is read.
 
 | Method | Path | Body | Success |
 | --- | --- | --- | --- |
 | `PUT` | `/v1/registrations` | `{"installationId","provider","routingToken"}` plus the optional envelope | `200 {"status":"registered"}` |
 | `DELETE` | `/v1/registrations` | `{"installationId"}` plus the optional envelope | `200 {"status":"revoked"}` or `{"status":"not_registered"}` |
 | `POST` | `/v1/notifications` | `{"installationId","eventRef","expiresAt"}` plus optional `kind` or `registrationVersion` | `202 {"status":"queued"}` or `{"status":"duplicate"}` |
+| `GET` | `/v1/capabilities` | none | `200 {"sessionAlerts":1}` or `{"sessionAlerts":0}` |
 
 `provider` is `apns` or `fcm`. A deployment creates adapters only for the
 providers it configured, so a registration (`PUT`) for the other
@@ -418,6 +423,27 @@ Native alerts include `registrationVersion`, the positive safe integer echoed
 by the last confirmed registration. The store checks it against the active
 registration in the enqueue transaction. A version mismatch returns
 `409 {"error":"stale"}` without adding a delivery or consuming enqueue capacity.
+
+### Capabilities
+
+`GET /v1/capabilities` answers one fixed object describing the deployment:
+
+```json
+{"sessionAlerts":1}
+```
+
+`sessionAlerts` is `1` when the deployment built the FCM adapter, and `0`
+otherwise. The value comes from the same provider set that narrows
+registration (`PushDispatcher.providers()`), so an APNs-only relay answers `0`
+and also refuses an FCM registration. A standalone `createHostApi` without a
+`providers` option keeps its default set of both and answers `1`. It reports a
+deployment fact for a host that wants to detect session alert support before
+offering it; it does not inspect a host, an installation or a credential, and
+every authenticated host gets the same answer. The response is
+`Cache-Control: no-store` and `Content-Type: application/json; charset=utf-8`,
+and carries no credential, host id, routing token or configuration detail.
+Only `GET` is accepted and the path must be exact. The route needs the bearer
+credential but no request body or content type.
 
 ### Ordered registration
 

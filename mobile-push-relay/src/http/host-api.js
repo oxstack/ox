@@ -19,9 +19,12 @@ export const MAX_BODY_BYTES_CEILING = 64 * 1024;
 /** How far ahead of the relay clock an approval may expire by default. */
 export const DEFAULT_MAX_NOTIFICATION_LIFETIME_MS = 10 * 60_000;
 
+const CAPABILITIES_PATH = '/v1/capabilities';
+
 const ROUTES = new Map([
   ['/v1/registrations', Object.freeze(['PUT', 'DELETE'])],
   ['/v1/notifications', Object.freeze(['POST'])],
+  [CAPABILITIES_PATH, Object.freeze(['GET'])],
 ]);
 
 const REGISTRATION_FIELDS = new Set([
@@ -64,10 +67,13 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *                                operationExpiresAt? }`
  * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }` with
  *   an optional `kind` for a typed FCM session alert
+ * - `GET /v1/capabilities`    no body
  *
- * Each requires `Authorization: Bearer <credential>` and
- * `Content-Type: application/json`. Bodies are bounded flat JSON objects with
- * exactly the fields the store takes, minus `hostId`.
+ * Each requires `Authorization: Bearer <credential>`. The registration and
+ * notification endpoints also require `Content-Type: application/json`, and
+ * their bodies are bounded flat JSON objects with exactly the fields the store
+ * takes, minus `hostId`. The capability read takes no body and no request
+ * content type.
  *
  * A registration request may carry the ordering envelope: `version` and
  * `operationExpiresAt` together or not at all. A versioned success echoes the
@@ -88,7 +94,8 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *   deployment can deliver. Defaults to both, which keeps a standalone handler
  *   compatible with a configuration that has both adapters. A registration
  *   for any other provider is refused with `422 provider_unavailable` before
- *   the store is touched.
+ *   the store is touched, and `GET /v1/capabilities` reports `sessionAlerts`
+ *   from this same set.
  * @param {number} [options.maxBodyBytes]
  * @param {number} [options.maxNotificationLifetimeMs]
  * @param {() => number} [options.now]
@@ -135,6 +142,16 @@ export function createHostApi({
         reject(request, response, 405, { error: 'method_not_allowed' }, {
           allow: methods.join(', '),
         });
+        return;
+      }
+
+      if (request.url === CAPABILITIES_PATH) {
+        // A deployment-wide read of what this relay can deliver, derived from
+        // the same provider set that narrows registration. It needs no request
+        // body or content type and answers no host-specific data. Drain any
+        // unexpected body so the connection can carry another request.
+        request.resume();
+        respond(response, 200, capabilitiesBody(supportedProviders));
         return;
       }
 
@@ -279,6 +296,16 @@ async function revoke(store, hostId, input) {
     status: 200,
     body: { status: result.status === 'revoked' ? 'revoked' : 'not_registered' },
   };
+}
+
+/**
+ * The fixed capability answer for this deployment. `sessionAlerts` is `1`
+ * exactly when an FCM adapter was configured, because a typed session alert is
+ * rendered and sent only by the FCM adapter. It is a deployment fact, not a
+ * probe of a host, an installation or a credential.
+ */
+function capabilitiesBody(providers) {
+  return { sessionAlerts: providers.has(Provider.FCM) ? 1 : 0 };
 }
 
 async function notify(store, hostId, input, now, lifetimeLimit) {
