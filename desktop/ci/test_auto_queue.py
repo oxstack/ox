@@ -23,6 +23,7 @@ case "$*" in
     *mergeQueueEntry*) if [ -f "$dir/queued" ]; then echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":{"id":"entry"}}}}'; else echo '{"data":{"node":{"id":"PR_38","mergeQueueEntry":null}}}'; fi; exit 0 ;;
     *"/actions/workflows/ci.yml/runs"*) cat "$dir/runs.json"; exit 0 ;;
     *REMOVED_FROM_MERGE_QUEUE_EVENT*) cat "$dir/timeline.json"; exit 0 ;;
+    *"pr ready"*) echo "$*" >> "$dir/calls"; [ "$fail" = ready ] && [ "$2 $4" != "ready --undo" ] && exit 1; exit 0 ;;
     *"pr merge"*|*"pr comment"*|*"--method"*) echo "$*" >> "$dir/calls"; exit 0 ;;
     *graphql*) file=threads.json ;;
     */comments*) file=comments.json ;;
@@ -192,14 +193,26 @@ class AutoQueue(unittest.TestCase):
             self.assertIn("pr comment", calls)
             self.assertIn(f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}.", calls)
             self.assertIn("--disable-auto", calls)
+            # The comment records the request; draft and ready again is what starts the review.
+            url = "https://github.com/o/r/pull/38"
+            self.assertLess(calls.index("pr comment"), calls.index(f"pr ready {url} --undo"))
+            self.assertIn(f"pr ready {url} --undo\npr ready {url}\n", calls)
             asked = {"user": {"login": "maintainer", "type": "User"},
                      "body": f"@codex security review\n\nAsked for by the maintainer’s queue request, for commit {HEAD}."}
             out, calls = self.decide(comments=comments + [asked])
             self.assertNotIn("pr comment", calls)
+            self.assertNotIn("pr ready", calls)
         # Someone else's comment is not the maintainer's request.
         asked["user"] = {"login": "someone", "type": "User"}
         out, calls = self.decide(comments=comments + [asked])
         self.assertIn("pr comment", calls)
+
+    def test_a_pull_request_left_as_a_draft_fails_the_run(self):
+        comments = [{"user": BOT_USER, "body": summary(HEAD, "completed", security=None)}]
+        out, calls = self.decide(comments=comments, fail="ready")
+        url = "https://github.com/o/r/pull/38"
+        self.assertEqual(calls.count(f"pr ready {url}\n"), 2)  # One retry, then a red run someone sees.
+        self.assertIn("could not be marked ready again", out)
 
     def test_an_ordinary_review_cannot_stand_in_for_security(self):
         # Codex answers the request with a review of the head commit and may

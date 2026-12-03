@@ -269,7 +269,9 @@ you call it done.
 - **Codex answers `@codex security review` with a review of the head
   commit**, posted as "Codex Review". The security row of its summary can
   stay at an earlier commit, and a finished security review with no findings
-  leaves its findings fields empty, not false.
+  leaves its findings fields empty, not false. Its security review starts
+  when a pull request opens or a draft is marked ready, not on a push, so
+  the merge gate makes a requested pull request a draft and ready again.
 - **Tests that share a binary share a process.** A test that depends on a
   file descriptor being closed can be broken by a sibling test that spawns a
   child at the same moment.

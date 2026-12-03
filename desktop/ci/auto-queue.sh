@@ -19,8 +19,10 @@
 #   - no unresolved Codex review thread is marked P0 or P1, or carries a
 #     security review marker.
 # Otherwise auto-merge is turned off. The security review runs by itself only
-# when a pull request opens, so a requested head gets one asked for,
-# once per head commit, in a comment from the maintainer's token. A completed security entry for the current head is required.
+# when a pull request opens or a draft is marked ready, so a requested head
+# gets one once per head commit: a comment from the maintainer's token records
+# the request, and the pull request is made a draft and ready again. A
+# completed security entry for the current head is required.
 # Anything this script cannot read counts
 # as "not reviewed": a failed lookup or a change in the reviewer's comment
 # format stops automatic merges; it never lets one through.
@@ -245,6 +247,17 @@ if [ "${request}" = yes ]; then
     gh pr comment "${url}" --body "@codex security review
 
 Asked for by the maintainer’s queue request, for commit ${head}."
+    # Codex answers that comment with a code review and leaves its security
+    # entry at an older commit. On 2026-12-03 three requested heads waited an
+    # hour on it. Marking a draft ready is what starts both reviews of the
+    # head: every pull request admitted that day carried that trigger, and
+    # #388 got both within two minutes of it. The comment above stops a later
+    # run from doing this twice for one head.
+    gh pr ready "${url}" --undo
+    if ! gh pr ready "${url}" && ! { sleep 5; gh pr ready "${url}"; }; then
+        echo "::error::#${number} was made a draft to start its security review and could not be marked ready again"
+        exit 1
+    fi
 fi
 # A lookup that failed is a fault someone should see, not a quiet hold.
 case "${decision}" in
