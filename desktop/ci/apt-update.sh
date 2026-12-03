@@ -17,8 +17,8 @@ if [ -f "$ubuntu" ]; then
     # while ports.ubuntu.com is syncing. Use one Ubuntu snapshot for both
     # update and install. Later refreshes on this runner keep that timestamp.
     if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${RUNNER_ARCH:-}" = ARM64 ]; then
-        stamp=$(date -u +%Y%m%dT%H%M%SZ)
         if grep -Eq "$ports" "$ubuntu"; then
+            stamp=$(date -u +%Y%m%dT%H%M%SZ)
             snapshot="https://snapshot.ubuntu.com/ubuntu/${stamp}/"
             sudo sed -Ei "s|${ports}|\\1${snapshot}\\2|" "$ubuntu"
         fi
@@ -49,7 +49,7 @@ if [ "$status" -eq 0 ]; then
     exit 0
 fi
 # Only the snapshot host answering 502/503/504 for this exact pin is transient.
-if ! grep -F -- "$snapshot" "$log" | grep -Eq '(^|[^0-9])50[234]([^0-9]|$)'; then
+if ! grep -F -- "$snapshot" "$log" | grep -Eq '[[:space:]]50[234][[:space:]]'; then
     exit "$status"
 fi
 
