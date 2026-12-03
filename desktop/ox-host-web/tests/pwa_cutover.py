@@ -113,7 +113,7 @@ def serve(port, state):
                 return self.reply(LEGACY_INDEX, "text/html; charset=utf-8")
             if path == "/mobile-migration.css" and state["cutover"]:
                 return self.reply(MIGRATION_STYLESHEET, "text/css")
-            if path in LEGACY_FILES:
+            if not state["cutover"] and path in LEGACY_FILES:
                 kind, body = LEGACY_FILES[path]
                 return self.reply(body, kind)
             self.send_error(404)
@@ -368,6 +368,7 @@ def run():
         assert js_async(
             "return (await navigator.serviceWorker.getRegistrations()).length;"
         ) == 0
+        assert js_async("return (await fetch('/app.js')).status;") == 404
         layout = js(
             """
             const link = document.querySelector("main a");
