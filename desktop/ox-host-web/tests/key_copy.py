@@ -16,7 +16,7 @@ def repo(path, origin):
 
 def receiver(d, stack):
     from native_client import certificate, session_host
-    from browser import Forward, ThreadedTCP, admin, managed_server, wait
+    from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
     root = d / "receiver"
     root.mkdir()
     home = root / "home"
@@ -104,7 +104,7 @@ def receiver(d, stack):
 
 
 def exercise(js, wait, invite, saved, receiver_state, source):
-    from browser import admin
+    from tailnet_fixture import admin
     def go(label):
         wait(lambda: js("""const btn = [...document.querySelectorAll('#settings button')]
             .find(b => b.textContent.trim() === arguments[0] && b.getClientRects().length && !b.disabled);
@@ -196,7 +196,7 @@ def exercise(js, wait, invite, saved, receiver_state, source):
 
 
 def worker_links(js, wait, state, source, restart, harness, source_env):
-    from browser import admin
+    from tailnet_fixture import admin
     # The source web service uses a mock engine in this fixture.
     source_id = (source / "host-id").read_text().strip()
     invite = admin(state, {"type": "worker_invitation", "login": "phone@example.test"})["pairing"]["url"]

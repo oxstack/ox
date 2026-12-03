@@ -16,7 +16,8 @@ from host_fixture import session_host
 from mixed_runtime_window import Window
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ox-host-web/tests"))
-from browser import admin, answer_from_phone, paired_browser, wait
+from browser import answer_from_phone, paired_browser
+from tailnet_fixture import admin, wait
 
 
 @contextmanager
