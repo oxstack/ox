@@ -214,6 +214,21 @@ pub(crate) fn parent_destination(
     })
 }
 
+/// Resolve the recorded lead using the paired host's paginated session history.
+pub(crate) fn discovered_lead(
+    scope: &Scope,
+    id: &str,
+    history: Vec<(Scope, SessionView)>,
+) -> Option<ThreadRow> {
+    history.into_iter().find_map(|(found, view)| {
+        if found != *scope || view.id != id || !view.capabilities.iter().any(|cap| cap == "open") {
+            return None;
+        }
+        ox_desk_core::store::replica::row(&view)
+            .filter(|row| row.id == id && row.cwd == scope.project)
+    })
+}
+
 /// Whether `session` (in `child_scope`) is a host-local worker or subagent of
 /// `(parent_scope, parent_id)`.
 pub(crate) fn is_host_child_of(
@@ -882,6 +897,52 @@ mod tests {
         let (rows, _) = build_tree(inputs, Sort::Recent, false, &FoldState::default());
         assert!(!rows.is_empty());
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_lead_outside_the_loaded_page_opens_from_its_exact_discovered_scope() {
+        use ox_desk_core::{
+            actions::Action,
+            store::{Profile, Store},
+        };
+        let lead = scope("/work/lead", Route::CODEX_SUBSCRIPTION);
+        let other = scope("/work/other", Route::CODEX_SUBSCRIPTION);
+        let saved = |project: &Scope| SessionView {
+            id: "lead".into(),
+            title: "older lead".into(),
+            parent: None,
+            status: "saved".into(),
+            updated_at: 1,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"row": {"id":"lead", "cwd":project.project, "modelProvider":"openai"}}),
+        };
+        let mut unavailable = saved(&lead);
+        unavailable.capabilities.clear();
+        let wrong = vec![
+            (other.clone(), saved(&other)),
+            (lead.clone(), saved(&other)),
+            (lead.clone(), unavailable),
+        ];
+        assert!(discovered_lead(&lead, "lead", wrong.clone()).is_none());
+        let mut history = wrong;
+        history.push((lead.clone(), saved(&lead)));
+        let row = discovered_lead(&lead, "lead", history).unwrap();
+        let mut store = Store::remote_client(
+            Profile {
+                project: lead.project,
+                route: lead.route,
+                provider: "openai".into(),
+            },
+            |action, _| {
+                assert!(matches!(action, Action::OpenCatalogRow(row) if row.id == "lead"));
+                Ok("request".into())
+            },
+        );
+        assert!(store.dispatch(Action::SelectThread("lead".into())).is_err());
+        store
+            .dispatch(Action::OpenCatalogRow(Box::new(row)))
+            .unwrap();
+        assert_eq!(store.selected(), Some("lead"));
     }
 
     #[test]
