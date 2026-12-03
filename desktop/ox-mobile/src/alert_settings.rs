@@ -72,11 +72,6 @@ pub(crate) struct Preferences {
     pub(crate) finished: bool,
     pub(crate) goal_reached: bool,
     pub(crate) failed: bool,
-    /// The optional per-phone opt-in for durable FCM session alerts. A host
-    /// that predates the key omits it; an explicit `false` means the host
-    /// supports the setting and this phone has it off.
-    #[serde(default)]
-    pub(crate) fcm_session_alerts: Option<bool>,
 }
 
 impl Default for Preferences {
@@ -88,7 +83,6 @@ impl Default for Preferences {
             finished: true,
             goal_reached: false,
             failed: true,
-            fcm_session_alerts: None,
         }
     }
 }
@@ -122,21 +116,119 @@ fn change_request(event: &'static str, value: bool) -> Value {
     json!({"action": "push_preferences", "change": {"event": event, "value": value}})
 }
 
-/// One signed preference change. Session alerts are a separate per-phone
-/// opt-in, not one of the per-kind [`Event`] switches.
+/// One signed per-kind preference change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     Event(Event, bool),
-    FcmSessionAlerts(bool),
 }
 
 impl Change {
     fn request(self) -> Value {
         match self {
             Self::Event(event, value) => change_request(event.key(), value),
-            Self::FcmSessionAlerts(value) => change_request("fcm_session_alerts", value),
         }
     }
+}
+
+/// The host's answer to `native_fcm_session_alerts`: whether this phone can
+/// enable typed session alerts right now, and the stored per-phone opt-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionAlertsReply {
+    pub(crate) support: bool,
+    pub(crate) enabled: bool,
+}
+
+/// What this phone knows about the host's typed session-alert setting.
+///
+/// An old host answers with an error, and an unsupported or transient answer
+/// is a definite "hide" until the next manual check. Only a supported answer
+/// shows the control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SessionAlerts {
+    #[default]
+    Unknown,
+    Unsupported,
+    Off,
+    On,
+}
+
+impl SessionAlerts {
+    pub(crate) fn from_read(reply: SessionAlertsReply) -> Self {
+        match (reply.support, reply.enabled) {
+            (true, false) => Self::Off,
+            (true, true) => Self::On,
+            (false, _) => Self::Unsupported,
+        }
+    }
+
+    /// Apply a successful change. An enable honours the host's refusal. An
+    /// explicit disable keeps the control available: the host stores it even
+    /// when it could not reach the relay, and the next manual check refreshes
+    /// the capability.
+    pub(crate) fn after_write(self, on: bool, reply: SessionAlertsReply) -> Self {
+        match (on, reply.support, reply.enabled) {
+            (true, true, true) => Self::On,
+            (true, false, _) => Self::Unsupported,
+            (false, _, false) => Self::Off,
+            _ => self,
+        }
+    }
+
+    /// Whether the host has the setting and the control belongs on the card.
+    pub(crate) fn supported(self) -> bool {
+        matches!(self, Self::Off | Self::On)
+    }
+
+    pub(crate) fn is_on(self) -> bool {
+        self == Self::On
+    }
+
+    /// A failed or not-yet-issued read may be tried again; an old host's
+    /// answer and a known setting may not, until a manual check.
+    pub(crate) fn needs_read(self) -> bool {
+        self == Self::Unknown
+    }
+}
+
+fn session_alerts_request(enabled: Option<bool>) -> Value {
+    match enabled {
+        Some(enabled) => json!({"action": "native_fcm_session_alerts", "enabled": enabled}),
+        None => json!({"action": "native_fcm_session_alerts"}),
+    }
+}
+
+fn parse_session_alerts(reply: &Value) -> io::Result<SessionAlertsReply> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        support: bool,
+        enabled: bool,
+    }
+
+    // Serde also decodes a struct from a sequence; the contract is one
+    // object with exactly these two booleans.
+    if !reply.is_object() {
+        return Err(io::Error::other(
+            "The host returned an unknown session alert setting.",
+        ));
+    }
+    let reply: Reply = serde_json::from_value(reply.clone())
+        .map_err(|_| io::Error::other("The host returned an unknown session alert setting."))?;
+    Ok(SessionAlertsReply {
+        support: reply.support,
+        enabled: reply.enabled,
+    })
+}
+
+/// Read or change the host's dedicated typed session-alert opt-in. An old
+/// host has no such action and answers with an error.
+pub(crate) fn session_alerts(
+    client: &PairedClient,
+    enabled: Option<bool>,
+) -> io::Result<SessionAlertsReply> {
+    parse_session_alerts(
+        &client::runtime()?.block_on(client.settings(session_alerts_request(enabled)))?,
+    )
 }
 
 fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
@@ -207,10 +299,6 @@ mod tests {
             Change::Event(Event::GoalReached, true).request(),
             json!({"action": "push_preferences", "change": {"event": "goal_reached", "value": true}})
         );
-        assert_eq!(
-            Change::FcmSessionAlerts(false).request(),
-            json!({"action": "push_preferences", "change": {"event": "fcm_session_alerts", "value": false}})
-        );
     }
 
     #[test]
@@ -238,30 +326,118 @@ mod tests {
     }
 
     #[test]
-    fn session_alerts_are_absent_on_an_old_host_and_an_explicit_false_is_supported() {
-        let old = parse_preferences(&json!({"preferences": {"enabled": true}})).unwrap();
-        assert_eq!(old.fcm_session_alerts, None);
-
-        let off =
-            parse_preferences(&json!({"preferences": {"fcm_session_alerts": false}})).unwrap();
-        assert_eq!(off.fcm_session_alerts, Some(false));
+    fn the_session_alert_request_is_explicit_and_has_no_device_field() {
         assert_eq!(
-            off,
-            Preferences {
-                fcm_session_alerts: Some(false),
-                ..Preferences::default()
+            session_alerts_request(None),
+            json!({"action": "native_fcm_session_alerts"})
+        );
+        assert_eq!(
+            session_alerts_request(Some(true)),
+            json!({"action": "native_fcm_session_alerts", "enabled": true})
+        );
+        assert_eq!(
+            session_alerts_request(Some(false)),
+            json!({"action": "native_fcm_session_alerts", "enabled": false})
+        );
+    }
+
+    #[test]
+    fn the_session_alert_reply_needs_both_exact_booleans() {
+        assert_eq!(
+            parse_session_alerts(&json!({"support": true, "enabled": false})).unwrap(),
+            SessionAlertsReply {
+                support: true,
+                enabled: false,
             }
         );
-
-        let on = parse_preferences(&json!({"preferences": {"fcm_session_alerts": true}})).unwrap();
-        assert_eq!(on.fcm_session_alerts, Some(true));
         assert_eq!(
-            on,
-            Preferences {
-                fcm_session_alerts: Some(true),
-                ..Preferences::default()
+            parse_session_alerts(&json!({"support": false, "enabled": true})).unwrap(),
+            SessionAlertsReply {
+                support: false,
+                enabled: true,
             }
         );
+        // An old host answers with its old preference shape, and anything
+        // that is not the exact capability object is refused.
+        for reply in [
+            json!({"preferences": {"fcm_session_alerts": true}}),
+            json!({"status": "disabled"}),
+            json!({"support": false}),
+            json!({"support": true, "enabled": "true"}),
+            json!({"support": true, "enabled": true, "extra": 1}),
+            json!([true, true]),
+            json!(null),
+        ] {
+            assert!(parse_session_alerts(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_read_hides_the_control_and_an_explicit_disable_keeps_it() {
+        assert_eq!(
+            SessionAlerts::from_read(SessionAlertsReply {
+                support: false,
+                enabled: false,
+            }),
+            SessionAlerts::Unsupported
+        );
+        assert_eq!(
+            SessionAlerts::from_read(SessionAlertsReply {
+                support: false,
+                enabled: true,
+            }),
+            SessionAlerts::Unsupported
+        );
+        assert_eq!(
+            SessionAlerts::from_read(SessionAlertsReply {
+                support: true,
+                enabled: false,
+            }),
+            SessionAlerts::Off
+        );
+        assert_eq!(
+            SessionAlerts::from_read(SessionAlertsReply {
+                support: true,
+                enabled: true,
+            }),
+            SessionAlerts::On
+        );
+
+        // A supported switch stays visible and off after disabling, even if
+        // the relay dropped away during the write.
+        assert_eq!(
+            SessionAlerts::On.after_write(
+                false,
+                SessionAlertsReply {
+                    support: false,
+                    enabled: false,
+                },
+            ),
+            SessionAlerts::Off
+        );
+        // Enabling is refused while unsupported.
+        assert_eq!(
+            SessionAlerts::Off.after_write(
+                true,
+                SessionAlertsReply {
+                    support: false,
+                    enabled: false,
+                },
+            ),
+            SessionAlerts::Unsupported
+        );
+        assert_eq!(
+            SessionAlerts::Off.after_write(
+                true,
+                SessionAlertsReply {
+                    support: true,
+                    enabled: true,
+                },
+            ),
+            SessionAlerts::On
+        );
+        assert!(SessionAlerts::Unknown.needs_read());
+        assert!(!SessionAlerts::Unsupported.needs_read());
     }
 
     #[test]

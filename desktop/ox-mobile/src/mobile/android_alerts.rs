@@ -14,16 +14,17 @@
 //! No Firebase registration, permission prompt or host request runs at
 //! import time. `Turn on` is the only path that asks Android for the
 //! notification permission, and registration follows only after that opt-in.
-//! The session-alert switch only changes the host's optional per-phone
-//! preference; it never enrolls, prompts or turns itself on.
+//! The session-alert switch changes the host's dedicated per-phone setting and
+//! is shown only when its signed capability read confirms delivery; it never
+//! enrolls, prompts or turns itself on.
 //! The Android event pump sends only enrollment controls here. A notification
 //! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button};
 use crate::approval_routing::{self, PairingHint};
 use crate::{
-    alert_settings::{self, Change},
-    android_alerts::{self, Attempt, HostStatus, Intent, Revocation, SessionAlerts},
+    alert_settings::{self, SessionAlerts},
+    android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
     arcade::{self, Palette, Tone},
 };
@@ -161,6 +162,9 @@ pub(super) struct Alerts {
     session_alerts_busy: bool,
     session_alerts_error: Option<&'static str>,
     session_alerts_task: Option<Task<()>>,
+    /// A manual check asked for a fresh capability read. It is kept until the
+    /// read can start, so a write already in flight is never replaced.
+    session_alerts_refresh: bool,
     error: Option<&'static str>,
     checks_remaining: u8,
     task: Option<Task<()>>,
@@ -567,6 +571,7 @@ impl Mobile {
         self.alerts.session_alerts_busy = false;
         self.alerts.session_alerts_error = None;
         self.alerts.session_alerts_task = None;
+        self.alerts.session_alerts_refresh = false;
         if on {
             // The new opt-in replaces any host revocation that was still
             // owed. An in-flight local unregistration is deliberately kept:
@@ -595,6 +600,10 @@ impl Mobile {
         if self.alerts.binding.as_deref() != Some(client.local_pairing_id()) {
             return;
         }
+        // A manual check refreshes the session-alert capability too. If a
+        // preference write is in flight, the read waits for it instead of
+        // replacing its completion.
+        self.alerts.session_alerts_refresh = true;
         if self.alerts.busy {
             self.refresh_android_permission();
             return;
@@ -604,9 +613,19 @@ impl Mobile {
         self.enroll_android(EnrollmentCommand::Status, window, cx);
     }
 
-    /// Read the host's optional session-alert opt-in once this host is a
-    /// confirmed FCM enrollment. The read is not polled: a failed read leaves
-    /// the control hidden until the user checks again.
+    /// Read the host's session-alert capability when a check asked for it, or
+    /// when this lifecycle has not read it yet. A read already in flight is
+    /// never replaced, so a manual check cannot discard an in-flight write.
+    fn refresh_session_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.alerts.session_alerts_refresh && !self.alerts.session_alerts.needs_read() {
+            return;
+        }
+        self.read_session_alerts(window, cx);
+    }
+
+    /// Read whether this host can deliver typed session alerts and its stored
+    /// opt-in. An old host, an unsupported relay or a transient failure hides
+    /// the control until the user checks again.
     fn read_session_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -615,18 +634,19 @@ impl Mobile {
         if self.alerts.binding.as_deref() != Some(binding.as_str())
             || self.alerts.busy
             || self.alerts.session_alerts_busy
-            || !self.alerts.session_alerts.needs_read()
             || !self.alerts.on
             || self.alerts.host != Some(HostStatus::Enabled)
         {
             return;
         }
+        self.alerts.session_alerts_refresh = false;
         let generation = self.alerts.generation;
         let request = next_session_alerts();
         self.alerts.session_alerts_request = request;
         self.alerts.session_alerts_busy = true;
         self.alerts.session_alerts_error = None;
-        let task = cx.background_spawn(async move { alert_settings::preferences(&client, None) });
+        let task =
+            cx.background_spawn(async move { alert_settings::session_alerts(&client, None) });
         self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, _, cx| {
@@ -643,10 +663,12 @@ impl Mobile {
                     return;
                 }
                 app.alerts.session_alerts_busy = false;
-                if let Ok(preferences) = result {
-                    app.alerts.session_alerts =
-                        SessionAlerts::from_reply(preferences.fcm_session_alerts);
-                }
+                app.alerts.session_alerts = match result {
+                    Ok(reply) => SessionAlerts::from_read(reply),
+                    // An old host rejects the action, and a transient failure
+                    // cannot promise delivery either: both hide the control.
+                    Err(_) => SessionAlerts::Unsupported,
+                };
                 cx.notify();
             });
         }));
@@ -675,12 +697,11 @@ impl Mobile {
         self.alerts.session_alerts_request = request;
         self.alerts.session_alerts_busy = true;
         self.alerts.session_alerts_error = None;
-        let task = cx.background_spawn(async move {
-            alert_settings::preferences(&client, Some(Change::FcmSessionAlerts(on)))
-        });
+        let task =
+            cx.background_spawn(async move { alert_settings::session_alerts(&client, Some(on)) });
         self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 if app.alerts.session_alerts_request != request
                     || app.alerts.generation != generation
                 {
@@ -695,9 +716,16 @@ impl Mobile {
                 }
                 app.alerts.session_alerts_busy = false;
                 match result {
-                    Ok(preferences) => {
-                        app.alerts.session_alerts =
-                            SessionAlerts::from_reply(preferences.fcm_session_alerts);
+                    Ok(reply) => {
+                        let next = app.alerts.session_alerts.after_write(on, reply);
+                        app.alerts.session_alerts = next;
+                        if on && !app.alerts.session_alerts.supported() {
+                            app.alerts.session_alerts_error =
+                                Some("This host cannot deliver session alerts right now.");
+                        }
+                        // A check pressed while this write was in flight is
+                        // served now rather than replacing the write.
+                        app.refresh_session_alerts(window, cx);
                     }
                     Err(_) => {
                         app.alerts.session_alerts_error =
@@ -941,9 +969,8 @@ impl Mobile {
                                 .alerts
                                 .permission
                                 .is_some_and(NotificationPermission::allows_alerts)
-                            && app.alerts.session_alerts.needs_read()
                         {
-                            app.read_session_alerts(window, cx);
+                            app.refresh_session_alerts(window, cx);
                         }
                     }
                     Err(error) => {
