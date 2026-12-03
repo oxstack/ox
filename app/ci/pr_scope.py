@@ -92,6 +92,12 @@ def delivery_channels(paths):
                             "src/qr_decode.rs", "*android*.sh", "gradle-release.py", "tests/android_*")
             if not any(fnmatchcase(relative, pattern) for pattern in android_only):
                 channels.add("testflight")
+        elif path.startswith("app/gpui-mobile/"):
+            # The vendored platform layer ships inside OX Mobile, like app/ox-mobile.
+            relative = path.removeprefix("app/gpui-mobile/")
+            android_only = ("src/android/*", "src/packages/*/android.rs", "example/android/*")
+            if not any(fnmatchcase(relative, pattern) for pattern in android_only):
+                channels.add("testflight")
         elif path == ".github/workflows/mobile.yml":
             channels.add("testflight")
         elif lanes([path], False)["mobile"] or path in ("app/ci/delivery.py", ".github/workflows/delivery-watch.yml"):
@@ -113,7 +119,7 @@ def android_input(path):
     ios_only = ("app/ox-mobile/*.m", "app/ox-mobile/*.h", "app/ox-mobile/*.plist",
                 "app/ox-mobile/live-activity/*", "app/ox-mobile/*testflight*",
                 "app/ox-mobile/check-ios-launch.sh", "app/ox-mobile/ios_provisioning.py",
-                "app/ox-mobile/src/ios_*.rs")
+                "app/ox-mobile/src/ios_*.rs", "app/gpui-mobile/src/ios/*", "app/gpui-mobile/src/packages/*/ios.rs")
     return not any(fnmatchcase(path, pattern) for pattern in ios_only)
 
 

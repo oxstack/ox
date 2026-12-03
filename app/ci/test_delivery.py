@@ -28,6 +28,12 @@ class DistributionInputs(unittest.TestCase):
             "app/new-shared-crate/src/lib.rs": {"dev", "testflight"},
             "app/packaging/macos-download.md": {"dev"},
             "new-toolchain.toml": {"dev", "testflight"},
+            "app/gpui-mobile/src/ios/window.rs": {"testflight"},
+            "app/gpui-mobile/src/lib.rs": {"testflight"},
+            "app/gpui-mobile/Cargo.toml": {"testflight"},
+            "app/gpui-mobile/src/android/jni.rs": set(),
+            "app/gpui-mobile/src/packages/clipboard/android.rs": set(),
+            "app/gpui-mobile/example/android/gradle/app/src/main/java/dev/gpui/mobile/GpuiClipboard.java": set(),
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
@@ -37,6 +43,10 @@ class DistributionInputs(unittest.TestCase):
         self.assertTrue(android_input("app/ox-host-protocol/src/lib.rs"))
         self.assertFalse(android_input("app/ox-mobile/Info.plist"))
         self.assertFalse(android_input("app/ox-mobile/DESIGN.md"))
+        self.assertTrue(android_input("app/gpui-mobile/src/android/jni.rs"))
+        self.assertTrue(android_input("app/gpui-mobile/src/lib.rs"))
+        self.assertFalse(android_input("app/gpui-mobile/src/ios/window.rs"))
+        self.assertFalse(android_input("app/gpui-mobile/src/packages/url_launcher/ios.rs"))
 
 
 class DeliveryPositions(unittest.TestCase):
