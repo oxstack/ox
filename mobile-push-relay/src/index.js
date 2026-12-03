@@ -16,7 +16,13 @@ export {
   TransportError,
 } from './errors.js';
 export { createRelayService } from './service.js';
-export { DeliveryState, EnqueueStatus, Provider, RelayStore } from './store/relay-store.js';
+export {
+  DeliveryKind,
+  DeliveryState,
+  EnqueueStatus,
+  Provider,
+  RelayStore,
+} from './store/relay-store.js';
 export {
   DEFAULT_MAX_FENCES_PER_HOST,
   MAX_OPERATION_LIFETIME_MS,

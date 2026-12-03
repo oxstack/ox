@@ -5,7 +5,7 @@
 //! observe identical semantics. It has no GPUI, socket or thread dependency:
 //! the caller keeps the connection, its reader loop and its reconnection policy.
 use crate::host_protocol::{
-    AskView, Change, Cursor, NotificationKind, Scope, ScopeState, SessionView,
+    ApprovalRef, AskView, Change, Cursor, NotificationKind, Scope, ScopeState, SessionView,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -36,6 +36,10 @@ pub struct NotificationNotice {
     pub title: String,
     pub kind: NotificationKind,
     pub goal_reached: bool,
+    /// What the alert is about, as the host wrote it; empty when it said nothing.
+    pub detail: String,
+    /// The approval this alert is about, as the host sent it with the change.
+    pub approval: Option<ApprovalRef>,
 }
 
 /// Decode a `Server::Snapshot` and emit its events in protocol order.
@@ -91,6 +95,8 @@ pub fn decode_delta<E>(
                 title,
                 event,
                 goal_reached,
+                detail,
+                approval,
             } => emit(LiveCatalogEvent::Notice(NotificationNotice {
                 cursor: cursor.clone(),
                 scope: scope.clone(),
@@ -98,6 +104,8 @@ pub fn decode_delta<E>(
                 title,
                 kind: event,
                 goal_reached,
+                detail,
+                approval,
             }))?,
             Change::Sessions { sessions } => {
                 emit(LiveCatalogEvent::Replace(scope.clone(), sessions))?
@@ -396,6 +404,8 @@ mod tests {
                 title: "Done".into(),
                 event: NotificationKind::Finished,
                 goal_reached: true,
+                detail: "All green".into(),
+                approval: None,
             }],
         );
         assert_eq!(
@@ -407,8 +417,39 @@ mod tests {
                 title: "Done".into(),
                 kind: NotificationKind::Finished,
                 goal_reached: true,
+                detail: "All green".into(),
+                approval: None,
             })]
         );
+    }
+
+    #[test]
+    fn delta_notification_passes_its_approval_reference_through_unchanged() {
+        use crate::{asks::LockScreenDecisions, runtime::RequestId};
+        let approval = ApprovalRef {
+            id: RequestId::Number(7),
+            decisions: LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+            reference: "r".repeat(43),
+        };
+        let events = collect_delta(
+            scope("/a"),
+            cursor(1),
+            vec![Change::Notification {
+                thread: "t".into(),
+                title: "Run".into(),
+                event: NotificationKind::Approval,
+                goal_reached: false,
+                detail: "Run cargo test".into(),
+                approval: Some(approval.clone()),
+            }],
+        );
+        let [LiveCatalogEvent::Notice(notice)] = events.as_slice() else {
+            panic!("expected one notice, got {events:?}");
+        };
+        assert_eq!(notice.approval, Some(approval));
     }
 
     #[test]

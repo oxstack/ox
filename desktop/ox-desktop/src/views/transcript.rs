@@ -530,6 +530,13 @@ impl Workbench {
                             .filter_map(|c| c.text.as_deref().or(c.path.as_deref()))
                             .collect::<Vec<_>>()
                             .join("\n");
+                        if let Some(message) = ox_desk_core::session_message::received(&text) {
+                            return frame
+                                .py_2()
+                                .child(small(p, message.from_label()))
+                                .child(div().child(message.text))
+                                .into_any_element();
+                        }
                         // A Claude handoff target's first turn carries the earlier
                         // conversation. Fold it under the handoff marker.
                         let mut carried = None;

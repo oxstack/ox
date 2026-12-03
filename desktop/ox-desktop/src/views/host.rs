@@ -2090,7 +2090,9 @@ impl Host {
     }
 
     fn navigate(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers != Modifiers::default() {
+        // Key events from the inline rename field also bubble through the list.
+        if !self.list_focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default()
+        {
             return;
         }
         if !self.fleet_tree.native {

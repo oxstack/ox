@@ -7,6 +7,8 @@ use crate::arcade::{
     runner::Runner,
     scene::{self, Scene},
 };
+#[cfg(target_os = "ios")]
+use crate::device_auth;
 use crate::host_details;
 #[cfg(target_os = "ios")]
 use crate::ios_composer;
@@ -15,7 +17,7 @@ use crate::ios_qr as qr;
 use crate::key_transfer;
 #[cfg(target_os = "android")]
 use crate::native_transcript;
-use crate::preferences::{self, Appearance, TextSize};
+use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
     catalog, catalog_rows, composer_mentions, destination_review, handoff, host_connection,
     keyboard_on_tap, move_destinations, move_open, move_status,
@@ -43,6 +45,7 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
+    switch::Switch,
     text::TextView,
 };
 use ox_desk_core::{
@@ -68,8 +71,6 @@ use std::{
     rc::Rc,
     time::Instant,
 };
-#[cfg(target_os = "ios")]
-use {crate::device_auth, gpui_component::switch::Switch};
 
 use crate::{
     devices,
@@ -399,6 +400,11 @@ pub(crate) struct Mobile {
     text_size_back: Screen,
     #[cfg(target_os = "android")]
     _text_scale_events: Task<()>,
+    /// This phone's own motion choice. It can reduce motion, never restore it
+    /// over the phone's accessibility setting.
+    reduce_motion: ReduceMotion,
+    // Read on the event loop. Android must call Java from the native stack.
+    phone_motion_allowed: Option<bool>,
     enter_key: EnterKey,
     enter_key_back: Screen,
     conversation_back: Screen,
@@ -634,6 +640,8 @@ impl Mobile {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
+        let reduce_motion = preferences::load_reduce_motion();
+        let phone_motion_allowed = arcade::phone_motion_allowed();
         let enter_key = preferences::load_enter_key();
         #[cfg(target_os = "android")]
         let text_scale_events = {
@@ -903,6 +911,8 @@ impl Mobile {
             text_size_back: Screen::Pair,
             #[cfg(target_os = "android")]
             _text_scale_events: text_scale_events,
+            reduce_motion,
+            phone_motion_allowed,
             enter_key,
             enter_key_back: Screen::Pair,
             conversation_back: Screen::Sessions,
@@ -1111,20 +1121,16 @@ impl Mobile {
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
-                #[cfg(target_os = "ios")]
-                if arcade::refresh_ios_motion(cx) {
-                    app.arcade_runner.update(cx, Runner::motion_changed);
-                }
                 #[cfg(target_os = "android")]
                 {
                     app.sync_android_text_size(cx);
                     if let Some(entry) = &app.native_transcript_entry {
                         native_transcript::set_entry(entry.ticket);
                     }
-                    if arcade::refresh_android_motion(cx) {
-                        app.arcade_runner.update(cx, Runner::motion_changed);
-                    }
                 }
+                app.phone_motion_allowed =
+                    arcade::phone_motion_allowed().or(app.phone_motion_allowed);
+                app.refresh_motion(cx);
                 app.sync_platform_appearance(cx);
                 app.recovery.activated();
                 cx.notify();
@@ -1439,15 +1445,19 @@ impl Mobile {
         };
         if matches!(event.kind, EventKind::Open) {
             if entry.open(event.request)
-                && let Some(transcript) = self
-                    .owner()
-                    .and_then(|thread| self.store()?.transcript(thread))
+                && let Some(owner) = self.owner()
+                && let Some(store) = self.store()
+                && let Some(transcript) = store.transcript(owner)
             {
+                let sent = store
+                    .session_mark(owner, "session_messages")
+                    .map(ox_desk_core::session_message::recorded)
+                    .unwrap_or_default();
                 window.blur(cx);
                 native_transcript::show(
                     event.ticket,
                     event.request,
-                    native_transcript::snapshot(transcript),
+                    native_transcript::snapshot(transcript, sent),
                 );
                 self.publish_native_transcript();
             }
@@ -6269,6 +6279,7 @@ impl Mobile {
         let display = arcade::card(palette)
             .child(self.text_size_button(cx))
             .child(self.appearance_button(cx))
+            .child(self.reduce_motion_setting("pair-reduce-motion", cx))
             .child(self.enter_key_button(cx))
             .child(
                 button("pair-input-test", "Input test")
@@ -6547,6 +6558,71 @@ impl Mobile {
         }))
     }
 
+    /// A switch whose on state means motion is reduced, either by this phone
+    /// or by the app's own choice. The phone's setting is authoritative, so
+    /// the switch cannot turn motion back on while it is active.
+    fn reduce_motion_setting(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let phone_reduces = self.phone_motion_allowed == Some(false);
+        let next = if self.reduce_motion.reduces() {
+            ReduceMotion::System
+        } else {
+            ReduceMotion::Reduced
+        };
+        div()
+            .id((id, 0_u32))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .when(!phone_reduces, |row| {
+                row.on_click(cx.listener(move |app, _, _, cx| app.set_reduce_motion(next, cx)))
+            })
+            .child(
+                Switch::new(id)
+                    .label("Reduce motion")
+                    .checked(self.reduce_motion.reduces() || phone_reduces)
+                    .disabled(phone_reduces)
+                    .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                        app.set_reduce_motion(next, cx);
+                    })),
+            )
+            .when(phone_reduces, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Reduced by this phone's accessibility setting."),
+                )
+            })
+    }
+
+    fn set_reduce_motion(&mut self, reduce_motion: ReduceMotion, cx: &mut Context<Self>) {
+        if self.reduce_motion == reduce_motion {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.reduce_motion = reduce_motion;
+        self.refresh_motion(cx);
+        self.error = preferences::save_reduce_motion(reduce_motion)
+            .err()
+            .map(|_| "Could not save the motion choice for the next launch.".into());
+        cx.notify();
+    }
+
+    fn motion_allowed(&self) -> bool {
+        self.reduce_motion
+            .motion_allowed(self.phone_motion_allowed)
+            .unwrap_or(false)
+    }
+
+    fn refresh_motion(&mut self, cx: &mut Context<Self>) {
+        if arcade::refresh_motion(cx, self.motion_allowed()) {
+            self.arcade_runner.update(cx, Runner::motion_changed);
+        }
+    }
+
     fn appearance_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         scroll("appearance")
@@ -6630,7 +6706,7 @@ impl Mobile {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
         ios_appearance::apply(self.appearance.ios_style_code());
-        arcade::apply_theme(cx, dark, self.resolved_font_px());
+        arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
         #[cfg(target_os = "android")]
         set_android_system_chrome(cx, dark);
     }
@@ -8294,6 +8370,7 @@ impl Mobile {
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
+            .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
             .child(
                 button("settings-input-test", "Input test")
@@ -9639,6 +9716,7 @@ impl Mobile {
         // Only the opened thread's signed detail projection is read, and only the
         // labels it already carries. A missing or malformed entry leaves the rest
         // of the conversation untouched.
+        let session_messages = owner.and_then(|id| store?.session_mark(id, "session_messages"));
         let memory_activity = owner.and_then(|id| {
             let labels = ox_desk_core::memory::recent_activity_labels(
                 store?.session_mark(id, "memory_activity")?,
@@ -9908,6 +9986,32 @@ impl Mobile {
             .min_h_0()
             .child(header_card)
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(session_messages, |view, messages| {
+                view.child(
+                    column()
+                        .id("sent-session-messages")
+                        .flex_shrink_0()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .gap(px(4.))
+                        .children(
+                            ox_desk_core::session_message::recorded(messages)
+                                .into_iter()
+                                .map(|message| {
+                                    arcade::card(palette)
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            message.to_label(),
+                                            cx,
+                                        ))
+                                        .child(
+                                            div().text_color(rgb(palette.fg)).child(message.text),
+                                        )
+                                }),
+                        ),
+                )
+            })
             .when(!self.recovery.in_progress(), |view| {
                 view.child(self.connection(&cx.entity(), window, cx))
             })
@@ -10631,6 +10735,17 @@ impl Mobile {
                         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
                         .collect::<Vec<_>>()
                         .join("\n");
+                    if let Some(message) = ox_desk_core::session_message::received(&text) {
+                        return arcade::card(palette)
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                message.from_label(),
+                                cx,
+                            ))
+                            .child(div().text_color(rgb(palette.fg)).child(message.text))
+                            .into_any_element();
+                    }
                     div()
                         .py(px(6.))
                         .child(
