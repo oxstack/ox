@@ -41,12 +41,46 @@ jobs:
           trap 'rm -f "$APPLE_KEY_FILE"' EXIT
           printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_KEY_FILE"
           unset APPLE_API_KEY_P8
-          python3 desktop/ci/delivery.py recheck
+          python3 desktop/ci/delivery.py recheck testflight
+
+  android-processing:
+    name: Recheck submitted Google Play bundles
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: android-release
+    outputs:
+      verified_sha: ${{ steps.check.outputs.verified_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          : "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:?Missing Google Play service account}"
+          umask 077
+          GOOGLE_PLAY_SERVICE_ACCOUNT_FILE="$(mktemp)"
+          export GOOGLE_PLAY_SERVICE_ACCOUNT_FILE
+          trap 'rm -f "$GOOGLE_PLAY_SERVICE_ACCOUNT_FILE"' EXIT
+          printf '%s\n' "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" > "$GOOGLE_PLAY_SERVICE_ACCOUNT_FILE"
+          unset GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+          python3 desktop/ci/delivery.py recheck android
 
   record:
-    name: Record confirmed TestFlight delivery
-    needs: processing
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.processing.outputs.verified_sha != '' }}
+    name: Record confirmed delivery
+    needs: [processing, android-processing]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.processing.outputs.verified_sha != '' || needs.android-processing.outputs.verified_sha != '') }}
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -56,9 +90,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 desktop/ci/delivery.py advance testflight "$VERIFIED_SHA"
+        if: needs.processing.outputs.verified_sha != ''
         env:
           GH_TOKEN: ${{ github.token }}
           VERIFIED_SHA: ${{ needs.processing.outputs.verified_sha }}
+      - run: python3 desktop/ci/delivery.py advance android "$VERIFIED_SHA"
+        if: needs.android-processing.outputs.verified_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_SHA: ${{ needs.android-processing.outputs.verified_sha }}
 
   age:
     name: Check oldest outstanding change by channel
@@ -66,7 +106,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    needs: [processing, record]
+    needs: [processing, android-processing, record]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     steps:

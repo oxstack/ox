@@ -12,8 +12,9 @@ from zipfile import ZipFile
 
 from pr_scope import android_input, changed_paths, delivery_channels
 
-CHANNELS = ("dev", "testflight")
-RECEIPT = "ox-testflight-submission"
+CHANNELS = ("dev", "testflight", "android")
+RECEIPTS = {"testflight": "ox-testflight-submission", "android": "ox-android-submission"}
+REJECTION_STATES = ("INVALID", "FAILED", "MISSING", "MISMATCH", "SUPERSEDED", "REJECTED")
 
 
 def git(*args):
@@ -76,15 +77,15 @@ def advance(channel, head):
     raise RuntimeError(f"concurrent updates to {ref} exhausted the retry")
 
 
-def mark_rejected(repo, sha, receipt_id, state):
+def mark_rejected(repo, channel, sha, receipt_id, state):
     # Re-running CI on the same SHA creates a new artifact ID for the new upload.
     subprocess.run(["gh", "api", "--silent", "--method", "POST", f"repos/{repo}/statuses/{sha}",
-                    "-f", "state=failure", "-f", f"context=delivery/testflight/{receipt_id}",
-                    "-f", f"description=App Store Connect reported {state}",
+                    "-f", "state=failure", "-f", f"context=delivery/{channel}/{receipt_id}",
+                    "-f", f"description={channel} delivery reported {state}",
                     "-f", f"target_url=https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"], check=True)
 
 
-def submissions(repo, position, head):
+def submissions(repo, channel, position, head):
     """Return trusted CI receipts in main history order, newest first."""
     if position and ancestor(head, position):
         return []
@@ -93,7 +94,7 @@ def submissions(repo, position, head):
     if not rank:
         return []
     lines = subprocess.check_output(["gh", "api", "--paginate",
-        f"repos/{repo}/actions/artifacts?name={RECEIPT}&per_page=100",
+        f"repos/{repo}/actions/artifacts?name={RECEIPTS[channel]}&per_page=100",
         "--jq", ".artifacts[] | select(.expired == false) | {id, workflow_run} | @json"], text=True)
     receipts = []
     rejections = {}
@@ -112,7 +113,7 @@ def submissions(repo, position, head):
                 statuses = subprocess.check_output(["gh", "api", "--paginate", f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                     "--jq", '.[] | select(.state == "failure") | .context'], text=True)
                 rejections[sha] = set(statuses.splitlines())
-            if f"delivery/testflight/{artifact['id']}" not in rejections[sha]:
+            if f"delivery/{channel}/{artifact['id']}" not in rejections[sha]:
                 receipts.append((sha, run["id"], artifact["id"]))
     return sorted(receipts, key=lambda r: (rank[r[0]], -r[1]))
 
@@ -120,15 +121,25 @@ def submissions(repo, position, head):
 def plan(repo, head, before):
     dev = remote_position("dev")
     ios = remote_position("testflight")
+    android_pos = remote_position("android")
     dev_due = not dev or bool(oldest_relevant("dev", dev, head))
     ios_due = not ios or bool(oldest_relevant("testflight", ios, head))
+    paths = changed_paths(before, head) if before and before.strip("0") else changed_paths(f"{head}^1", head)
+    android_build = any(android_input(path) for path in paths)
+    # The first Android delivery bootstraps the marker on the next change that
+    # needs an Android build. A missing marker alone does not make every main
+    # push, including a documentation-only one, look like outstanding work.
+    android_due = android_build if not android_pos else bool(oldest_relevant("android", android_pos, head))
     if ios_due:
-        receipts = submissions(repo, ios, head)
+        receipts = submissions(repo, "testflight", ios, head)
         if receipts:
             ios_due = bool(oldest_relevant("testflight", receipts[0][0], head))
-    paths = changed_paths(before, head) if before and before.strip("0") else changed_paths(f"{head}^1", head)
-    android = any(android_input(path) for path in paths)
-    return {"dev_due": dev_due, "testflight_due": ios_due, "android": android, "docs_only": not (dev_due or ios_due or android)}
+    if android_due:
+        receipts = submissions(repo, "android", android_pos, head)
+        if receipts:
+            android_due = bool(oldest_relevant("android", receipts[0][0], head))
+    return {"dev_due": dev_due, "testflight_due": ios_due, "android_due": android_due, "android": android_build,
+            "docs_only": not (dev_due or ios_due or android_build or android_due)}
 
 
 def landed_at(repo, sha):
@@ -150,6 +161,9 @@ def check_age(repo, head):
     for channel in CHANNELS:
         position = remote_position(channel)
         if not position:
+            if channel == "android":
+                print("android: no delivery marker yet; the first verified upload creates it")
+                continue
             print(f"::error::Missing verified baseline delivered/{channel}")
             stale = True
             continue
@@ -175,24 +189,71 @@ def submitted_build_number(repo, receipt_id):
     return number
 
 
-def recheck(repo, head):
-    pending = submissions(repo, remote_position("testflight"), head)
+def android_receipt(repo, receipt_id):
+    raw = subprocess.check_output(["gh", "api", f"repos/{repo}/actions/artifacts/{receipt_id}/zip"],
+                                  stderr=subprocess.DEVNULL)
+    with ZipFile(io.BytesIO(raw)) as archive:
+        receipt = json.loads(archive.read("android-submission.json"))
+    sha = receipt.get("sha")
+    code = receipt.get("version_code")
+    version_name = receipt.get("version_name")
+    uploaded_at = receipt.get("uploaded_at")
+    if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or isinstance(code, bool) or not isinstance(code, int) or code <= 0
+            or not isinstance(version_name, str) or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,127}", version_name)
+            or isinstance(uploaded_at, bool) or not isinstance(uploaded_at, int) or uploaded_at <= 0):
+        raise ValueError("Invalid Android delivery receipt")
+    return sha, code, version_name, uploaded_at
+
+
+def recheck(repo, head, channel):
+    channels = [channel]
     failed = False
-    for sha, _, receipt_id in pending:
-        number = submitted_build_number(repo, receipt_id)
-        args = [sys.executable, "desktop/ox-mobile/check-testflight-processing.py", "--json", "--build",
-                number, os.environ["APPLE_KEY_FILE"], os.environ["APPLE_API_KEY_ID"], os.environ["APPLE_API_ISSUER_ID"]]
-        check = subprocess.run(args, capture_output=True, text=True)
-        state = json.loads(check.stdout)["state"]
-        print(f"TestFlight build {number} for {sha}: {state}")
-        if state == "VALID" and check.returncode == 0:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                print(f"verified_sha={sha}", file=out)
-            break
-        if state in ("INVALID", "FAILED"):
-            failed = True
-            print(f"::error::TestFlight {state} for build {number} at {sha}")
-            mark_rejected(repo, sha, receipt_id, state)
+    for name in channels:
+        pending = submissions(repo, name, remote_position(name), head)
+        for sha, _, receipt_id in pending:
+            if name == "testflight":
+                number = submitted_build_number(repo, receipt_id)
+                args = [sys.executable, "desktop/ox-mobile/check-testflight-processing.py", "--json", "--build",
+                        number, os.environ["APPLE_KEY_FILE"], os.environ["APPLE_API_KEY_ID"],
+                        os.environ["APPLE_API_ISSUER_ID"]]
+                check = subprocess.run(args, capture_output=True, text=True)
+                state = json.loads(check.stdout)["state"]
+                print(f"TestFlight build {number} for {sha}: {state}")
+                if state == "VALID" and check.returncode == 0:
+                    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                        print(f"verified_sha={sha}", file=out)
+                    break
+                if state in ("INVALID", "FAILED"):
+                    failed = True
+                    print(f"::error::TestFlight {state} for build {number} at {sha}")
+                    mark_rejected(repo, name, sha, receipt_id, state)
+                continue
+            recorded, code, version_name, uploaded_at = android_receipt(repo, receipt_id)
+            if recorded != sha:
+                raise ValueError("Android receipt names another commit")
+            args = [sys.executable, "desktop/ox-mobile/play_bundle.py",
+                    "--service-account", os.environ["GOOGLE_PLAY_SERVICE_ACCOUNT_FILE"],
+                    "--version-code", str(code), "--version-name", version_name,
+                    "--track", "internal", "verify", "--uploaded-at", str(uploaded_at), "--json"]
+            check = subprocess.run(args, capture_output=True, text=True)
+            try:
+                state = json.loads(check.stdout).get("state", "UNAVAILABLE")
+            except json.JSONDecodeError:
+                state = "UNAVAILABLE"
+            print(f"Google Play version code {code} for {sha}: {state}")
+            if state == "DELIVERED" and check.returncode == 0:
+                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                    print(f"verified_sha={sha}", file=out)
+                break
+            if state in ("MISSING", "MISMATCH", "SUPERSEDED"):
+                failed = True
+                print(f"::error::Google Play {state} for version code {code} at {sha}")
+                mark_rejected(repo, name, sha, receipt_id, state)
+            elif check.returncode == 2:
+                failed = True
+                print(f"::error::Google Play rejected version code {code} at {sha}")
+                mark_rejected(repo, name, sha, receipt_id, "REJECTED")
     return int(failed)
 
 
@@ -201,23 +262,25 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan").add_argument("--before", required=True)
     commands.add_parser("age")
-    commands.add_parser("recheck")
+    recheck_parser = commands.add_parser("recheck")
+    recheck_parser.add_argument("channel", choices=("testflight", "android"))
     tag = commands.add_parser("advance")
     tag.add_argument("channel", choices=CHANNELS)
     tag.add_argument("sha")
     reject = commands.add_parser("reject")
+    reject.add_argument("channel", choices=CHANNELS)
     reject.add_argument("sha")
     reject.add_argument("receipt_id", type=int)
-    reject.add_argument("state", choices=("INVALID", "FAILED"))
+    reject.add_argument("state", choices=REJECTION_STATES)
     args = parser.parse_args()
     if args.command == "advance":
         advance(args.channel, args.sha)
     elif args.command == "reject":
-        mark_rejected(os.environ["GITHUB_REPOSITORY"], args.sha, args.receipt_id, args.state)
+        mark_rejected(os.environ["GITHUB_REPOSITORY"], args.channel, args.sha, args.receipt_id, args.state)
     elif args.command == "age":
         sys.exit(check_age(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD")))
     elif args.command == "recheck":
-        sys.exit(recheck(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD")))
+        sys.exit(recheck(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD"), args.channel))
     else:
         flags = plan(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD"), args.before)
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:

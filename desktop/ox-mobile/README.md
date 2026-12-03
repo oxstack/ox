@@ -471,6 +471,10 @@ Google Cloud, enable the Google Play Android Developer API, invite its address
 in **Play Console → Users and permissions**, and store its JSON key only in
 `android-release`. Do not generate a second Android signing key or move the
 existing one: the same fingerprint must remain the app's upload certificate.
+Set the repository variable `OX_ANDROID_PLAY_RELEASE` to `1` when those values
+are in place. Until it is set, `main` builds the Android artifacts when their
+inputs change but uploads nothing to Play. A manual CI run on `main` starts the
+first upload after the variable is set.
 
 The job uploads, commits, and then opens a fresh edit to read the `internal`
 track. It succeeds only when the exact version code and version name are on

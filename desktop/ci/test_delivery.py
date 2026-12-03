@@ -18,11 +18,11 @@ class DistributionInputs(unittest.TestCase):
         cases = {
             "src/main.rs": {"dev"},
             "desktop/ox-mobile/App.m": {"testflight"},
-            "desktop/ox-mobile/android/build.gradle": set(),
-            "desktop/ox-mobile/src/android_fcm.rs": set(),
-            "desktop/ox-host-protocol/src/lib.rs": {"dev", "testflight"},
-            "src/settings_protocol.rs": {"dev", "testflight"},
-            "desktop/Cargo.lock": {"dev", "testflight"},
+            "desktop/ox-mobile/android/build.gradle": {"android"},
+            "desktop/ox-mobile/src/android_fcm.rs": {"android"},
+            "desktop/ox-host-protocol/src/lib.rs": {"android", "dev", "testflight"},
+            "src/settings_protocol.rs": {"android", "dev", "testflight"},
+            "desktop/Cargo.lock": {"android", "dev", "testflight"},
             "desktop/ox-mobile/README.md": set(),
             "desktop/ox-mobile/DESIGN.md": set(),
             "desktop/new-shared-crate/src/lib.rs": {"dev", "testflight"},
@@ -103,6 +103,22 @@ class DeliveryPositions(unittest.TestCase):
         with patch.object(delivery, "submissions", return_value=[]):
             self.assertTrue(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
 
+    def test_android_receipt_avoids_a_second_upload_until_the_marker_moves(self):
+        delivery.advance("dev", self.shared)
+        delivery.advance("testflight", self.initial)
+        delivery.advance("android", self.initial)
+        with patch.object(delivery, "submissions", side_effect=lambda repo, channel, position, head: (
+                [(self.shared, 1, 201)] if channel == "android" else [])):
+            flags = delivery.plan("o/r", self.docs, self.shared)
+        self.assertFalse(flags["android_due"])
+        self.assertTrue(flags["testflight_due"])
+
+    def test_the_first_android_delivery_waits_for_an_android_change(self):
+        android = self.commit("desktop/ox-mobile/android/build.gradle")
+        with patch.object(delivery, "submissions", return_value=[]):
+            self.assertFalse(delivery.plan("o/r", self.docs, self.shared)["android_due"])
+            self.assertTrue(delivery.plan("o/r", android, self.docs)["android_due"])
+
     def test_rejected_receipt_allows_rebuild_and_replacement_on_same_sha_suppresses_it(self):
         delivery.advance("dev", self.shared)
         delivery.advance("testflight", self.initial)
@@ -139,10 +155,50 @@ class DeliveryPositions(unittest.TestCase):
                       patch.object(delivery, "submissions", return_value=[(self.shared, 1, 101)]),
                       patch.object(subprocess, "check_output", return_value=archive.getvalue()) as download,
                       patch.object(subprocess, "run", return_value=response), patch.object(delivery, "mark_rejected") as rejected):
-                    self.assertEqual(delivery.recheck("o/r", self.docs), int(state in {"INVALID", "FAILED"}))
+                    self.assertEqual(delivery.recheck("o/r", self.docs, "testflight"),
+                                     int(state in {"INVALID", "FAILED"}))
                 download.assert_called_once_with(["gh", "api", "repos/o/r/actions/artifacts/101/zip"], stderr=subprocess.DEVNULL)
                 if state in {"INVALID", "FAILED"}:
-                    rejected.assert_called_once_with("o/r", self.shared, 101, state)
+                    rejected.assert_called_once_with("o/r", "testflight", self.shared, 101, state)
                 else:
                     rejected.assert_not_called()
                 self.assertEqual(receipt.read_text(), f"verified_sha={self.shared}\n" if state == "VALID" else "")
+
+    def test_android_recheck_advances_only_for_the_exact_track_build(self):
+        receipt = self.checkout / "android-outputs"
+        env = {"GITHUB_OUTPUT": str(receipt), "GOOGLE_PLAY_SERVICE_ACCOUNT_FILE": "fixture.json"}
+        for state, status in (("DELIVERED", 0), ("PENDING", 1), ("MISSING", 2), ("SUPERSEDED", 2)):
+            with self.subTest(state=state):
+                receipt.write_text("")
+                response = subprocess.CompletedProcess([], status, json.dumps({"state": state}))
+                with (patch.dict(os.environ, env),
+                      patch.object(delivery, "remote_position", return_value=self.initial),
+                      patch.object(delivery, "submissions", side_effect=lambda repo, channel, position, head: (
+                          [(self.shared, 1, 201)] if channel == "android" else [])),
+                      patch.object(delivery, "android_receipt",
+                                   return_value=(self.shared, 40001, "0.1.1-dev.40", 1_000)),
+                      patch.object(subprocess, "run", return_value=response) as run,
+                      patch.object(delivery, "mark_rejected") as rejected):
+                    self.assertEqual(delivery.recheck("o/r", self.docs, "android"),
+                                     int(state in {"MISSING", "SUPERSEDED"}))
+                command = run.call_args.args[0]
+                self.assertIn("desktop/ox-mobile/play_bundle.py", command[1])
+                self.assertIn("--uploaded-at", command)
+                if state == "DELIVERED":
+                    self.assertEqual(receipt.read_text(), f"verified_sha={self.shared}\n")
+                    rejected.assert_not_called()
+                elif state in {"MISSING", "SUPERSEDED"}:
+                    rejected.assert_called_once_with("o/r", "android", self.shared, 201, state)
+                else:
+                    self.assertEqual(receipt.read_text(), "")
+                    rejected.assert_not_called()
+
+    def test_a_missing_android_marker_is_a_notice_not_an_age_error(self):
+        output = io.StringIO()
+        with (patch.object(delivery, "remote_position", side_effect=lambda channel: (
+                  None if channel == "android" else self.shared)),
+              patch.object(delivery, "landed_at", return_value=1),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(delivery.check_age("o/r", self.initial), 0)
+        self.assertIn("no delivery marker yet", output.getvalue())
+        self.assertNotIn("::error::Missing verified baseline delivered/android", output.getvalue())

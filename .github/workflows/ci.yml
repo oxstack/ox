@@ -74,6 +74,7 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
       dev_due: ${{ steps.delivery.outputs.dev_due }}
       testflight_due: ${{ steps.delivery.outputs.testflight_due }}
+      android_due: ${{ steps.delivery.outputs.android_due }}
       android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -894,13 +895,16 @@ jobs:
     needs: version
     if: >-
       needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
+      (needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1') ||
       needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
     with:
-      build_android: ${{ needs.version.outputs.android != 'false' }}
+      build_android: ${{ needs.version.outputs.android != 'false' || ((needs.version.outputs.android_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')) && vars.OX_ANDROID_PLAY_RELEASE == '1') }}
       build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
       deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+      deliver_android: ${{ (needs.version.outputs.android_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')) && vars.OX_ANDROID_PLAY_RELEASE == '1' }}
+      build_version: ${{ needs.version.outputs.version }}
 
   testflight-position:
     name: Record TestFlight processing result
@@ -922,11 +926,37 @@ jobs:
           persist-credentials: false
       - run: python3 desktop/ci/delivery.py advance testflight "$GITHUB_SHA"
         if: needs.mobile.outputs.processing == 'VALID'
-      - run: python3 desktop/ci/delivery.py reject "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+      - run: python3 desktop/ci/delivery.py reject testflight "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
         if: needs.mobile.outputs.processing == 'INVALID' || needs.mobile.outputs.processing == 'FAILED'
         env:
           RECEIPT_ID: ${{ needs.mobile.outputs.receipt_id }}
           STATE: ${{ needs.mobile.outputs.processing }}
+
+  android-position:
+    name: Record Google Play delivery result
+    needs: mobile
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      contains(fromJSON('["DELIVERED","REJECTED"]'), needs.mobile.outputs.android_state)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 desktop/ci/delivery.py advance android "$GITHUB_SHA"
+        if: needs.mobile.outputs.android_state == 'DELIVERED'
+      - run: python3 desktop/ci/delivery.py reject android "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+        if: needs.mobile.outputs.android_state == 'REJECTED'
+        env:
+          RECEIPT_ID: ${{ needs.mobile.outputs.android_receipt_id }}
+          STATE: REJECTED
 
   # The publish jobs run for the first time on main or a tag. This runs their
   # asset check on full-ci PRs and integrated code candidates, which build the

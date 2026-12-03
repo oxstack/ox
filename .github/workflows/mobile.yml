@@ -280,7 +280,7 @@ jobs:
           compression-level: 0
       - name: Build the unsigned Android app bundle for Google Play
         if: >-
-          inputs.deliver_android && github.ref == 'refs/heads/main' &&
+          inputs.deliver_android && vars.OX_ANDROID_PLAY_RELEASE == '1' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           OX_ANDROID_RELEASE_VARIANT: ${{ vars.OX_ANDROID_RELEASE_VARIANT }}
@@ -333,7 +333,7 @@ jobs:
       - name: Upload the unsigned Android app bundle
         id: unsigned_bundle_artifact
         if: >-
-          inputs.deliver_android && github.ref == 'refs/heads/main' &&
+          inputs.deliver_android && vars.OX_ANDROID_PLAY_RELEASE == '1' && github.ref == 'refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -412,7 +412,7 @@ jobs:
     name: Sign and deliver the Android bundle to Google Play
     needs: android
     if: >-
-      inputs.deliver_android && github.ref == 'refs/heads/main' &&
+      inputs.deliver_android && vars.OX_ANDROID_PLAY_RELEASE == '1' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     # Same release credential environment as the APK signer. The upload key is
     # the existing release key; no job creates, exports or moves key material.
