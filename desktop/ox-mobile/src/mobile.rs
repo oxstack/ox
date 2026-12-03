@@ -406,6 +406,7 @@ pub(crate) struct Mobile {
     /// This phone's own motion choice. It can reduce motion, never restore it
     /// over the phone's accessibility setting.
     reduce_motion: ReduceMotion,
+    confirm_host_removal: preferences::ConfirmHostRemoval,
     // Read on the event loop. Android must call Java from the native stack.
     phone_motion_allowed: Option<bool>,
     enter_key: EnterKey,
@@ -647,6 +648,7 @@ impl Mobile {
         let appearance = preferences::load_appearance();
         let text_size = preferences::load_text_size();
         let reduce_motion = preferences::load_reduce_motion();
+        let confirm_host_removal = preferences::load_confirm_host_removal();
         let phone_motion_allowed = arcade::phone_motion_allowed();
         let enter_key = preferences::load_enter_key();
         #[cfg(target_os = "android")]
@@ -918,6 +920,7 @@ impl Mobile {
             #[cfg(target_os = "android")]
             _text_scale_events: text_scale_events,
             reduce_motion,
+            confirm_host_removal,
             phone_motion_allowed,
             enter_key,
             enter_key_back: Screen::Pair,
@@ -6639,6 +6642,25 @@ impl Mobile {
             })
     }
 
+    fn set_confirm_host_removal(
+        &mut self,
+        choice: preferences::ConfirmHostRemoval,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm_host_removal == choice {
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.confirm_host_removal = choice;
+        if !choice.confirms() {
+            self.settings_ui.remove_paired_host.cancel();
+        }
+        self.error = preferences::save_confirm_host_removal(choice)
+            .err()
+            .map(|_| "Could not save the confirmation choice for the next launch.".into());
+        cx.notify();
+    }
+
     fn set_reduce_motion(&mut self, reduce_motion: ReduceMotion, cx: &mut Context<Self>) {
         if self.reduce_motion == reduce_motion {
             return;
@@ -8221,7 +8243,39 @@ impl Mobile {
         #[cfg(not(target_os = "ios"))]
         let security_controls: Option<AnyElement> = None;
 
-        let danger_card = if self.settings_ui.remove_paired_host.is_armed() {
+        let confirm_removal = self.confirm_host_removal.confirms();
+        let next_confirm = if confirm_removal {
+            preferences::ConfirmHostRemoval::Immediate
+        } else {
+            preferences::ConfirmHostRemoval::Confirm
+        };
+        let confirm_removal_row = arcade::card(palette).child(
+            div()
+                .id(("confirm-remove-host-row", 0_u32))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.set_confirm_host_removal(next_confirm, cx);
+                }))
+                .child(
+                    Switch::new("confirm-remove-host")
+                        .label("Confirm before removing a paired host")
+                        .checked(confirm_removal)
+                        .on_change(cx.listener(move |app, _: &bool, _, cx| {
+                            app.set_confirm_host_removal(next_confirm, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child("Turn off to remove a paired host and its drafts in one tap."),
+                ),
+        );
+        let danger_card = if confirm_removal && self.settings_ui.remove_paired_host.is_armed() {
             arcade::card(palette)
                 .border_color(rgb(palette.error))
                 .child(arcade::banner(
@@ -8267,10 +8321,14 @@ impl Mobile {
                         .w_full()
                         .danger()
                         .disabled(busy)
-                        .on_click(cx.listener(|app, _, _, cx| {
+                        .on_click(cx.listener(|app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                            app.settings_ui.remove_paired_host.arm();
-                            cx.notify();
+                            if app.confirm_host_removal.confirms() {
+                                app.settings_ui.remove_paired_host.arm();
+                                cx.notify();
+                            } else {
+                                app.forget(window, cx);
+                            }
                         })),
                 )
         };
@@ -8320,6 +8378,7 @@ impl Mobile {
         }
         view.child(arcade::section_rule(palette, "ADVANCED", cx))
             .child(advanced)
+            .child(confirm_removal_row)
             .child(danger_card)
     }
 

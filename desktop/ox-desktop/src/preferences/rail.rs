@@ -215,6 +215,17 @@ pub(super) fn settings_save_pill(
     }
 }
 
+pub(super) fn form_input(
+    editor: &Entity<gpui_component::input::InputState>,
+    disabled: bool,
+) -> Div {
+    div()
+        .h(px(crate::kit::CONTROL_HEIGHT))
+        .rounded(px(CONTROL_RADIUS))
+        .overflow_hidden()
+        .child(gpui_component::input::Input::new(editor).disabled(disabled))
+}
+
 pub(super) fn rail_heading(p: Palette, title: &'static str) -> Div {
     crate::kit::row()
         .flex_shrink_0()

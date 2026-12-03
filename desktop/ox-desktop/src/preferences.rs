@@ -977,16 +977,22 @@ impl Preferences {
                         && matches!(provider.edit(cx), Ok(None)),
                     cx.listener(move |s, _, _, cx| s.test_provider(i, cx)),
                 )));
+            let saving = self.saving;
             match self.section {
                 Section::Connection => {
                     view = view
-                        .child(input_row("Provider ID", &provider.id, p))
-                        .child(provider.fields.render(CONNECTION, "provider", p, cx))
+                        .child(input_row("Provider ID", &provider.id, saving, p))
+                        .child(
+                            provider
+                                .fields
+                                .render(CONNECTION, "provider", saving, p, cx),
+                        )
                 }
                 Section::Options => {
                     view = view.child(provider.fields.render(
                         provider.wire_fields(cx),
                         "adapter",
+                        saving,
                         p,
                         cx,
                     ))
@@ -1007,13 +1013,13 @@ impl Preferences {
                                     cx.notify()
                                 }),
                             ))
-                            .child(model.render(MODEL, "model", p, cx))
+                            .child(model.render(MODEL, "model", saving, p, cx))
                             .child(div().child(crate::kit::button(
                                 p,
                                 "remove-model",
                                 "Remove model from draft",
                                 false,
-                                true,
+                                !saving,
                                 cx.listener(move |s, _, _, cx| {
                                     if let Some(r) = s.registry.as_mut() {
                                         r.providers[i].models.remove(m);
@@ -1446,7 +1452,7 @@ impl Preferences {
     }
 }
 
-fn input_row(label: &'static str, input: &Entity<InputState>, p: Palette) -> Div {
+fn input_row(label: &'static str, input: &Entity<InputState>, disabled: bool, p: Palette) -> Div {
     div()
         .flex()
         .items_center()
@@ -1459,7 +1465,12 @@ fn input_row(label: &'static str, input: &Entity<InputState>, p: Palette) -> Div
                 .text_color(rgb(p.muted))
                 .child(label),
         )
-        .child(div().flex_1().min_w_0().child(crate::kit::input(input)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(rail::form_input(input, disabled)),
+        )
 }
 impl Preferences {
     /// Test-facing state of the open settings page for the desk stats probe.
@@ -1638,7 +1649,7 @@ impl Preferences {
                         .child(div().text_size(p.text(Step::Title)).child("Web search"));
                     if let Some(registry) = &self.registry {
                         view = view
-                            .child(registry.search.render(SEARCH, "brave", p, cx))
+                            .child(registry.search.render(SEARCH, "brave", self.saving, p, cx))
                             .child(div().child(crate::kit::button(
                                 p,
                                 "save-search",
@@ -1659,8 +1670,8 @@ impl Preferences {
                                     .text_size(p.text(Step::Title))
                                     .child(format!("Legacy · {}", l.id)),
                             )
-                            .child(input_row("Default model", &l.model, p))
-                            .child(l.fields.render(LEGACY, "legacy", p, cx))
+                            .child(input_row("Default model", &l.model, self.saving, p))
+                            .child(l.fields.render(LEGACY, "legacy", self.saving, p, cx))
                             .child(div().child(crate::kit::button(
                                 p,
                                 "save-legacy",
