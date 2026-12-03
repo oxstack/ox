@@ -19,26 +19,6 @@ profile=${OX_TEST_CARGO_PROFILE:-dev}
 if [[ "$profile" == dev ]]; then profile=debug; fi
 harness=$(desktop/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
 
-# Locate the CLI from OX_TEST_OX_BIN (CI's prebuilt or packaged copy) and build
-# the workspace binary only when it is absent. The browser fixture's key-copy
-# controls also run it, so both groups resolve it before either fixture starts.
-prepare_cli() {
-    export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/desktop/target/$profile/ox}"
-    if [[ ! -x "$OX_TEST_SETTINGS_OX" ]]; then
-        cargo build --locked --manifest-path Cargo.toml --bin ox --profile "${OX_TEST_CARGO_PROFILE:-dev}"
-        export OX_TEST_SETTINGS_OX="$root/target/$profile/ox"
-    fi
-}
-
-# Locate the host from OX_TEST_HOST_BIN (CI's packaged copy) and build it only
-# when that variable is unset.
-prepare_host() {
-    host="${OX_TEST_HOST_BIN:-$root/desktop/target/$profile/ox-host}"
-    if [[ -z "${OX_TEST_HOST_BIN:-}" ]]; then
-        cargo build --locked --manifest-path desktop/Cargo.toml --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host
-    fi
-}
-
 if [[ "$mode" != browser ]]; then
     # The unit tests, in the package directory, where cargo test runs them.
     (cd desktop/ox-host-web && "$harness")
@@ -48,8 +28,16 @@ if [[ "$mode" != native ]]; then
         --module esnext --moduleResolution bundler desktop/ox-host-web/assets/{wire,model}.js
     node --test desktop/ox-host-web/tests/*.test.mjs
 fi
-prepare_cli
-prepare_host
+# Both fixtures use the CLI and the host, including the browser key-copy checks.
+export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/desktop/target/$profile/ox}"
+if [[ ! -x "$OX_TEST_SETTINGS_OX" ]]; then
+    cargo build --locked --manifest-path Cargo.toml --bin ox --profile "${OX_TEST_CARGO_PROFILE:-dev}"
+    export OX_TEST_SETTINGS_OX="$root/target/$profile/ox"
+fi
+host="${OX_TEST_HOST_BIN:-$root/desktop/target/$profile/ox-host}"
+if [[ -z "${OX_TEST_HOST_BIN:-}" ]]; then
+    cargo build --locked --manifest-path desktop/Cargo.toml --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host
+fi
 # linked_workers.py is reached only from the Chromium fixture's key-copy controls.
 if [[ "$mode" != native && -n "${CODEOX_TEST_CODEX_BIN:-}" ]]; then
     OX_TEST_PARENT_HARNESS=$(desktop/ci/test-bin.sh ox-host --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host --bin ox-host)
