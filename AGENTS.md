@@ -156,7 +156,9 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
 2. From the checked-out PR branch, use the maintainer account to post a
    single-line command. Automatic admission handles that account's PRs from
    branches in this repository. You can request several independent PRs
-   while their scoped checks run.
+   while their scoped checks run. A Claude Code cloud session's comment
+   carries a signature it cannot omit; the command counts with exactly that
+   signature after it, and with no other text.
 
    ```sh
    head_sha=$(gh pr view --json headRefOid --jq .headRefOid) &&
