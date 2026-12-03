@@ -156,7 +156,9 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
 2. From the checked-out PR branch, use the maintainer account to post a
    single-line command. Automatic admission handles that account's PRs from
    branches in this repository. You can request several independent PRs
-   while their scoped checks run.
+   while their scoped checks run. A Claude Code cloud session's comment
+   carries a signature it cannot omit; the command counts with exactly that
+   signature after it, and with no other text.
 
    ```sh
    head_sha=$(gh pr view --json headRefOid --jq .headRefOid) &&
@@ -175,7 +177,8 @@ heads. Use a [stack](#stacked-pull-requests) when B needs code from A to work.
    Compare the failure with the PR run to see whether it came from the PR
    itself or its interaction with earlier changes. GitHub rebuilds affected
    candidates on the surviving base. A new push or an explicit queue
-   removal expires the old request. After resolving the cause, post a fresh
+   removal expires the old request. The merge gate's own removal of a
+   pull request it is holding does not: it returns when the hold clears. After resolving the cause, post a fresh
    command for the current head. [Queue timing and verification](docs/verification.md#how-releases-are-published)
 
 ## Stacked pull requests
@@ -243,6 +246,11 @@ you call it done.
   into its base at once and reach nobody. See "Stacked pull requests".
 - **A platform a pull request skips is a platform it can break.** Linux ARM
   and macOS Intel run on every integrated code candidate, full PR diagnostic and main release.
+- **An outside download in a merge candidate fails every candidate behind it.**
+  On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
+  queue runs, none caused by its pull request. Stock clients install through
+  `desktop/ci/npm.sh`, which reads the downloads `main` saved today or
+  yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
@@ -267,7 +275,9 @@ you call it done.
 - **Codex answers `@codex security review` with a review of the head
   commit**, posted as "Codex Review". The security row of its summary can
   stay at an earlier commit, and a finished security review with no findings
-  leaves its findings fields empty, not false.
+  leaves its findings fields empty, not false. Its security review starts
+  when a pull request opens or a draft is marked ready, not on a push, so
+  the merge gate makes a requested pull request a draft and ready again.
 - **Tests that share a binary share a process.** A test that depends on a
   file descriptor being closed can be broken by a sibling test that spawns a
   child at the same moment.

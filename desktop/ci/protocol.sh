@@ -8,7 +8,7 @@ handoff=$(desktop/ci/test-bin.sh handoff_codex --release -p ox-desk-core --test 
 permissions=$(desktop/ci/test-bin.sh codex_permissions --release -p ox-desk-core --test codex_permissions)
 workbench=$(desktop/ci/test-bin.sh ox-desktop --release -p ox-desktop)
 for version in 0.171.0 latest; do
-    npm install --prefix "$stage/$version" --no-audit --no-fund "@openai/codex@$version"
+    desktop/ci/npm.sh install --prefix "$stage/$version" --no-audit --no-fund "@openai/codex@$version"
     binary="$stage/$version/node_modules/.bin/codex"
     "$binary" --version
     export CODEOX_TEST_CODEX_BIN="$binary"

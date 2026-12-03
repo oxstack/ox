@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    env, fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::Path,
@@ -20,6 +20,17 @@ fn hash_assets(path: &Path, hash: &mut DefaultHasher) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // Only host builds serve the browser shell or use its revision.
+    if env::var_os("CARGO_FEATURE_SERVER").is_none()
+        || matches!(
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("ios" | "android")
+        )
+    {
+        println!("cargo:rerun-if-changed=build.rs");
+        return Ok(());
+    }
+
     let mut hash = DefaultHasher::new();
     // The served stylesheet also includes the generated cartridge bitmaps.
     for path in [

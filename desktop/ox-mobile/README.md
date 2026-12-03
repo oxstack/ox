@@ -585,14 +585,10 @@ a prompt that may never answer. The prompt runs in a small pilot-only
 transparent Activity because the shared GPUI host does not forward
 `onRequestPermissionsResult`.
 
-A cold notification tap whose FCM message sets
-`android.notification.click_action` to `dev.ox.mobile.action.APPROVAL` starts
-the existing exported GPUI activity. The pilot's debug manifest adds only an
-overlay intent filter for that exact action with the `DEFAULT` category; the
-base manifest keeps its launcher filter, the normal no-config APK never sees
-the overlay, and no new exported component is added. The pilot captures the
-typed `approval_ref` and optional `pairing_hint` extras at app start. Both
-values use the canonical 43-character base64url spelling of a 32-byte digest.
+The Firebase pilot keeps the GPUI launcher component as an alias. A tap
+with the FCM click action `dev.ox.mobile.action.APPROVAL` reaches the same
+activity as the launcher. Android can deliver a new intent to the running
+activity, which checks the same reference and pairing fields as at startup.
 The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
 app applies the same saved-pairing and signed status checks used on iOS.
 
@@ -602,12 +598,8 @@ cannot also carry `approval_ref`, and a session without that hint is refused
 rather than falling back to legacy unpaired routing. Only that valid explicit
 launch reaches the shared signed follow-tap session branch. Received data
 messages and background messages are not read, and no display or tap action
-happens for them. The existing activity and capture remain in place: the
-relay's `NEW_TASK | CLEAR_TOP` click action can recreate the standard-mode
-activity for a background-warm tap, which uses the same capture path and is
-to be verified on a device. A foreground tap delivered as `onNewIntent` is
-not covered by this slice. The relay does not send a session reference yet,
-and this slice adds no Android session alert opt-in control.
+happens for them. Session alert delivery from the relay and its Android
+settings remain follow-ups.
 
 ### Opt-in approval alerts in Android Settings
 

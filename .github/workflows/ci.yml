@@ -26,6 +26,11 @@ on:
   # hand. `OX merge check` is the one required status for both.
   merge_group:
   workflow_dispatch:
+    inputs:
+      recovery_sha:
+        description: Recover outstanding dev and TestFlight deliveries for this exact main SHA
+        required: false
+        type: string
   schedule:
     - cron: "27 6 * * *"
 
@@ -43,7 +48,7 @@ concurrency:
   # cancelled by the next merge and no release was published for hours. A
   # run on main now finishes and publishes, the next merge waits behind it,
   # and only a run that is still waiting is replaced by a newer one.
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.recovery_sha && inputs.recovery_sha != github.sha && 'stale-recovery' || github.event_name == 'schedule' && 'nightly' || 'change' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -58,7 +63,9 @@ jobs:
       contents: read
       actions: read
       statuses: read
-    if: github.event_name != 'schedule'
+    if: >-
+      github.event_name != 'schedule' &&
+      (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -82,9 +89,9 @@ jobs:
       RUN_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.recovery_sha
         with:
-          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
+          fetch-depth: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' || inputs.recovery_sha) && '0' || '2' }}
           persist-credentials: false
       - name: Select tests for the proposed merge commit
         id: scope
@@ -98,9 +105,10 @@ jobs:
           python3 desktop/ci/pr_scope.py
       - name: Select outstanding deliveries on main
         id: delivery
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
         env:
-          BEFORE: ${{ github.event.before }}
+          # Recovery covers channels with delivery markers, not this push's Android build.
+          BEFORE: ${{ inputs.recovery_sha || github.event.before }}
         run: python3 desktop/ci/delivery.py plan --before "$BEFORE"
       # A guard against a mistaken tag, not a security boundary: who may create
       # v* tags is set by the repository's tag ruleset.
@@ -853,22 +861,29 @@ jobs:
             xcrun -sdk macosx metal --version
           fi
           cargo test --release --locked --manifest-path desktop/Cargo.toml -p ox-desktop
-      - name: Prepare matching Chromium and ChromeDriver
-        if: runner.os == 'Linux'
-        run: |
-          if ! command -v convert && ! command -v magick; then
-            desktop/ci/apt-update.sh
-            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
-          fi
-          desktop/ci/browser-runtime.sh
-      - name: Exercise the browser, server and CLI together
+      - name: Exercise the Rust host, CLI and signed native client
         if: runner.os == 'Linux'
         env:
           OX_TEST_CARGO_PROFILE: release
           OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
         run: |
           cargo build --locked --release --bin ox
-          desktop/ox-host-web/tests/check.sh
+          desktop/ox-host-web/tests/check.sh native
+      - name: Prepare matching Chromium and ChromeDriver
+        if: runner.os == 'Linux' && !cancelled()
+        id: browser
+        run: |
+          if ! command -v convert && ! command -v magick; then
+            desktop/ci/apt-update.sh
+            sudo apt-get install -y -o Acquire::Retries=3 imagemagick
+          fi
+          desktop/ci/browser-runtime.sh
+      - name: Exercise the mobile PWA in Chromium
+        if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
+        env:
+          OX_TEST_CARGO_PROFILE: release
+          OX_TEST_OX_BIN: ${{ github.workspace }}/desktop/target/release/ox
+        run: desktop/ox-host-web/tests/check.sh browser
 
   desktop-release:
     name: Build matching desktop packages
@@ -889,18 +904,38 @@ jobs:
       pr_macos: ${{ needs.version.outputs.mac_package == 'true' }}
       full: ${{ needs.version.outputs.full == 'true' }}
 
+  # The package jobs compile third-party crates with a read-only token, so
+  # the token that may delete caches lives here. This job runs no build and
+  # only the script from main.
+  stock-client-downloads:
+    name: Remove stock-client downloads older than yesterday
+    needs: desktop-release
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 desktop/ci/stock_client_downloads.py
+
   mobile:
     name: Check and deliver OX Mobile
     needs: version
     if: >-
       needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
-      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
+      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha)
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
     with:
       build_android: ${{ needs.version.outputs.android != 'false' }}
       build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
-      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha) }}
 
   testflight-position:
     name: Record TestFlight processing result
@@ -956,6 +991,30 @@ jobs:
           gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --pattern 'ox-*' --dir dist
           test -f install.sh
           desktop/ci/release-assets.sh --unsigned dist "${VERSION}"
+
+  # main fast-forwards to the commit the merge queue already built and
+  # tested, then builds it again. Before anything is released from the
+  # candidate's build, this reports on each main release run whether that
+  # build is there and complete. It decides nothing and is never red.
+  candidate-build:
+    name: Could the merge candidate's build be released (observation)
+    needs: version
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      needs.version.outputs.dev_due != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 desktop/ci/candidate_build.py "$GITHUB_SHA" "$RUNNER_TEMP/candidate"
 
   merge:
     name: OX merge check

@@ -101,6 +101,9 @@ impl Inventory {
                                     if let CatalogEvent::Notice(notice) = &event {
                                         notice.show(&s.link, cx);
                                     } else {
+                                        if let CatalogEvent::Waiting(scope, ids) = &event {
+                                            super::notifications::resolved(&s.link, scope, ids, cx);
+                                        }
                                         s.receive(event);
                                     }
                                 }
