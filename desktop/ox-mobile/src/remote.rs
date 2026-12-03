@@ -1,4 +1,7 @@
-use crate::{defined_projects, host_status::ConnectionOverview, linked_worker_open, move_open};
+use crate::{
+    defined_projects, host_status::ConnectionOverview, invitation_open, linked_worker_open,
+    move_open,
+};
 use flume::Receiver;
 use ox_desk_core::{
     host_protocol::{
@@ -234,16 +237,29 @@ pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
     Ok(removed)
 }
 
-pub(crate) fn pair(
-    address: String,
-    code: String,
-) -> io::Result<(String, String, PairedClient, String)> {
+pub(crate) struct Pairing {
+    pub pairing: String,
+    pub origin: String,
+    pub client: PairedClient,
+    pub identity: String,
+    /// The scoped conversation named by the invitation fragment, if any.
+    pub target: Option<String>,
+}
+
+pub(crate) fn pair(address: String, code: String) -> io::Result<Pairing> {
     let runtime = client::runtime()?;
-    let credential = if code.trim().is_empty() && !address.contains("#pair=") {
-        runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?
+    let (credential, target) = if code.trim().is_empty() && !address.contains("#pair=") {
+        (
+            runtime.block_on(client::register_phone_window(&address, "OX Mobile"))?,
+            None,
+        )
     } else {
         let invitation = Invitation::parse(&address, &code)?;
-        runtime.block_on(client::register_phone(invitation, "OX Mobile"))?
+        let target = invitation.target().map(str::to_owned);
+        (
+            runtime.block_on(client::register_phone(invitation, "OX Mobile"))?,
+            target,
+        )
     };
     let identity = credential.identity();
     let (origin, client) = paired_client(&credential)?;
@@ -255,7 +271,13 @@ pub(crate) fn pair(
             return Err(error);
         }
     };
-    Ok((pairing, origin, client, identity))
+    Ok(Pairing {
+        pairing,
+        origin,
+        client,
+        identity,
+        target,
+    })
 }
 
 /// Remove this phone's saved pairing for one host. Other saved hosts stay in
@@ -958,6 +980,81 @@ pub(crate) fn subscribe_worker(
         |hello| target.matches_host(hello),
         &|snapshot| target.has_worker(parent, snapshot),
     )
+}
+
+pub(crate) struct ResolvedInvitation {
+    pub scope: Scope,
+    pub thread: String,
+    pub origin: String,
+}
+
+pub(crate) fn invitation_unavailable() -> io::Error {
+    io::Error::other(
+        "Paired with this host, but that conversation could not be opened. It may have moved or closed.",
+    )
+}
+
+/// Resolve the invitation target against one authenticated catalog snapshot.
+///
+/// The snapshot comes from a fresh link to the exact origin in the invitation.
+/// A target that is missing, duplicated or bound to another scope is refused.
+pub(crate) fn resolve_invitation(
+    client: &PairedClient,
+    origin: &str,
+    target: &str,
+) -> io::Result<ResolvedInvitation> {
+    let canonical = client::canonical_origin(origin)
+        .filter(|canonical| canonical == origin)
+        .ok_or_else(invitation_unavailable)?;
+    if client.origin() != canonical.as_str() {
+        return Err(invitation_unavailable());
+    }
+    let target =
+        ox_host_web::phone_link::SessionTarget::parse(target).ok_or_else(invitation_unavailable)?;
+    let mut link = Link::open(client)?;
+    if !link.caps.iter().any(|cap| cap == "live_catalog") {
+        return Err(invitation_unavailable());
+    }
+    write_frame(&mut link.socket, &Client::WatchCatalog)?;
+    let scopes = match read_frame(&mut link.input)? {
+        Server::Snapshot { scopes, .. } => scopes,
+        Server::Error { .. } => return Err(invitation_unavailable()),
+        _ => return Err(invitation_unavailable()),
+    };
+    let resolved = invitation_open::resolve(&scopes, &target).ok_or_else(invitation_unavailable)?;
+    Ok(ResolvedInvitation {
+        scope: resolved.scope,
+        thread: resolved.thread,
+        origin: canonical,
+    })
+}
+
+/// Verify a fresh ready snapshot for exactly the resolved scope and thread.
+pub(crate) fn subscribe_invitation(
+    client: &PairedClient,
+    origin: &str,
+    scope: Scope,
+    thread: String,
+) -> io::Result<VerifiedSession> {
+    let canonical = client::canonical_origin(origin)
+        .filter(|canonical| canonical == origin)
+        .ok_or_else(invitation_unavailable)?;
+    if client.origin() != canonical.as_str() {
+        return Err(invitation_unavailable());
+    }
+    let link = Link::open(client)?;
+    let directory = link.directory.clone();
+    let check_scope = scope.clone();
+    let check_thread = thread;
+    let has_thread = |snapshot: &ScopeState| {
+        move_open::has_exact_openable_thread(snapshot, &check_scope, &check_thread)
+    };
+    let session = subscribe_link(link, scope, Some(&has_thread))?;
+    Ok(VerifiedSession {
+        session,
+        client: client.clone(),
+        directory,
+    })
 }
 
 type SnapshotCheck<'a> = &'a dyn Fn(&ScopeState) -> bool;

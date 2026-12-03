@@ -47,6 +47,8 @@ mod handoff;
 mod host_connection;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod host_status;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod invitation_open;
 #[cfg(target_os = "ios")]
 mod ios_composer;
 #[cfg(target_os = "ios")]
@@ -66,6 +68,8 @@ mod native_pairing;
 mod native_transcript;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod new_thread_route;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod pairing_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]

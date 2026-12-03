@@ -2,6 +2,11 @@ use ox_host_web::client::Invitation;
 use serde::Deserialize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The iOS camera adapter's predicate for a pairing payload.
+pub(crate) fn is_pairing_invitation(text: &str) -> bool {
+    text.starts_with("https://") && text.contains("#pair=") && Invitation::parse(text, "").is_ok()
+}
+
 #[derive(Clone)]
 pub(crate) struct Owner {
     pub(crate) generation: u64,
@@ -186,5 +191,36 @@ mod tests {
             "https://other.example.ts.net"
         ));
         assert!(!owner.owns(generation + 1, true, Some("phone"), origin));
+    }
+
+    #[test]
+    fn qr_predicate_accepts_pair_only_and_pair_with_exact_thread() {
+        assert!(is_pairing_invitation(&format!(
+            "https://one.example.ts.net/#pair={}",
+            "A".repeat(43)
+        )));
+        assert!(is_pairing_invitation(
+            "https://one.example.ts.net/#pair=0123-4567-89AB"
+        ));
+        let scope = ox_desk_core::host_protocol::Scope {
+            project: "/checkout".into(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        let target = ox_host_web::phone_link::session_target(&scope, "thread-1").unwrap();
+        assert!(is_pairing_invitation(&format!(
+            "https://one.example.ts.net/#pair={}&thread={target}",
+            "A".repeat(43)
+        )));
+        for text in [
+            format!(
+                "https://one.example.ts.net/#pair={}&thread=thread-1",
+                "A".repeat(43)
+            ),
+            format!("https://one.example.ts.net/#pair={}&ask=1", "A".repeat(43)),
+            format!("https://one.example.ts.net/#thread={target}"),
+            format!("http://one.example.ts.net/#pair={}", "A".repeat(43)),
+        ] {
+            assert!(!is_pairing_invitation(&text), "accepted {text}");
+        }
     }
 }
