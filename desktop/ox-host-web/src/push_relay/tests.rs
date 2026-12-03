@@ -585,6 +585,10 @@ async fn typed_send_fails_closed_without_the_exact_capability_body() {
             Error::SessionAlertsUnavailable,
         ),
         (
+            json!({"status": 200, "body": [1]}),
+            Error::SessionAlertsUnavailable,
+        ),
+        (
             json!({"status": 200, "raw": "not json"}),
             Error::SessionAlertsUnavailable,
         ),

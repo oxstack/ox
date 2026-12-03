@@ -928,6 +928,11 @@ impl Client {
             });
         }
         let body = bounded_body(response).await?;
+        // Serde structs can also decode sequences. This capability requires
+        // an object before its fields and version can be checked.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Error::SessionAlertsUnavailable);
+        }
         match serde_json::from_slice::<Capabilities>(&body) {
             Ok(Capabilities { session_alerts: 1 }) => Ok(()),
             _ => Err(Error::SessionAlertsUnavailable),
