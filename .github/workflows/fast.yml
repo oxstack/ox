@@ -124,6 +124,8 @@ jobs:
       - run: sh -n desktop/ci/npm.sh && test -x desktop/ci/npm.sh && python3 -m unittest discover -s desktop/ci -p test_npm.py
       - run: python3 -m unittest discover -s desktop/ci -p test_stock_client_downloads.py
       - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
+      - run: python3 -m unittest discover -s desktop/ci -p test_delivery.py
+      - run: python3 -m unittest discover -s desktop/ci -p test_release_version.py
       - run: python3 -m unittest discover -s desktop/ci -p test_candidate_build.py
       - run: sh -n desktop/ci/fetch-verified.sh && test -x desktop/ci/fetch-verified.sh && python3 -m unittest discover -s desktop/ci -p test_fetch_verified.py
       - run: python3 desktop/ci/contract.py --final

@@ -444,6 +444,61 @@ Upload the signed bundle to the Play Console internal testing track. To test
 locally, use bundletool to generate installable APKs.
 [Play internal testing](https://support.google.com/googleplay/android-developer/answer/9845334)
 
+### Deliver the bundle to the Google Play internal track from `main`
+
+`main` signs the unsigned ARM64 bundle and publishes it to the `internal`
+track. The same job confirms the result before CI records it as delivered.
+
+The bundle and desktop release use the same visible version. Main CI records
+that version and the Play version code in the commit status
+`delivery/release-version` before building. The Play code is the original
+main push's CI run number times 1,000 plus one. Every retry of that SHA uses
+the recorded pair, including recovery after a lost commit response. The APK
+continues to use its run and attempt number. The Play publisher checks every
+track before uploading and refuses to replace a newer build.
+
+Signing uses the release keystore from the APK path. The upload is the Play
+upload key; Google Play App Signing signs the APKs served to testers. The build
+job holds no key, and the signing job neither creates nor moves one. Both live
+in the `android-release` environment, restricted to `main`.
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `OX_ANDROID_SIGNING_KEYSTORE_BASE64` | secret | existing release keystore, base64 encoded |
+| `OX_ANDROID_SIGNING_STORE_PASSWORD` | secret | existing store password |
+| `OX_ANDROID_SIGNING_KEY_PASSWORD` | secret | existing key password, if separate |
+| `OX_ANDROID_SIGNING_ALIAS` | variable | existing release key alias |
+| `OX_ANDROID_SIGNING_CERT_SHA256` | variable | existing 64-hex certificate fingerprint |
+| `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | secret | JSON key for a Google Cloud service account invited to the Play Console app with release access |
+
+The service account is a publishing credential, not a signing key. Create it in
+Google Cloud, enable the Google Play Android Developer API, invite its address
+in **Play Console → Users and permissions**, and store its JSON key only in
+`android-release`. Do not generate a second Android signing key or move the
+existing one: the same fingerprint must remain the app's upload certificate.
+Set the repository variable `OX_ANDROID_PLAY_RELEASE` to `1` when those values
+are in place. Until it is set, `main` builds the Android artifacts when their
+inputs change but uploads nothing to Play. Pushes, manual runs and nightly recovery all honor the verified Android
+marker and pending receipts. Before the first marker exists, changes to Android inputs since Play delivery
+landed stay due across later pushes until a receipt or verified delivery covers them.
+
+The job uploads, commits, and then opens a fresh edit to read the `internal`
+track. It succeeds only when the exact version code and version name are on
+that track. `delivered/android` moves only after that check. Until then, the
+`ox-android-submission` artifact records the commit, version code, version
+name and upload time, so a retry verifies the same bundle instead of uploading
+it twice. An hourly recheck confirms a pending upload; a code that is still
+absent after 30 minutes is marked rejected so the next `main` run can submit a
+replacement. A code from a newer build on the track is never replaced.
+
+To check one recorded build by hand, with the service account on this machine
+and outside the checkout:
+
+```sh
+desktop/ox-mobile/play_bundle.py --service-account /secure/play.json \
+  --version-code 1933001 --version-name 0.1.1-dev.1933 verify
+```
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
