@@ -169,15 +169,14 @@ impl Terminal {
         let client = self.client.clone();
         let request = self.request.clone();
         let executor = cx.background_executor().clone();
-        #[cfg(target_os = "ios")]
-        let authentication = crate::device_auth::required_for_terminal()
+        let authentication = crate::device_auth::Protection::Terminal
+            .required()
             .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
         self.opening = Some(cx.spawn_in(window, async move |this, cx| {
-            #[cfg(target_os = "ios")]
             if let Some(authentication) = authentication {
                 use crate::device_auth::Outcome;
 
-                let result = authentication.recv_async().await.unwrap_or(Outcome::Denied);
+                let result = authentication.await;
                 if !matches!(result, Outcome::Allowed) {
                     let _ = this.update_in(cx, |terminal, _, cx| {
                         terminal.phase = Phase::Closed;
