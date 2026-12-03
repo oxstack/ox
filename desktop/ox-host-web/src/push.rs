@@ -821,7 +821,8 @@ async fn native_notifications<F>(
             if actionable {
                 notification = notification.with_approval_actions();
             }
-            for attempt in 0..3 {
+            let mut attempt = 0;
+            loop {
                 let result = tokio::select! { biased;
                     _ = answered(ask.done.clone()) => break,
                     result = relay.queue(&notification) => result,
@@ -832,8 +833,9 @@ async fn native_notifications<F>(
                 // ordinary tap-through alert still arrives. Never do this for
                 // a timeout, transport failure or any other status: those may
                 // already have delivered the alert.
-                let delay = if actionable && error == push_relay::Error::ApprovalActionsUnsupported
-                {
+                let refused_actions =
+                    actionable && error == push_relay::Error::ApprovalActionsUnsupported;
+                let delay = if refused_actions {
                     actionable = false;
                     notification = notification.without_approval_actions();
                     Duration::ZERO
@@ -858,10 +860,13 @@ async fn native_notifications<F>(
                         }
                     }
                 };
-                if attempt == 2
-                    || (!delay.is_zero()
-                        && delay.as_millis()
-                            >= expires_at.saturating_sub(epoch_ms()).max(0) as u128)
+                // The worker rejected the request before dispatch, so the
+                // one-time downgrade does not spend a delivery attempt.
+                if !refused_actions {
+                    attempt += 1;
+                }
+                if attempt == 3
+                    || delay.as_millis() >= expires_at.saturating_sub(epoch_ms()).max(0) as u128
                 {
                     eprintln!("ox: native push delivery exhausted retries: {error}");
                     break;

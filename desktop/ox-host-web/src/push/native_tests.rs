@@ -1363,6 +1363,32 @@ async fn an_explicit_invalid_request_falls_back_once_to_the_ordinary_alert() {
 }
 
 #[tokio::test]
+async fn a_legacy_worker_can_fall_back_after_two_rate_limits() {
+    let parts = actionable_parts().await;
+    let queue = Arc::new(Queue::stateless());
+    queue.results.lock().unwrap().extend([
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::RateLimited {
+            retry_after: Some(Duration::ZERO),
+        }),
+        Err(push_relay::Error::ApprovalActionsUnsupported),
+    ]);
+    let (task, keep) = start_actionable(parts.app.clone(), queue.clone());
+    let calls = wait_for_calls(&queue, 4).await;
+    task.await.unwrap();
+    drop(keep);
+    assert!(
+        calls[..3]
+            .iter()
+            .all(Notification::requests_approval_actions)
+    );
+    assert!(!calls[3].requests_approval_actions());
+    assert_eq!(calls[0].event_ref(), calls[3].event_ref());
+}
+
+#[tokio::test]
 async fn an_ambiguous_or_hard_failure_never_retries_without_the_approval_actions() {
     for error in [
         push_relay::Error::Timeout,
