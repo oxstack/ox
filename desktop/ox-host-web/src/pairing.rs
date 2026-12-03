@@ -32,6 +32,25 @@ pub fn manual_code(input: &str) -> Option<String> {
         .then_some(text)
 }
 
+/// Normalize a printed invitation token or a typed 12-character code.
+///
+/// A full invitation token is already canonical unpadded base64url. Anything
+/// else goes through the same manual-code normalization the host prints.
+#[cfg(feature = "client")]
+pub(crate) fn normalize_code(input: &str) -> io::Result<String> {
+    if input.len() == 43
+        && input
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Ok(input.to_owned())
+    } else {
+        manual_code(input).ok_or_else(|| {
+            io::Error::other("Enter the 12-character code or paste the full invitation link.")
+        })
+    }
+}
+
 pub const DEFAULT_HTTPS_PORT: u16 = 8443;
 
 #[cfg(feature = "client")]

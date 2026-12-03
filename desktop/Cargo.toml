@@ -4,7 +4,10 @@ default-members = ["ox-desktop"]
 resolver = "3"
 
 [workspace.dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["profiler"] }
+# `stacker` moves Div layout, prepaint and paint and Taffy layout onto a heap
+# stack segment when the thread's stack runs low, so element nesting depth is
+# no longer bounded by the iPhone's 1 MiB main-thread stack.
+gpui = { package = "gpui-pre", version = "=0.3.12", features = ["profiler", "stacker"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
 gpui-component = { version = "=0.10.0", features = ["tree-sitter-bash", "tree-sitter-rust", "tree-sitter-python"] }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
@@ -14,6 +17,7 @@ debug = 0
 
 [profile.ios]
 inherits = "dev"
-# Unoptimized GPUI builders keep large intermediate values on the main-thread
-# stack. The iPhone build needs optimization even when retaining debug checks.
+# Unoptimized GPUI builders keep large intermediate values on the stack.
+# GPUI's `stacker` feature is what bounds element depth; optimization keeps
+# frames small and the app fast while retaining debug checks.
 opt-level = 1
