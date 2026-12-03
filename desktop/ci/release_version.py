@@ -2,7 +2,6 @@
 import os
 import re
 import subprocess
-import sys
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
 STABLE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
@@ -13,16 +12,7 @@ def api(repo, path, *args):
     return subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *args], text=True).strip()
 
 
-def dev_version(repo, run_number):
-    tags = api(repo, "releases?per_page=100", "--paginate", "--jq",
-               ".[] | select((.draft or .prerelease) | not) | .tag_name")
-    versions = (tuple(map(int, tag[1:].split("."))) for tag in tags.splitlines()
-                if re.fullmatch("v" + STABLE, tag))
-    major, minor, patch = max(versions, default=(0, 0, 0))
-    return f"{major}.{minor}.{patch + 1}-dev.{run_number}"
-
-
-def main_identity(repo, sha):
+def main_identity(repo, sha, version_base):
     # Main push and dispatch share a non-cancelling CI concurrency group. A
     # durable commit status survives artifact expiration and a lost POST reply.
     records = api(repo, f"commits/{sha}/statuses?per_page=100", "--paginate", "--jq",
@@ -46,17 +36,15 @@ def main_identity(repo, sha):
         raise ValueError(f"Cannot find the original main CI push run for {sha}")
     number = min(int(n) for n in numbers.splitlines())
     code = number * 1000 + 1
-    version = dev_version(repo, number)
+    if not re.fullmatch(STABLE, version_base):
+        raise ValueError("Expected a stable major.minor.patch version base")
+    version = f"{version_base}-dev.{number}"
     api(repo, f"statuses/{sha}", "--silent", "-f", "state=success", "-f", f"context={CONTEXT}",
         "-f", f"description={version} {code}")
     return version, code
 
 
 if __name__ == "__main__":
-    repo = os.environ["GITHUB_REPOSITORY"]
-    if sys.argv[1:] == ["--main"]:
-        version, code = main_identity(repo, os.environ["GITHUB_SHA"])
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"version={version}\nplay_code={code}", file=out)
-    else:
-        print(dev_version(repo, int(os.environ["GITHUB_RUN_NUMBER"])))
+    version, code = main_identity(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"], os.environ["VERSION_BASE"])
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"version={version}\nplay_code={code}", file=out)

@@ -57,46 +57,100 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  main-version:
-    name: Record the release identity for this main commit
+  release-version:
+    name: Resolve the release identity
     if: >-
-      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      (!inputs.recovery_sha || inputs.recovery_sha == github.sha)
+      github.event_name != 'schedule' &&
+      (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
     permissions:
       actions: read
       contents: read
       statuses: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REF: ${{ github.ref }}
+      REF_NAME: ${{ github.ref_name }}
+      RUN_NUMBER: ${{ github.run_number }}
     outputs:
-      version: ${{ steps.identity.outputs.version }}
+      version: ${{ steps.identity.outputs.version || steps.resolve.outputs.version }}
+      channel: ${{ steps.resolve.outputs.channel }}
       play_code: ${{ steps.identity.outputs.play_code }}
     steps:
+      - name: Require a release tag to point at a commit on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+          # identical: main's head. behind: an earlier commit of main.
+          if [ "${status}" != identical ] && [ "${status}" != behind ]; then
+            echo "::error::${REF_NAME} points at a commit that is not on main (${status})"
+            exit 1
+          fi
+      - name: Resolve the version and channel
+        id: resolve
+        run: |
+          set -euo pipefail
+          stable_tag='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "${REF}" == refs/tags/v* ]]; then
+            if [[ ! "${REF_NAME}" =~ ${stable_tag} ]]; then
+              echo "::error::use a stable tag vMAJOR.MINOR.PATCH, not ${REF_NAME}"
+              exit 1
+            fi
+            version="${REF_NAME#v}"
+            channel="stable"
+          else
+            # Highest published stable release: not a draft, not a pre-release,
+            # tagged vMAJOR.MINOR.PATCH. No stable release yet means 0.0.0.
+            tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+            latest="$(printf '%s\n' "${tags}" | grep -E "${stable_tag}" | sed 's/^v//' |
+              sort -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1 || true)"
+            latest="${latest:-0.0.0}"
+            IFS=. read -r major minor patch <<< "${latest}"
+            version="${major}.${minor}.$((patch + 1))-dev.${RUN_NUMBER}"
+            channel="dev"
+            echo "Latest stable release: ${latest}"
+          fi
+          if [[ ! "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::resolved an invalid version: ${version}"
+            exit 1
+          fi
+          echo "base=${version%-dev.*}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
+
+      # This job can write the main commit status. Only main runs repository code here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           persist-credentials: false
           sparse-checkout: desktop/ci
       - id: identity
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 desktop/ci/release_version.py --main
+          VERSION_BASE: ${{ steps.resolve.outputs.base }}
+        run: python3 desktop/ci/release_version.py
+      - name: Report the build version
+        env:
+          VERSION: ${{ steps.identity.outputs.version || steps.resolve.outputs.version }}
+          CHANNEL: ${{ steps.resolve.outputs.channel }}
+        run: echo "- ox $VERSION ($CHANNEL)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   version:
-    needs: main-version
-    name: Resolve the build version
+    needs: release-version
+    name: Select checks and deliveries
     permissions:
       contents: read
       actions: read
       statuses: read
-    if: >-
-      !cancelled() && needs.main-version.result != 'failure' && github.event_name != 'schedule' &&
-      (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      play_code: ${{ needs.main-version.outputs.play_code }}
-      channel: ${{ steps.resolve.outputs.channel }}
+      version: ${{ needs.release-version.outputs.version }}
+      play_code: ${{ needs.release-version.outputs.play_code }}
+      channel: ${{ needs.release-version.outputs.channel }}
       platforms: ${{ steps.platforms.outputs.platforms }}
       native: ${{ steps.scope.outputs.native }}
       packages: ${{ steps.scope.outputs.packages }}
@@ -111,10 +165,7 @@ jobs:
       android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
-      REF: ${{ github.ref }}
-      REF_NAME: ${{ github.ref_name }}
       OX_ANDROID_PLAY_RELEASE: ${{ vars.OX_ANDROID_PLAY_RELEASE }}
-      MAIN_VERSION: ${{ needs.main-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,46 +192,6 @@ jobs:
         id: manual_play
         if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha && vars.OX_ANDROID_PLAY_RELEASE == '1'
         run: python3 desktop/ci/delivery.py plan --before ""
-      # A guard against a mistaken tag, not a security boundary: who may create
-      # v* tags is set by the repository's tag ruleset.
-      - name: Require a release tag to point at a commit on main
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          set -euo pipefail
-          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
-          # identical: main's head. behind: an earlier commit of main.
-          if [ "${status}" != identical ] && [ "${status}" != behind ]; then
-            echo "::error::${REF_NAME} points at a commit that is not on main (${status})"
-            exit 1
-          fi
-      - name: Resolve the version and channel
-        id: resolve
-        run: |
-          set -euo pipefail
-          stable_tag='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          if [[ "${REF}" == refs/tags/v* ]]; then
-            if [[ ! "${REF_NAME}" =~ ${stable_tag} ]]; then
-              echo "::error::use a stable tag vMAJOR.MINOR.PATCH, not ${REF_NAME}"
-              exit 1
-            fi
-            version="${REF_NAME#v}"
-            channel="stable"
-          elif [[ "$REF" == refs/heads/main ]]; then
-            version="${MAIN_VERSION:?Missing persisted release version}"
-            channel=dev
-          else
-            version="$(python3 desktop/ci/release_version.py)"
-            channel=dev
-          fi
-          if [[ ! "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]*)?$ ]]; then
-            echo "::error::resolved an invalid version: ${version}"
-            exit 1
-          fi
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
-          echo "Building ox ${version} (${channel})"
-          echo "- ox ${version} (${channel})" >> "${GITHUB_STEP_SUMMARY}"
-
       - name: Choose the release platforms
         id: platforms
         env:

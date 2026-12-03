@@ -250,7 +250,7 @@ class SafetyTests(unittest.TestCase):
         prefix = f"{play.API_PREFIX}/dev.ox.mobile/edits"
         self.assertEqual([call[2] for call in calls], [
             prefix,
-            f"{prefix}/123/bundles?uploadType=media",
+            "/upload/androidpublisher/v3/applications/dev.ox.mobile/edits/123/bundles?uploadType=media",
             f"{prefix}/123/tracks/internal",
             f"{prefix}/123:commit",
             f"{prefix}/123",

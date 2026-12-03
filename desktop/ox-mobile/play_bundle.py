@@ -248,6 +248,7 @@ class Publisher:
         headers = {"Authorization": f"Bearer {self.token()}", "Accept": "application/json"}
         payload = None
         if upload is not None:
+            path = "/upload" + path
             try:
                 size = os.fstat(upload.fileno()).st_size
             except OSError as error:
