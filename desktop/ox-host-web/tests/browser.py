@@ -18,10 +18,9 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+from webdriver import browser
 
 
 def build_report_items():
@@ -337,17 +336,6 @@ class Host(socketserver.StreamRequestHandler):
                         send({"type": "ack", "id": frame["id"]})
         except (OSError, ValueError):
             pass
-
-
-def browser(port, method, path, data=None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}" + path,
-        method=method,
-        data=None if data is None else json.dumps(data).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=14) as resp:
-        return json.load(resp)["value"]
 
 
 def camera_movie(path, foreign, local):

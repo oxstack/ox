@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Rehearse the stage 2 PWA cutover in a loopback-only Chromium profile.
 
-Serve the current ``assets/sw.js`` shell as an installed PWA with an open tab,
+Serve the preserved retired worker fixture as an installed PWA with an open tab,
 prove it still answers with the listener stopped, then serve the prepared
-``cutover/sw.js`` and ``cutover/migration.html`` at the same URLs. The test
-checks scoped cache cleanup, preserved pairing and unrelated storage, signed
-API routes, registration release, and the reopened migration page.
+``cutover/sw.js`` and ``cutover/migration.html`` at the same URLs. The retired
+worker's original shell files are gone from the source tree, so their paths get
+inert, correctly typed placeholder bodies. The test checks that the real worker
+installs and caches offline, scoped cache cleanup, preserved pairing and
+unrelated storage, signed API routes, registration release, and the reopened
+migration page.
 
 No host, real pairing data or non-loopback network is used.
 """
@@ -21,28 +24,59 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-from browser import browser
+from webdriver import browser
 from tailnet_fixture import wait
 
 ROOT = Path(__file__).resolve().parent.parent
-ASSETS = ROOT / "assets"
 CUTOVER = ROOT / "cutover"
+FIXTURES = ROOT / "tests" / "fixtures"
 LEGACY_SHELL = "ox-remote-shell-0123456789abcdef"
 LEGACY_SW = (
-    f'const shell = "{LEGACY_SHELL}";\n'.encode() + (ASSETS / "sw.js").read_bytes()
+    f'const shell = "{LEGACY_SHELL}";\n'.encode()
+    + (FIXTURES / "legacy-shell-sw.js").read_bytes()
 )
 CUTOVER_SW = (CUTOVER / "sw.js").read_bytes()
-LEGACY_INDEX = (ASSETS / "index.html").read_bytes()
 MIGRATION = (CUTOVER / "migration.html").read_bytes()
 MIGRATION_STYLESHEET = (CUTOVER / "migration.css").read_bytes()
 MIGRATION_TITLE = "OX Mobile has replaced the browser app"
-TYPES = {
-    ".css": "text/css",
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript",
-    ".json": "application/manifest+json",
-    ".png": "image/png",
+# The retired shell precached "/" and these paths. Its source files are deleted;
+# this compact page and typed placeholders let the preserved worker install and
+# prove offline loading without keeping the unserved asset tree.
+LEGACY_INDEX = (
+    b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    b"<title>OX Sessions</title></head><body><div id=\"pair\"></div></body></html>"
+)
+LEGACY_FILES = {
+    path: ("text/javascript", b"// retired shell placeholder\n")
+    for path in (
+        "/app.js",
+        "/operator.js",
+        "/composer-tools.js",
+        "/activity.js",
+        "/model.js",
+        "/controls.js",
+        "/move-controls.js",
+        "/sky.js",
+        "/settings.js",
+        "/device.js",
+        "/pair-camera.js",
+        "/vendor/jsQR-1.4.0.js",
+        "/vendor/marked-18.3.0.js",
+        "/wire.js",
+    )
 }
+LEGACY_FILES.update({
+    path: ("text/css", b"/* retired shell placeholder */\n")
+    for path in ("/settings.css", "/style.css")
+})
+LEGACY_FILES.update({
+    path: ("image/png", b"retired shell placeholder")
+    for path in ("/marquee.png", "/horizon.png", "/cartridges.png", "/icon.png", "/icon-192.png")
+})
+LEGACY_FILES["/manifest.webmanifest"] = (
+    "application/manifest+json",
+    b'{"name":"OX","display":"standalone"}',
+)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -79,17 +113,9 @@ def serve(port, state):
                 return self.reply(LEGACY_INDEX, "text/html; charset=utf-8")
             if path == "/mobile-migration.css" and state["cutover"]:
                 return self.reply(MIGRATION_STYLESHEET, "text/css")
-            if path == "/manifest.webmanifest":
-                return self.reply(
-                    (ASSETS / "manifest.json").read_bytes(),
-                    "application/manifest+json",
-                )
-            target = (ASSETS / path.lstrip("/")).resolve()
-            if ASSETS in target.parents and target.is_file():
-                return self.reply(
-                    target.read_bytes(),
-                    TYPES.get(target.suffix, "application/octet-stream"),
-                )
+            if path in LEGACY_FILES:
+                kind, body = LEGACY_FILES[path]
+                return self.reply(body, kind)
             self.send_error(404)
 
         def do_POST(self):
@@ -202,9 +228,11 @@ def run():
                 raise AssertionError(reply.get("error"))
             return reply["value"]
 
-        # Install the genuine current shell and leave this tab open.
+        # Install the preserved retired worker and leave this tab open.
         command("POST", "/url", {"url": origin + "/"})
         wait(lambda: js("return !!document.getElementById('pair')"))
+        # The compact page is inert; the rehearsal registers the preserved worker.
+        js_async("return navigator.serviceWorker.register('/sw.js').then(() => true)")
         wait(lambda: js_async("return !!(await navigator.serviceWorker.getRegistration());"))
         wait(lambda: js("return !!navigator.serviceWorker.controller"))
         shell = js_async(

@@ -6,9 +6,6 @@ cd "$root"
 harness=$(desktop/ci/test-bin.sh ox_host_web --profile "${OX_TEST_CARGO_PROFILE:-dev}" -p ox-host-web --features server,client --lib)
 # The unit tests, in the package directory, where cargo test runs them.
 (cd desktop/ox-host-web && "$harness")
-npx --yes --package typescript@5.9.3 tsc --noEmit --allowJs --checkJs --target es2023 \
-    --module esnext --moduleResolution bundler desktop/ox-host-web/assets/{wire,model}.js
-node --test desktop/ox-host-web/tests/*.test.mjs
 profile=${OX_TEST_CARGO_PROFILE:-dev}
 if [[ "$profile" == dev ]]; then profile=debug; fi
 export OX_TEST_SETTINGS_OX="${OX_TEST_OX_BIN:-$root/desktop/target/$profile/ox}"

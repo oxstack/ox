@@ -12,9 +12,9 @@ import tempfile
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from browser import browser
 from native_client import certificate, session_host
 from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
+from webdriver import browser
 
 CUTOVER = Path(__file__).resolve().parent.parent / "cutover"
 HOSTNAME = "studio.fixture.ts.net"
