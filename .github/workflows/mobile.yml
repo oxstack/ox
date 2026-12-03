@@ -149,6 +149,7 @@ jobs:
         run: desktop/ox-mobile/check-android-fcm.sh
       - name: Check the Google Play delivery path
         run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
           python3 -m unittest discover -s desktop/ox-mobile/tests -p 'test_play_*.py'
           desktop/ox-mobile/check-android-play.sh
       - name: Launch OX Mobile in a headless emulator
