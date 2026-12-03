@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from browser import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from host_fixture import session_host
 
@@ -51,6 +51,55 @@ def parent_inventory(env, project, host_id):
             row, = reply["result"]["hosts"]
             assert row["host"]["id"] == host_id
             assert row["parent_host"] and row["has_project"] and row["status"] == "online"
+
+
+def approve_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Allow exactly this thread's pending stock prompt from a signed native client."""
+    state_dir = Path(host_state)
+    root = Path(root)
+    if not state_dir.is_dir() or not thread:
+        raise AssertionError("Expected a running disposable session host and an exact thread")
+    wait(lambda: (state_dir / "remote-admin.sock").exists())
+    if admin(state_dir, {"type": "status"})["devices"]:
+        raise AssertionError("Expected a fresh disposable remote state")
+    root.mkdir(parents=True, exist_ok=True)
+    public = ThreadedTCP(("127.0.0.1", 0), Forward)
+    port = public.server_address[1]
+    origin = f"https://studio.fixture.ts.net:{port}"
+    public.backend = admin(state_dir, {"type": "enable", "origin": origin, "port": 0})["port"]
+    stack.callback(admin, state_dir, {"type": "disable"})
+
+    def revoke():
+        for device in admin(state_dir, {"type": "status"})["devices"]:
+            admin(state_dir, {"type": "revoke", "id": device["id"]})
+
+    stack.callback(revoke)
+    invitation = admin(state_dir, {"type": "pair", "login": "phone@example.test"})["pairing"]
+    (root / "code").write_text(invitation["short_code"])
+    (root / "host-id").write_text((state_dir / "host-id").read_text())
+    (root / "scope.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
+    certificate(root)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.num_tickets = 0
+    tls.load_cert_chain(root / "server.pem", root / "server.key")
+    public.socket = tls.wrap_socket(public.socket, server_side=True)
+    managed_server(stack, public)
+    subprocess.run(
+        [harness, "--exact", "client::fixture::native_continuity_approval", "--ignored"],
+        check=True,
+        timeout=180,
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+    assert not admin(state_dir, {"type": "status"})["devices"], (
+        "native approval fixture did not revoke its device"
+    )
 
 
 def run(host, cli, harness, stock=None):

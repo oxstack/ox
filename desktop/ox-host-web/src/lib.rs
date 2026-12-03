@@ -18,7 +18,7 @@ pub mod inventory;
 #[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
 pub mod paired_hosts;
 mod pairing;
-#[cfg(all(feature = "client", not(any(target_os = "ios", target_os = "android"))))]
+#[cfg(feature = "client")]
 pub mod phone_link;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 mod push;
