@@ -126,19 +126,24 @@ def stream_continuity(host_state, root, env, harness, project, route, stack):
         ),
     )
 
-    def reaped():
+    def reap(exc_type, _exc_value, _traceback):
+        if exc_type is not None and process.poll() is None:
+            process.terminate()
         try:
-            code = process.wait(timeout=90)
+            code = process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-            raise
-        assert code == 0, f"native stream fixture exited {code}"
-        assert not admin(state_dir, {"type": "status"})["devices"], (
-            "native stream fixture did not revoke its device"
-        )
+            if exc_type is None:
+                raise
+            return
+        if exc_type is None:
+            assert code == 0, f"native stream fixture exited {code}"
+            assert not admin(state_dir, {"type": "status"})["devices"], (
+                "native stream fixture did not revoke its device"
+            )
 
-    stack.callback(reaped)
+    stack.push(reap)
     return process, root / "thread", root / "witness"
 
 

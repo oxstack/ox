@@ -503,11 +503,15 @@ fn native_continuity_stream() {
                 }
             }
             if let Some(thread) = &thread {
-                if change["kind"] == "notification"
+                if !approved
+                    && change["kind"] == "notification"
                     && change["event"] == "finished"
                     && change["thread"].as_str() == Some(thread.as_str())
                 {
-                    assert!(!approved, "the first turn finished once");
+                    assert!(
+                        asked,
+                        "the tool approval must precede the first completed turn"
+                    );
                     assert_eq!(
                         fs::read_to_string(project.join("approved.txt"))
                             .unwrap()

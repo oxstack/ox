@@ -139,6 +139,8 @@ def live_session(window, provider, env, root, harness):
             Path(env["OX_HOST_STATE_DIR"]), root / "native-stream", env, harness,
             beta, ROUTE, native
         )
+        native.callback(provider.release_stream.set)
+
         def seen(event):
             return native_event(process, witness, event)
         def thread_id():
@@ -151,11 +153,16 @@ def live_session(window, provider, env, root, harness):
             return ""
         thread = wait(thread_id, 30)
         # Opening the rendered sidebar row must work while native-history discovery stays idle.
-        window.word("Marigold", click=True)
+        wait(lambda: seen("ask"), 30)
+        try:
+            window.word("Marigold", click=True)
+        except AssertionError:
+            capture(window, "native-stream-sidebar")
+            print(f"Signed native thread: {thread}, witness: {witness.read_text()}", flush=True)
+            raise
         window.wait(lambda s:s["selected_requests"]==1 and s["visible_turn"] and s["selected_thread"]==thread,
                     "signed-native Beta thread with the same approvable tool")
         assert not marker.exists()
-        wait(lambda: seen("ask"), 30)
         window.key("ctrl+alt+1")
         wait(lambda: seen("approved"), 30)
         assert marker.read_text().strip()=="accepted"
