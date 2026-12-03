@@ -180,6 +180,9 @@ pairing is refused. The existing requests keep their one-field reply:
 | `{"action":"native_push_status","routing_hint_version":1}` | Read the current state and this phone's opaque routing hint when its enrollment is enabled. |
 | `{"action":"native_push_enable","provider":"apns","routing_token":"..."}` | Record this phone's opt-in. `provider` is `apns` or `fcm`; the token is the provider routing token. |
 | `{"action":"native_push_disable"}` | Make this phone ineligible at once and revoke it at the relay. |
+| `{"action":"native_fcm_session_alerts"}` | Read whether this phone can enable typed session alerts and its stored opt-in. |
+| `{"action":"native_fcm_session_alerts","enabled":true}` | Enable the per-phone typed session-alert opt-in. Refused while the host cannot confirm delivery. |
+| `{"action":"native_fcm_session_alerts","enabled":false}` | Disable the per-phone typed session-alert opt-in, even when the relay is unreachable. |
 
 `status` is one of:
 
@@ -217,3 +220,23 @@ the value defaults to false, is stored with that phone's other push
 preferences, and only a phone pairing may write it. The finished, failed and
 goal choices still decide which typed alert that phone gets, and the master
 switch still silences every kind.
+
+A phone that offers the session-alert control uses the dedicated
+`native_fcm_session_alerts` request instead of reading that preference alone.
+Its reply is exactly `{"support": bool, "enabled": bool}`: `enabled` is the
+stored per-phone opt-in, and `support` is whether this phone could enable it
+right now. The host reports support only for a confirmed, current FCM
+enrollment while the configured relay is a credentialed relay whose exact
+`GET /v1/capabilities` answer affirms `{"sessionAlerts":1}`. It reuses the
+send path's request, bearer credential, timeout and parser, and asks nothing
+for a stateless worker. A negative, unreachable or otherwise unsupported
+answer is `false`, and the phone hides the control; a manual check asks again.
+
+An explicit `enabled: false` is a local opt-out: the host stores it before any
+relay question, so it stands while the relay is unhealthy, and the reply still
+reports the freshly checked `support` so a healthy relay keeps the control
+visible and off. An `enabled: true` is refused with `support: false` and
+leaves the stored value unchanged. Every reply reads the stored value after
+the capability read, and every write rechecks that the caller is still a live
+paired phone. Neither reply carries a provider identifier, relay origin or
+diagnostic text.

@@ -336,6 +336,41 @@ impl Service {
         .flatten()
     }
 
+    /// Whether this phone could turn on typed session alerts right now: a
+    /// confirmed, current FCM enrollment on the configured relay, and that
+    /// credentialed relay's exact session-alert capability. The enrollment
+    /// and configuration are read fresh for the question; a stateless worker
+    /// is refused before any request. A failure to reach the relay, or any
+    /// answer other than the exact capability, is `false`.
+    ///
+    /// The capability request is an await. Afterwards the enrollment must
+    /// still be the same confirmed FCM delivery for the same installation and
+    /// generation, and the relay client must still match the current
+    /// configuration, or the answer is `false`. This keeps a phone from
+    /// showing a control the send path would refuse after a rotation,
+    /// revocation or relay change.
+    pub(crate) async fn supports_fcm_session_alerts(&self, device: &str) -> bool {
+        let Some(delivery) = self.current_delivery(device).await else {
+            return false;
+        };
+        if delivery.provider() != Provider::Fcm {
+            return false;
+        }
+        let Some(relay) = self.relay().await else {
+            return false;
+        };
+        if !relay.supports_session_alerts().await {
+            return false;
+        }
+        let Some(current) = self.current_delivery(device).await else {
+            return false;
+        };
+        current.provider() == Provider::Fcm
+            && current.installation_id() == delivery.installation_id()
+            && current.generation() == delivery.generation()
+            && self.still_configured_for(&relay).await
+    }
+
     /// Reconcile one device once.
     ///
     /// `member` is the current pairing registry: it must answer whether the

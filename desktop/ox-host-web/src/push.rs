@@ -94,6 +94,13 @@ impl Preferences {
     pub(crate) fn fcm_session_alerts(&self) -> bool {
         self.enabled && self.fcm_session_alerts
     }
+
+    /// The stored per-phone opt-in itself, without the master switch. The
+    /// dedicated setting reports what it saved, not whether the master switch
+    /// currently silences it.
+    pub(crate) fn stored_fcm_session_alerts(&self) -> bool {
+        self.fcm_session_alerts
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

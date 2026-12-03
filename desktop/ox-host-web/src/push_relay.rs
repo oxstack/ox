@@ -912,6 +912,17 @@ impl Client {
         self.enqueue(body).await
     }
 
+    /// Whether this relay advertises the exact typed session-alert capability
+    /// the send path requires. This is the same request, bearer credential,
+    /// timeout and parser as [`Self::queue_session`], so a settings surface
+    /// that reveals the opt-in cannot promise more than an actual send checks.
+    /// A stateless worker has no capability endpoint and answers `false`
+    /// without a request.
+    #[cfg(any(test, feature = "server"))]
+    pub(crate) async fn supports_session_alerts(&self) -> bool {
+        !self.is_stateless() && self.require_session_alerts().await.is_ok()
+    }
+
     async fn enqueue(&self, body: Vec<u8>) -> Result<QueueStatus, Error> {
         match self
             .exchange(

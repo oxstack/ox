@@ -86,6 +86,11 @@ enum DeviceAction {
     },
     /// Disable this caller's own paired phone and revoke it at the relay.
     NativePushDisable,
+    /// Read or change the authenticated phone's typed session-alert opt-in.
+    /// The reply is the capability the host can promise and the stored value.
+    NativeFcmSessionAlerts {
+        enabled: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -108,6 +113,9 @@ enum NativePush {
         routing_token: String,
     },
     Disable,
+    SessionAlerts {
+        enabled: Option<bool>,
+    },
 }
 
 impl NativePush {
@@ -126,6 +134,9 @@ impl NativePush {
                 routing_token: routing_token.clone(),
             }),
             DeviceAction::NativePushDisable => Some(Self::Disable),
+            DeviceAction::NativeFcmSessionAlerts { enabled } => {
+                Some(Self::SessionAlerts { enabled: *enabled })
+            }
             _ => None,
         }
     }
@@ -389,7 +400,10 @@ pub(super) async fn settings(
                 // Handled after this lock is released.
                 DeviceAction::NativePushStatus { .. }
                 | DeviceAction::NativePushEnable { .. }
-                | DeviceAction::NativePushDisable => unreachable!("native push after proof"),
+                | DeviceAction::NativePushDisable
+                | DeviceAction::NativeFcmSessionAlerts { .. } => {
+                    unreachable!("native push after proof")
+                }
             };
             if let Some(data) = data {
                 return Ok(Json(data));
@@ -397,7 +411,12 @@ pub(super) async fn settings(
         }
     }
     if let Some(action) = native_push {
-        return apply_native_push(&app, &id, action).await;
+        return match action {
+            NativePush::SessionAlerts { enabled } => {
+                apply_native_fcm_session_alerts(&app, &id, enabled).await
+            }
+            action => apply_native_push(&app, &id, action).await,
+        };
     }
     if let Some(DeviceAction::LookupApproval { reference }) = &device_action {
         // Bound the global-snapshot work before opening the host socket. The
@@ -664,6 +683,9 @@ async fn apply_native_push(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (status, None)
         }
+        NativePush::SessionAlerts { .. } => {
+            unreachable!("session alerts have their own settings action")
+        }
     };
     // The pairing may have expired or been removed while the file work or
     // status read ran. Do not confirm anything to a device that is no longer
@@ -679,6 +701,78 @@ async fn apply_native_push(
         None => json!({"status": status.as_str()}),
     };
     Ok(Json(reply))
+}
+
+/// Read or change one authenticated phone's typed session-alert opt-in.
+///
+/// The stored `enabled` value is the only thing saved. The `support` value is
+/// whether this phone could enable it right now: a confirmed, current FCM
+/// enrollment and the configured credentialed relay's exact session-alert
+/// capability, read with the same request and parser as a real send. No reply
+/// ever carries a provider identifier, relay origin or error text, and a
+/// stateless worker is never probed.
+///
+/// An explicit disable is a local opt-out and is saved before any relay
+/// question, so it stands even when the relay is unreachable. The reply still
+/// carries the freshly checked capability, so a healthy relay keeps the
+/// control visible and off. An enable is refused while unsupported. Every
+/// reply reads the stored value after the asynchronous capability read and
+/// the live-pairing check, and every write rechecks the pairing under its own
+/// lock.
+async fn apply_native_fcm_session_alerts(
+    app: &App,
+    id: &str,
+    enabled: Option<bool>,
+) -> Result<Json<Value>, ErrCode> {
+    // The dispatch above has already refused a caller that is not a live
+    // paired phone.
+    let service = app.push_relay.clone();
+    // Persist an explicit opt-out before asking the relay, so the local
+    // opt-out stands however the probe turns out.
+    if enabled == Some(false) {
+        fcm_session_alerts(app, id, Some(false))?;
+    }
+    let support = match service {
+        Some(service) => service.supports_fcm_session_alerts(id).await,
+        None => false,
+    };
+    // Read the stored value after the probe and the pairing check, so the
+    // reply cannot carry a snapshot from before either. This helper rechecks
+    // that the caller is still a live paired phone under its own lock, so a
+    // pairing removed during the await is never written or answered.
+    let stored = fcm_session_alerts(app, id, None)?;
+    if enabled == Some(true) {
+        if !support {
+            return Ok(Json(json!({"support": false, "enabled": stored})));
+        }
+        let stored = fcm_session_alerts(app, id, Some(true))?;
+        return Ok(Json(json!({"support": true, "enabled": stored})));
+    }
+    Ok(Json(json!({"support": support, "enabled": stored})))
+}
+
+/// Read or change one live phone's stored session-alert opt-in under one
+/// lock. `None` reads, and `Some` edits and returns the stored value. The
+/// pairing is checked under the same lock as the read or write.
+fn fcm_session_alerts(app: &App, id: &str, enabled: Option<bool>) -> Result<bool, ErrCode> {
+    let mut state = app.state.lock().unwrap();
+    if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone) {
+        return Err(DENY);
+    }
+    let change = enabled.map(|value| crate::push::PreferenceEdit {
+        event: crate::push::Preference::FcmSessionAlerts,
+        value,
+    });
+    state
+        .push_preferences(id, change)
+        .map(|state| state.preferences.stored_fcm_session_alerts())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                DENY
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })
 }
 
 #[cfg(test)]
