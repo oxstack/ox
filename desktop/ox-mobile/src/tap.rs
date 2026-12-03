@@ -27,10 +27,9 @@ use std::io;
 /// Without an affirmative signed setting from a host whose relay can deliver
 /// the actions, even an explicit action opens the request for review.
 pub(crate) fn opted_in_intent(intent: AlertIntent, reply: Option<&Value>) -> AlertIntent {
-    let opted_in = reply.is_some_and(|reply| {
-        reply.get("enabled").and_then(Value::as_bool) == Some(true)
-            && reply.get("support").and_then(Value::as_bool) == Some(true)
-    });
+    let opted_in = reply
+        .and_then(|reply| crate::alert_settings::parse_approval_actions(reply).ok())
+        .is_some_and(|reply| reply.enabled && reply.supported);
     if opted_in {
         intent
     } else {
@@ -710,6 +709,7 @@ mod tests {
             Some(json!({"enabled": true})),
             Some(json!({"enabled": true, "support": false})),
             Some(json!({"enabled": true, "support": "true"})),
+            Some(json!({"enabled": true, "support": true, "unexpected": true})),
         ] {
             assert_eq!(
                 opted_in_intent(AlertIntent::Deny, reply.as_ref()),

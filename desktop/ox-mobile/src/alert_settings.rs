@@ -140,7 +140,7 @@ pub(crate) struct ApprovalActionReply {
     pub(crate) supported: bool,
 }
 
-fn parse_approval_actions(reply: &Value) -> io::Result<ApprovalActionReply> {
+pub(crate) fn parse_approval_actions(reply: &Value) -> io::Result<ApprovalActionReply> {
     let invalid = || io::Error::other("The host returned an unknown approval action setting.");
     let object = reply.as_object().ok_or_else(invalid)?;
     if object

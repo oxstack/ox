@@ -60,8 +60,8 @@ pub(super) struct Notifications {
     preferences_busy: bool,
     preferences_task: Option<Task<()>>,
     host_push_task: Option<Task<()>>,
-    /// The host's opt-in for decisions on approval alerts. `Unknown` and
-    /// `Unsupported` both hide the control; only `Unknown` is retried.
+    /// The host's opt-in for decisions on approval alerts. The control
+    /// appears only after the host affirms that its relay supports actions.
     approval_actions: ApprovalActions,
     approval_actions_request: u64,
     approval_actions_error: Option<&'static str>,
@@ -269,6 +269,11 @@ impl Mobile {
                             .disabled(alerts.busy)
                             .on_click(cx.listener(|app, _, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                // A manual check also refreshes relay support after
+                                // a host upgrade or a push service change.
+                                if app.notifications.approval_actions_request == 0 {
+                                    app.notifications.clear_approval_actions();
+                                }
                                 app.check_alerts(window, cx);
                             })),
                     ),
