@@ -1,4 +1,4 @@
-"""Close the actual desktop during a stock tool approval, approve from a paired PWA and reopen."""
+"""Close the actual desktop during a stock tool approval, approve from a signed native client and reopen."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -16,8 +16,24 @@ from host_fixture import session_host
 from mixed_runtime_window import Window
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ox-host-web/tests"))
-from browser import answer_from_phone, paired_browser
+from browser import paired_browser
+from native_client import approve_continuity
 from tailnet_fixture import admin, wait
+
+ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
+
+
+def native_harness():
+    """The signed-client test binary recorded by the existing check.sh run."""
+    if override := os.environ.get("OX_TEST_HARNESS"):
+        return Path(override)
+    if fixture := os.environ.get("FIXTURE"):
+        recorded = Path(fixture) / "ox-host-web-test.path"
+        if recorded.is_file():
+            return Path(recorded.read_text().strip())
+    raise SystemExit(
+        "Pass --harness, set OX_TEST_HARNESS, or run desktop/ox-host-web/tests/check.sh with FIXTURE set"
+    )
 
 
 @contextmanager
@@ -192,7 +208,7 @@ def live_session(window, provider, env, root):
     print("PASS cross-project session appears live, bidirectional prompt and stream, approval, confirmed YOLO/restore, and phone Stop.",flush=True)
 
 
-def run(gui, claude, root, capture=None):
+def run(gui, claude, root, harness, capture=None):
     with ExitStack() as stack:
         provider, env = setup(root, claude, stack)
         project = root / "Alpha"
@@ -221,7 +237,11 @@ def run(gui, claude, root, capture=None):
                     window.command("import","-window",window.id,str(capture))
             marker = project / "approved.txt"
             assert not marker.exists()
-            answer_from_phone(Path(env["OX_HOST_SOCKET"]), Path(env["OX_HOST_STATE_DIR"]), thread, env)
+            with ExitStack() as native:
+                approve_continuity(
+                    Path(env["OX_HOST_STATE_DIR"]), root / "native-approval", env, harness,
+                    thread, project.resolve(), ROUTE, native,
+                )
             deadline = time.monotonic() + 15
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(.05)
@@ -235,14 +255,17 @@ def run(gui, claude, root, capture=None):
                 local_tool_terminal(restored,provider,root,project)
                 live_session(restored,provider,env,root)
             assert not provider.errors, provider.errors
-            print("PASS stock Claude, desktop exit, paired browser approval, original-project write, and desktop reopen.")
+            print("PASS stock Claude, desktop exit, signed native approval, original-project write, and desktop reopen.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gui", type=Path)
     parser.add_argument("claude", type=Path)
+    parser.add_argument("--harness", type=Path)
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
+    harness = (args.harness or native_harness()).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="ox-phone-") as tmp:
-        run(args.gui.resolve(strict=True), args.claude.resolve(strict=True), Path(tmp),args.capture)
+        run(args.gui.resolve(strict=True), args.claude.resolve(strict=True), Path(tmp), harness,
+            args.capture)
