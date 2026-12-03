@@ -83,6 +83,8 @@ enum DeviceAction {
     NativePushEnable {
         provider: crate::push_relay::Provider,
         routing_token: String,
+        #[serde(default)]
+        approval_actions: bool,
     },
     /// Disable this caller's own paired phone and revoke it at the relay.
     NativePushDisable,
@@ -110,6 +112,7 @@ enum NativePush {
     Enable {
         provider: crate::push_relay::Provider,
         routing_token: String,
+        approval_actions: bool,
     },
     Disable,
 }
@@ -125,9 +128,11 @@ impl NativePush {
             DeviceAction::NativePushEnable {
                 provider,
                 routing_token,
+                approval_actions,
             } => Some(Self::Enable {
                 provider: *provider,
                 routing_token: routing_token.clone(),
+                approval_actions: *approval_actions,
             }),
             DeviceAction::NativePushDisable => Some(Self::Disable),
             _ => None,
@@ -655,13 +660,31 @@ async fn apply_native_push(
         NativePush::Enable {
             provider,
             routing_token,
+            approval_actions,
         } => {
             let token = crate::push_relay::RoutingToken::new(&routing_token)
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
-            let status = service
-                .enable(id, provider, token)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let status = if approval_actions {
+                if provider != crate::push_relay::Provider::Fcm {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let Some(relay) = service.relay().await else {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                };
+                if !relay
+                    .supports_fcm_approval_actions()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+                {
+                    return Ok(Json(json!({"status": "not_configured"})));
+                }
+                service
+                    .enable_with_approval_actions(id, provider, token, true)
+                    .await
+            } else {
+                service.enable(id, provider, token).await
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             (status, None)
         }
         NativePush::Disable => {
