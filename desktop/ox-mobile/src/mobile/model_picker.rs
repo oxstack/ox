@@ -9,7 +9,10 @@ use gpui::{
     px, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
-use ox_desk_core::store::{Connection, Store, routes_thread::Choice};
+use ox_desk_core::{
+    runtime::Runtime,
+    store::{Connection, Store, routes_thread::Choice},
+};
 
 pub(super) use crate::session_usage::Binding;
 
@@ -44,11 +47,24 @@ fn option_rows(
             let choice = row.choice.clone();
             let binding = binding.clone();
             let model = model.to_owned();
+            let accessibility_label = if selected {
+                format!("{label}, current")
+            } else {
+                label.clone()
+            };
             let mut card =
                 arcade::tappable_card(ElementId::from(format!("{prefix}-{index}")), p, selected)
+                    .when(can_choose && !selected, |card| {
+                        card.role(gpui::Role::Button)
+                    })
+                    .aria_label(accessibility_label)
+                    .when(!description.is_empty(), |card| {
+                        card.aria_description(description.clone())
+                    })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .min_w_0()
@@ -56,7 +72,6 @@ fn option_rows(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.fg))
                                     .child(label),
@@ -97,6 +112,7 @@ fn option_rows(
                     let options = store.options(Some(thread));
                     let current = conversation_options::current_model(&options, &schema);
                     if editable(store, thread)
+                        && store.thread_route(Some(thread)).runtime == Runtime::Codex
                         && current == model.as_str()
                         && conversation_options::advertised(&schema, current, &choice)
                         && !conversation_options::selected(&options, &choice)
@@ -205,8 +221,14 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .collect();
 
     let can_choose = editable(store, thread);
-    let effort_rows = conversation_options::efforts(&schema, current, &options);
-    let speed_rows = conversation_options::speeds(&schema, current, &options);
+    let (effort_rows, speed_rows) = if store.thread_route(Some(thread)).runtime == Runtime::Codex {
+        (
+            conversation_options::efforts(&schema, current, &options),
+            conversation_options::speeds(&schema, current, &options),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut view = view
         .child(
             arcade::card(p)
@@ -292,36 +314,28 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
 
     view = view
         .when(!effort_rows.is_empty(), |view| {
-            view.child(arcade::section_rule(
-                p,
-                format!("REASONING EFFORT · {}", effort_rows.len()),
-                cx,
-            ))
-            .children(option_rows(
-                p,
-                cx,
-                binding,
-                current,
-                "conversation-effort",
-                &effort_rows,
-                can_choose,
-            ))
+            view.child(arcade::section_rule(p, "REASONING EFFORT", cx))
+                .children(option_rows(
+                    p,
+                    cx,
+                    binding,
+                    current,
+                    "conversation-effort",
+                    &effort_rows,
+                    can_choose,
+                ))
         })
         .when(!speed_rows.is_empty(), |view| {
-            view.child(arcade::section_rule(
-                p,
-                format!("SPEED · {}", speed_rows.len()),
-                cx,
-            ))
-            .children(option_rows(
-                p,
-                cx,
-                binding,
-                current,
-                "conversation-speed",
-                &speed_rows,
-                can_choose,
-            ))
+            view.child(arcade::section_rule(p, "SPEED", cx))
+                .children(option_rows(
+                    p,
+                    cx,
+                    binding,
+                    current,
+                    "conversation-speed",
+                    &speed_rows,
+                    can_choose,
+                ))
         });
 
     if total_rows == 0 {
