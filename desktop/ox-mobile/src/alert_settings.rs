@@ -116,6 +116,73 @@ fn change_request(event: Event, value: bool) -> Value {
     json!({"action": "push_preferences", "change": {"event": event.key(), "value": value}})
 }
 
+fn approval_actions_request(enabled: Option<bool>) -> Value {
+    match enabled {
+        Some(enabled) => json!({"action": "native_push_approval_actions", "enabled": enabled}),
+        None => json!({"action": "native_push_approval_actions"}),
+    }
+}
+
+fn parse_approval_actions(reply: &Value) -> io::Result<bool> {
+    let invalid = || io::Error::other("The host returned an unknown approval action setting.");
+    let object = reply.as_object().ok_or_else(invalid)?;
+    let mut fields = object.iter();
+    let (key, enabled) = fields.next().ok_or_else(invalid)?;
+    if key != "enabled" || fields.next().is_some() {
+        return Err(invalid());
+    }
+    enabled.as_bool().ok_or_else(invalid)
+}
+
+/// The paired host's opt-in for notification actions, as this phone knows it.
+///
+/// A host that predates the setting refuses the signed action; the control is
+/// hidden. A failed read stays [`Self::Unknown`] so the next explicit check can
+/// try again. An explicit `false` is a supported setting shown as off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ApprovalActions {
+    #[default]
+    Unknown,
+    Unsupported,
+    Off,
+    On,
+}
+
+impl ApprovalActions {
+    pub(crate) fn from_read(result: io::Result<bool>) -> Self {
+        match result {
+            Ok(true) => Self::On,
+            Ok(false) => Self::Off,
+            // An old host answers the unknown action with a bad request, and
+            // a newer host that does not know it answers as unsupported.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Self::Unsupported
+            }
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// Whether the host has the setting and the control belongs on the card.
+    pub(crate) fn supported(self) -> bool {
+        matches!(self, Self::Off | Self::On)
+    }
+
+    pub(crate) fn is_on(self) -> bool {
+        self == Self::On
+    }
+
+    /// A failed or not-yet-issued read may be tried again; an old host's
+    /// refusal may not be polled.
+    pub(crate) fn needs_read(self) -> bool {
+        self == Self::Unknown
+    }
+}
+
 fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
     reply
         .get("preferences")
@@ -134,6 +201,13 @@ pub(crate) fn preferences(
         None => read_request(),
     };
     parse_preferences(&client::runtime()?.block_on(client.settings(request))?)
+}
+
+/// Read or change this phone's notification-action opt-in. The request carries
+/// no device id: only the signed caller's own pairing can be read or written.
+pub(crate) fn approval_actions(client: &PairedClient, enabled: Option<bool>) -> io::Result<bool> {
+    let reply = client::runtime()?.block_on(client.settings(approval_actions_request(enabled)))?;
+    parse_approval_actions(&reply)
 }
 
 /// The edit that turns the host's push service on and leaves the rest as it
@@ -208,6 +282,67 @@ mod tests {
         );
         assert!(parse_preferences(&json!({"status": "disabled"})).is_err());
         assert!(parse_preferences(&json!({"preferences": "all"})).is_err());
+    }
+
+    #[test]
+    fn approval_action_requests_read_or_set_only_the_callers_pairing() {
+        assert_eq!(
+            approval_actions_request(None),
+            json!({"action": "native_push_approval_actions"})
+        );
+        assert_eq!(
+            approval_actions_request(Some(true)),
+            json!({"action": "native_push_approval_actions", "enabled": true})
+        );
+        assert_eq!(
+            approval_actions_request(Some(false)),
+            json!({"action": "native_push_approval_actions", "enabled": false})
+        );
+    }
+
+    #[test]
+    fn an_approval_action_reply_is_exactly_one_enabled_bool() {
+        assert!(parse_approval_actions(&json!({"enabled": true})).unwrap());
+        assert!(!parse_approval_actions(&json!({"enabled": false})).unwrap());
+        for reply in [
+            json!({}),
+            json!({"enabled": null}),
+            json!({"enabled": 1}),
+            json!({"enabled": "true"}),
+            json!({"enabled": true, "subscribed": false}),
+            json!({"status": "enabled"}),
+            json!(true),
+            json!([true]),
+        ] {
+            assert!(parse_approval_actions(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn approval_actions_hide_until_supported_and_retry_only_an_unknown_read() {
+        assert_eq!(ApprovalActions::from_read(Ok(true)), ApprovalActions::On);
+        assert_eq!(ApprovalActions::from_read(Ok(false)), ApprovalActions::Off);
+        assert!(ApprovalActions::Off.supported());
+        assert!(!ApprovalActions::Off.is_on());
+        assert!(!ApprovalActions::Off.needs_read());
+        assert!(ApprovalActions::On.supported());
+        assert!(ApprovalActions::On.is_on());
+
+        let unsupported =
+            || ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+        assert_eq!(unsupported(), ApprovalActions::Unsupported);
+        assert_eq!(
+            ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::Unsupported))),
+            ApprovalActions::Unsupported
+        );
+        assert!(!unsupported().supported());
+        assert!(!unsupported().needs_read());
+
+        let unknown = ApprovalActions::from_read(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        assert_eq!(unknown, ApprovalActions::Unknown);
+        assert!(!unknown.supported());
+        assert!(unknown.needs_read());
+        assert_eq!(ApprovalActions::default(), ApprovalActions::Unknown);
     }
 
     #[test]

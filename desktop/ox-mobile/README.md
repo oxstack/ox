@@ -57,7 +57,9 @@ goal reached, failed), and can turn the host's push service on when it is off.
 The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
-again** after reconnecting if an update could not reach the host.
+again** after reconnecting if an update could not reach the host. Once alerts
+are on, **Approval actions** lets this phone show Allow and Deny on approval
+alerts. It is off unless you turn it on, and older hosts do not show it.
 
 ## Home and projects
 

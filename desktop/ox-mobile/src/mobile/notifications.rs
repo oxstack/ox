@@ -3,7 +3,7 @@
 
 use super::{Mobile, Screen, button};
 use crate::{
-    alert_settings::{self, Event, Preferences},
+    alert_settings::{self, ApprovalActions, Event, Preferences},
     arcade::{self, Palette, Tone},
     push::{
         self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent,
@@ -15,8 +15,26 @@ use gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
     Window, div, prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _};
-use std::time::Duration;
+use gpui_component::{Disableable as _, Selectable as _, switch::Switch};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+/// A late reply must not land in a replaced settings state, even when the
+/// replacement is for the same pairing. Process-wide ids make it stale.
+static NEXT_APPROVAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
+
+fn next_approval_actions() -> u64 {
+    loop {
+        let request = NEXT_APPROVAL_ACTIONS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if request != 0 {
+            return request;
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Notifications {
@@ -42,6 +60,13 @@ pub(super) struct Notifications {
     preferences_busy: bool,
     preferences_task: Option<Task<()>>,
     host_push_task: Option<Task<()>>,
+    /// The host's opt-in for decisions on approval alerts. `Unknown` and
+    /// `Unsupported` both hide the control; only `Unknown` is retried.
+    approval_actions: ApprovalActions,
+    approval_actions_request: u64,
+    approval_actions_busy: bool,
+    approval_actions_error: Option<&'static str>,
+    approval_actions_task: Option<Task<()>>,
 }
 
 impl Notifications {
@@ -67,6 +92,28 @@ impl Notifications {
 
     fn can_disable(&self) -> bool {
         self.on() || matches!(self.host, Some(HostStatus::Pending | HostStatus::Enabled))
+    }
+
+    /// The host setting is read and changed only while this pairing's alerts
+    /// are active and enrolled on the phone.
+    fn approval_actions_active(&self) -> bool {
+        self.on()
+            && self.host == Some(HostStatus::Enabled)
+            && self
+                .authorization
+                .is_some_and(AuthorizationStatus::is_authorized)
+    }
+
+    /// The control belongs only on active alerts from a host that has it.
+    fn approval_actions_visible(&self) -> bool {
+        self.approval_actions_active() && self.approval_actions.supported()
+    }
+
+    fn clear_approval_actions(&mut self) {
+        self.approval_actions = ApprovalActions::default();
+        self.approval_actions_request = 0;
+        self.approval_actions_busy = false;
+        self.approval_actions_error = None;
     }
 
     fn status(&self) -> &'static str {
@@ -256,6 +303,52 @@ impl Mobile {
                         )
                 },
             )
+            .when(alerts.approval_actions_visible(), |card| {
+                let on = alerts.approval_actions.is_on();
+                let busy = alerts.busy || alerts.approval_actions_busy;
+                let error = alerts.approval_actions_error;
+                card.child(arcade::section_rule(p, "APPROVAL ACTIONS", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.fg))
+                                            .child("Actions on alerts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child("Allow or deny from the notification."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("ios-approval-actions")
+                                    .accessibility_label("Approval actions")
+                                    .checked(on)
+                                    .disabled(busy)
+                                    .on_change(cx.listener(|app, on: &bool, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.set_approval_actions(*on, window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(error, |card, error| {
+                        card.child(div().text_xs().text_color(rgb(p.error)).child(error))
+                    })
+            })
     }
 
     /// Offered on the home screen until this phone has said yes or no for
@@ -317,6 +410,7 @@ impl Mobile {
                 Some("Could not save approval alert settings on this phone.");
         } else {
             self.notifications.intent = Some(Intent::Off);
+            self.notifications.clear_approval_actions();
         }
         cx.notify();
     }
@@ -363,6 +457,110 @@ impl Mobile {
                 cx.notify();
             });
         }));
+    }
+
+    /// Read the host's opt-in once this pairing's alerts are enrolled. A host
+    /// that predates the setting refuses it and the control stays hidden; no
+    /// timer retries the read.
+    fn read_approval_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.notifications.binding.as_deref() != Some(binding.as_str())
+            || self.notifications.busy
+            || self.notifications.approval_actions_busy
+            || !self.notifications.approval_actions.needs_read()
+            || !self.notifications.approval_actions_active()
+        {
+            return;
+        }
+        let epoch = self.pairing_epoch;
+        let request = next_approval_actions();
+        self.notifications.approval_actions_request = request;
+        self.notifications.approval_actions_busy = true;
+        self.notifications.approval_actions_error = None;
+        let task =
+            cx.background_spawn(async move { alert_settings::approval_actions(&client, None) });
+        self.notifications.approval_actions_task =
+            Some(cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |app, _, cx| {
+                    if app.pairing_epoch != epoch
+                        || app.notifications.approval_actions_request != request
+                        || app
+                            .client
+                            .as_ref()
+                            .is_none_or(|client| client.local_pairing_id() != binding)
+                    {
+                        return;
+                    }
+                    app.notifications.approval_actions_busy = false;
+                    if app.notifications.approval_actions_active() {
+                        app.notifications.approval_actions = ApprovalActions::from_read(result);
+                    } else {
+                        app.notifications.clear_approval_actions();
+                    }
+                    cx.notify();
+                });
+            }));
+        cx.notify();
+    }
+
+    /// Change only the host's per-phone approval-action opt-in. Enrollment,
+    /// permission and the per-kind alert choices stay untouched.
+    fn set_approval_actions(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.notifications.binding.as_deref() != Some(binding.as_str())
+            || self.notifications.busy
+            || self.notifications.approval_actions_busy
+            || !self.notifications.approval_actions_visible()
+            || self.notifications.approval_actions.is_on() == on
+        {
+            return;
+        }
+        let epoch = self.pairing_epoch;
+        let request = next_approval_actions();
+        self.notifications.approval_actions_request = request;
+        self.notifications.approval_actions_busy = true;
+        self.notifications.approval_actions_error = None;
+        let task =
+            cx.background_spawn(async move { alert_settings::approval_actions(&client, Some(on)) });
+        self.notifications.approval_actions_task =
+            Some(cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |app, _, cx| {
+                    if app.pairing_epoch != epoch
+                        || app.notifications.approval_actions_request != request
+                        || app
+                            .client
+                            .as_ref()
+                            .is_none_or(|client| client.local_pairing_id() != binding)
+                    {
+                        return;
+                    }
+                    app.notifications.approval_actions_busy = false;
+                    if !app.notifications.approval_actions_active() {
+                        app.notifications.clear_approval_actions();
+                    } else {
+                        match result {
+                            Ok(enabled) => {
+                                app.notifications.approval_actions =
+                                    ApprovalActions::from_read(Ok(enabled));
+                            }
+                            Err(_) => {
+                                app.notifications.approval_actions_error =
+                                    Some("Could not change approval actions for this host.");
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+        cx.notify();
     }
 
     /// Turn the host's push service on from the phone, then read its status.
@@ -471,6 +669,7 @@ impl Mobile {
         self.notifications.checked_permission = false;
         self.notifications.poll = None;
         self.notifications.checks_remaining = 0;
+        self.notifications.clear_approval_actions();
         if intent == Intent::On {
             push::request_authorization(
                 AuthorizationOptions::ALERT.union(AuthorizationOptions::SOUND),
@@ -527,6 +726,7 @@ impl Mobile {
                     } else {
                         self.notifications.authorization = Some(outcome.status);
                         self.sync_alerts(window, cx);
+                        self.read_approval_actions(window, cx);
                     }
                 }
                 PushEvent::Registration(RegistrationOutcome::Registered(token)) => {
@@ -583,6 +783,7 @@ impl Mobile {
         if alerts.intent == Some(Intent::Off)
             || alerts.authorization == Some(AuthorizationStatus::Denied)
         {
+            alerts.clear_approval_actions();
             if alerts.host != Some(HostStatus::Disabled) {
                 self.enrollment(EnrollmentCommand::Disable, window, cx);
             }
@@ -663,11 +864,17 @@ impl Mobile {
                         }
                         app.notifications.host = Some(status);
                         app.notifications.error = None;
+                        if status != HostStatus::Enabled {
+                            app.notifications.clear_approval_actions();
+                        }
                         if !disabling || app.notifications.disable_requested {
                             app.sync_alerts(window, cx);
                         }
                         if status == HostStatus::Pending && !app.notifications.busy {
                             app.poll_pending_alerts(window, cx);
+                        }
+                        if status == HostStatus::Enabled {
+                            app.read_approval_actions(window, cx);
                         }
                     }
                     Err(error) => {
@@ -703,5 +910,47 @@ mod tests {
         assert!(alerts.host == Some(HostStatus::Enabled));
         assert!(alerts.authorization.is_none());
         assert!(!alerts.registering && !alerts.busy && !alerts.disable_requested);
+    }
+
+    #[test]
+    fn approval_actions_need_active_enrolled_alerts_from_a_supporting_host() {
+        let mut alerts = Notifications {
+            intent: Some(Intent::On),
+            host: Some(HostStatus::Enabled),
+            authorization: Some(AuthorizationStatus::Authorized),
+            ..Notifications::default()
+        };
+        assert!(!alerts.approval_actions_visible());
+
+        alerts.approval_actions = ApprovalActions::Off;
+        assert!(alerts.approval_actions_visible());
+        assert!(!alerts.approval_actions.is_on());
+
+        alerts.authorization = Some(AuthorizationStatus::Denied);
+        assert!(!alerts.approval_actions_visible());
+        alerts.authorization = Some(AuthorizationStatus::Authorized);
+
+        alerts.intent = Some(Intent::Off);
+        assert!(!alerts.approval_actions_visible());
+        alerts.intent = Some(Intent::On);
+
+        alerts.host = Some(HostStatus::Pending);
+        assert!(!alerts.approval_actions_visible());
+    }
+
+    #[test]
+    fn clearing_approval_actions_invalidates_its_in_flight_request() {
+        let mut alerts = Notifications {
+            approval_actions: ApprovalActions::On,
+            approval_actions_request: 42,
+            approval_actions_busy: true,
+            approval_actions_error: Some("error"),
+            ..Notifications::default()
+        };
+        alerts.clear_approval_actions();
+        assert_eq!(alerts.approval_actions, ApprovalActions::default());
+        assert_eq!(alerts.approval_actions_request, 0);
+        assert!(!alerts.approval_actions_busy);
+        assert!(alerts.approval_actions_error.is_none());
     }
 }
