@@ -201,9 +201,42 @@ fn launch(cx: &mut App) {
     .expect("open OX Mobile");
 }
 
+/// Makes a write to a closed socket fail with `EPIPE` instead of killing the
+/// app. Rust ignores `SIGPIPE` before `main`, but OX Mobile is a library that
+/// UIKit or Android starts, so that never runs here. Without this, writing to a
+/// host connection the other side has closed ends the process with signal 13,
+/// and iOS writes no crash report for it.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn ignore_sigpipe() {
+    // SAFETY: `SIG_IGN` installs no handler code, and the disposition is
+    // process-wide, so setting it once at startup is enough.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+/// `--sigpipe-test`: write to a socket whose peer is gone. With `SIGPIPE`
+/// ignored the write returns `EPIPE` and the marker prints; otherwise the
+/// process dies silently.
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+fn sigpipe_test() {
+    use std::io::Write as _;
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    drop(theirs);
+    let error = ours
+        .write_all(b"ox")
+        .expect_err("a write to a closed socket must fail");
+    eprintln!("OX Mobile survived a write to a closed socket: {error}");
+}
+
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_register_app() {
+    ignore_sigpipe();
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    if std::env::args_os().any(|arg| arg == "--sigpipe-test") {
+        sigpipe_test();
+    }
     gpui_mobile::ios::ffi::set_app_callback(Box::new(launch));
 }
 
@@ -211,6 +244,7 @@ pub extern "C" fn gpui_ios_register_app() {
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     use gpui_mobile::android::jni;
+    ignore_sigpipe();
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)

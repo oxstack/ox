@@ -8,7 +8,7 @@ import shutil
 import socket
 import subprocess
 
-from browser import admin, wait, managed_server
+from tailnet_fixture import admin, wait, managed_server
 from native_client import session_host
 
 

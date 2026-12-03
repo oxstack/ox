@@ -194,6 +194,7 @@ mod tests {
             detail: String::new(),
             choices: Vec::new(),
             questions: Vec::<Question>::new(),
+            lock_screen: None,
         }
     }
 
