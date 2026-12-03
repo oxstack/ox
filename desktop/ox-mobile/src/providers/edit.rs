@@ -2,12 +2,14 @@ use super::{Message, Providers, SaveKind, button, field, hint};
 use crate::{
     arcade::{self, Palette, Tone},
     mobile::keyboard,
+    preferences::TextSize,
     provider_setup::provider_edit,
 };
 use gpui::{
-    AppContext as _, Context, Entity, ParentElement as _, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, Focusable as _, ParentElement as _, Styled as _,
+    Subscription, Window, px,
 };
-use gpui_component::{Disableable as _, input::InputState};
+use gpui_component::{ActiveTheme as _, Disableable as _, input::InputState};
 
 pub(super) struct Editor {
     target: provider_edit::Target,
@@ -17,6 +19,40 @@ pub(super) struct Editor {
 }
 
 impl Providers {
+    pub(super) fn focused_provider_field(
+        &self,
+        editor: &Editor,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let narrow_large_text = window.viewport_size().width < px(380.)
+            && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
+        if !narrow_large_text || !self.registry_readable {
+            return None;
+        }
+        #[cfg(target_os = "ios")]
+        let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
+        #[cfg(target_os = "android")]
+        let keyboard_visible = crate::android_ime::visible();
+        if !keyboard_visible {
+            return None;
+        }
+        editor.target.current(&self.rows, &self.revision)?;
+        // Keep the focused control above the keyboard on a short, large-text
+        // form. Done restores the full review and the same input's draft.
+        for (label, input) in [
+            ("Display name", editor.name.as_ref()),
+            ("API endpoint", editor.base_url.as_ref()),
+        ] {
+            if let Some(input) = input
+                && input.read(cx).focus_handle(cx).is_focused(window)
+            {
+                return Some(field(label, input, self.busy, cx));
+            }
+        }
+        None
+    }
+
     pub(super) fn begin_edit_provider(
         &mut self,
         target: provider_edit::Target,
@@ -125,9 +161,10 @@ impl Providers {
         let palette = Palette::get(cx);
         let mut view = arcade::card(palette)
             .child(arcade::section_rule(palette, "EDIT PROVIDER", cx))
-            .child(arcade::eyebrow(palette, Tone::Muted, "PROVIDER", cx))
-            .child(hint(format!("ID: {}", editor.target.id), cx))
-            .child(hint(format!("Saved on {}.", self.client.origin()), cx));
+            .child(hint(
+                format!("{} on {}", editor.target.id, self.client.origin()),
+                cx,
+            ));
         let Some(provider) = editor.target.current(&self.rows, &self.revision) else {
             return view.child(hint(
                 "The provider changed on the host. Refresh the list before editing.",
@@ -157,9 +194,7 @@ impl Providers {
             !self.busy && name_valid && base_url_valid && (name_changed || base_url_changed);
 
         if let Some(input) = &editor.name {
-            view = view
-                .child(field("Display name (required)", input, self.busy, cx))
-                .child(hint("Use the provider ID to reset the label.", cx));
+            view = view.child(field("Display name", input, self.busy, cx));
         } else {
             view = view.child(hint("The display name stays private on the host.", cx));
         }
@@ -167,7 +202,7 @@ impl Providers {
             let current = provider_edit::visible_base_url(provider).unwrap_or_default();
             view = view
                 .child(hint(format!("Current destination: {current}"), cx))
-                .child(field("API endpoint (required)", input, self.busy, cx));
+                .child(field("API endpoint", input, self.busy, cx));
             if !base_url_valid {
                 view = view.child(hint(
                     "Use HTTPS or loopback HTTP. Omit credentials, a query string and a fragment.",
@@ -185,11 +220,7 @@ impl Providers {
         } else {
             view = view.child(hint("The API endpoint stays private on the host.", cx));
         }
-        view.child(hint(
-            "Only changed visible values are sent to the paired host.",
-            cx,
-        ))
-        .child(
+        view.child(
             arcade::primary_keycap(
                 button(
                     "save-provider",

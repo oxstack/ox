@@ -918,13 +918,18 @@ fn wire_label(wire: &str) -> &'static str {
 }
 
 impl Render for Providers {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(catalog) = &self.catalog {
             return column()
                 .id("provider-catalog")
                 .flex_1()
                 .min_h_0()
                 .child(catalog.clone());
+        }
+        if let Some(editor) = &self.provider_editor
+            && let Some(field) = self.focused_provider_field(editor, window, cx)
+        {
+            return scroll("focused-provider-field").child(field);
         }
         let palette = Palette::get(cx);
         let busy = self.busy;
@@ -934,8 +939,14 @@ impl Render for Providers {
                 || !self.loaded
                 || !self.registry_readable
         });
-        let mut view = scroll("providers")
-            .child(
+        let editing_provider = self.provider_editor.is_some();
+        let mut view = scroll(if editing_provider {
+            "provider-edit"
+        } else {
+            "providers"
+        });
+        if !editing_provider {
+            view = view.child(
                 arcade::card(palette)
                     .child(
                         div()
@@ -959,24 +970,25 @@ impl Render for Providers {
                             this.load(window, cx);
                         })),
                     ),
-            )
-            .when_some(message, |view, message| {
-                view.child(arcade::banner(
-                    palette,
-                    if message.success {
-                        Tone::Success
-                    } else {
-                        Tone::Error
-                    },
-                    if message.success {
-                        "UPDATED"
-                    } else {
-                        "PROVIDER ERROR"
-                    },
-                    message.text.clone(),
-                    cx,
-                ))
-            });
+            );
+        }
+        view = view.when_some(message, |view, message| {
+            view.child(arcade::banner(
+                palette,
+                if message.success {
+                    Tone::Success
+                } else {
+                    Tone::Error
+                },
+                if message.success {
+                    "UPDATED"
+                } else {
+                    "PROVIDER ERROR"
+                },
+                message.text.clone(),
+                cx,
+            ))
+        });
         if !self.loaded {
             if busy {
                 view = view.child(arcade::banner(

@@ -1082,6 +1082,9 @@ impl Mobile {
                     if this
                         .update_in(cx, |app, _, cx| {
                             app.keyboard_px = bottom;
+                            if let Some(providers) = &app.providers {
+                                providers.update(cx, |_, cx| cx.notify());
+                            }
                             cx.notify();
                         })
                         .is_err()
