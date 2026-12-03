@@ -805,6 +805,8 @@ pub struct Timeline {
 pub struct Synced {
     pub reviews: u64,
     pub items: u64,
+    /// How many items of an archived source come before the thread's own.
+    pub prior: usize,
 }
 impl PartialEq for Synced {
     fn eq(&self, _: &Self) -> bool {

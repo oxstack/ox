@@ -115,6 +115,7 @@ fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
         synced: Synced {
             reviews: t.reviews.stamp(),
             items: t.items_stamp(),
+            prior: prior.map_or(0, |history| history.items.len()),
         },
     }
 }
@@ -657,10 +658,11 @@ impl Store {
             }
             let prior_items = prior.map_or(0, |history| history.items.len());
             let mut items = Vec::new();
-            let listed = t
-                .items_changed_since(previous.synced.items)
-                .filter(|_| previous.items.len() >= prior_items);
+            let listed = t.items_changed_since(previous.synced.items).filter(|_| {
+                previous.synced.prior == prior_items && previous.items.len() >= prior_items
+            });
             previous.synced.items = t.items_stamp();
+            previous.synced.prior = prior_items;
             t.items_read();
             if let Some(changed) = listed {
                 // Only these changed, or were added at the end. A streamed reply
@@ -696,9 +698,15 @@ impl Store {
             let mut reset = false;
             // A page of earlier history puts new items in front of the ones already
             // sent. Send that page alone; the items after it are compared below.
-            let earlier = earlier_items(t, &previous.items[count.min(previous.items.len())..]);
+            // A client puts such a page in front of everything it holds, which is
+            // the wrong place after a moved thread's archived source history.
+            let earlier = if prior_items == 0 {
+                earlier_items(t, &previous.items)
+            } else {
+                Vec::new()
+            };
             if !earlier.is_empty() {
-                previous.items.splice(count..count, earlier.iter().cloned());
+                previous.items.splice(0..0, earlier.iter().cloned());
                 out.push(Change::Earlier {
                     thread: id.clone(),
                     items: earlier,
@@ -1273,6 +1281,76 @@ mod session_change_tests {
         assert_eq!(shown(&client), shown(&fresh));
         assert_eq!(state.transcripts["lead"], timeline(host, None));
         assert!(project_lead(&mut store, &mut state).is_empty());
+    }
+
+    #[test]
+    fn an_earlier_page_of_a_moved_thread_sends_the_thread_with_the_source_history_first() {
+        let (mut store, scope) = lead_store();
+        let say = |text: &str| Item::AgentMessage {
+            text: text.into(),
+            is_update: false,
+        };
+        let key = |turn: &str, item: &str| ItemKey {
+            turn: turn.into(),
+            item: item.into(),
+        };
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "b".into(),
+            "reply".into(),
+            say("newest"),
+            true,
+            None,
+        );
+        let source = item_view(
+            &key("source", "reply"),
+            store
+                .transcripts
+                .get("lead")
+                .unwrap()
+                .entry(&key("b", "reply"))
+                .unwrap(),
+        );
+        store.show_moved_history("lead", vec![source], None);
+        let mut state = store.host_snapshot(&scope);
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        let order = |t: &Transcript| {
+            shown(t)
+                .into_iter()
+                .map(|(_, turn, ..)| turn)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&client), ["source", "b"]);
+        store
+            .transcripts
+            .get_mut("lead")
+            .unwrap()
+            .prepend_host_item(key("a", "reply"), say("older"), None, 0);
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Transcript { .. }]),
+            "{changes:?}"
+        );
+        client = crate::store::replica::tests_support::client(&state, "lead");
+        assert_eq!(order(&client), ["source", "a", "b"]);
+        // A reply streamed after it is still found behind the source history.
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "b".into(),
+            "reply".into(),
+            crate::transcript::DeltaTarget::Agent,
+            " more".into(),
+        );
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Append { text, .. }] if text == " more"),
+            "{changes:?}"
+        );
+        assert_eq!(
+            state.transcripts["lead"],
+            timeline(
+                store.transcripts.get("lead").unwrap(),
+                store.moved_history.get("lead")
+            )
+        );
     }
 
     #[test]
