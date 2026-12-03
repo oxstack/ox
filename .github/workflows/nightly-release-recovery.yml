@@ -1,0 +1,52 @@
+name: Nightly release recovery
+
+on:
+  schedule:
+    - cron: '17 0,3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check whether a recovery can be dispatched without starting CI
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: nightly-release-recovery
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Hand outstanding delivery work to main CI
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch recovery only when main release CI is idle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dispatch_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)"
+          if [[ "$dispatch_sha" != "$GITHUB_SHA" ]]; then
+            echo "::notice::main moved since this run started; leave delivery to the newer push."
+            exit 0
+          fi
+          active="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --limit 100 \
+            --json event,status --jq 'any(.[]; (.event == "push" or .event == "workflow_dispatch") and .status != "completed")')"
+          if [[ "$active" == true ]]; then
+            echo "::notice::Main CI is already queued or running; leave delivery to it."
+          elif [[ "$active" != false ]]; then
+            echo "::error::Could not determine whether main CI is idle."
+            exit 1
+          elif [[ "$DRY_RUN" == true ]]; then
+            echo "Dry run: would dispatch delivery recovery for $dispatch_sha."
+          else
+            gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main -f "recovery_sha=$dispatch_sha"
+          fi

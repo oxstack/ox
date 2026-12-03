@@ -199,6 +199,10 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           probe
+      # Every stock-client install in this job and in fast.yml reads these.
+      # See desktop/ci/npm.sh.
+      - id: stock-clients
+        uses: ./.github/actions/stock-client-downloads
       - name: Verify the workbench against floor and current stock Codex
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -216,8 +220,16 @@ jobs:
           verification=$(mktemp -d)
           tar -xzf desktop/dist/*.tar.gz -C "$verification"
           claude_floor=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/gate.toml", "rb"))["claude"]["minimum_version"])')
-          npm install --prefix "$verification" --no-audit --no-fund "@openai/codex@latest" "@anthropic-ai/claude-code@$claude_floor"
+          desktop/ci/npm.sh install --prefix "$verification" --no-audit --no-fund "@openai/codex@latest" "@anthropic-ai/claude-code@$claude_floor"
           echo "dir=$verification" >> "$GITHUB_OUTPUT"
+      # This job installs every client version the fast lane installs, so its
+      # downloads serve both. Saved once a day, after a run that used the registry.
+      - name: Save today's stock-client downloads for later candidates
+        if: github.ref == 'refs/heads/main' && steps.stock-clients.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.stock-clients.outputs.path }}
+          key: ${{ steps.stock-clients.outputs.key }}
       - name: Exercise the packaged local terminal and Tailscale permission recovery
         if: matrix.runner == 'ubuntu-24.04' && !cancelled() && steps.window-tests.outcome == 'success'
         env:
@@ -225,11 +237,20 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/local_terminal_window.py "$FIXTURE/ox-desktop/ox-desktop"
           xvfb-run -a -s '-screen 0 1280x900x24' python3 desktop/tests/remote_permission_window.py "$FIXTURE/ox-desktop/ox-desktop"
+      - name: Exercise the Rust host and signed native desktop client
+        if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
+        env:
+          FIXTURE: ${{ steps.window-tests.outputs.dir }}
+          OX_TEST_CARGO_PROFILE: release
+        run: |
+          export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
+          export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
+          desktop/ox-host-web/tests/check.sh native
       - name: Prepare matched headless Chromium and ChromeDriver
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         id: browser
         run: desktop/ci/browser-runtime.sh
-      - name: Exercise the mobile PWA and signed native desktop client
+      - name: Exercise the mobile PWA in Chromium
         if: runner.os == 'Linux' && !cancelled() && steps.browser.outcome == 'success'
         env:
           FIXTURE: ${{ steps.window-tests.outputs.dir }}
@@ -237,7 +258,7 @@ jobs:
         run: |
           export OX_TEST_OX_BIN="$FIXTURE/ox-desktop/ox" OX_TEST_HOST_BIN="$FIXTURE/ox-desktop/ox-host"
           export CODEOX_TEST_CODEX_BIN="$FIXTURE/node_modules/.bin/codex" OX_TEST_CLAUDE_BIN="$FIXTURE/node_modules/.bin/claude"
-          desktop/ox-host-web/tests/check.sh
+          desktop/ox-host-web/tests/check.sh browser
       - name: Exercise desktop continuity through the packaged host
         if: runner.os == 'Linux' && !cancelled() && steps.window-tests.outcome == 'success'
         env:

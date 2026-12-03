@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from host_fixture import session_host
+from probe_input import probe_key, probe_press
 import shutil
 import socket
 import subprocess
@@ -24,7 +25,10 @@ class Provider(Fixture):
         if self.path == "/v1/chat/completions":
             body = self.rfile.read(int(self.headers["Content-Length"]))
             self.rfile = io.BytesIO(body)
-            self.server.requests.append(json.loads(body))
+            request = json.loads(body)
+            self.server.requests.append(request)
+            if any(message["role"] == "tool" for message in request["messages"]):
+                self.server.release_tool_reply.wait(15)
         super().do_POST()
 
 
@@ -120,8 +124,11 @@ def run(gui, codex, root, drop_probe=None, fleet_harness=None):
 
         server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Provider))
         server.mode, server.requests = "allow", []
+        server.release_tool_reply = threading.Event()
+        server.release_tool_reply.set()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
+        stack.callback(server.release_tool_reply.set)
         (home / ".codex/codeox.toml").write_text(
             '[providers.fixture]\nname="Fixture"\nwire_api="chat_completions"\n'
             f'base_url="http://127.0.0.1:{server.server_port}/v1"\n'
@@ -262,10 +269,45 @@ def run(gui, codex, root, drop_probe=None, fleet_harness=None):
         url = next(p["image_url"]["url"] for p in content if p.get("type") == "image_url")
         assert url.startswith("data:image/") and base64.b64decode(url.split(",", 1)[1])
         print("The stock Codex relay sent the keyboard-selected file mention and clipboard PNG.", flush=True)
-        wait_for("the thread approval", lambda: stats().get("selected_requests"))
-        key("1", "ctrl", "alt")
-        wait_for("approval completion", lambda: (project / "approved.txt").exists())
-        thread = stats()["selected_thread"]
+        thread = wait_for("the thread approval", lambda: (
+            view.get("selected_thread") if (view := stats()).get("selected_requests") else None
+        ))
+
+        def thread_row():
+            return next((c for c in stats().get("layout", []) if c["id"].startswith("thread-")
+                         and c["id"].endswith("-" + thread)), None)
+
+        probe_press(env["OX_DESK_STATS_SOCKET"], wait_for("the active sidebar row", thread_row)["id"])
+        key("F2")
+        wait_for("the inline rename field", lambda: any(
+            c["id"] == "save-row-rename" for c in stats().get("layout", [])
+        ))
+        selected_text()  # Select the original title once the rename field has focus.
+        # Physical letter keys also match unmodified sidebar shortcuts.
+        command("wtype", "la")
+        key("r")
+        command("wtype", "ch")
+        assert selected_text() == "larch"
+        key("End")
+        # Let the tool complete while keeping its turn open so we can also save the name live.
+        server.release_tool_reply.clear()
+        # Dispatch approval in the app so the virtual keyboard's Alt state cannot affect later typing.
+        probe_key(env["OX_DESK_STATS_SOCKET"], "ctrl-alt-1")
+        wait_for("the tool result during the open turn", lambda: (
+            (project / "approved.txt").exists() and (view := stats()).get("visible_turn")
+            and not view["selected_requests"]
+        ))
+        command("wtype", "-k", "space", "-k", "p", "-k", "i", "-k", "c", "-k", "k", "-k", "u", "-k", "p")
+        assert selected_text() == "larch pickup"
+        key("Return")
+        wait_for("the edited title to reach the sidebar", lambda: (
+            (row := thread_row()) and "larch pickup" in row["label"]
+        ))
+        assert stats()["visible_turn"], "The turn ended before the sidebar rename was saved"
+        server.release_tool_reply.set()
+        wait_for("the turn to finish", lambda: stats().get("visible_turn") is False)
+        assert "larch pickup" in thread_row()["label"]
+        print("The sidebar rename kept its text and focus through tool execution and saved during the turn.", flush=True)
         key("n", "ctrl")
         wait_for("a new draft", lambda: stats().get("selected_thread") is None)
         key("Down", "ctrl", "alt")

@@ -190,6 +190,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     if args.first().is_some_and(|arg| arg == "ps") {
         return ps::run_ps(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "send") {
+        return ps::run_send(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "end") {
         return ps::run_end(&args[1..]);
     }

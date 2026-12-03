@@ -5,6 +5,11 @@ import {
   StoreError,
 } from '../errors.js';
 import { Provider } from '../store/relay-store.js';
+import {
+  isCanonicalBase64Url32,
+  isSessionKind,
+  sessionRefSuffix,
+} from '../values.js';
 import { createHostAuthenticator } from './host-auth.js';
 
 /** Largest accepted request body. A provider token fits far below this. */
@@ -14,9 +19,12 @@ export const MAX_BODY_BYTES_CEILING = 64 * 1024;
 /** How far ahead of the relay clock an approval may expire by default. */
 export const DEFAULT_MAX_NOTIFICATION_LIFETIME_MS = 10 * 60_000;
 
+const CAPABILITIES_PATH = '/v1/capabilities';
+
 const ROUTES = new Map([
   ['/v1/registrations', Object.freeze(['PUT', 'DELETE'])],
   ['/v1/notifications', Object.freeze(['POST'])],
+  [CAPABILITIES_PATH, Object.freeze(['GET'])],
 ]);
 
 const REGISTRATION_FIELDS = new Set([
@@ -31,7 +39,13 @@ const REVOCATION_FIELDS = new Set([
   'version',
   'operationExpiresAt',
 ]);
-const NOTIFICATION_FIELDS = new Set(['installationId', 'eventRef', 'expiresAt', 'registrationVersion']);
+const NOTIFICATION_FIELDS = new Set([
+  'installationId',
+  'eventRef',
+  'expiresAt',
+  'kind',
+  'registrationVersion',
+]);
 const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
 
 /**
@@ -51,11 +65,15 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *                               version?, operationExpiresAt? }`
  * - `DELETE /v1/registrations` `{ installationId, version?,
  *                                operationExpiresAt? }`
- * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }`
+ * - `POST /v1/notifications`  `{ installationId, eventRef, expiresAt }` with
+ *   an optional `kind` for a typed FCM session alert
+ * - `GET /v1/capabilities`    no body
  *
- * Each requires `Authorization: Bearer <credential>` and
- * `Content-Type: application/json`. Bodies are bounded flat JSON objects with
- * exactly the fields the store takes, minus `hostId`.
+ * Each requires `Authorization: Bearer <credential>`. The registration and
+ * notification endpoints also require `Content-Type: application/json`, and
+ * their bodies are bounded flat JSON objects with exactly the fields the store
+ * takes, minus `hostId`. The capability read takes no body and no request
+ * content type.
  *
  * A registration request may carry the ordering envelope: `version` and
  * `operationExpiresAt` together or not at all. A versioned success echoes the
@@ -76,7 +94,8 @@ const DEFAULT_PROVIDERS = Object.freeze([Provider.APNS, Provider.FCM]);
  *   deployment can deliver. Defaults to both, which keeps a standalone handler
  *   compatible with a configuration that has both adapters. A registration
  *   for any other provider is refused with `422 provider_unavailable` before
- *   the store is touched.
+ *   the store is touched, and `GET /v1/capabilities` reports `sessionAlerts`
+ *   from this same set.
  * @param {number} [options.maxBodyBytes]
  * @param {number} [options.maxNotificationLifetimeMs]
  * @param {() => number} [options.now]
@@ -123,6 +142,16 @@ export function createHostApi({
         reject(request, response, 405, { error: 'method_not_allowed' }, {
           allow: methods.join(', '),
         });
+        return;
+      }
+
+      if (request.url === CAPABILITIES_PATH) {
+        // A deployment-wide read of what this relay can deliver, derived from
+        // the same provider set that narrows registration. It needs no request
+        // body or content type and answers no host-specific data. Drain any
+        // unexpected body so the connection can carry another request.
+        request.resume();
+        respond(response, 200, capabilitiesBody(supportedProviders));
         return;
       }
 
@@ -269,11 +298,34 @@ async function revoke(store, hostId, input) {
   };
 }
 
+/**
+ * The fixed capability answer for this deployment. `sessionAlerts` is `1`
+ * exactly when an FCM adapter was configured, because a typed session alert is
+ * rendered and sent only by the FCM adapter. It is a deployment fact, not a
+ * probe of a host, an installation or a credential.
+ */
+function capabilitiesBody(providers) {
+  return { sessionAlerts: providers.has(Provider.FCM) ? 1 : 0 };
+}
+
 async function notify(store, hostId, input, now, lifetimeLimit) {
   rejectUnknown(input, NOTIFICATION_FIELDS);
   const installationId = readString(input.installationId);
   const eventRef = readString(input.eventRef);
   const expiresAt = readInteger(input.expiresAt);
+  const kind = input.kind === undefined ? undefined : readSessionKind(input.kind);
+  if (kind !== undefined) {
+    // A session alert is rendered only from the FCM adapter's fixed copy. The
+    // dispatcher derives the required pairing hint from a canonical
+    // installation id, and the adapter reads the canonical `s1_` reference.
+    // Refuse an incompatible pair before it consumes an enqueue slot.
+    if (sessionRefSuffix(eventRef) === undefined) {
+      throw new InvalidInputError('eventRef');
+    }
+    if (!isCanonicalBase64Url32(installationId)) {
+      throw new InvalidInputError('installationId');
+    }
+  }
   const registrationVersion = input.registrationVersion === undefined
     ? {}
     : { registrationVersion: readPositiveInteger(input.registrationVersion, 'registrationVersion') };
@@ -293,6 +345,7 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
     installationId,
     eventRef,
     expiresAt,
+    ...(kind === undefined ? {} : { kind }),
     ...registrationVersion,
   });
 
@@ -309,6 +362,8 @@ async function notify(store, hostId, input, now, lifetimeLimit) {
       return { status: 410, body: { error: 'revoked' } };
     case 'stale_registration':
       return { status: 409, body: { error: 'stale' } };
+    case 'kind_unavailable':
+      return { status: 422, body: { error: 'kind_unavailable' } };
     case 'rate_limited':
       return {
         status: 429,
@@ -534,6 +589,11 @@ function rejectUnknown(input, allowed) {
 
 function readString(value) {
   if (typeof value !== 'string') throw new InvalidInputError('field');
+  return value;
+}
+
+function readSessionKind(value) {
+  if (!isSessionKind(value)) throw new InvalidInputError('kind');
   return value;
 }
 

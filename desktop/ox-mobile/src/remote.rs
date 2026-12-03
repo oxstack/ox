@@ -1176,6 +1176,7 @@ fn subscribe_link(
     let host_id = link.host_id;
     let mut store = ReplicaTransport {
         request_prefix: format!("mobile-{client_id:016x}"),
+        local: false,
         native_commands: true,
         worker_placement: link.caps.iter().any(|cap| cap == "worker_placement"),
     }
