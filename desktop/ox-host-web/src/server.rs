@@ -2007,11 +2007,31 @@ mod tests {
         assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
         fs::remove_file(&off).unwrap();
 
+        // The built-in stateless relay leaves FCM action enrollment unchanged.
+        let fcm_actions = r#"{"action":"native_push_enable","provider":"fcm","routing_token":"routing-token-fixture","approval_actions":true}"#;
+        let body = settings_body(&live, &live.id, fcm_actions);
+        let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
+        assert_eq!(status, 200);
+        assert_eq!(body_of(stream).await, json!({"status": "not_configured"}));
+        assert!(
+            !live
+                .state_dir()
+                .join("mobile-push-enrollment.json")
+                .exists()
+        );
+
         write_relay_config(&live);
         let body = settings_body(&live, &live.id, STATUS);
         let (status, stream) = send(live.addr, post(&live.cookie, &body), true).await;
         assert_eq!(status, 200);
         assert_eq!(body_of(stream).await, json!({"status": "disabled"}));
+
+        let apns_actions = r#"{"action":"native_push_enable","provider":"apns","routing_token":"routing-token-fixture","approval_actions":true}"#;
+        let body = settings_body(&live, &live.id, apns_actions);
+        assert_eq!(
+            send(live.addr, post(&live.cookie, &body), true).await.0,
+            400
+        );
 
         // Enabling records a pending registration for this caller only, and
         // the reply never carries the token or an installation id.

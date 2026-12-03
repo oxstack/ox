@@ -71,6 +71,7 @@ enum Call {
         provider: Provider,
         token: RoutingToken,
         version: u64,
+        approval_actions: bool,
     },
     Revoke {
         version: u64,
@@ -113,11 +114,13 @@ impl Relay for Fake {
         &'a self,
         installation: &'a Installation,
         version: u64,
+        approval_actions: bool,
     ) -> Pin<Box<dyn Future<Output = Result<RegistrationStatus, RelayError>> + Send + 'a>> {
         self.calls.lock().unwrap().push(Call::Register {
             provider: installation.provider,
             token: installation.routing_token.clone(),
             version,
+            approval_actions,
         });
         let pause = self.pause.lock().unwrap().take();
         self.started.notify_one();
@@ -147,6 +150,79 @@ impl Relay for Fake {
                 .unwrap_or(Ok(RevocationStatus::Revoked))
         })
     }
+}
+
+#[tokio::test]
+async fn approval_actions_are_reconciled_with_the_durable_fcm_generation() {
+    let dir = state_dir();
+    write_config(dir.path());
+    let service = Service::new(dir.path().to_path_buf());
+    let token = routing("routing-token-fixture");
+    let member = |_: &str| true;
+    let fake = Fake::new([], []);
+    let device = "phone-1";
+
+    assert_eq!(
+        service
+            .enable(device, Provider::Fcm, token.clone())
+            .await
+            .unwrap(),
+        Status::Pending
+    );
+    assert_eq!(
+        service.reconcile_one(device, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    assert_eq!(service.status(device).await, Status::Enabled);
+    assert_eq!(
+        service
+            .enable_with_approval_actions(device, Provider::Fcm, token.clone(), true)
+            .await
+            .unwrap(),
+        Status::Pending
+    );
+    assert!(service.current_delivery(device).await.is_none());
+    drop(service);
+
+    let service = Service::new(dir.path().to_path_buf());
+    assert_eq!(
+        service.reconcile_one(device, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    assert_eq!(
+        service.current_delivery(device).await.unwrap().generation(),
+        2
+    );
+    assert_eq!(
+        service.enable(device, Provider::Fcm, token).await.unwrap(),
+        Status::Pending
+    );
+    assert!(service.current_delivery(device).await.is_none());
+    assert_eq!(
+        service.reconcile_one(device, &member, Some(&fake)).await,
+        Outcome::Done
+    );
+    let calls = fake.calls();
+    assert!(matches!(
+        calls.as_slice(),
+        [
+            Call::Register {
+                version: 1,
+                approval_actions: false,
+                ..
+            },
+            Call::Register {
+                version: 2,
+                approval_actions: true,
+                ..
+            },
+            Call::Register {
+                version: 3,
+                approval_actions: false,
+                ..
+            },
+        ]
+    ));
 }
 
 #[tokio::test]
