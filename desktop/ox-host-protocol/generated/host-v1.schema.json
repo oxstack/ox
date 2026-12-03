@@ -728,6 +728,17 @@
             "null"
           ]
         },
+        "lock_screen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LockScreenDecisions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The exact allow-once and deny decision indices a lock-screen action may\nsend, when the host proved that pair. Absent on older hosts and for\nevery approval that is not the stock two-decision form."
+        },
         "questions": {
           "items": {
             "$ref": "#/$defs/Question"
@@ -2135,6 +2146,26 @@
           "type": "string"
         }
       ]
+    },
+    "LockScreenDecisions": {
+      "description": "Exact decision indices a lock-screen approval action may send: the one that\nallows this action once and the one that denies it. The host sets this only\nwhen the runtime offered exactly those two machine decisions and no other\nchoice, and never by reading their labels.",
+      "properties": {
+        "allow_once": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deny": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "allow_once",
+        "deny"
+      ],
+      "type": "object"
     },
     "ModeRequest": {
       "description": "What a launcher asks for. `Inherit` is the default. On the wire it is a\nstring: `inherit`, a level name or a native preset name.",
