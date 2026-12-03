@@ -1,7 +1,9 @@
-Welcome to OX Mobile: remote control for the coding agents running on your computers.
+Welcome to OX Mobile. Use it to work with the coding agents running on your computers.
 
-To start, pair a host: choose Pair a device in OX Desktop (Settings, Remote access), or run `ox host pair` on a server, then scan the QR code in OX Mobile or enter the invitation under Add host.
+To start, choose Pair a device in OX Desktop under Settings → Remote access, or run ox host pair on a server. Scan the QR code in OX Mobile or enter the invitation under Add host.
 
-Please try: open a session and follow a turn, send a message, answer an approval or a question, start a new session, and switch between hosts. Light and dark mode and large text sizes are worth a look too.
+Try following a turn, sending a message, answering an approval or a question, and switching between hosts. Light and dark mode and large text sizes are worth a look too.
 
-Something wrong or confusing? Take a screenshot and send it as beta feedback from TestFlight.
+To check a cold notification launch, turn on alerts for a paired host, close OX Mobile and lock your iPhone. Have the host raise an approval. Tap the alert, unlock if prompted, and check that OX opens the exact pending request. For a second approval, resolve it from the host before tapping and check that OX explains it is no longer pending.
+
+If something goes wrong, send beta feedback from TestFlight with your iPhone model, iOS version and OX Mobile build number. Tell us whether the phone was locked and OX Mobile was closed.
