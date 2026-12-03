@@ -26,12 +26,18 @@
     </header>
     <main>
       <section id="pair" hidden>
-        <h1>Pair this device</h1>
+        <h1 tabindex="-1">Pair this device</h1>
         <p id="pair-install" hidden>
           Want OX on your Home Screen? In Safari, tap <strong>Share</strong> →
           <strong>Add to Home Screen</strong>, then open OX from its icon before
           pairing. You can also pair here to use OX in Safari.
         </p>
+        <aside
+          id="pair-migration"
+          class="migration-notice"
+          aria-label="OX mobile migration"
+          hidden
+        ></aside>
         <ol class="pair-steps" aria-label="Pairing steps">
           <li id="step-scan" aria-current="step"><span class="pix-num">1</span> Scan</li>
           <li id="step-name"><span class="pix-num">2</span> Name</li>
@@ -91,6 +97,12 @@
             </div>
           </details>
         </div>
+        <aside
+          id="migration-notice"
+          class="migration-notice"
+          aria-label="OX mobile migration"
+          hidden
+        ></aside>
         <div id="notification-banner" hidden>
           <details id="notification-setup">
             <summary id="notification-summary">Get session alerts</summary>

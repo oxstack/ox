@@ -1635,6 +1635,51 @@ main:has(#conversation:not([hidden])) {
   min-height: 44px;
 }
 
+/* OX Mobile migration notice, shown on Sessions and the pairing page. */
+.migration-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 12px;
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border-left: 3px solid var(--accent);
+}
+.migration-notice-copy {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.migration-notice h2 {
+  margin: 0 0 0.2rem;
+  font-size: 0.95rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.migration-notice p {
+  margin: 0.2rem 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.migration-notice code {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 0.95em;
+}
+.migration-notice a,
+.migration-settings a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--accent);
+}
+.migration-notice > button {
+  flex: 0 0 auto;
+  min-height: 44px;
+}
+
 /* The activity line is the one animated slot in a conversation (polish plan 2.7). */
 .activity {
   display: flex;

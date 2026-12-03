@@ -571,6 +571,10 @@ def paired_browser(d, state_dir, stack, camera=False):
     else:
         navigate(invitation["url"])
     wait(lambda: js("return !document.getElementById('pair-form').hidden"))
+    assert js("""const notice=document.getElementById('pair-migration');
+        return !notice.hidden && notice.innerText.includes('OX is moving to the native mobile app') &&
+          notice.innerText.includes('ox host pair') &&
+          !!notice.querySelector('button[aria-label="Dismiss the OX mobile migration notice"]');""")
     js(
         "document.getElementById('device-label').value='Fixture phone';document.getElementById('pair-form').requestSubmit();"
     )
