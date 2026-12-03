@@ -3,10 +3,14 @@
 mod linux;
 use super::Workspace;
 use crate::{platform::HostLink, preferences::HostDirectory};
+use gpui::{App, AppContext as _, Context, Global, Window};
 #[cfg(not(target_os = "linux"))]
-use gpui::SystemNotification;
-use gpui::{App, Context, Global, Window};
-use ox_desk_core::host_protocol::{Cursor, NotificationKind, Scope};
+use gpui::{SystemNotification, SystemNotificationAction};
+use ox_desk_core::{
+    asks::LockScreenDecisions,
+    host_protocol::{Cursor, NotificationKind, Scope},
+    live_catalog::LockScreenAsk,
+};
 use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
@@ -138,9 +142,12 @@ impl Settings {
         let previous = *cx.default_global::<Self>();
         let hide_details = previous.details && !self.details;
         let hide_titles = previous.titles && !self.titles;
+        let hide_actions = previous.actions && !self.actions;
         cx.set_global(self);
         if !self.enabled || hide_titles || hide_details {
             dismiss_where(cx, |_| true);
+        } else if hide_actions {
+            dismiss_where(cx, |target| target.reply.is_some());
         }
         Ok(())
     }
@@ -265,6 +272,66 @@ mod tests {
         assert!(path.exists());
     }
 
+    fn notice_with(lock_screen: Option<LockScreenAsk>) -> Notice {
+        Notice {
+            host_name: None,
+            cursor: Cursor {
+                epoch: "epoch".into(),
+                seq: 1,
+            },
+            scope: Scope {
+                project: "/a".into(),
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            },
+            thread: "thread".into(),
+            title: "Run".into(),
+            kind: NotificationKind::Approval,
+            goal_reached: false,
+            detail: String::new(),
+            lock_screen,
+        }
+    }
+
+    #[test]
+    fn a_reply_is_taken_once_and_only_an_approval_with_a_pair_has_one() {
+        let pair = LockScreenAsk {
+            id: ox_desk_core::runtime::RequestId::Number(7),
+            token: "token".into(),
+            decisions: LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            },
+        };
+        let mut notifications = Notifications::default();
+        let tag = notifications
+            .remember(&HostLink::Local, &notice_with(Some(pair.clone())))
+            .unwrap();
+        let (target, reply) = notifications.take_reply(&tag).unwrap();
+        assert_eq!(reply, pair);
+        assert_eq!(target.thread, "thread");
+        assert!(
+            notifications.take_reply(&tag).is_none(),
+            "a second click on the same alert answers nothing"
+        );
+        let plain = Notice {
+            thread: "other".into(),
+            ..notice_with(None)
+        };
+        let tag = notifications.remember(&HostLink::Local, &plain).unwrap();
+        assert!(notifications.take_reply(&tag).is_none());
+    }
+
+    #[test]
+    fn a_button_sends_only_its_own_exact_decision() {
+        let pair = LockScreenDecisions {
+            allow_once: 1,
+            deny: 0,
+        };
+        assert_eq!(answer_index(Button::Allow, pair), Some(1));
+        assert_eq!(answer_index(Button::Deny, pair), Some(0));
+        assert_eq!(answer_index(Button::Open, pair), None);
+    }
+
     #[test]
     fn a_completed_goal_uses_one_enabled_headline() {
         let mut settings = Settings::default();
@@ -302,12 +369,24 @@ pub(crate) struct Notice {
     pub goal_reached: bool,
     /// One bounded line from the host; shown only when `Settings::details` is on.
     pub detail: String,
+    /// The approval an alert's buttons answer, when the host proved its pair.
+    pub lock_screen: Option<LockScreenAsk>,
+}
+/// What the user chose on an alert: its body, or one of its two buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Button {
+    Open,
+    Allow,
+    Deny,
 }
 #[derive(Clone)]
 struct Target {
     host: Option<(String, String, String)>,
+    link: HostLink,
     scope: Scope,
     thread: String,
+    /// The approval the buttons answer. One click takes it, so it is sent once.
+    reply: Option<LockScreenAsk>,
 }
 #[derive(Default)]
 struct Notifications {
@@ -346,11 +425,29 @@ impl Notifications {
             notice.cursor.clone(),
             Target {
                 host,
+                link: link.clone(),
                 scope: notice.scope.clone(),
                 thread: notice.thread.clone(),
+                reply: notice.lock_screen.clone(),
             },
         ));
         Some(tag)
+    }
+    /// The alert's target and its approval. Taking it leaves the target in
+    /// place, so a second click on the same alert finds nothing to answer.
+    fn take_reply(&mut self, tag: &str) -> Option<(Target, LockScreenAsk)> {
+        let (_, _, target) = self.targets.iter_mut().find(|(key, _, _)| key == tag)?;
+        let reply = target.reply.take()?;
+        Some((target.clone(), reply))
+    }
+}
+
+/// The answer an alert button sends: the exact allow-once or deny index.
+fn answer_index(button: Button, decisions: LockScreenDecisions) -> Option<usize> {
+    match button {
+        Button::Allow => Some(decisions.allow_once),
+        Button::Deny => Some(decisions.deny),
+        Button::Open => None,
     }
 }
 impl Notice {
@@ -385,16 +482,42 @@ impl Notice {
         }
         let body = lines.join("\n");
         let title = format!("{} · {event}", clean(host, 128));
+        // Only an approval carries a pair, so an alert with the pair offers buttons.
+        let actions = settings.actions && self.lock_screen.is_some();
         #[cfg(target_os = "linux")]
         if let Some(sender) = &cx.default_global::<Notifications>().sender {
-            let _ = sender.send(linux::Command::Show { tag, title, body });
+            // An approval or question waits for an answer; a finished turn expires.
+            let persistent = matches!(
+                self.kind,
+                NotificationKind::Approval | NotificationKind::Question
+            );
+            let _ = sender.send(linux::Command::Show {
+                tag,
+                title,
+                body,
+                actions,
+                persistent,
+            });
         }
         #[cfg(not(target_os = "linux"))]
         cx.show_system_notification(SystemNotification {
             tag: tag.into(),
             title: title.into(),
             body: body.into(),
-            actions: vec![],
+            actions: if actions {
+                vec![
+                    SystemNotificationAction {
+                        id: "allow".into(),
+                        label: "Allow once".into(),
+                    },
+                    SystemNotificationAction {
+                        id: "deny".into(),
+                        label: "Deny".into(),
+                    },
+                ]
+            } else {
+                vec![]
+            },
         });
     }
 }
@@ -407,8 +530,18 @@ fn dismiss_where(cx: &mut App, remove: impl Fn(&Target) -> bool) {
         .map(|(tag, _, _)| tag.clone())
         .collect();
     state.targets.retain(|(_, _, target)| !remove(target));
+    close_tags(cx, tags);
+}
+/// Take one alert off the screen and forget its target.
+fn forget(cx: &mut App, tag: &str) {
+    cx.default_global::<Notifications>()
+        .targets
+        .retain(|(key, _, _)| key != tag);
+    close_tags(cx, vec![tag.to_owned()]);
+}
+fn close_tags(cx: &mut App, tags: Vec<String>) {
     #[cfg(target_os = "linux")]
-    if let Some(sender) = &state.sender {
+    if let Some(sender) = &cx.default_global::<Notifications>().sender {
         for tag in tags {
             let _ = sender.send(linux::Command::Close(tag));
         }
@@ -417,6 +550,15 @@ fn dismiss_where(cx: &mut App, remove: impl Fn(&Target) -> bool) {
     for tag in tags {
         cx.dismiss_system_notification(&tag);
     }
+}
+/// Whether the host an alert came from is still paired. A local alert has none to check.
+fn is_paired(host: &Option<(String, String, String)>, cx: &App) -> bool {
+    host.as_ref().is_none_or(|(id, origin, key)| {
+        cx.global::<HostDirectory>()
+            .0
+            .iter()
+            .any(|h| h.id == *id && h.origin == *origin && h.pairing_id() == key)
+    })
 }
 pub(super) fn remove_unpaired(cx: &mut App) {
     let peers = cx
@@ -510,17 +652,60 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
             });
         });
     };
+    // Open the conversation, or answer the alert's approval through its host.
+    // Any failure to answer opens the conversation, as a plain click does.
+    let activate = move |tag: &str, button: Button, cx: &mut App| {
+        if button == Button::Open {
+            return open(tag, cx);
+        }
+        // Taking the reply first means one click sends at most one answer.
+        let Some((target, reply)) = cx.default_global::<Notifications>().take_reply(tag) else {
+            return;
+        };
+        let Some(index) = answer_index(button, reply.decisions) else {
+            return;
+        };
+        if !cx.default_global::<Settings>().actions || !is_paired(&target.host, cx) {
+            open(tag, cx);
+            return forget(cx, tag);
+        }
+        let answer = cx.background_spawn(async move {
+            target
+                .link
+                .answer_ask(target.scope, reply.id, reply.token, index)
+        });
+        let open = open.clone();
+        let tag = tag.to_owned();
+        cx.spawn(async move |cx| {
+            let sent = answer.await.is_ok();
+            cx.update(|cx| {
+                if !sent {
+                    open(&tag, cx);
+                }
+                forget(cx, &tag);
+            });
+        })
+        .detach();
+    };
     #[cfg(target_os = "linux")]
     {
         let (clicked, events) = flume::unbounded();
         cx.default_global::<Notifications>().sender = Some(linux::start(clicked));
         cx.spawn(async move |_, cx| {
-            while let Ok(tag) = events.recv_async().await {
-                cx.update(|cx| open(&tag, cx));
+            while let Ok((tag, button)) = events.recv_async().await {
+                cx.update(|cx| activate(&tag, button, cx));
             }
         })
         .detach();
     }
     #[cfg(not(target_os = "linux"))]
-    cx.on_system_notification_response(move |response, cx| open(&response.tag, cx));
+    cx.on_system_notification_response(move |response, cx| {
+        let button = match response.action_id.as_deref() {
+            None => Button::Open,
+            Some("allow") => Button::Allow,
+            Some("deny") => Button::Deny,
+            Some(_) => return,
+        };
+        activate(&response.tag, button, cx)
+    });
 }

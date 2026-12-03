@@ -265,6 +265,50 @@ impl HostLink {
         }
     }
 }
+impl HostLink {
+    /// Answer one approval the host raised, from a connection of its own and
+    /// without a window. The host takes an answer only from a connection
+    /// subscribed to the scope, and only with the token it issued for that ask.
+    pub(crate) fn answer_ask(
+        &self,
+        scope: Scope,
+        id: ox_desk_core::runtime::RequestId,
+        token: String,
+        index: usize,
+    ) -> io::Result<()> {
+        let (mut input, mut socket, _, _) = self.handshake()?;
+        let key = format!("alert-{:016x}", getrandom::u64().map_err(io::Error::other)?);
+        write_frame(
+            &mut socket,
+            &Client::Subscribe {
+                scope: Some(scope.clone()),
+                after: None,
+                terminal: false,
+            },
+        )?;
+        write_frame(
+            &mut socket,
+            &Client::Act {
+                id: key.clone(),
+                scope,
+                action: Action::AnswerAsk(id, index),
+                approval: Some(token),
+            },
+        )?;
+        loop {
+            match read_frame(&mut input)? {
+                Server::Ack { id } if id == key => return Ok(()),
+                Server::Error {
+                    id: Some(id),
+                    message,
+                } if id == key => {
+                    return Err(io::Error::other(message));
+                }
+                _ => (),
+            }
+        }
+    }
+}
 /// Keep only the id of an unacknowledged request across window and process restarts.
 struct PendingTransfer {
     path: PathBuf,

@@ -350,6 +350,32 @@ impl Preferences {
                             .child("Commands, questions, errors and replies may appear on your lock screen."),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt_4()
+                    .child(
+                        Switch::new("desktop-alert-actions")
+                            .label("Allow once or deny from the notification")
+                            .checked(current.actions)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(|s, checked: &bool, _, cx| {
+                                let mut settings = *cx.default_global::<Settings>();
+                                settings.actions = *checked;
+                                s.save_notifications(settings, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child("Buttons appear only for requests that offer exactly “allow once” and “deny”."),
+                    ),
+            )
     }
     fn save_notifications(
         &mut self,

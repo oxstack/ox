@@ -40,6 +40,7 @@ impl CatalogEvent {
                 kind: notice.kind,
                 goal_reached: notice.goal_reached,
                 detail: notice.detail,
+                lock_screen: notice.lock_screen,
             }),
         }
     }
