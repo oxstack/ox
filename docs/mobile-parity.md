@@ -192,8 +192,9 @@ Once the device gates above are closed, make the cutover in small releases:
 [`desktop/ox-host-web/cutover/`](../desktop/ox-host-web/cutover/) holds the
 stage 2 migration page and replacement worker. Nothing in `server.rs` serves
 them yet, so the current PWA routes, shell revision and checks are unchanged.
-The stage 2 patch changes only the `/` and `/sw.js` routes to serve these two
-files; stage 3 still removes the legacy assets.
+The stage 2 patch serves the migration page at `/`, its same-origin stylesheet
+at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
+the legacy assets.
 
 `python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
 loopback-only Chromium profile and runs in

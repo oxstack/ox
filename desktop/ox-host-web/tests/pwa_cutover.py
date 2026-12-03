@@ -34,6 +34,7 @@ LEGACY_SW = (
 CUTOVER_SW = (CUTOVER / "sw.js").read_bytes()
 LEGACY_INDEX = (ASSETS / "index.html").read_bytes()
 MIGRATION = (CUTOVER / "migration.html").read_bytes()
+MIGRATION_STYLESHEET = (CUTOVER / "migration.css").read_bytes()
 MIGRATION_TITLE = "OX Mobile has replaced the browser app"
 TYPES = {
     ".css": "text/css",
@@ -54,11 +55,13 @@ def serve(port, state):
         def log_message(self, *args):
             pass
 
-        def reply(self, body, kind="text/plain; charset=utf-8"):
+        def reply(self, body, kind="text/plain; charset=utf-8", *, migration_page=False):
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if migration_page:
+                self.send_header("Content-Security-Policy", "style-src 'self'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -71,9 +74,11 @@ def serve(port, state):
             if path == "/":
                 if state["cutover"]:
                     state["migration"] += 1
-                    return self.reply(MIGRATION, "text/html; charset=utf-8")
+                    return self.reply(MIGRATION, "text/html; charset=utf-8", migration_page=True)
                 state["root"] += 1
                 return self.reply(LEGACY_INDEX, "text/html; charset=utf-8")
+            if path == "/mobile-migration.css" and state["cutover"]:
+                return self.reply(MIGRATION_STYLESHEET, "text/css")
             if path == "/manifest.webmanifest":
                 return self.reply(
                     (ASSETS / "manifest.json").read_bytes(),
