@@ -197,8 +197,8 @@ at `/mobile-migration.css`, and the retiring worker at `/sw.js`. Stage 3 removes
 the legacy assets.
 
 `python3 desktop/ox-host-web/tests/pwa_cutover.py` rehearses that switch in a
-loopback-only Chromium profile and runs in
-[`desktop/ox-host-web/tests/check.sh`](../desktop/ox-host-web/tests/check.sh).
+loopback-only Chromium profile and also runs in the
+[browser acceptance suite](../desktop/ox-host-web/tests/browser.py).
 It installs the genuine current `assets/sw.js` shell, leaves a tab open, stops
 the listener to prove the offline shell still loads, then serves the candidate
 files at the same URLs. It checks that only `ox-remote-shell-*` CacheStorage
