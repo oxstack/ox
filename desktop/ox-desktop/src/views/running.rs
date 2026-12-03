@@ -20,6 +20,13 @@ use std::{
 /// A process to end: its scope and every thread id it runs.
 type Target = (Scope, Vec<String>);
 
+/// A live session row the person clicked: open this thread in the host.
+pub struct OpenLiveSession {
+    pub scope: Scope,
+    pub thread: String,
+}
+impl EventEmitter<OpenLiveSession> for Running {}
+
 const POLL: Duration = Duration::from_secs(5);
 /// Poll less often while nothing is running.
 const POLL_EMPTY: Duration = Duration::from_secs(20);
@@ -263,17 +270,31 @@ impl Running {
         if seen.is_empty() {
             return;
         }
-        let monitor = self.monitor.clone();
-        self.end(
-            move || {
-                let fresh = monitor
-                    .list(&platform::HostLink::Local)
-                    .map_err(|e| e.to_string())?;
-                Ok(still_idle(&seen, &fresh))
-            },
-            false,
-            cx,
-        );
+        let plan = self.end_idle_plan(seen);
+        self.end(move || plan.run(), false, cx);
+    }
+
+    /// The fresh-snapshot plan "End all idle" runs. It reads the same host the
+    /// list was read from, never a hardcoded local one.
+    fn end_idle_plan(&self, seen: Vec<Target>) -> EndIdlePlan {
+        EndIdlePlan {
+            seen,
+            monitor: self.monitor.clone(),
+            link: self.link.clone(),
+        }
+    }
+}
+
+struct EndIdlePlan {
+    seen: Vec<Target>,
+    monitor: Arc<platform::ProcessMonitor>,
+    link: platform::HostLink,
+}
+
+impl EndIdlePlan {
+    fn run(self) -> Result<Vec<Target>, String> {
+        let fresh = self.monitor.list(&self.link).map_err(|e| e.to_string())?;
+        Ok(still_idle(&self.seen, &fresh))
     }
 }
 
@@ -304,6 +325,13 @@ impl Render for Running {
             let end_target = target;
             let row_view = view.clone();
             let group = SharedString::from(format!("running-row-{i}"));
+            let open_scope = process.scope.clone();
+            let open_thread = if draft {
+                None
+            } else {
+                process.threads.first().cloned()
+            };
+            let open_view = view.clone();
             let line = row()
                 .group(group.clone())
                 .gap_2()
@@ -325,6 +353,22 @@ impl Render for Running {
                     col()
                         .flex_1()
                         .min_w_0()
+                        .id(ElementId::from(format!("running-open-{i}")))
+                        .when_some(open_thread, move |content, thread| {
+                            let scope = open_scope.clone();
+                            content
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .hover(|style| style.bg(rgb(p.hover)))
+                                .on_click(move |_, _, cx| {
+                                    let _ = open_view.update(cx, |_, cx| {
+                                        cx.emit(OpenLiveSession {
+                                            scope: scope.clone(),
+                                            thread: thread.clone(),
+                                        })
+                                    });
+                                })
+                        })
                         .child(
                             row()
                                 .id(ElementId::from(format!("running-kind-{i}")))
@@ -647,5 +691,25 @@ mod tests {
     fn project_name_is_the_basename_or_the_whole_root() {
         assert_eq!(project_name(Path::new("/home/oscar/ox")), "ox");
         assert_eq!(project_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn end_all_idle_reads_from_the_link_it_was_opened_on() {
+        let host: crate::platform::hosts::SavedHost = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+            "name": "Build station",
+            "origin": "build.ox.local",
+            "key_id": "fixture",
+            "storage": "Keychain",
+        }))
+        .unwrap();
+        let remote = Running::new(crate::platform::HostLink::Remote(host));
+        assert!(
+            remote.end_idle_plan(Vec::new()).link.remote().is_some(),
+            "End all idle must ask the host the panel was read from"
+        );
+        // Local sessions still read the local host.
+        let local = Running::default();
+        assert!(local.end_idle_plan(Vec::new()).link.remote().is_none());
     }
 }

@@ -111,7 +111,8 @@ impl Host {
     }
 
     /// Start a thread outside every project on `chosen`, or else on the route
-    /// `defined::thread_route` picks. When none is usable, ask instead of starting.
+    /// `defined::standard_thread_route` picks. When none is usable, ask instead
+    /// of starting.
     pub(super) fn new_thread_on(
         &mut self,
         chosen: Option<Route>,
@@ -122,19 +123,7 @@ impl Host {
             Some(route) => route,
             None => {
                 let in_use = self.panes[self.active].read(cx).route.clone();
-                let last = self
-                    .recent
-                    .recent
-                    .first()
-                    .map(|r| r.runtime.route(r.api_model.clone()));
-                let (default, offered) = self
-                    .discovery
-                    .defined
-                    .as_ref()
-                    .map_or((None, &[][..]), |d| {
-                        (d.new_thread_route.as_ref(), d.routes.as_slice())
-                    });
-                match crate::defined::thread_route(default, offered, Some(&in_use), last.as_ref()) {
+                match self.standard_new_thread_route(Some(&in_use)) {
                     crate::defined::ThreadRoute::Start(route) => route,
                     crate::defined::ThreadRoute::Ask { unavailable } => {
                         self.discovery.thread_ask = Some(unavailable);
@@ -161,6 +150,28 @@ impl Host {
             });
         })
         .detach();
+    }
+
+    /// The route a fresh thread starts on: the host default, then the current
+    /// or last standard agent route, then the first offered subscription route
+    /// that can run OX workers (`defined::standard_thread_route`).
+    pub(super) fn standard_new_thread_route(
+        &self,
+        current: Option<&Route>,
+    ) -> crate::defined::ThreadRoute {
+        let last = self
+            .recent
+            .recent
+            .first()
+            .map(|r| r.runtime.route(r.api_model.clone()));
+        let (default, offered) = self
+            .discovery
+            .defined
+            .as_ref()
+            .map_or((None, &[][..]), |d| {
+                (d.new_thread_route.as_ref(), d.routes.as_slice())
+            });
+        crate::defined::standard_thread_route(default, offered, current, last.as_ref())
     }
 
     /// The routes a new thread can start on, the default marked, and with a host that
@@ -262,17 +273,9 @@ impl Host {
     ) -> Option<AnyElement> {
         let defined = self.discovery.defined.as_ref()?;
         let mut line = row().gap(px(SPACE_XS)).pt(px(SPACE_XS)).px(gutter);
-        if defined.scratch {
-            line = line
-                .child(crate::kit::toolbar_button(
-                    p,
-                    "new-thread",
-                    "New thread",
-                    true,
-                    cx.listener(|s, _, w, cx| s.new_thread(w, cx)),
-                ))
-                .children(self.new_thread_with(p, "new-thread-with", "With…", cx));
-        }
+        // New session above already starts a draft on the default agent route, so
+        // a second "New thread" row here would be duplicate chrome. The route
+        // picker on the draft switches harness before the first message.
         line = line.child(crate::kit::toolbar_button(
             p,
             "new-defined-project",

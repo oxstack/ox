@@ -34,7 +34,7 @@ use ox_desk_core::{
     projects,
     runtime::Route,
 };
-use std::{io, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, io, path::PathBuf, rc::Rc};
 
 /// One text field and the subscription that shows the phone keyboard for it.
 struct Field {
@@ -145,6 +145,8 @@ enum RulesRoutePicker {
 #[derive(Default)]
 pub(super) struct ProjectsUi {
     open: Option<String>,
+    /// The Project Hub's settings view: folders, rename, worker rules, pin, delete.
+    pub(super) show_settings: bool,
     detail: Option<DetailForm>,
     rules: Option<RulesForm>,
     rules_picker: Option<RulesRoutePicker>,
@@ -168,6 +170,8 @@ pub(super) struct ProjectsUi {
     /// The one default-route edit in flight. It has its own slot so it can run
     /// while the picked route's conversation opens.
     default_task: Option<Task<()>>,
+    /// The project whose Delete tap is waiting for Confirm delete.
+    delete_confirm_project: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -224,6 +228,7 @@ impl ProjectsUi {
         }
         if screen != Screen::Project {
             self.rules_picker = None;
+            self.delete_confirm_project = None;
         }
     }
 }
@@ -352,23 +357,19 @@ impl Mobile {
         )
     }
 
-    /// Open a project: its one folder's routes, or its folder list.
+    /// Open a project's hub. One-folder and multi-folder projects behave the
+    /// same: threads first, with Settings one tap away.
     pub(crate) fn open_defined_project(
         &mut self,
         id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(folders) = self.find_project(&id).map(|p| p.folders.clone()) else {
+        if self.find_project(&id).is_none() {
             return;
-        };
-        self.interrupt_tap();
-        if let [folder] = folders.as_slice() {
-            self.project = Some(folder.clone());
-            self.navigate(Screen::Routes, window, cx);
-        } else {
-            self.open_project_screen(id, window, cx);
         }
+        self.interrupt_tap();
+        self.open_project_screen(id, window, cx);
     }
 
     pub(super) fn open_project_screen(
@@ -383,6 +384,7 @@ impl Mobile {
         self.init_project_forms(&project, window, cx);
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
+        self.projects_ui.show_settings = false;
         self.navigate(Screen::Project, window, cx);
     }
 
@@ -582,11 +584,16 @@ impl Mobile {
                 cx,
             );
         }
+        let from = match self.screen {
+            Screen::Project => catalog::OpenOrigin::Project,
+            Screen::Catalog => catalog::OpenOrigin::Activity,
+            _ => catalog::OpenOrigin::Home,
+        };
         self.catalog.begin_open(
             recent.scope.clone(),
             recent.id,
             self.origin.clone(),
-            true,
+            from,
             recent.live,
         );
         if let Some(opened) = self.catalog.pending().cloned() {
@@ -1592,6 +1599,140 @@ impl Mobile {
         )
     }
 
+    /// The folder a new thread in this project starts in.
+    fn project_primary_folder(&self, id: &str) -> Option<PathBuf> {
+        self.find_project(id)?.folders.first().cloned()
+    }
+
+    /// Every live and historical thread belonging to `project`, across all its
+    /// folders, newest first. The live catalog's row wins over history.
+    fn project_threads(&self, project: &Project) -> Vec<Recent> {
+        let defined = self.defined();
+        let history = self.projects_ui.history.iter().map(|(scope, row)| Recent {
+            scope: scope.clone(),
+            id: row.id.clone(),
+            title: if row.title.is_empty() {
+                row.id.clone()
+            } else {
+                row.title.clone()
+            },
+            updated_at: row.updated_at,
+            status: defined::session_status(&row.status, false),
+            live: false,
+        });
+        let mut kept: HashMap<(Scope, String), Recent> = HashMap::new();
+        for row in self.catalog.recent().into_iter().chain(history) {
+            if projects::owner(defined, &row.scope.project)
+                .is_none_or(|owner| owner.id != project.id)
+            {
+                continue;
+            }
+            let key = (row.scope.clone(), row.id.clone());
+            match kept.get(&key) {
+                Some(old) if old.live && !row.live => {}
+                Some(old) if old.live == row.live && old.updated_at >= row.updated_at => {}
+                _ => {
+                    kept.insert(key, row);
+                }
+            }
+        }
+        let mut rows: Vec<_> = kept.into_values().collect();
+        rows.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    /// Start a fresh draft in the project's primary folder on the standard or
+    /// default route, without a route-picker detour when one is known.
+    fn start_project_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.project_primary_folder(id) else {
+            return;
+        };
+        self.project = Some(folder);
+        self.route_pick = RoutePick::NewThread;
+        match self.new_thread_route() {
+            Start::Open(route, _) => self.open_new_thread_on(route, window, cx),
+            Start::Ask { .. } => self.navigate(Screen::Routes, window, cx),
+        }
+    }
+
+    /// One thread row in a Project Hub section: amber for Needs you, green for
+    /// Live, quiet otherwise. Tapping opens the thread in one step.
+    fn hub_thread_row(
+        &self,
+        index: usize,
+        recent: &Recent,
+        several_folders: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let pending = self.catalog.pending().is_some();
+        let disabled = self.busy || pending;
+        let kind = arcade::cartridge_for_route(&recent.scope.route);
+        let title = recent.title.clone();
+        // On a single-folder project the folder is already named in the header,
+        // so every row says which harness and provider it runs on instead. A
+        // multi-folder project keeps the folder name and adds the route.
+        let route = recent.scope.route.label().to_string();
+        let subtitle = if several_folders {
+            format!("{} · {route}", projects::folder_name(&recent.scope.project))
+        } else {
+            route
+        };
+        let opened = recent.clone();
+        arcade::tappable_card(("project-thread", index), palette, false)
+            .border_color(rgb(catalog::status_border(palette, recent.status)))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if !disabled {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_recent(opened.clone(), window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, kind, true))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(title),
+                    )
+                    .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
+                        row.child(arcade::status_pill(palette, tone, text, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("›"),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(22.))
+                    .min_w_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(subtitle),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         let view = scroll("project");
@@ -1609,15 +1750,32 @@ impl Mobile {
         let busy = self.busy;
         let pinned = project.pinned_at.is_some();
         let several = project.folders.len() > 1;
+        let show_settings = self.projects_ui.show_settings;
         let pin_id = project.id.clone();
         let add_id = project.id.clone();
         let header = arcade::card(palette)
             .child(
                 row()
-                    .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
-                    .when(pinned, |row| {
-                        row.child(arcade::status_pill(palette, Tone::Accent, "PINNED", cx))
-                    }),
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        row()
+                            .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT", cx))
+                            .when(pinned, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Accent, "PINNED", cx))
+                            }),
+                    )
+                    .child(
+                        button(
+                            "project-settings",
+                            if show_settings { "Done" } else { "Settings" },
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.projects_ui.show_settings = !app.projects_ui.show_settings;
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 div()
@@ -1632,128 +1790,290 @@ impl Mobile {
                     .truncate()
                     .text_color(rgb(palette.muted))
                     .child(defined::subtitle(project)),
-            )
-            .child(
-                row().child(
-                    button("project-pin", if pinned { "Unpin" } else { "Pin to top" })
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            let Some(project) = app.find_project(&pin_id).cloned() else {
-                                return;
-                            };
-                            app.send_edit(
-                                Ok(defined::pin(&project, !pinned)),
-                                After::Stay,
-                                window,
-                                cx,
-                            );
-                        })),
-                ),
             );
-        let folders = project.folders.iter().enumerate().map(|(index, folder)| {
-            let open = folder.clone();
-            let remove = folder.clone();
-            let id = project.id.clone();
-            arcade::card(palette)
+        let mut view = view.child(header);
+        if show_settings {
+            let folders = project.folders.iter().enumerate().map(|(index, folder)| {
+                let open = folder.clone();
+                let remove = folder.clone();
+                let id = project.id.clone();
+                arcade::card(palette)
+                    .child(
+                        button(("project-folder", index), projects::folder_name(folder))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.interrupt_tap();
+                                app.project = Some(open.clone());
+                                app.route_pick = RoutePick::Folder;
+                                app.navigate(Screen::Routes, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(folder.display().to_string()),
+                    )
+                    .when(several, |card| {
+                        card.child(
+                            row().child(
+                                button(("project-folder-remove", index), "Remove from project")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        let edit = app
+                                            .find_project(&id)
+                                            .ok_or_else(|| {
+                                                "That project is no longer on the host.".to_owned()
+                                            })
+                                            .and_then(|p| defined::remove_folder(p, &remove));
+                                        // Already gone: another device removed it.
+                                        if let Some(edit) = edit.transpose() {
+                                            app.send_edit(edit, After::Stay, window, cx);
+                                        }
+                                    })),
+                            ),
+                        )
+                    })
+            });
+            view = view
+                .child(arcade::section_rule(
+                    palette,
+                    format!("FOLDERS · {}", project.folders.len()),
+                    cx,
+                ))
+                .children(folders)
                 .child(
-                    button(("project-folder", index), projects::folder_name(folder))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.interrupt_tap();
-                            app.project = Some(open.clone());
-                            app.navigate(Screen::Routes, window, cx);
-                        })),
+                    row().child(
+                        button("project-add-folder", "Add folder")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.pick_folder(Pick::Project(add_id.clone()), window, cx);
+                            })),
+                    ),
                 )
                 .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .truncate()
-                        .text_color(rgb(palette.muted))
-                        .child(folder.display().to_string()),
-                )
-                .when(several, |card| {
-                    card.child(
+                    arcade::card(palette).child(
                         row().child(
-                            button(("project-folder-remove", index), "Remove from project")
+                            button("project-pin", if pinned { "Unpin" } else { "Pin to top" })
                                 .disabled(busy)
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    let edit = app
-                                        .find_project(&id)
-                                        .ok_or_else(|| {
-                                            "That project is no longer on the host.".to_owned()
-                                        })
-                                        .and_then(|p| defined::remove_folder(p, &remove));
-                                    // Already gone: another device removed it.
-                                    if let Some(edit) = edit.transpose() {
-                                        app.send_edit(edit, After::Stay, window, cx);
-                                    }
+                                    let Some(project) = app.find_project(&pin_id).cloned() else {
+                                        return;
+                                    };
+                                    app.send_edit(
+                                        Ok(defined::pin(&project, !pinned)),
+                                        After::Stay,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    ),
+                );
+            if let Some(detail) = self
+                .projects_ui
+                .detail
+                .as_ref()
+                .filter(|form| form.project == project.id)
+            {
+                view = view.child(self.detail_section(project, detail, cx));
+            }
+            if self.directory.support.worker_rules
+                && let Some(rules) = self
+                    .projects_ui
+                    .rules
+                    .as_ref()
+                    .filter(|form| form.project == project.id)
+            {
+                view = view.child(self.rules_section(project, rules, cx));
+            }
+            let name = project.name.clone();
+            let delete_armed =
+                self.projects_ui.delete_confirm_project.as_deref() == Some(project.id.as_str());
+            let arm_id = project.id.clone();
+            let confirm_id = project.id.clone();
+            let danger = if delete_armed {
+                arcade::card(palette)
+                    .border_color(rgb(palette.error))
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Error,
+                        "DELETE PROJECT",
+                        format!(
+                            "Deleting {name} removes its definition and worker rules. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list."
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .child(
+                                button("project-delete-cancel", "Cancel")
+                                    .flex_1()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.projects_ui.delete_confirm_project = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("project-delete-confirm", "Confirm delete")
+                                    .danger()
+                                    .flex_1()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        if app.projects_ui.delete_confirm_project.as_deref()
+                                            != Some(confirm_id.as_str())
+                                        {
+                                            return;
+                                        }
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                        app.projects_ui.delete_confirm_project = None;
+                                        let Some(project) = app.find_project(&confirm_id).cloned()
+                                        else {
+                                            return;
+                                        };
+                                        app.send_edit(
+                                            Ok(defined::delete(&project)),
+                                            After::Home(format!("Deleted the project {name}.")),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+            } else {
+                arcade::card(palette)
+                    .child(note(
+                        "Deleting removes only this project's definition. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list.",
+                        palette,
+                    ))
+                    .child(
+                        row().child(
+                            button("project-delete", "Delete project")
+                                .danger()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                    app.projects_ui.delete_confirm_project = Some(arm_id.clone());
+                                    cx.notify();
                                 })),
                         ),
                     )
-                })
-        });
-        let mut view = view
-            .child(header)
-            .child(arcade::section_rule(
-                palette,
-                format!("FOLDERS · {}", project.folders.len()),
-                cx,
-            ))
-            .children(folders)
-            .child(
-                row().child(
-                    button("project-add-folder", "Add folder")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.pick_folder(Pick::Project(add_id.clone()), window, cx);
-                        })),
-                ),
-            );
-        if let Some(detail) = self
-            .projects_ui
-            .detail
-            .as_ref()
-            .filter(|form| form.project == project.id)
-        {
-            view = view.child(self.detail_section(project, detail, cx));
+            };
+            return view
+                .child(arcade::section_rule(palette, "DELETE", cx))
+                .child(danger);
         }
-        if self.directory.support.worker_rules
-            && let Some(rules) = self
-                .projects_ui
-                .rules
-                .as_ref()
-                .filter(|form| form.project == project.id)
-        {
-            view = view.child(self.rules_section(project, rules, cx));
-        }
-        let delete_id = project.id.clone();
-        let name = project.name.clone();
-        view.child(arcade::section_rule(palette, "DELETE", cx)).child(
-            arcade::card(palette)
-                .child(note(
-                    "Deleting removes only this project's definition. Its folders, files and sessions stay on the host, and its recent threads move to Home's unassigned list.",
-                    palette,
-                ))
-                .child(
-                    row().child(
-                        button("project-delete", "Delete project")
-                            .danger()
+
+        let new_thread_id = project.id.clone();
+        let route_id = project.id.clone();
+        let route_label = match self.new_thread_route() {
+            Start::Open(route, _) => new_thread::title(&route),
+            Start::Ask { .. } => "Choose route".into(),
+        };
+        view = view.child(
+            arcade::card(palette).child(
+                row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        arcade::primary_keycap(
+                            button("project-new-thread", "+ New thread").disabled(busy),
+                            palette,
+                        )
+                        .flex_1()
+                        .accessibility_label("Start a new thread in this project")
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.start_project_thread(&new_thread_id, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        button("project-new-thread-route", route_label)
                             .disabled(busy)
+                            .accessibility_label("Switch harness and provider for a new thread")
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                let Some(project) = app.find_project(&delete_id).cloned() else {
+                                let Some(folder) = app.project_primary_folder(&route_id) else {
                                     return;
                                 };
-                                app.send_edit(
-                                    Ok(defined::delete(&project)),
-                                    After::Home(format!("Deleted the project {name}.")),
-                                    window,
-                                    cx,
-                                );
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.interrupt_tap();
+                                app.project = Some(folder);
+                                app.route_pick = RoutePick::NewThread;
+                                app.navigate(Screen::Routes, window, cx);
                             })),
                     ),
-                ),
-        )
+            ),
+        );
+        if several {
+            let mut chips = row().flex_wrap().gap_2();
+            for (index, folder) in project.folders.iter().enumerate() {
+                let open = folder.clone();
+                chips = chips.child(
+                    button(
+                        ("project-folder-chip", index),
+                        projects::folder_name(folder),
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.interrupt_tap();
+                        app.project = Some(open.clone());
+                        app.route_pick = RoutePick::Folder;
+                        app.navigate(Screen::Routes, window, cx);
+                    })),
+                );
+            }
+            view = view
+                .child(arcade::section_rule(palette, "FOLDERS", cx))
+                .child(chips);
+        }
+        let threads = self.project_threads(project);
+        let needs: Vec<Recent> = threads
+            .iter()
+            .filter(|recent| recent.status == defined::Status::NeedsApproval)
+            .cloned()
+            .collect();
+        let live: Vec<Recent> = threads
+            .iter()
+            .filter(|recent| recent.status == defined::Status::Live)
+            .cloned()
+            .collect();
+        let recent: Vec<Recent> = threads
+            .iter()
+            .filter(|recent| recent.status == defined::Status::Idle)
+            .cloned()
+            .collect();
+        let mut ordinal = 0;
+        for (label, rows) in [("NEEDS YOU", needs), ("LIVE", live), ("RECENT", recent)] {
+            if rows.is_empty() {
+                continue;
+            }
+            view = view.child(arcade::section_rule(
+                palette,
+                format!("{label} · {}", rows.len()),
+                cx,
+            ));
+            for recent in rows {
+                view = view.child(
+                    column()
+                        .pb_2()
+                        .child(self.hub_thread_row(ordinal, &recent, several, cx)),
+                );
+                ordinal += 1;
+            }
+        }
+        if ordinal == 0 {
+            view = view.child(arcade::card(palette).child(note(
+                "No threads in this project yet. Start one above.",
+                palette,
+            )));
+        }
+        view
     }
 
     fn detail_section(

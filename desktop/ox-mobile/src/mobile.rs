@@ -113,7 +113,7 @@ mod worker_launch;
 
 use memory_view::ProjectMemoryState;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Usage,
     SessionDetails,
@@ -195,6 +195,23 @@ impl RoutePick {
     }
 }
 
+/// Where the Routes screen's Back control goes. The recorded origin wins, so a
+/// picker opened from Model, Sessions, Project or Conversation returns there
+/// instead of dumping the person on Home.
+fn routes_back(route_back: Option<Screen>, pick: RoutePick) -> Screen {
+    route_back.unwrap_or_else(|| pick.back())
+}
+
+/// The screen a pending catalog open belongs to. A result is only claimed while
+/// the screen that asked for it is still in front.
+fn open_origin_screen(from: catalog::OpenOrigin) -> Screen {
+    match from {
+        catalog::OpenOrigin::Home => Screen::Projects,
+        catalog::OpenOrigin::Activity => Screen::Catalog,
+        catalog::OpenOrigin::Project => Screen::Project,
+    }
+}
+
 enum SessionOpen {
     Normal,
     Recover,
@@ -222,6 +239,15 @@ struct MoveSource {
     scope: Scope,
     thread: String,
     receipt: move_open::Receipt,
+}
+
+/// A transcript Find match the conversation is showing, with the whole result
+/// set so the compact `MATCH n/m` bar can step without reopening Find.
+struct FindJump {
+    binding: crate::session_usage::Binding,
+    needle: String,
+    matches: Vec<ItemKey>,
+    at: usize,
 }
 
 impl PartialEq for MoveSource {
@@ -505,6 +531,8 @@ pub(crate) struct Mobile {
     start_thread_in: Option<PathBuf>,
     /// What the Routes screen is choosing a route for.
     route_pick: RoutePick,
+    /// The screen the Routes picker was opened from, so Back returns there.
+    route_back: Option<Screen>,
     /// A draft moving to another route, applied once the new route's
     /// conversation opens (`new_thread_route::draft_plan`).
     carry_draft: Option<crate::new_thread_route::DraftMove>,
@@ -553,6 +581,9 @@ pub(crate) struct Mobile {
     find_limit: usize,
     find_list: scroll_rows::ScrollRows<ItemKey>,
     find_results: Option<(Vec<(ItemKey, String)>, bool)>,
+    /// A Find match the person jumped to, with every match so the stepper can
+    /// move without reopening the Find screen.
+    find_jump: Option<FindJump>,
 
     busy: bool,
     error: Option<String>,
@@ -985,6 +1016,7 @@ impl Mobile {
             last_route: None,
             start_thread_in: None,
             route_pick: RoutePick::Folder,
+            route_back: None,
             carry_draft: None,
             folders: None,
             details,
@@ -1021,6 +1053,7 @@ impl Mobile {
             find_limit: crate::transcript_find::RESULTS_PER_PAGE,
             find_list: scroll_rows::ScrollRows::new(None),
             find_results: None,
+            find_jump: None,
             busy: false,
             error: None,
             unreadable_storage: false,
@@ -2094,6 +2127,7 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.screen;
         if screen != Screen::Projects {
             self.cancel_invitation_open();
         }
@@ -2133,13 +2167,10 @@ impl Mobile {
             self.find_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let opening_from = self.catalog.pending().map(|pending| {
-            if pending.from_home {
-                Screen::Projects
-            } else {
-                Screen::Catalog
-            }
-        });
+        let opening_from = self
+            .catalog
+            .pending()
+            .map(|pending| open_origin_screen(pending.from));
         if opening_from == Some(self.screen) && screen != self.screen {
             self.request = None;
             self.busy = false;
@@ -2152,14 +2183,23 @@ impl Mobile {
             self.carry_draft = None;
         }
         let leaving_route_pick = self.route_pick;
+        let leaving_route_back = self.route_back;
         if screen != Screen::Routes {
             self.route_pick = RoutePick::Folder;
         }
-        // Keep the host-wide catalog watch running across the top-level tabs so
-        // the bottom LIVE badge reflects pending approvals from every project.
+        if screen == Screen::Routes {
+            if from != Screen::Routes {
+                self.route_back = Some(from);
+            }
+        } else {
+            self.route_back = None;
+        }
+        // Keep the host-wide catalog watch running across the top-level tabs and
+        // the Project Hub so the bottom LIVE badge and the hub's NEEDS YOU and
+        // LIVE sections reflect pending approvals and live sessions.
         let top_level_tab = matches!(
             screen,
-            Screen::Projects | Screen::Catalog | Screen::Settings
+            Screen::Projects | Screen::Catalog | Screen::Settings | Screen::Project
         );
         if !top_level_tab {
             self.catalog.stop();
@@ -2262,11 +2302,13 @@ impl Mobile {
         }
         if screen == Screen::Conversation {
             match self.screen {
-                Screen::Projects | Screen::Catalog | Screen::Sessions => {
+                Screen::Projects | Screen::Project | Screen::Catalog | Screen::Sessions => {
                     self.conversation_back = self.screen;
                 }
                 Screen::Routes if leaving_route_pick == RoutePick::NewThread => {
-                    self.conversation_back = Screen::Projects;
+                    // Back from a thread started from Project Hub returns to the
+                    // hub, not all the way Home.
+                    self.conversation_back = leaving_route_back.unwrap_or(Screen::Projects);
                 }
                 _ => {}
             }
@@ -2322,6 +2364,7 @@ impl Mobile {
         // The preview belongs to one open conversation. Leaving it ends the
         // activity and clears the in-memory opt-in.
         if screen != Screen::Conversation {
+            self.find_jump = None;
             self.stop_live_activity();
             if self.mention_task.is_some() {
                 self.clear_mention_search();
@@ -3145,15 +3188,18 @@ impl Mobile {
                 )))]
                 let from_tap = false;
                 if let Some(opened) = opened
-                    && (app.screen
-                        != if opened.from_home {
-                            Screen::Projects
-                        } else {
-                            Screen::Catalog
-                        }
+                    && (app.screen != open_origin_screen(opened.from)
                         || opened.origin != app.origin
                         || app.catalog.pending() != Some(opened))
                 {
+                    // The screen or host changed while this open was in flight.
+                    // Drop the request without leaving the app busy: nothing in
+                    // front will ever claim this result.
+                    if app.catalog.pending() == Some(opened) {
+                        app.catalog.clear_pending();
+                    }
+                    app.busy = false;
+                    cx.notify();
                     return;
                 }
                 app.busy = false;
@@ -3727,8 +3773,13 @@ impl Mobile {
             );
             return;
         }
-        self.catalog
-            .begin_open(scope.clone(), id, self.origin.clone(), false, true);
+        self.catalog.begin_open(
+            scope.clone(),
+            id,
+            self.origin.clone(),
+            catalog::OpenOrigin::Activity,
+            true,
+        );
         if let Some(opened) = self.catalog.pending().cloned() {
             self.interrupt_tap();
             self.connect(scope, SessionOpen::Catalog(opened), window, cx);
@@ -3741,11 +3792,7 @@ impl Mobile {
         let Some(pending) = self.catalog.pending().cloned() else {
             return;
         };
-        let from = if pending.from_home {
-            Screen::Projects
-        } else {
-            Screen::Catalog
-        };
+        let from = open_origin_screen(pending.from);
         if self.screen != from || self.scope.as_ref() != Some(&pending.scope) {
             return;
         }
@@ -5426,6 +5473,13 @@ impl Render for Mobile {
                             app.interrupt_tap();
                             if app.screen == Screen::Pair {
                                 app.leave_pair(window, cx);
+                            } else if app.screen == Screen::Project && app.projects_ui.show_settings
+                            {
+                                // Back steps out of Project Settings first, the
+                                // way the "Done" button does, so one Back never
+                                // skips the hub.
+                                app.projects_ui.show_settings = false;
+                                cx.notify();
                             } else {
                                 app.navigate(back, window, cx);
                             }
@@ -6102,7 +6156,7 @@ impl Mobile {
             // is no project screen to go back to; every row still opens.
             Screen::Hosts => self.client.is_some().then_some(Screen::Projects),
             Screen::Folders => Some(self.folders_back()),
-            Screen::Routes => Some(self.route_pick.back()),
+            Screen::Routes => Some(self.routes_back()),
             Screen::Project | Screen::NewProject | Screen::AddToProject | Screen::Sessions => {
                 Some(Screen::Projects)
             }
@@ -7263,6 +7317,12 @@ impl Mobile {
             },
             RoutePick::Default => self.directory.new_thread_route.clone().or_else(last),
         }
+    }
+
+    /// Where the Routes screen's Back control goes: the screen it was opened
+    /// from, falling back to the picker kind's historical destination.
+    fn routes_back(&self) -> Screen {
+        routes_back(self.route_back, self.route_pick)
     }
 
     /// Whether the route selector marks `route` as the host's default for new
@@ -9358,6 +9418,7 @@ impl Mobile {
             .flex_1()
             .min_h_0()
             .child(header_card)
+            .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
             .when_some(session_messages, |view, messages| {
                 view.child(
@@ -9859,6 +9920,105 @@ impl Mobile {
         self.find_input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    /// The compact, dismissible `MATCH n/m` stepper shown in the conversation
+    /// after jumping to a Find result.
+    fn find_match_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let jump = self.find_jump.as_ref()?;
+        if self.find_binding().as_ref() != Some(&jump.binding) || jump.matches.is_empty() {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        let total = jump.matches.len();
+        let label = format!("MATCH {}/{}", jump.at + 1, total);
+        let multiple = total > 1;
+        Some(
+            arcade::card(palette)
+                .flex_shrink_0()
+                .border_color(rgb(palette.accent))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(arcade::eyebrow(palette, Tone::Accent, label, cx))
+                        .child(div().flex_1())
+                        .child(
+                            button("find-match-prev", "↑ Older")
+                                .disabled(!multiple)
+                                .accessibility_label("Previous match, older in the transcript")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.step_find_match(1, window, cx)
+                                })),
+                        )
+                        .child(
+                            button("find-match-next", "↓ Newer")
+                                .disabled(!multiple)
+                                .accessibility_label("Next match, newer in the transcript")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.step_find_match(-1, window, cx)
+                                })),
+                        )
+                        .child(
+                            button("find-match-dismiss", "×")
+                                .accessibility_label("Dismiss match bar")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.find_jump = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Move the conversation to the previous or next Find match and highlight it.
+    fn step_find_match(&mut self, direction: i32, _window: &mut Window, cx: &mut Context<Self>) {
+        use crate::transcript_find::matches;
+        let Some(jump) = self.find_jump.as_ref() else {
+            return;
+        };
+        let binding = jump.binding.clone();
+        let needle = jump.needle.clone();
+        let current = jump.matches.get(jump.at).cloned();
+        let (all, next, index) = {
+            let Some(transcript) = self
+                .store()
+                .and_then(|store| store.transcript(binding.thread()))
+            else {
+                return;
+            };
+            let all: Vec<ItemKey> = matches(transcript, &needle)
+                .map(|found| found.key.clone())
+                .collect();
+            if all.is_empty() {
+                return;
+            }
+            let at = current
+                .and_then(|key| all.iter().position(|item| *item == key))
+                .unwrap_or(0);
+            let next = crate::transcript_find::step(at, all.len(), direction);
+            let index = transcript.row_index(&all[next]);
+            (all, next, index)
+        };
+        if let Some(jump) = self.find_jump.as_mut() {
+            jump.matches = all;
+            jump.at = next;
+        }
+        if let Some(index) = index {
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    fn find_highlight(&self, key: &ItemKey) -> bool {
+        self.find_jump
+            .as_ref()
+            .is_some_and(|jump| jump.matches.get(jump.at) == Some(key))
+    }
+
     fn find_transcript_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::transcript_find::{matches, query};
 
@@ -9943,7 +10103,7 @@ impl Mobile {
                     palette,
                     Tone::Muted,
                     "NO MATCHES",
-                    "No matches in loaded messages.",
+                    "No matches in loaded transcript.",
                     cx,
                 ));
             }
@@ -10020,18 +10180,28 @@ impl Mobile {
                             {
                                 return;
                             }
-                            use crate::transcript_find::{match_row, query};
+                            use crate::transcript_find::{matches, query};
                             let needle = query(app.find_input.read(cx).value().as_ref());
-                            let index = app
+                            let jump = app
                                 .store()
                                 .and_then(|store| store.transcript(binding.thread()))
                                 .and_then(|current| {
                                     let index = current.row_index(&key)?;
-                                    match_row(current, index, &needle).map(|item| item.index)
+                                    let all: Vec<ItemKey> = matches(current, &needle)
+                                        .map(|found| found.key.clone())
+                                        .collect();
+                                    let at = all.iter().position(|item| item == &key)?;
+                                    Some((index, all, at))
                                 });
-                            let Some(index) = index else { return };
+                            let Some((index, all, at)) = jump else { return };
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.navigate(Screen::Conversation, window, cx);
+                            app.find_jump = Some(FindJump {
+                                binding: binding.clone(),
+                                needle,
+                                matches: all,
+                                at,
+                            });
                             app.list.scroll_to(gpui::ListOffset {
                                 item_ix: index,
                                 offset_in_item: px(0.),
@@ -10072,7 +10242,7 @@ impl Mobile {
         };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         scroll_test::record_row(index);
-        match transcript.row(index) {
+        let element = match transcript.row(index) {
             Some(Row::Message(key)) => transcript
                 .entry(key)
                 .map(|entry| self.message(index, key, entry, transcript, entity, window, cx))
@@ -10085,6 +10255,23 @@ impl Mobile {
                 }))
                 .into_any_element(),
             None => div().into_any_element(),
+        };
+        let matched = match transcript.row(index) {
+            Some(Row::Message(key)) => self.find_highlight(key),
+            Some(Row::Tools(keys)) => keys.iter().any(|key| self.find_highlight(key)),
+            None => false,
+        };
+        if matched {
+            let palette = Palette::get(cx);
+            div()
+                .rounded(px(arcade::CARD_RADIUS))
+                .border_1()
+                .border_color(rgb(palette.accent))
+                .bg(rgb(arcade::mix(palette.panel, palette.accent, 14)))
+                .child(element)
+                .into_any_element()
+        } else {
+            element
         }
     }
 
@@ -11147,3 +11334,28 @@ mod session_details;
 mod usage;
 
 mod move_controls;
+
+#[cfg(test)]
+mod route_back_tests {
+    use super::{RoutePick, Screen, routes_back};
+
+    #[test]
+    fn routes_back_returns_to_the_screen_that_opened_the_picker() {
+        for origin in [
+            Screen::Model,
+            Screen::Sessions,
+            Screen::Project,
+            Screen::Conversation,
+        ] {
+            assert_eq!(
+                routes_back(Some(origin), RoutePick::Folder),
+                origin,
+                "the recorded origin wins over the picker kind"
+            );
+        }
+        // Without a recorded origin the historical destination still applies.
+        assert_eq!(routes_back(None, RoutePick::Folder), Screen::Projects);
+        assert_eq!(routes_back(None, RoutePick::Draft), Screen::Conversation);
+        assert_eq!(routes_back(None, RoutePick::Default), Screen::Settings);
+    }
+}
