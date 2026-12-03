@@ -40,6 +40,7 @@ quircs = "0.10.3"
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets = "=0.10.0"
+libc = "0.2"
 base64 = "0.22"
 ox-desk-core = { path = "../ox-desk-core" }
 

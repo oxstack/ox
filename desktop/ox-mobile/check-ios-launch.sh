@@ -89,6 +89,7 @@ check_launch() {
 
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
+check_launch sigpipe 'OX Mobile survived a write to a closed socket' --sigpipe-test
 for layout in home empty-home activity; do
   check_launch "alignment-$layout" 'OX Mobile list rows align with the viewport' "--alignment=$layout"
 done
