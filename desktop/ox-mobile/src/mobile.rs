@@ -607,7 +607,7 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     android_tap_booting: bool,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
-    pending_android_tap: Option<crate::android_fcm::ApprovalRef>,
+    pending_android_tap: Option<crate::android_fcm::AlertTap>,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     alerts: android_alerts::Alerts,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -837,17 +837,11 @@ impl Mobile {
                             if !events.controls.is_empty() {
                                 app.android_alert_events(events.controls, window, cx);
                             }
-                            if let Some(reference) = events.tap {
+                            if let Some(tap) = events.tap {
                                 if app.android_tap_booting {
-                                    app.pending_android_tap = Some(reference);
+                                    app.pending_android_tap = Some(tap);
                                 } else {
-                                    app.follow_tap(
-                                        AlertKind::Approval,
-                                        reference.as_str(),
-                                        reference.pairing_hint(),
-                                        window,
-                                        cx,
-                                    );
+                                    app.follow_android_tap(tap, window, cx);
                                 }
                             }
                         })
@@ -1230,13 +1224,7 @@ impl Mobile {
                         app.tapped(window, cx);
                         #[cfg(all(target_os = "android", feature = "android-fcm"))]
                         if let Some(tap) = app.pending_android_tap.take() {
-                            app.follow_tap(
-                                AlertKind::Approval,
-                                tap.as_str(),
-                                tap.pairing_hint(),
-                                window,
-                                cx,
-                            );
+                            app.follow_android_tap(tap, window, cx);
                         }
                     }
                 }
@@ -2502,14 +2490,8 @@ impl Mobile {
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         {
             self.bind_android_alerts(window, cx);
-            if let Some(reference) = self.pending_android_tap.take() {
-                self.follow_tap(
-                    AlertKind::Approval,
-                    reference.as_str(),
-                    reference.pairing_hint(),
-                    window,
-                    cx,
-                );
+            if let Some(tap) = self.pending_android_tap.take() {
+                self.follow_android_tap(tap, window, cx);
             }
         }
     }
@@ -4578,6 +4560,38 @@ impl Mobile {
     fn save_alert_routing_hint(&self, hint: Option<crate::approval_routing::PairingHint>) {
         if let (Some(pairing), Some(client)) = (&self.pairing, &self.client) {
             let _ = crate::credentials::save_routing_hint(pairing, client.local_pairing_id(), hint);
+        }
+    }
+
+    /// Follow one typed Android launch tap through the shared tap path.
+    ///
+    /// A session alert is only produced for an explicit launch envelope with
+    /// its exact per-pairing hint, so it takes the signed session branch. An
+    /// approval keeps its existing legacy and routed behaviour.
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    fn follow_android_tap(
+        &mut self,
+        tap: crate::android_fcm::AlertTap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::android_fcm::AlertTap;
+
+        match &tap {
+            AlertTap::Approval(reference) => self.follow_tap(
+                AlertKind::Approval,
+                reference.as_str(),
+                reference.pairing_hint(),
+                window,
+                cx,
+            ),
+            AlertTap::Session(alert) => self.follow_tap(
+                AlertKind::Session,
+                alert.as_str(),
+                alert.pairing_hint(),
+                window,
+                cx,
+            ),
         }
     }
 
