@@ -58,8 +58,9 @@ grep -Fq -- '-verify -strict' "$mobile/sign-android-bundle.sh" || die "the signe
 # shared one from the CI version job, never a second Android-only version scheme.
 grep -Fq 'GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT' .github/workflows/mobile.yml ||
     die "the Android version code is not the separate monotonic run sequence"
-grep -Fq 'OX_ANDROID_VERSION_NAME=0.1.0' .github/workflows/mobile.yml &&
+if grep -Fq 'OX_ANDROID_VERSION_NAME=0.1.0' .github/workflows/mobile.yml; then
     die "the Android release still pins a private version name"
+fi
 
 # No signing key, service account, or built bundle belongs in git.
 tracked="$(git ls-files -- '*.jks' '*.keystore' 'service-account*.json' '*.aab' || true)"
