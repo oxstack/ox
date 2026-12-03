@@ -80,9 +80,10 @@ pub struct Preferences {
     link: platform::HostLink,
     hosts: Entity<hosts::Hosts>,
     focus: FocusHandle,
-    /// Escape closes Settings from any focused control, except a text field.
-    /// A keystroke interceptor survives focus moving to a button or switch;
-    /// the subscription ends with this view.
+    /// Escape closes Settings from any focused control, except a text field,
+    /// and only while this Settings view's host is the one the workspace
+    /// shows. A keystroke interceptor survives focus moving to a button or
+    /// switch; the subscription ends with this view.
     _key_interceptor: Subscription,
     about: Entity<about::About>,
     remote: Option<Entity<remote::Remote>>,
@@ -127,6 +128,8 @@ impl Preferences {
     pub fn new(
         link: platform::HostLink,
         project: PathBuf,
+        host: EntityId,
+        workspace: Option<WeakEntity<crate::app::Workspace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -150,6 +153,11 @@ impl Preferences {
                 || window.default_prevented()
                 || event.keystroke.key != "escape"
                 || event.keystroke.modifiers != Modifiers::default()
+            {
+                return;
+            }
+            if let Some(workspace) = workspace.as_ref().and_then(WeakEntity::upgrade)
+                && workspace.read(cx).visible_host().map(Entity::entity_id) != Some(host)
             {
                 return;
             }
@@ -211,10 +219,12 @@ impl Preferences {
     pub fn providers(
         link: platform::HostLink,
         project: PathBuf,
+        host: EntityId,
+        workspace: Option<WeakEntity<crate::app::Workspace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::new(link, project, window, cx);
+        let mut view = Self::new(link, project, host, workspace, window, cx);
         view.prefer_providers = true;
         view
     }
@@ -304,11 +314,13 @@ impl Preferences {
     pub(crate) fn worker_hosts(
         link: platform::HostLink,
         project: PathBuf,
+        host: EntityId,
+        workspace: Option<WeakEntity<crate::app::Workspace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let source = link.remote().cloned();
-        let mut view = Self::new(link, project, window, cx);
+        let mut view = Self::new(link, project, host, workspace, window, cx);
         view.prefer_providers = true;
         view.goto(Page::Hosts, cx);
         view.hosts
@@ -472,13 +484,17 @@ impl Preferences {
         cx: &mut Context<Self>,
     ) {
         if self.saving {
-            // Star edits autosave; one made during a save is saved right after it.
-            if self.page == Page::Favorites && matches!(request, Request::Edit { .. }) {
+            // Star edits autosave and update the list at once. Queue the newest
+            // list even when the rail moved to another page while the save ran.
+            if is_favorites_edit(&request) {
                 self.resave = true;
             }
             return;
         }
-        let page = self.page;
+        // The request decides which section it changes. A queued star save can
+        // run while another page is visible, so the visible page is only a
+        // fallback for a request with no section of its own.
+        let page = request_page(&request, self.page);
         let provider = (after == Some(Page::Credentials))
             .then(|| {
                 let index = self.selected?;
@@ -498,14 +514,18 @@ impl Preferences {
             }).await;
             let _ = view.update_in(cx, |s, w, cx| {
                 s.saving = false;
-                let resave = std::mem::take(&mut s.resave) && s.page == Page::Favorites;
-                let local = resave.then(|| s.favorites.clone());
+                // The queue is about the star list, not the page that happens
+                // to be visible when the save completes.
+                let local = std::mem::take(&mut s.resave).then(|| s.favorites.clone());
                 if !matches!(&result, Ok(Ok(_))) {
                     s.restore_key(request, cx);
                 }
                 match result {
                     Ok(Ok(data)) => {
-                        s.conflict = None;
+                        // A queued favorites save can finish while a conflict
+                        // belongs to another page. Clearing it would make the
+                        // untouched draft save against a stale revision.
+                        clear_conflict_for(&mut s.conflict, page);
                         s.install(data, Some(page), w, cx);
                         if let Some(next) = after {
                             s.credential_provider = provider;
@@ -533,9 +553,10 @@ impl Preferences {
                     Err(message) => s.report(Err(message), "", cx),
                 }
                 if let Some(local) = local {
-                    // Keep the stars changed during the save and save them on the new revision.
+                    // Keep the stars changed during the save and submit them
+                    // against the favorites revision, whatever page is shown.
                     s.favorites = local;
-                    s.save(w, cx);
+                    s.save_favorites(w, cx);
                 }
             });
         }).detach();
@@ -556,30 +577,22 @@ impl Preferences {
         }
     }
     fn revision(&self, page: Page) -> String {
-        if let Some((p, r)) = &self.conflict
-            && *p == page
-        {
-            return r.clone();
-        }
-        match page {
-            Page::Providers => &self.settings.revisions.registry,
-            Page::Search => &self.search_revision,
-            Page::Favorites => &self.settings.revisions.favorites,
-            Page::Legacy => &self.settings.revisions.legacy,
-            Page::Credentials => &self.settings.revisions.keys,
-            Page::Hosts
-            | Page::Remote
-            | Page::Accounts
-            | Page::Behavior
-            | Page::Notifications
-            | Page::Advanced
-            | Page::Sessions
-            | Page::NewThreads
-            | Page::Memory => {
-                return String::new();
-            }
-        }
-        .clone()
+        page_revision(
+            page,
+            self.conflict.as_ref(),
+            &self.settings.revisions,
+            &self.search_revision,
+        )
+    }
+    /// Save the star list with the favorites revision, independent of the page
+    /// the rail currently shows.
+    fn save_favorites(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.submit(
+            favorites_request(self.revision(Page::Favorites), self.favorites.clone()),
+            None,
+            w,
+            cx,
+        );
     }
     fn save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let draft = (|| -> Result<Edit, String> {
@@ -1332,7 +1345,7 @@ impl Preferences {
                     true,
                     cx.listener(move |s, _, w, cx| {
                         s.favorites.swap(i, i - 1);
-                        s.save(w, cx)
+                        s.save_favorites(w, cx)
                     }),
                 ));
             }
@@ -1345,7 +1358,7 @@ impl Preferences {
                     true,
                     cx.listener(move |s, _, w, cx| {
                         s.favorites.swap(i, i + 1);
-                        s.save(w, cx)
+                        s.save_favorites(w, cx)
                     }),
                 ));
             }
@@ -1357,7 +1370,7 @@ impl Preferences {
                 true,
                 cx.listener(move |s, _, w, cx| {
                     s.favorites.remove(i);
-                    s.save(w, cx)
+                    s.save_favorites(w, cx)
                 }),
             ));
             view = view.child(
@@ -1391,7 +1404,7 @@ impl Preferences {
                             s.favorites.push(alias);
                         }
                         s.alias.update(cx, |field, cx| field.set_value("", w, cx));
-                        s.save(w, cx);
+                        s.save_favorites(w, cx);
                     }),
                 )),
         );
@@ -1436,7 +1449,7 @@ impl Preferences {
                     if !s.favorites.contains(&alias) {
                         s.favorites.push(alias.clone())
                     }
-                    s.save(w, cx)
+                    s.save_favorites(w, cx)
                 }),
             ));
         }
@@ -1449,6 +1462,172 @@ impl Preferences {
             );
         }
         view
+    }
+}
+
+fn is_favorites_edit(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Edit {
+            edit: Edit::Favorites { .. },
+            ..
+        }
+    )
+}
+
+fn request_page(request: &Request, fallback: Page) -> Page {
+    match request {
+        Request::Edit {
+            edit: Edit::Providers { .. },
+            ..
+        } => Page::Providers,
+        Request::Edit {
+            edit: Edit::Search { .. },
+            ..
+        } => Page::Search,
+        Request::Edit {
+            edit: Edit::Favorites { .. },
+            ..
+        } => Page::Favorites,
+        Request::Edit {
+            edit: Edit::Legacy { .. },
+            ..
+        } => Page::Legacy,
+        Request::EditKey { .. } => Page::Credentials,
+        _ => fallback,
+    }
+}
+
+fn clear_conflict_for(conflict: &mut Option<(Page, String)>, page: Page) {
+    if conflict.as_ref().is_some_and(|(owner, _)| *owner == page) {
+        *conflict = None;
+    }
+}
+
+fn page_revision(
+    page: Page,
+    conflict: Option<&(Page, String)>,
+    revisions: &model::Revisions,
+    search_revision: &str,
+) -> String {
+    if let Some((p, revision)) = conflict
+        && *p == page
+    {
+        return revision.clone();
+    }
+    match page {
+        Page::Providers => &revisions.registry,
+        Page::Search => return search_revision.to_owned(),
+        Page::Favorites => &revisions.favorites,
+        Page::Legacy => &revisions.legacy,
+        Page::Credentials => &revisions.keys,
+        Page::Hosts
+        | Page::Remote
+        | Page::Accounts
+        | Page::Behavior
+        | Page::Notifications
+        | Page::Advanced
+        | Page::Sessions
+        | Page::NewThreads
+        | Page::Memory => {
+            return String::new();
+        }
+    }
+    .clone()
+}
+
+fn favorites_request(revision: String, models: Vec<String>) -> Request {
+    Request::Edit {
+        revision,
+        edit: Edit::Favorites { models },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Edit, Page, Request, clear_conflict_for, favorites_request, is_favorites_edit, model,
+        page_revision, request_page,
+    };
+
+    #[test]
+    fn a_star_edit_queued_during_a_save_is_recognised_by_its_edit() {
+        let stars = Request::Edit {
+            revision: "favorites-1".into(),
+            edit: Edit::Favorites {
+                models: vec!["openai/a".into()],
+            },
+        };
+        assert!(is_favorites_edit(&stars));
+        let providers = Request::Edit {
+            revision: "registry-1".into(),
+            edit: Edit::Providers { changes: vec![] },
+        };
+        assert!(!is_favorites_edit(&providers));
+    }
+
+    #[test]
+    fn a_queued_star_save_installs_on_the_favorites_page() {
+        let request = favorites_request("favorites-3".into(), vec!["openai/a".into()]);
+        assert_eq!(request_page(&request, Page::Providers), Page::Favorites);
+
+        let providers = Request::Edit {
+            revision: "registry-1".into(),
+            edit: Edit::Providers { changes: vec![] },
+        };
+        assert_eq!(request_page(&providers, Page::Favorites), Page::Providers);
+    }
+
+    #[test]
+    fn favorites_use_their_own_revision_when_another_page_conflicted() {
+        let revisions = model::Revisions {
+            registry: "registry-1".into(),
+            favorites: "favorites-1".into(),
+            legacy: String::new(),
+            keys: String::new(),
+        };
+        let providers_conflict = (Page::Providers, "registry-2".to_owned());
+        assert_eq!(
+            page_revision(Page::Favorites, Some(&providers_conflict), &revisions, ""),
+            "favorites-1"
+        );
+        let favorites_conflict = (Page::Favorites, "favorites-2".to_owned());
+        assert_eq!(
+            page_revision(Page::Favorites, Some(&favorites_conflict), &revisions, ""),
+            "favorites-2"
+        );
+    }
+
+    #[test]
+    fn a_favorites_success_keeps_a_provider_conflict_and_its_revision() {
+        let mut conflict = Some((Page::Providers, "registry-2".to_owned()));
+        clear_conflict_for(&mut conflict, Page::Favorites);
+        assert_eq!(
+            conflict,
+            Some((Page::Providers, "registry-2".to_owned())),
+            "the provider draft still needs its conflict revision"
+        );
+        clear_conflict_for(&mut conflict, Page::Providers);
+        assert_eq!(conflict, None);
+    }
+
+    #[test]
+    fn favorites_follow_up_is_a_favorites_edit_with_the_favorites_revision() {
+        let request = favorites_request(
+            "favorites-3".into(),
+            vec!["openai/a".into(), "openai/b".into()],
+        );
+        assert!(is_favorites_edit(&request));
+        match request {
+            Request::Edit {
+                revision,
+                edit: Edit::Favorites { models },
+            } => {
+                assert_eq!(revision, "favorites-3");
+                assert_eq!(models, ["openai/a", "openai/b"]);
+            }
+            _ => panic!("favorites_request must build a favorites edit"),
+        }
     }
 }
 

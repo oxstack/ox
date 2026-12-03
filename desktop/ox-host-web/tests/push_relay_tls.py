@@ -84,6 +84,9 @@ class Receiver(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self.answer()
+
     def do_PUT(self):
         self.answer()
 

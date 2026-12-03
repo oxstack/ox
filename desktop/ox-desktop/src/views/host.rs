@@ -906,8 +906,11 @@ impl Host {
         } else {
             let project = self.panes[self.active].read(cx).project.clone();
             self.before_settings = window.focused(cx);
+            let host = cx.entity().entity_id();
+            let workspace = self.workspace.clone();
+            let link = self.link.clone();
             let view = cx.new(|cx| {
-                crate::preferences::Preferences::new(self.link.clone(), project, window, cx)
+                crate::preferences::Preferences::new(link, project, host, workspace, window, cx)
             });
             Self::listen_for_settings_continue(&view, window, cx);
             Self::listen_for_settings_close(&view, window, cx);
@@ -1261,12 +1264,12 @@ impl Host {
                 let project = owner.read(cx).project.clone();
                 s.before_settings = window.focused(cx);
                 owner.update(cx, |p, cx| p.set_front(false, cx));
+                let host = cx.entity().entity_id();
+                let workspace = s.workspace.clone();
+                let link = s.link.clone();
                 let view = cx.new(|cx| {
                     crate::preferences::Preferences::worker_hosts(
-                        s.link.clone(),
-                        project,
-                        window,
-                        cx,
+                        link, project, host, workspace, window, cx,
                     )
                 });
                 Self::listen_for_settings_close(&view, window, cx);
@@ -1380,8 +1383,11 @@ impl Host {
     ) {
         let project = owner.read(cx).project.clone();
         owner.update(cx, |p, cx| p.set_front(false, cx));
+        let host = cx.entity().entity_id();
+        let workspace = self.workspace.clone();
+        let link = self.link.clone();
         let view = cx.new(|cx| {
-            crate::preferences::Preferences::providers(self.link.clone(), project, window, cx)
+            crate::preferences::Preferences::providers(link, project, host, workspace, window, cx)
         });
         Self::listen_for_settings_continue(&view, window, cx);
         Self::listen_for_settings_close(&view, window, cx);
