@@ -23,7 +23,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
       OX_LIVE_ACTIVITY: "1"
-      CARGO_TARGET_DIR: ${{ runner.temp }}/ox-ios-live-activity-simulator
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,6 +33,7 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --target aarch64-apple-ios-sim
       - name: Build and launch the opt-in app
         run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ox-ios-live-activity-simulator"
           desktop/ox-mobile/build.sh aarch64-apple-ios-sim
           app="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/live-activity/OXGPUIProbe.app"
           desktop/ox-mobile/live-activity/scripts/check-app-binary.sh "$app/OXGPUIProbe"
