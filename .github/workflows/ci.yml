@@ -957,6 +957,30 @@ jobs:
           test -f install.sh
           desktop/ci/release-assets.sh --unsigned dist "${VERSION}"
 
+  # main fast-forwards to the commit the merge queue already built and
+  # tested, then builds it again. Before anything is released from the
+  # candidate's build, this reports on each main release run whether that
+  # build is there and complete. It decides nothing and is never red.
+  candidate-build:
+    name: Could the merge candidate's build be released (observation)
+    needs: version
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      needs.version.outputs.dev_due != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 desktop/ci/candidate_build.py "$GITHUB_SHA" "$RUNNER_TEMP/candidate"
+
   merge:
     name: OX merge check
     if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
