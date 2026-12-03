@@ -103,6 +103,25 @@ class DeliveryPositions(unittest.TestCase):
         with patch.object(delivery, "submissions", return_value=[]):
             self.assertTrue(delivery.plan("o/r", self.docs, self.shared)["testflight_due"])
 
+    def test_recovery_plans_only_unconfirmed_marker_backed_deliveries(self):
+        # Nightly workflow passes HEAD as both endpoints: recover release
+        # channels without mistaking the previous push for a new Android build.
+        delivery.advance("dev", self.initial)
+        delivery.advance("testflight", self.initial)
+        with patch.object(delivery, "submissions", return_value=[(self.shared, 1, 101)]):
+            self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+                "dev_due": True, "testflight_due": False, "android": False, "docs_only": False,
+            })
+        delivery.advance("dev", self.shared)
+        with patch.object(delivery, "submissions", return_value=[]):
+            self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+                "dev_due": False, "testflight_due": True, "android": False, "docs_only": False,
+            })
+        delivery.advance("testflight", self.shared)
+        self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+            "dev_due": False, "testflight_due": False, "android": False, "docs_only": True,
+        })
+
     def test_rejected_receipt_allows_rebuild_and_replacement_on_same_sha_suppresses_it(self):
         delivery.advance("dev", self.shared)
         delivery.advance("testflight", self.initial)
