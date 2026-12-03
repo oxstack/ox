@@ -11,7 +11,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _,
-    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div, px, rgb,
+    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _,
@@ -278,6 +279,7 @@ impl Mobile {
         Some(
             super::column()
                 .gap_1()
+                .when(waiting, |rows| rows.child(Self::waiting_control(p, cx)))
                 .child(action_row(
                     "tools-session-rename",
                     "Rename",
@@ -331,6 +333,22 @@ impl Mobile {
                 ))
                 .into_any_element(),
         )
+    }
+
+    fn waiting_control(palette: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        super::column()
+            .gap_1()
+            .child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "WAITING",
+                "Waiting for the host to confirm this action.",
+                cx,
+            ))
+            .child(
+                button("session-actions-stop-waiting", "Stop waiting")
+                    .on_click(cx.listener(|app, _, _, cx| app.cancel_wait(cx))),
+            )
     }
 
     /// The session terminal row for the Tools sheet's WORKERS & TERMINAL group.
@@ -464,20 +482,7 @@ impl Mobile {
                         );
                 }
                 if waiting {
-                    // A user-controlled way out of a request whose answer never
-                    // came, without leaving the conversation.
-                    card = card
-                        .child(arcade::banner(
-                            p,
-                            Tone::Accent,
-                            "WAITING",
-                            "Waiting for the host to confirm this action.",
-                            cx,
-                        ))
-                        .child(
-                            button("session-actions-stop-waiting", "Stop waiting")
-                                .on_click(cx.listener(|app, _, _, cx| app.cancel_wait(cx))),
-                        );
+                    card = card.child(Self::waiting_control(p, cx));
                 }
             }
             Step::Rename => {
