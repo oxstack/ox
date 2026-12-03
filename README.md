@@ -15,6 +15,8 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/ox/main/install.sh | sh -s 
 cd ~/Work/my-project && ox desktop .
 ```
 
+**iPhone** download [TestFlight beta](https://testflight.apple.com/join/rFUxRdY8)
+
 OX Desktop opens on the project folder you pass. If launched from the application menu, it opens your home directory and offers **Choose project folder…**. Install the official CLI for the route you want to use.
 
 | You have | Install the CLI | Then |
