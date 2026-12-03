@@ -54,7 +54,7 @@ class DeliveryPositions(unittest.TestCase):
         delivery.git("config", "user.name", "test")
         delivery.git("config", "user.email", "test@localhost")
         delivery.git("remote", "add", "origin", str(self.remote))
-        self.initial = self.commit("README.md")
+        self.initial = self.commit("desktop/ox-mobile/play_bundle.py")
         self.cli = self.commit("src/main.rs")
         self.shared = self.commit("desktop/ox-host-protocol/src/lib.rs")
         self.docs = self.commit("docs/intro.md")
@@ -116,7 +116,7 @@ class DeliveryPositions(unittest.TestCase):
     def test_the_first_android_delivery_waits_for_an_android_change(self):
         android = self.commit("desktop/ox-mobile/android/build.gradle")
         with patch.object(delivery, "submissions", return_value=[]):
-            self.assertFalse(delivery.plan("o/r", self.docs, self.shared)["android_due"])
+            self.assertFalse(delivery.plan("o/r", self.cli, self.initial)["android_due"])
             self.assertTrue(delivery.plan("o/r", android, self.docs)["android_due"])
 
     def test_recovery_plans_only_unconfirmed_marker_backed_deliveries(self):
@@ -138,6 +138,15 @@ class DeliveryPositions(unittest.TestCase):
         self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
             "dev_due": False, "testflight_due": False, "android_due": False, "android": False, "docs_only": True,
         })
+
+    def test_first_android_build_failure_survives_later_docs_and_recovery(self):
+        with patch.object(delivery, "submissions", return_value=[]) as receipts:
+            self.assertTrue(delivery.plan("o/r", self.shared, self.cli)["android_due"])
+            # The build failed before it produced a receipt or a verified marker.
+            for before in (self.shared, self.docs, ""):
+                self.assertTrue(delivery.plan("o/r", self.docs, before)["android_due"])
+            receipts.return_value = [(self.shared, 1, 201)]
+            self.assertFalse(delivery.plan("o/r", self.docs, self.docs)["android_due"])
 
     def test_android_recovery_uses_outstanding_inputs_and_receipts(self):
         android = self.commit("desktop/ox-mobile/android/build.gradle")

@@ -50,6 +50,10 @@ jobs:
       contents: read
       actions: read
       statuses: write
+    # Both publication and verification open an edit for the same Play account.
+    concurrency:
+      group: ox-google-play-internal
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: android-release

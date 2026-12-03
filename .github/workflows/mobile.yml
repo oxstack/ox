@@ -421,6 +421,10 @@ jobs:
     # Same release credential environment as the APK signer. The upload key is
     # the existing release key; no job creates, exports or moves key material.
     environment: android-release
+    # Both publication and verification open an edit for the same Play account.
+    concurrency:
+      group: ox-google-play-internal
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:

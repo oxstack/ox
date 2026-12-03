@@ -118,6 +118,17 @@ def submissions(repo, channel, position, head):
     return sorted(receipts, key=lambda r: (rank[r[0]], -r[1]))
 
 
+def android_bootstrap_position(head):
+    # Until the first confirmed Play delivery, use the commit that introduced
+    # the publisher as the beginning of channel history. A later workspace
+    # rename or a push that never reached CI cannot move this baseline.
+    additions = git("log", "--first-parent", "--reverse", "--format=%H", "--diff-filter=A",
+                    head, "--", ":(glob)**/ox-mobile/play_bundle.py").splitlines()
+    if not additions:
+        raise ValueError("Cannot find the introduction of Play delivery in main history")
+    return additions[0]
+
+
 def plan(repo, head, before, *, play_enabled=True):
     dev = remote_position("dev")
     ios = remote_position("testflight")
@@ -128,16 +139,10 @@ def plan(repo, head, before, *, play_enabled=True):
     android_due = False
     if play_enabled:
         android_pos = remote_position("android")
-        if android_pos:
-            android_due = bool(oldest_relevant("android", android_pos, head))
-        elif before == head:
-            # Recovery has no push delta. Bootstrap only for an Android change
-            # on the requested SHA, without forcing an unrelated APK rebuild.
-            android_due = any(android_input(path) for path in changed_paths(f"{head}^1", head))
-        else:
-            android_due = android_build
+        baseline = android_pos or android_bootstrap_position(head)
+        android_due = bool(oldest_relevant("android", baseline, head))
         if android_due:
-            receipts = submissions(repo, "android", android_pos, head)
+            receipts = submissions(repo, "android", baseline, head)
             if receipts:
                 android_due = bool(oldest_relevant("android", receipts[0][0], head))
     if ios_due:

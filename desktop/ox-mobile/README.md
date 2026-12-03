@@ -474,8 +474,8 @@ existing one: the same fingerprint must remain the app's upload certificate.
 Set the repository variable `OX_ANDROID_PLAY_RELEASE` to `1` when those values
 are in place. Until it is set, `main` builds the Android artifacts when their
 inputs change but uploads nothing to Play. Pushes, manual runs and nightly recovery all honor the verified Android
-marker and pending receipts. Before the first marker exists, a change to
-Android inputs makes the first upload due.
+marker and pending receipts. Before the first marker exists, changes to Android inputs since Play delivery
+landed stay due across later pushes until a receipt or verified delivery covers them.
 
 The job uploads, commits, and then opens a fresh edit to read the `internal`
 track. It succeeds only when the exact version code and version name are on
