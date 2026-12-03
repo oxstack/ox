@@ -1,4 +1,4 @@
-//! Private iOS approval-push adapter.
+//! Private iOS push adapter.
 //!
 //! The Objective-C side (`PushBridge.m`) owns UIKit and UserNotifications, and
 //! calls the small `#[no_mangle]` functions in this module with primitive
@@ -11,7 +11,7 @@
 //! only functions that start either operation, so importing the app has no
 //! push side effects.
 //!
-//! A tap carries an opaque approval reference and an optional pairing hint.
+//! A tap carries an opaque reference and a pairing hint for routed alerts.
 
 use crate::approval_routing::TapHint;
 use std::collections::VecDeque;
@@ -24,14 +24,14 @@ pub const APPROVAL_REF_MAX_LEN: usize = 128;
 /// Keep at most this many events until the Rust caller drains them.
 pub const MAX_PENDING_EVENTS: usize = 64;
 
-/// A bounded, printable approval reference from the relay.
+/// A bounded, printable reference from the relay.
 ///
 /// The pattern is the relay's `EVENT_REF_PATTERN`:
 /// `^[A-Za-z0-9_-]{16,128}$`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApprovalRef(String);
+pub struct AlertRef(String);
 
-impl ApprovalRef {
+impl AlertRef {
     pub fn parse(value: &str) -> Option<Self> {
         if !(APPROVAL_REF_MIN_LEN..=APPROVAL_REF_MAX_LEN).contains(&value.len()) {
             return None;
@@ -47,17 +47,40 @@ impl ApprovalRef {
     }
 }
 
-impl fmt::Debug for ApprovalRef {
+impl fmt::Debug for AlertRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ApprovalRef(<redacted>)")
+        formatter.write_str("AlertRef(<redacted>)")
     }
 }
 
-/// One user tap on an approval alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlertKind {
+    Approval,
+    Session,
+}
+
+/// One user tap on a notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApprovalTap {
-    pub approval_ref: ApprovalRef,
+pub struct AlertTap {
+    pub(crate) kind: AlertKind,
+    pub reference: AlertRef,
     pub(crate) pairing_hint: TapHint,
+}
+
+impl AlertTap {
+    fn parse(kind: AlertKind, reference: &str, pairing_hint: TapHint) -> Option<Self> {
+        if kind == AlertKind::Session
+            && (!matches!(pairing_hint, TapHint::Routed(_))
+                || !ox_host_web::approval_ref::is_ref(reference))
+        {
+            return None;
+        }
+        Some(Self {
+            kind,
+            reference: AlertRef::parse(reference)?,
+            pairing_hint,
+        })
+    }
 }
 
 /// The device token APNs registered with the system.
@@ -181,7 +204,7 @@ pub enum PushEvent {
     Authorization(AuthorizationOutcome),
     Registration(RegistrationOutcome),
     TokenRotation(TokenRotation),
-    Tap(ApprovalTap),
+    Tap(AlertTap),
 }
 
 /// Requested alert capabilities for `request_authorization`.
@@ -243,7 +266,7 @@ impl Inbox {
         self.events.drain(..).collect()
     }
 
-    pub(crate) fn drain_taps(&mut self) -> Vec<ApprovalTap> {
+    pub(crate) fn drain_taps(&mut self) -> Vec<AlertTap> {
         let mut taps = Vec::new();
         let mut kept = VecDeque::with_capacity(self.events.len());
         for event in self.events.drain(..) {
@@ -379,7 +402,7 @@ impl State {
             .push(PushEvent::Registration(RegistrationOutcome::Failed(error)));
     }
 
-    pub(crate) fn record_tap(&mut self, tap: ApprovalTap) {
+    pub(crate) fn record_tap(&mut self, tap: AlertTap) {
         self.inbox.push(PushEvent::Tap(tap));
     }
 
@@ -387,7 +410,7 @@ impl State {
         self.inbox.drain()
     }
 
-    pub(crate) fn drain_taps(&mut self) -> Vec<ApprovalTap> {
+    pub(crate) fn drain_taps(&mut self) -> Vec<AlertTap> {
         self.inbox.drain_taps()
     }
 }
@@ -395,7 +418,7 @@ impl State {
 #[cfg(target_os = "ios")]
 mod ios {
     use super::{
-        ApprovalRef, ApprovalTap, AuthorizationOptions, AuthorizationOutcome, AuthorizationSource,
+        AlertKind, AlertTap, AuthorizationOptions, AuthorizationOutcome, AuthorizationSource,
         AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
     };
     use crate::approval_routing::TapHint;
@@ -480,8 +503,8 @@ mod ios {
         wake_channel().1.clone()
     }
 
-    /// Drain only buffered approval taps, leaving other events queued.
-    pub fn drain_taps() -> Vec<ApprovalTap> {
+    /// Drain buffered notification taps, leaving other events queued.
+    pub fn drain_taps() -> Vec<AlertTap> {
         state().drain_taps()
     }
 
@@ -530,6 +553,7 @@ mod ios {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn ox_ios_push_bridge_tap(
+        session: i32,
         bytes: *const u8,
         length: usize,
         has_hint: i32,
@@ -545,20 +569,22 @@ mod ios {
         let Ok(value) = std::str::from_utf8(bytes) else {
             return;
         };
-        if let Some(approval_ref) = ApprovalRef::parse(value) {
-            let pairing_hint = if has_hint == 0 {
-                TapHint::Legacy
-            } else if !hint_bytes.is_null() && hint_length == 43 {
-                // SAFETY: the Objective-C callback keeps the NSData alive for this call.
-                let hint = unsafe { slice::from_raw_parts(hint_bytes, hint_length) };
-                TapHint::present(std::str::from_utf8(hint).ok())
-            } else {
-                TapHint::Malformed
-            };
-            state().record_tap(ApprovalTap {
-                approval_ref,
-                pairing_hint,
-            });
+        let pairing_hint = if has_hint == 0 {
+            TapHint::Legacy
+        } else if !hint_bytes.is_null() && hint_length == 43 {
+            // SAFETY: the Objective-C callback keeps the NSData alive for this call.
+            let hint = unsafe { slice::from_raw_parts(hint_bytes, hint_length) };
+            TapHint::present(std::str::from_utf8(hint).ok())
+        } else {
+            TapHint::Malformed
+        };
+        let kind = if session == 0 {
+            AlertKind::Approval
+        } else {
+            AlertKind::Session
+        };
+        if let Some(tap) = AlertTap::parse(kind, value, pairing_hint) {
+            state().record_tap(tap);
             wake();
         }
     }
