@@ -178,7 +178,7 @@ impl Providers {
                     palette,
                     Tone::Warning,
                     "NEW DESTINATION",
-                    "Future requests and any configured API key will go to this endpoint.",
+                    "New requests use this address. A saved key stays scoped to the old address. An API key set in the host environment can be sent to the new address.",
                     cx,
                 ));
             }

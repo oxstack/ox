@@ -271,9 +271,9 @@ that compact form changes only the visible display name and/or API endpoint,
 shows the current destination, and sends just the changed fields to the paired
 host. A private, malformed or missing value is not shown or edited, and the
 provider ID, protocol, options, static models and credentials stay as saved.
-The host validates the endpoint and refuses a stale revision. Removing
-providers, presets, connection testing and discovery remain in the browser
-settings page.
+The host validates the endpoint and refuses a stale revision. A saved key stays
+scoped to its previous endpoint. A key from the host's environment may be used
+for the new endpoint. Saving the change makes no connection test.
 
 ## Session permissions
 
