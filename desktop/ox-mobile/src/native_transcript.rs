@@ -1,6 +1,9 @@
 //! A bounded reader for message text already loaded in the selected transcript.
 
-use ox_desk_core::transcript::{Row, Transcript, item::Item};
+use ox_desk_core::{
+    session_message::{self, Message},
+    transcript::{Row, Transcript, item::Item},
+};
 use std::collections::VecDeque;
 
 const MAX_MESSAGES: usize = 24;
@@ -16,10 +19,17 @@ pub(crate) fn has_draft_input(text: &str, attachments: usize) -> bool {
     !text.trim().is_empty() || attachments != 0
 }
 
-pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
+pub(crate) fn snapshot(transcript: &Transcript, sent: Vec<Message>) -> Snapshot {
     let first = transcript.len().saturating_sub(MAX_SCANNED_ROWS);
     let mut limited = first > 0 || transcript.has_older();
     let mut messages = Vec::new();
+    for message in sent.iter().rev().take(MAX_MESSAGES) {
+        if let Some((text, clipped)) = excerpt(&message.to_label(), [message.text.as_str()]) {
+            messages.push(text);
+            limited |= clipped;
+        }
+    }
+    limited |= sent.len() > MAX_MESSAGES;
     for index in (first..transcript.len()).rev() {
         let Some(Row::Message(key)) = transcript.row(index) else {
             continue;
@@ -28,10 +38,16 @@ pub(crate) fn snapshot(transcript: &Transcript) -> Snapshot {
             continue;
         };
         let message = match &entry.item {
-            Item::UserMessage { content } => excerpt(
-                "You",
-                content.iter().filter_map(|part| part.text.as_deref()),
-            ),
+            Item::UserMessage { content } => {
+                let mut parts = content.iter().filter_map(|part| part.text.as_deref());
+                match parts.next().and_then(session_message::received) {
+                    Some(message) => excerpt(&message.from_label(), [message.text.as_str()]),
+                    None => excerpt(
+                        "You",
+                        content.iter().filter_map(|part| part.text.as_deref()),
+                    ),
+                }
+            }
             Item::AgentMessage { text, is_update } => excerpt(
                 if *is_update { "Progress" } else { "Agent" },
                 [text.as_str()],
@@ -473,7 +489,7 @@ mod tests {
                 detail: Value::Null,
             }],
         })));
-        snapshot(store.transcript("open-thread").unwrap())
+        snapshot(store.transcript("open-thread").unwrap(), Vec::new())
     }
 
     fn item(id: &str, role: &str, text: &str, detail: Value) -> TimelineItem {

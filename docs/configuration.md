@@ -900,6 +900,29 @@ It shows shareable memories for that project and host, and can save a project pr
 Local-only entries can be managed on the host desktop.
 A worker's launch brief and the separate host memory sync grant are independent.
 
+### Message another hosted session
+
+Use `list_ox_sessions` from a Codex or Claude Code session hosted by OX to find
+live peers, including workers, on the same host. The list shows the runtime,
+model, checkout, title, and whether each session is busy. Send with
+`message_ox_session`, using a full thread ID or a unique prefix. The message
+names the sender's thread so the recipient can reply with the same tool.
+
+The host queues messages until the recipient can start a turn and wakes an
+idle recipient. Messages carry peer information and the recipient continues
+with its own permission mode. Desktop and phone views show the delivered
+message under its sender's label and keep recent outgoing messages visible in
+the sender's conversation.
+
+From a local terminal, use the thread IDs shown by `ox ps`:
+
+```sh
+ox send <thread-id-or-prefix> "Can you confirm the checkout is ready?"
+```
+
+The host accepts up to 8 KiB per message and four messages per pair each minute,
+counting both directions. The CLI identifies its messages as coming from OX CLI.
+
 ### Choose a worker host
 
 Open **Start worker** on desktop or in the web UI. **Same as parent** is the default. Choose a linked host by name, or choose **Auto** and optionally enter minimum memory in GB, CPU count, GPU and OS. The model picker includes API routes configured on the target. Pair worker hosts under **Settings → Hosts → Worker host links** and register the repository on the receiver with `ox host project add DIR`.

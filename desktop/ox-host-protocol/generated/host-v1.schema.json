@@ -1483,6 +1483,32 @@
         },
         {
           "additionalProperties": false,
+          "description": "Queue a message from the host owner on the local CLI. Answers WorkerReply.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "message_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "thread",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Ask for the live processes the host runs. Answered by `Server::Processes`.\nOnly clients that send this receive that frame, so older clients are unaffected.",
           "properties": {
             "id": {
@@ -2251,6 +2277,40 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "list_sessions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "message_session",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "thread",
+            "text"
           ],
           "type": "object"
         },
