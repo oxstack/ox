@@ -64,12 +64,14 @@ pub fn next_operation() -> u64 {
 
 /// The canonical opaque approval reference length carried by a typed intent.
 pub const APPROVAL_REF_LEN: usize = 43;
+/// The marker Java puts in front of a session alert launch envelope.
+const SESSION_MARKER: &str = "session";
 /// Final base64url characters whose two spare bits are zero. A canonical
 /// 32-byte SHA-256 reference re-encodes unchanged only when the last sextet
 /// has these low bits clear, matching `ox_host_web::approval_ref::is_ref`.
 const CANONICAL_REF_TAILS: &[u8] = b"AEIMQUYcgkosw048";
 /// Keep only the most recent refs when deduplicating launch intents.
-pub const MAX_RECENT_APPROVAL_REFS: usize = 16;
+pub const MAX_RECENT_ALERTS: usize = 16;
 /// Keep at most this many events until the Rust caller drains them.
 pub const MAX_PENDING_EVENTS: usize = 64;
 /// The relay's routing-token pattern bounds a Firebase installation ID.
@@ -153,6 +155,83 @@ impl fmt::Debug for ApprovalRef {
     }
 }
 
+/// The session kind a future FCM session alert launch may carry.
+///
+/// Only kinds the relay can send for a session are accepted, so an approval
+/// or question kind cannot ride a session reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionKind {
+    Finished,
+    Failed,
+    GoalReached,
+}
+
+impl SessionKind {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "finished" => Some(Self::Finished),
+            "failed" => Some(Self::Failed),
+            "goal_reached" => Some(Self::GoalReached),
+            _ => None,
+        }
+    }
+}
+
+/// A canonical session reference with the exact per-pairing hint from a
+/// launch intent.
+///
+/// A session alert is only ever opened through the signed follow-tap path,
+/// which needs the pairing hint. An unpaired or malformed session envelope is
+/// rejected instead of falling back to legacy approval routing.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SessionAlertRef(ApprovalRef, TapHint, SessionKind);
+
+impl SessionAlertRef {
+    fn parse(reference: &str, hint: TapHint, kind: SessionKind) -> Option<Self> {
+        if !matches!(hint, TapHint::Routed(_)) {
+            return None;
+        }
+        ApprovalRef::parse(reference).map(|reference| Self(reference, hint, kind))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub(crate) fn pairing_hint(&self) -> &TapHint {
+        &self.1
+    }
+}
+
+impl fmt::Debug for SessionAlertRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SessionAlertRef(<redacted>)")
+    }
+}
+
+/// One typed notification launch the app may follow.
+///
+/// It carries no decision, prompt, token or command. It only says which
+/// address the explicit launch intent named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AlertTap {
+    Approval(ApprovalRef),
+    Session(SessionAlertRef),
+}
+
+impl AlertTap {
+    fn from_intent(values: &[String]) -> Option<Self> {
+        match values {
+            [marker, kind, reference, hint] if marker == SESSION_MARKER => {
+                let kind = SessionKind::parse(kind)?;
+                SessionAlertRef::parse(reference, TapHint::present(Some(hint)), kind)
+                    .map(Self::Session)
+            }
+            _ => ApprovalRef::from_intent(values).map(Self::Approval),
+        }
+    }
+}
+
 /// The Android 13+ notification permission as the settings UI will show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationPermission {
@@ -215,21 +294,34 @@ pub enum Event {
     /// must never mark this phone enrolled.
     RegistrationHint,
     ApprovalRef(ApprovalRef),
+    /// A completed, failed or goal-reached session alert launch.
+    SessionAlert(SessionAlertRef),
+}
+
+impl Event {
+    /// The launch tap this event carries, if it is one.
+    fn as_tap(&self) -> Option<AlertTap> {
+        match self {
+            Self::ApprovalRef(reference) => Some(AlertTap::Approval(reference.clone())),
+            Self::SessionAlert(alert) => Some(AlertTap::Session(alert.clone())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct RecentRefs {
-    refs: VecDeque<ApprovalRef>,
+    refs: VecDeque<AlertTap>,
 }
 
 impl RecentRefs {
     /// Remember a ref and report whether it is new.
-    fn insert(&mut self, value: ApprovalRef) -> bool {
+    fn insert(&mut self, value: AlertTap) -> bool {
         if self.refs.iter().any(|seen| seen == &value) {
             return false;
         }
         self.refs.push_back(value);
-        if self.refs.len() > MAX_RECENT_APPROVAL_REFS {
+        if self.refs.len() > MAX_RECENT_ALERTS {
             self.refs.pop_front();
         }
         true
@@ -259,15 +351,15 @@ impl Inbox {
     /// an incoming ref evicts the oldest ref only when the queue holds refs
     /// only. Every structure stays bounded.
     pub(crate) fn push(&mut self, event: Event) -> bool {
-        if let Event::ApprovalRef(reference) = &event {
+        if let Some(tap) = event.as_tap() {
             if self
                 .events
                 .iter()
-                .any(|pending| matches!(pending, Event::ApprovalRef(seen) if seen == reference))
+                .any(|pending| pending.as_tap().as_ref() == Some(&tap))
             {
                 return false;
             }
-            if !self.refs.insert(reference.clone()) {
+            if !self.refs.insert(tap) {
                 return false;
             }
         }
@@ -275,12 +367,12 @@ impl Inbox {
             match self
                 .events
                 .iter()
-                .position(|pending| !matches!(pending, Event::ApprovalRef(_)))
+                .position(|pending| pending.as_tap().is_none())
             {
                 Some(index) => {
                     self.events.remove(index);
                 }
-                None if matches!(event, Event::ApprovalRef(_)) => {
+                None if event.as_tap().is_some() => {
                     self.events.pop_front();
                 }
                 None => return false,
@@ -308,9 +400,10 @@ impl Inbox {
         let mut controls = Vec::new();
         let mut refs = VecDeque::with_capacity(self.events.len());
         for event in self.events.drain(..) {
-            match event {
-                Event::ApprovalRef(_) => refs.push_back(event),
-                other => controls.push(other),
+            if event.as_tap().is_some() {
+                refs.push_back(event);
+            } else {
+                controls.push(event);
             }
         }
         self.events = refs;
@@ -414,14 +507,14 @@ impl Hub {
             .lock()
             .inbox
             .events
-            .retain(|event| !matches!(event, Event::ApprovalRef(_)));
+            .retain(|event| event.as_tap().is_none());
     }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Events {
     pub(crate) controls: Vec<Event>,
-    pub(crate) tap: Option<ApprovalRef>,
+    pub(crate) tap: Option<AlertTap>,
 }
 
 /// The one active event subscription returned by [`Hub::subscribe`].
@@ -459,9 +552,10 @@ impl Subscription {
         }
         let mut events = Events::default();
         while let Some(event) = state.inbox.pop_front() {
-            match event {
-                Event::ApprovalRef(reference) => events.tap = Some(reference),
-                control => events.controls.push(control),
+            if let Some(tap) = event.as_tap() {
+                events.tap = Some(tap);
+            } else {
+                events.controls.push(event);
             }
         }
         Ok(events)
@@ -532,7 +626,7 @@ impl Subscription {
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        ApprovalRef, Event, FcmError, Hub, NotificationPermission, RegistrationId, Subscription,
+        AlertTap, Event, FcmError, Hub, NotificationPermission, RegistrationId, Subscription,
     };
     use jni::{
         EnvUnowned,
@@ -602,18 +696,23 @@ mod android {
         }
     }
 
-    /// Capture only a typed approval intent on the activity that launched the
-    /// app. A cold FCM notification tap carries the relay's exact
-    /// `android.notification.click_action` and its `android.data.approval_ref`
-    /// extra. The Java side validates the action, the extra's type and the
-    /// canonical 43-character ref, then deduplicates a bounded store. A launch
-    /// is an untrusted hint: nothing here approves, denies or routes anything.
+    /// Capture only a typed notification intent on the activity that the tap
+    /// starts or recreates. An FCM notification tap carries the relay's exact
+    /// `android.notification.click_action` and either its
+    /// `android.data.approval_ref` extra or a session envelope with
+    /// `session_ref`, `kind` and the exact `pairing_hint`. The Java side
+    /// validates the action, the extras' types, the canonical 43-character
+    /// reference and the known session kind, then deduplicates a bounded
+    /// store. A launch is an untrusted hint: nothing here approves, denies or
+    /// routes anything.
     pub fn capture_launch_intent() {
-        let Ok(values) = approval_fields_from_launch_intent() else {
+        let Ok(values) = alert_fields_from_launch_intent() else {
             return;
         };
-        if let Some(reference) = ApprovalRef::from_intent(&values) {
-            hub().publish(Event::ApprovalRef(reference));
+        match AlertTap::from_intent(&values) {
+            Some(AlertTap::Approval(reference)) => hub().publish(Event::ApprovalRef(reference)),
+            Some(AlertTap::Session(alert)) => hub().publish(Event::SessionAlert(alert)),
+            None => {}
         }
     }
 
@@ -710,7 +809,7 @@ mod android {
         })
     }
 
-    fn approval_fields_from_launch_intent() -> Result<Vec<String>, String> {
+    fn alert_fields_from_launch_intent() -> Result<Vec<String>, String> {
         gpui_mobile::android::jni::with_env(|env| {
             let activity = gpui_mobile::android::jni::activity(env)?;
             let class =
@@ -732,7 +831,7 @@ mod android {
             }
             let array = unsafe { JObjectArray::<JObject>::from_raw(env, value.as_raw()) };
             let len = array.len(env).map_err(|error| error.to_string())?;
-            if len > 2 {
+            if len > 4 {
                 return Ok(Vec::new());
             }
             let mut fields = Vec::with_capacity(len);
@@ -875,6 +974,147 @@ mod tests {
         assert!(!format!("{routed:?}").contains(&hint));
     }
 
+    /// The exact `String[]` the Java pilot returns for a session launch.
+    fn session_envelope(kind: &str, reference: &str, hint: &str) -> Vec<String> {
+        vec![
+            SESSION_MARKER.to_owned(),
+            kind.to_owned(),
+            reference.to_owned(),
+            hint.to_owned(),
+        ]
+    }
+
+    /// The beta relay envelope the Java pilot reads before deduplication.
+    const BETA_SESSION_ENVELOPE: &str =
+        include_str!("../tests/fixtures/fcm-session-alert-beta.json");
+
+    #[test]
+    fn the_beta_session_envelope_is_accepted_with_its_exact_hint() {
+        let envelope: serde_json::Value = serde_json::from_str(BETA_SESSION_ENVELOPE).unwrap();
+        assert_eq!(envelope["click_action"], "dev.ox.mobile.action.APPROVAL");
+        let fields = session_envelope(
+            envelope["kind"].as_str().unwrap(),
+            envelope["session_ref"].as_str().unwrap(),
+            envelope["pairing_hint"].as_str().unwrap(),
+        );
+        let Some(AlertTap::Session(alert)) = AlertTap::from_intent(&fields) else {
+            panic!("the beta session envelope must not open an approval");
+        };
+        assert_eq!(alert.as_str(), envelope["session_ref"].as_str().unwrap());
+        assert_eq!(
+            alert.pairing_hint(),
+            &TapHint::present(envelope["pairing_hint"].as_str())
+        );
+    }
+
+    #[test]
+    fn a_session_launch_accepts_only_known_kinds_a_canonical_ref_and_an_exact_hint() {
+        let reference = canonical_ref(2);
+        let hint = canonical_ref(3);
+        for kind in ["finished", "failed", "goal_reached"] {
+            let tap = AlertTap::from_intent(&session_envelope(kind, &reference, &hint))
+                .expect("valid session envelope");
+            let AlertTap::Session(alert) = tap else {
+                panic!("a session envelope must not become an approval");
+            };
+            assert_eq!(alert.as_str(), reference);
+            assert_eq!(alert.pairing_hint(), &TapHint::present(Some(&hint)));
+            assert!(!format!("{alert:?}").contains(&hint));
+            assert!(!format!("{alert:?}").contains(&reference));
+        }
+
+        // A wrong marker is not an approval and not a session.
+        assert!(
+            AlertTap::from_intent(&[
+                String::from("approval"),
+                "finished".into(),
+                reference.clone(),
+                hint.clone()
+            ])
+            .is_none()
+        );
+        // An approval or question kind cannot ride a session reference.
+        for kind in ["approval", "question", ""] {
+            assert!(
+                AlertTap::from_intent(&session_envelope(kind, &reference, &hint)).is_none(),
+                "accepted kind {kind:?}"
+            );
+        }
+        // No legacy unpaired session routing: the hint is required and exact.
+        assert!(
+            AlertTap::from_intent(&session_envelope("finished", &reference, "")).is_none(),
+            "a session launch must not fall back to the legacy unpaired path"
+        );
+        assert!(
+            AlertTap::from_intent(&session_envelope("finished", &reference, "short")).is_none()
+        );
+        // The reference keeps the canonical 43-character validation.
+        assert!(
+            AlertTap::from_intent(&session_envelope("finished", &"a".repeat(43), &hint)).is_none()
+        );
+        assert!(AlertTap::from_intent(&session_envelope("finished", "short", &hint)).is_none());
+    }
+
+    #[test]
+    fn session_taps_share_the_bounded_queue_dedupe_and_newest_tap_rule() {
+        let hint = canonical_ref(4);
+        let first = session_envelope("finished", &canonical_ref(5), &hint);
+        let second = session_envelope("goal_reached", &canonical_ref(6), &hint);
+        let parse = |fields: &[String]| match AlertTap::from_intent(fields) {
+            Some(tap) => tap,
+            None => panic!("valid session envelope"),
+        };
+
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        hub.publish(match parse(&first) {
+            AlertTap::Session(alert) => Event::SessionAlert(alert),
+            AlertTap::Approval(_) => unreachable!(),
+        });
+        hub.publish(match parse(&first) {
+            AlertTap::Session(alert) => Event::SessionAlert(alert),
+            AlertTap::Approval(_) => unreachable!(),
+        });
+        hub.publish(match parse(&second) {
+            AlertTap::Session(alert) => Event::SessionAlert(alert),
+            AlertTap::Approval(_) => unreachable!(),
+        });
+        hub.publish(Event::Unregistered { operation: 1 });
+
+        assert_eq!(
+            receiver.take_events(),
+            Ok(Events {
+                controls: vec![Event::Unregistered { operation: 1 }],
+                tap: Some(parse(&second)),
+            }),
+            "a repeated session launch is deduplicated and only the newest tap survives"
+        );
+
+        let mut hub = Hub::new();
+        let receiver = hub.subscribe();
+        for code in 0..MAX_PENDING_EVENTS as i32 {
+            hub.publish(Event::RegistrationFailed {
+                operation: code as u64,
+                error: FcmError { code },
+            });
+        }
+        let tap = parse(&first);
+        hub.publish(match &tap {
+            AlertTap::Session(alert) => Event::SessionAlert(alert.clone()),
+            AlertTap::Approval(_) => unreachable!(),
+        });
+        let received: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        assert_eq!(received.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            received.last(),
+            Some(&Event::SessionAlert(match &tap {
+                AlertTap::Session(alert) => alert.clone(),
+                AlertTap::Approval(_) => unreachable!(),
+            })),
+            "a session tap is kept when the bounded queue overflows"
+        );
+    }
+
     #[test]
     fn approval_refs_accept_only_canonical_43_character_base64url() {
         let zero = canonical_ref(0);
@@ -957,23 +1197,23 @@ mod tests {
 
     #[test]
     fn approval_refs_are_deduplicated_within_a_bounded_window() {
-        let first = reference(b'a');
-        let second = reference(b'b');
+        let first = AlertTap::Approval(reference(b'a'));
+        let second = AlertTap::Approval(reference(b'b'));
         let mut seen = RecentRefs::default();
         assert!(seen.insert(first.clone()));
         assert!(!seen.insert(first.clone()));
         assert!(seen.insert(second.clone()));
         assert_eq!(seen.refs.len(), 2);
 
-        for index in 0..MAX_RECENT_APPROVAL_REFS {
-            seen.insert(reference(index as u8));
+        for index in 0..MAX_RECENT_ALERTS {
+            seen.insert(AlertTap::Approval(reference(index as u8)));
         }
-        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+        assert_eq!(seen.refs.len(), MAX_RECENT_ALERTS);
         assert!(
             seen.insert(first),
             "the oldest ref aged out, so it may be captured again"
         );
-        assert_eq!(seen.refs.len(), MAX_RECENT_APPROVAL_REFS);
+        assert_eq!(seen.refs.len(), MAX_RECENT_ALERTS);
     }
 
     #[test]
@@ -1022,11 +1262,11 @@ mod tests {
         let mut inbox = Inbox::new();
         let old = reference(b'e');
         assert!(inbox.push(Event::ApprovalRef(old.clone())));
-        for index in 0..MAX_RECENT_APPROVAL_REFS {
+        for index in 0..MAX_RECENT_ALERTS {
             assert!(inbox.push(Event::ApprovalRef(reference(index as u8))));
         }
         assert!(!inbox.push(Event::ApprovalRef(old)));
-        assert_eq!(inbox.len(), MAX_RECENT_APPROVAL_REFS + 1);
+        assert_eq!(inbox.len(), MAX_RECENT_ALERTS + 1);
     }
 
     #[test]
@@ -1123,7 +1363,7 @@ mod tests {
             receiver.take_events(),
             Ok(Events {
                 controls: vec![first_control, second_control],
-                tap: Some(newest)
+                tap: Some(AlertTap::Approval(newest))
             })
         );
         assert_eq!(receiver.take_events(), Ok(Events::default()));

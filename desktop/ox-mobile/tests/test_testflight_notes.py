@@ -17,8 +17,8 @@ processing = notes.processing
 STANDING = Path(__file__).resolve().parents[1] / "testflight-notes.txt"
 
 
-def fake_token(key, key_id, issuer, route, query, method="GET"):
-    return json.dumps([method, route, query])
+def fake_token(key, key_id, issuer, route, query):
+    return json.dumps(["GET", route, query])
 
 
 class TestFlightNotesTests(unittest.TestCase):
@@ -40,6 +40,7 @@ class TestFlightNotesTests(unittest.TestCase):
     def test_creates_the_localization_when_none_exists(self):
         with (
             patch.object(processing, "token", side_effect=fake_token),
+            patch.object(processing, "write_token", return_value="write-token") as write_token,
             patch.object(processing, "get", return_value=[]) as get,
             patch.object(processing, "send", return_value={}) as send,
         ):
@@ -50,7 +51,8 @@ class TestFlightNotesTests(unittest.TestCase):
         )
         method, route, body, bearer = send.call_args.args
         self.assertEqual((method, route), ("POST", "/v1/betaBuildLocalizations"))
-        self.assertEqual(json.loads(bearer), ["POST", "/v1/betaBuildLocalizations", None])
+        write_token.assert_called_once_with("k", "i", "s")
+        self.assertEqual(bearer, "write-token")
         self.assertEqual(body["data"]["attributes"], {"locale": "en-US", "whatsNew": "Hello"})
         self.assertEqual(body["data"]["relationships"]["build"]["data"], {"type": "builds", "id": "fixture-build"})
 
@@ -58,20 +60,24 @@ class TestFlightNotesTests(unittest.TestCase):
         row = {"id": "fixture-loc", "attributes": {"locale": "en-US", "whatsNew": None}}
         with (
             patch.object(processing, "token", side_effect=fake_token),
+            patch.object(processing, "write_token", return_value="write-token") as write_token,
             patch.object(processing, "get", return_value=[row]),
             patch.object(processing, "send", return_value={}) as send,
         ):
             self.assertEqual(notes.set_notes("fixture-build", "Hello", "k", "i", "s"), "updated")
             method, route, body, bearer = send.call_args.args
             self.assertEqual((method, route), ("PATCH", "/v1/betaBuildLocalizations/fixture-loc"))
-            self.assertEqual(json.loads(bearer)[0], "PATCH")
+            write_token.assert_called_once_with("k", "i", "s")
+            self.assertEqual(bearer, "write-token")
             self.assertEqual(body["data"], {
                 "type": "betaBuildLocalizations", "id": "fixture-loc", "attributes": {"whatsNew": "Hello"},
             })
             row["attributes"]["whatsNew"] = "Hello"
             send.reset_mock()
+            write_token.reset_mock()
             self.assertEqual(notes.set_notes("fixture-build", "Hello", "k", "i", "s"), "unchanged")
             send.assert_not_called()
+            write_token.assert_not_called()
 
     def test_waits_for_the_build_to_be_listed(self):
         states = iter([("NOT_VISIBLE", None), ("PROCESSING", "fixture-build")])
@@ -97,14 +103,15 @@ class TestFlightNotesTests(unittest.TestCase):
             "The What to Test text of build 200.2 could not be set while looking up the uploaded build."
         )
 
-    def test_write_token_scope_has_no_query(self):
+    def test_write_token_is_short_lived_and_omits_the_get_only_scope(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / "key.p8"
             subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key],
                            check=True, capture_output=True)
-            payload = processing.token(key, "i", "s", "/v1/betaBuildLocalizations", None, method="POST").split(".")[1]
+            payload = processing.write_token(key, "i", "s").split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        self.assertEqual(claims["scope"], ["POST /v1/betaBuildLocalizations"])
+        self.assertNotIn("scope", claims)
+        self.assertEqual(claims["exp"] - claims["iat"], 120)
 
 if __name__ == "__main__":
     unittest.main()

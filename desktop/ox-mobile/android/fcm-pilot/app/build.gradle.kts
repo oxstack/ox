@@ -6,18 +6,25 @@
 
 plugins {
     id("com.android.application")
-    id("com.google.gms.google-services")
 }
 
 fun requiredProperty(name: String): String =
     providers.gradleProperty(name).orNull
         ?: throw GradleException("missing -P$name; run desktop/ox-mobile/build-android-fcm.sh")
 
+// build-android-fcm.sh passes -Pox.fcm=false for a standard Google Play app
+// bundle. The Firebase APKs and the optional Firebase bundle omit the
+// property, so they keep the existing plugin, dependency and source set.
+val fcmEnabled = providers.gradleProperty("ox.fcm").getOrElse("true").toBoolean()
+if (fcmEnabled) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 val abi = requiredProperty("ox.abi")
 val nativeLibsDir = requiredProperty("ox.jniLibsDir")
 val assetsDir = requiredProperty("ox.assetsDir")
 val gpuiJavaDir = requiredProperty("ox.gpuiJavaDir")
-val googleServicesJson = requiredProperty("ox.googleServicesJson")
+val googleServicesJson = if (fcmEnabled) requiredProperty("ox.googleServicesJson") else ""
 val debugKeystore = providers.gradleProperty("ox.keystore").orNull
 
 android {
@@ -62,8 +69,10 @@ android {
 
     sourceSets {
         val messagingManifest = "src/fcm/AndroidManifest.xml"
-        getByName("debug").manifest.srcFile(messagingManifest)
-        getByName("release").manifest.srcFile(messagingManifest)
+        if (fcmEnabled) {
+            getByName("debug").manifest.srcFile(messagingManifest)
+            getByName("release").manifest.srcFile(messagingManifest)
+        }
         getByName("main") {
             // Build the SDK and the app from the same sources as the normal
             // APK. The manifest keeps dev.ox.mobile and the camera activity.
@@ -71,7 +80,11 @@ android {
             // The Firebase classes are pilot-only: the normal build compiles
             // android/java alone and therefore never sees them.
             res.srcDir("../../res")
-            java.srcDirs(gpuiJavaDir, "../../java", "../../fcm-pilot/java")
+            if (fcmEnabled) {
+                java.srcDirs(gpuiJavaDir, "../../java", "../../fcm-pilot/java")
+            } else {
+                java.srcDirs(gpuiJavaDir, "../../java")
+            }
             jniLibs.srcDir(nativeLibsDir)
             assets.srcDir(assetsDir)
         }
@@ -92,17 +105,21 @@ android {
 }
 
 dependencies {
-    // Published on Google Maven as an AAR whose classes expose
-    // FirebaseMessaging.register()/unregister() and
-    // FirebaseMessagingService.onRegistered(String).
-    implementation("com.google.firebase:firebase-messaging:26.0.2")
+    if (fcmEnabled) {
+        // Published on Google Maven as an AAR whose classes expose
+        // FirebaseMessaging.register()/unregister() and
+        // FirebaseMessagingService.onRegistered(String).
+        implementation("com.google.firebase:firebase-messaging:26.0.2")
+    }
 }
 
 // The Google Services plugin only searches fixed source-set locations. Point
 // its task at the explicit file the caller supplied instead. This runs after
 // the plugin's own afterEvaluate hook so the explicit value wins.
-afterEvaluate {
-    tasks.withType<com.google.gms.googleservices.GoogleServicesTask>().configureEach {
-        googleServicesJsonFiles.set(listOf(file(googleServicesJson)))
+if (fcmEnabled) {
+    afterEvaluate {
+        tasks.withType<com.google.gms.googleservices.GoogleServicesTask>().configureEach {
+            googleServicesJsonFiles.set(listOf(file(googleServicesJson)))
+        }
     }
 }
