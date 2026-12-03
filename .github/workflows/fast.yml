@@ -255,15 +255,31 @@ jobs:
           if ! command -v socat >/dev/null; then packages+=(socat); fi
           if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 
-          # Hosted Ubuntu generally has usable package indexes. A refresh
-          # should only be needed if installing from those indexes fails.
           network=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=20)
           install_packages() {
-            sudo apt-get install -y -o Acquire::Retries=1 "${network[@]}" "${packages[@]}"
+            sudo apt-get install -y -o Acquire::Retries=1 "${network[@]}" "$@" "${packages[@]}"
           }
           if ! install_packages; then
-            desktop/ci/apt-update.sh -o Acquire::Retries=1 "${network[@]}"
-            install_packages
+            # The Ubuntu 24.04 runner can have no usable default package indexes.
+            # Refresh and install against the same signed Noble archives in that case.
+            sources="$RUNNER_TEMP/ox-worker-fixture.sources"
+            cat > "$sources" <<'SOURCES'
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu/
+          Suites: noble noble-updates
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu/
+          Suites: noble-security
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+            ubuntu=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+            sudo apt-get update -o APT::Update::Error-Mode=any -o APT::Get::List-Cleanup=0 \
+              -o Acquire::Retries=1 -o Acquire::Languages=none "${network[@]}" "${ubuntu[@]}"
+            install_packages "${ubuntu[@]}"
           fi
       - name: Worker turns across dropped connections, Stop and host restarts
         run: |
