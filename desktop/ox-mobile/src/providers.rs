@@ -3,8 +3,9 @@
 //! This screen reads the same allowlisted `ReadRows` snapshot as OX Desktop and
 //! the web settings page. It shows only safe, projected values and adds one
 //! custom endpoint with one static model through the signed typed `Edit`
-//! request. The host uses its saved configuration for explicit connection
-//! tests and validates changes. API key values stay on the host.
+//! request, and edits a provider's visible display name and endpoint. The host
+//! uses its saved configuration for explicit connection tests and validates
+//! changes. API key values stay on the host.
 use crate::provider_setup::ProviderPreset;
 use crate::{
     arcade::{self, Palette, Tone},
@@ -85,7 +86,7 @@ struct ModelEditor {
 
 enum SaveKind {
     Add,
-    ProviderName,
+    ProviderEdit,
     Model,
     Legacy,
     RemoveProvider,
@@ -212,7 +213,7 @@ impl Providers {
                         if !snapshot.issues.is_empty() {
                             this.message = Some(Message::error(snapshot.issues.join(" ")));
                         }
-                        this.discard_stale_provider_name(window, cx);
+                        this.discard_stale_provider(window, cx);
                     }
                     Err(error) => this.message = Some(Message::error(error.to_string())),
                 }
@@ -508,7 +509,7 @@ impl Providers {
                         this.message = Some(Message::success(notice));
                         match kind {
                             SaveKind::Add => this.clear_form(window, cx),
-                            SaveKind::ProviderName => {
+                            SaveKind::ProviderEdit => {
                                 window.blur(cx);
                                 this.provider_editor = None;
                             }
@@ -526,11 +527,11 @@ impl Providers {
                     }
                     Ok(Outcome::ChangedOnDisk { .. }) => {
                         match kind {
-                            SaveKind::ProviderName => this.provider_editor = None,
+                            SaveKind::ProviderEdit => this.provider_editor = None,
                             SaveKind::Model => this.model_editor = None,
                             SaveKind::Add | SaveKind::Legacy | SaveKind::RemoveProvider => {}
                         }
-                        if matches!(kind, SaveKind::ProviderName | SaveKind::Model | SaveKind::RemoveProvider) {
+                        if matches!(kind, SaveKind::ProviderEdit | SaveKind::Model | SaveKind::RemoveProvider) {
                             this.loaded = false;
                             this.registry_readable = false;
                             window.blur(cx);
@@ -918,13 +919,18 @@ fn wire_label(wire: &str) -> &'static str {
 }
 
 impl Render for Providers {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(catalog) = &self.catalog {
             return column()
                 .id("provider-catalog")
                 .flex_1()
                 .min_h_0()
                 .child(catalog.clone());
+        }
+        if let Some(editor) = &self.provider_editor
+            && let Some(field) = self.focused_provider_field(editor, window, cx)
+        {
+            return scroll("focused-provider-field").child(field);
         }
         let palette = Palette::get(cx);
         let busy = self.busy;
@@ -934,8 +940,14 @@ impl Render for Providers {
                 || !self.loaded
                 || !self.registry_readable
         });
-        let mut view = scroll("providers")
-            .child(
+        let editing_provider = self.provider_editor.is_some();
+        let mut view = scroll(if editing_provider {
+            "provider-edit"
+        } else {
+            "providers"
+        });
+        if !editing_provider {
+            view = view.child(
                 arcade::card(palette)
                     .child(
                         div()
@@ -959,24 +971,25 @@ impl Render for Providers {
                             this.load(window, cx);
                         })),
                     ),
-            )
-            .when_some(message, |view, message| {
-                view.child(arcade::banner(
-                    palette,
-                    if message.success {
-                        Tone::Success
-                    } else {
-                        Tone::Error
-                    },
-                    if message.success {
-                        "UPDATED"
-                    } else {
-                        "PROVIDER ERROR"
-                    },
-                    message.text.clone(),
-                    cx,
-                ))
-            });
+            );
+        }
+        view = view.when_some(message, |view, message| {
+            view.child(arcade::banner(
+                palette,
+                if message.success {
+                    Tone::Success
+                } else {
+                    Tone::Error
+                },
+                if message.success {
+                    "UPDATED"
+                } else {
+                    "PROVIDER ERROR"
+                },
+                message.text.clone(),
+                cx,
+            ))
+        });
         if !self.loaded {
             if busy {
                 view = view.child(arcade::banner(
@@ -993,7 +1006,7 @@ impl Render for Providers {
             return view.child(self.legacy_form(editor, cx));
         }
         if let Some(editor) = &self.provider_editor {
-            return view.child(self.provider_name_form(editor, cx));
+            return view.child(self.provider_edit_form(editor, cx));
         }
         if self.legacy.is_some() && self.model_editor.is_none() {
             view = view.child(
@@ -1129,20 +1142,20 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
     let add_id = id.clone();
     let add_revision = revision.clone();
     let mut actions = div().flex().flex_wrap().gap_2();
-    if provider_setup::display_name::visible_name(provider).is_some() {
+    if provider_setup::provider_edit::editable(provider) {
         let edit_id = provider.id.clone();
         let edit_revision = view.revision.clone();
         actions = actions.child(
             button(
-                SharedString::from(format!("edit-provider-name-{edit_id}")),
-                "Edit display name",
+                SharedString::from(format!("edit-provider-{edit_id}")),
+                "Edit provider",
             )
-            .accessibility_label(format!("Edit display name for {edit_id}"))
+            .accessibility_label(format!("Edit provider {edit_id}"))
             .disabled(busy || edit_revision.is_empty())
             .on_click(cx.listener(move |this, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                this.begin_edit_provider_name(
-                    provider_setup::display_name::Target {
+                this.begin_edit_provider(
+                    provider_setup::provider_edit::Target {
                         id: edit_id.clone(),
                         revision: edit_revision.clone(),
                     },

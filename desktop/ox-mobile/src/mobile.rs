@@ -83,7 +83,7 @@ use crate::{
 #[cfg(target_os = "ios")]
 use crate::push;
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-use crate::push::AlertKind;
+use crate::push::{AlertIntent, AlertKind};
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
 mod attachment_picker;
@@ -1095,6 +1095,9 @@ impl Mobile {
                     if this
                         .update_in(cx, |app, _, cx| {
                             app.keyboard_px = bottom;
+                            if let Some(providers) = &app.providers {
+                                providers.update(cx, |_, cx| cx.notify());
+                            }
                             cx.notify();
                         })
                         .is_err()
@@ -3298,7 +3301,7 @@ impl Mobile {
                         return;
                     }
                     let confirmed = match &live {
-                        Some(tap::Verified::Approval(_, ask)) => {
+                        Some(tap::Verified::Approval(_, ask, _)) => {
                             app.tap.confirm(*generation, ask.reference().as_deref()) == Some(true)
                         }
                         Some(tap::Verified::Session(_)) => app.tap.confirm_session(*generation),
@@ -3499,8 +3502,8 @@ impl Mobile {
                 }
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 match exact {
-                    Some(tap::Verified::Approval(thread, ask)) => {
-                        app.show_tapped(thread, ask, window, cx);
+                    Some(tap::Verified::Approval(thread, ask, intent)) => {
+                        app.show_tapped(thread, ask, intent, window, cx);
                     }
                     Some(tap::Verified::Session(thread)) => app.open_thread(thread, window, cx),
                     None => {}
@@ -4674,10 +4677,11 @@ impl Mobile {
         let Some(tap) = push::drain_taps().into_iter().last() else {
             return;
         };
-        self.follow_tap(
+        self.follow_notification(
             tap.kind,
             tap.reference.as_str(),
             &tap.pairing_hint,
+            tap.intent,
             window,
             cx,
         );
@@ -4721,6 +4725,7 @@ impl Mobile {
         }
     }
 
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
     fn follow_tap(
         &mut self,
         kind: AlertKind,
@@ -4729,8 +4734,25 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_notification(kind, reference, hint, AlertIntent::Default, window, cx);
+    }
+
+    fn follow_notification(
+        &mut self,
+        kind: AlertKind,
+        reference: &str,
+        hint: &crate::approval_routing::TapHint,
+        intent: AlertIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::approval_routing::TapHint;
 
+        let intent = if kind == AlertKind::Approval && matches!(hint, TapHint::Routed(_)) {
+            intent
+        } else {
+            AlertIntent::Default
+        };
         if self.screen == Screen::Pair && !self.recovering_tap_startup {
             return;
         }
@@ -4788,7 +4810,7 @@ impl Mobile {
                         Ok(true) if destination.still_eligible() => {
                             app.lookup_tap(
                                 (client, Some(destination)),
-                                (kind, reference),
+                                (kind, reference, intent),
                                 generation,
                                 window,
                                 cx,
@@ -4811,7 +4833,13 @@ impl Mobile {
             }));
             cx.notify();
         } else {
-            self.lookup_tap((client, None), (kind, reference), generation, window, cx);
+            self.lookup_tap(
+                (client, None),
+                (kind, reference, intent),
+                generation,
+                window,
+                cx,
+            );
         }
     }
 
@@ -4826,7 +4854,7 @@ impl Mobile {
     fn lookup_tap(
         &mut self,
         (client, destination): (PairedClient, Option<remote::ApprovalPairing>),
-        (kind, reference): (AlertKind, String),
+        (kind, reference, intent): (AlertKind, String, AlertIntent),
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4837,7 +4865,18 @@ impl Mobile {
                 match kind {
                     AlertKind::Approval => Ok(match client.lookup_approval(&reference).await? {
                         ApprovalLookup::Available { scope, thread } => {
-                            Some((scope, tap::Thread::Approval(thread)))
+                            // The tap remains review-only unless the same signed
+                            // pairing confirms the explicit notification opt-in.
+                            let preference = if intent != AlertIntent::Default {
+                                client
+                                    .settings(serde_json::json!({"action": "native_push_approval_actions"}))
+                                    .await
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            let intent = tap::opted_in_intent(intent, preference.as_ref());
+                            Some((scope, tap::Thread::Approval(thread, intent)))
                         }
                         ApprovalLookup::Unavailable => None,
                     }),
@@ -4999,7 +5038,7 @@ impl Mobile {
     ///
     /// The thread's ask is checked before the selection or the composer moves,
     /// so an expired tap leaves the current screen and draft exactly as they
-    /// were. No decision is sent and no field is filled.
+    /// were. A default tap opens the approval for review.
     fn open_tapped(
         &mut self,
         generation: u64,
@@ -5007,7 +5046,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tap::Thread::Approval(thread) = target.thread else {
+        let tap::Thread::Approval(thread, intent) = target.thread else {
             return;
         };
         let Some(reference) = self.tap.reference(generation) else {
@@ -5022,7 +5061,7 @@ impl Mobile {
                 if let Some(destination) = &target.destination {
                     self.bind_tapped_alerts(&destination.identity);
                 }
-                self.show_tapped(thread, ask, window, cx);
+                self.show_tapped(thread, ask, intent, window, cx);
             }
             _ => cx.notify(),
         }
@@ -5033,6 +5072,7 @@ impl Mobile {
         &mut self,
         thread: Option<String>,
         ask: tap::OpenAsk,
+        intent: AlertIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5054,8 +5094,24 @@ impl Mobile {
             // owner, so no thread is selected.
             self.creating = true;
         }
-        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
         self.navigate(Screen::Conversation, window, cx);
+        // The rendered store must still hold the same live token and owner.
+        let decision = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+            .and_then(|store| ask.decision(store, self.owner(), intent));
+        // Local dispatch can succeed before the host sees the decision. Keep
+        // the pinned request until the host removes it, so it can be retried.
+        self.opened_ask = Some(tap::OpenedAsk::Live(ask));
+        if let Some(decision) = decision
+            && self.action(decision, window, cx)
+        {
+            self.notice = Some(match intent {
+                AlertIntent::AllowOnce => "Approval sent.".into(),
+                AlertIntent::Deny => "Denial sent.".into(),
+                AlertIntent::Default => unreachable!("a default tap cannot send a decision"),
+            });
+        }
         self.refresh_conversation(window, cx);
         cx.notify();
     }
