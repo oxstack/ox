@@ -843,6 +843,7 @@ mod tests {
             detail: "sensitive command".into(),
             choices: vec![],
             questions: vec![],
+            lock_screen: None,
         };
         let timeline = Timeline {
             items: vec![TimelineItem {

@@ -1535,6 +1535,68 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_subagent_child_raises_no_failure_alert_but_its_parent_does() {
+        use crate::host_protocol::{Change, NotificationKind, Scope};
+        let (mut s, a, _) = fixture();
+        let scope = Scope {
+            project: s.profile.project.clone(),
+            route: s.profile.route.clone(),
+        };
+        let mut decoder = wire::Decoder::default();
+        let mut apply = |store: &mut Store, frame: Value| {
+            for event in decoder.decode_value(frame).unwrap() {
+                update(store, &a, 2, Data::Stock(pipe::Event::Frame(event))).unwrap();
+            }
+        };
+        let mut tool = None;
+        let mut notification = None;
+        let mut result = None;
+        for line in include_str!("../../../tests/fixtures/claude-agent.jsonl").lines() {
+            let mut frame: Value = serde_json::from_str(line).unwrap();
+            frame["session_id"] = json!(A);
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                frame["cwd"] = json!("/fixture");
+            }
+            if frame["subtype"] == "task_started" {
+                tool = frame["tool_use_id"].as_str().map(str::to_owned);
+            }
+            match frame["type"].as_str() {
+                Some("result") => result = Some(frame),
+                Some("system") if frame["subtype"] == "task_notification" => {
+                    notification = Some(frame);
+                }
+                _ => apply(&mut s, frame),
+            }
+        }
+        let child = child_key(&a, tool.as_deref().unwrap());
+        // Capture the state before either turn finishes.
+        let mut state = s.host_snapshot(&scope);
+        let mut notification = notification.unwrap();
+        notification["status"] = json!("failed");
+        notification["summary"] = json!("the subagent failed");
+        apply(&mut s, notification);
+        let mut result = result.unwrap();
+        result["is_error"] = json!(true);
+        apply(&mut s, result);
+
+        let failed: Vec<_> = s
+            .host_project(&scope, &s.changed, &mut state)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Notification {
+                    thread,
+                    event: NotificationKind::Failed,
+                    ..
+                } => Some(thread),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0], a);
+        assert_ne!(failed[0], child);
+    }
+
+    #[test]
     fn ending_a_session_drops_its_process_and_keeps_it_resumable() {
         let (mut s, a, b) = fixture();
         let alive = s.claude().sessions[&a].events.lifetime();

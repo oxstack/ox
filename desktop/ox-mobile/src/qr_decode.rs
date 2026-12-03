@@ -77,5 +77,5 @@ pub(crate) fn bounded_frame_pixels(width: usize, height: usize) -> Option<usize>
 }
 
 pub(crate) fn is_pairing_invitation(text: &str) -> bool {
-    text.starts_with("https://") && text.contains("#pair=") && Invitation::parse(text, "").is_ok()
+    Invitation::is_qr_payload(text)
 }

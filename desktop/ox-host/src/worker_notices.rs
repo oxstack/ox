@@ -23,7 +23,9 @@ pub(crate) struct Notices {
     #[serde(default)]
     pub latest: Vec<Summary>,
     #[serde(default)]
-    next: u64,
+    pub(super) next: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<SessionMessage>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub(crate) struct Notice {
     pub job: u64,
     pub status: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer: bool,
     pub submitted: bool,
     pub announced: bool,
 }
@@ -55,6 +59,46 @@ pub(crate) struct Summary {
     pub status: String,
 }
 
+pub(crate) type Address = (Scope, String);
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SessionMessage {
+    pub id: u64,
+    pub sent_at: i64,
+    pub from: Option<Address>,
+    pub to: Address,
+    pub text: String,
+}
+
+impl SessionMessage {
+    fn display(&self) -> ox_desk_core::session_message::Message {
+        fn label((scope, thread): &Address) -> String {
+            format!("{} {thread}", scope.route.runtime.name())
+        }
+        ox_desk_core::session_message::Message {
+            from: self.from.as_ref().map_or_else(|| "OX CLI".into(), label),
+            to: label(&self.to),
+            text: self.text.clone(),
+        }
+    }
+
+    pub fn prompt(&self) -> String {
+        use ox_desk_core::session_message::{GUIDANCE, PREFIX};
+        let display = self.display();
+        let reply = self.from.as_ref().map_or_else(
+            || "from the local CLI".into(),
+            |(_, thread)| {
+                format!("from {thread}. To reply, use message_ox_session with thread {thread}")
+            },
+        );
+        format!(
+            "{PREFIX}{reply} #{id}\n{GUIDANCE}\n\n{body}",
+            id = self.id,
+            body = serde_json::to_string(&display).expect("message text serializes"),
+        )
+    }
+}
+
 impl Summary {
     pub fn detail(&self) -> serde_json::Value {
         let mut detail = serde_json::json!({"job_id": self.job_id, "status": self.status});
@@ -66,10 +110,30 @@ impl Summary {
 }
 impl Notices {
     pub fn apply_to(&self, state: &mut ox_desk_core::host_protocol::ScopeState) {
+        for row in &mut state.sessions {
+            let messages = self.outgoing(&state.scope, &row.id);
+            if !messages.is_null() {
+                row.detail["session_messages"] = messages;
+            }
+        }
         for summary in self.latest.iter().filter(|s| s.scope == state.scope) {
             if let Some(row) = state.sessions.iter_mut().find(|r| r.id == summary.session) {
                 row.detail["worker_notice"] = summary.detail();
             }
+        }
+    }
+
+    pub fn outgoing(&self, scope: &Scope, id: &str) -> serde_json::Value {
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.from.as_ref().is_some_and(|(s, t)| s == scope && t == id))
+            .map(SessionMessage::display)
+            .collect();
+        if messages.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(messages)
         }
     }
 
@@ -130,6 +194,7 @@ impl Notices {
             job: origin.job_id,
             status: status.into(),
             text,
+            peer: false,
             submitted: false,
             announced: false,
         });

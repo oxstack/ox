@@ -4,6 +4,7 @@ use ox_desk_core::host_protocol::{Client as Frame, Server, VERSION};
 use std::{
     env, fs,
     io::{BufRead, Write},
+    os::unix::fs::OpenOptionsExt as _,
     path::PathBuf,
 };
 
@@ -11,6 +12,29 @@ fn read(stream: &mut std::io::BufReader<UnixStream>) -> Server {
     let mut text = String::new();
     stream.read_line(&mut text).unwrap();
     serde_json::from_str(&text).unwrap()
+}
+
+fn handshake(client: &PairedClient) -> (String, std::io::BufReader<UnixStream>) {
+    let socket = runtime().unwrap().block_on(client.session()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut stream = std::io::BufReader::new(socket);
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+    )
+    .unwrap();
+    let Server::Hello {
+        host: Some(host),
+        version: VERSION,
+        ..
+    } = read(&mut stream)
+    else {
+        panic!("expected compatible host");
+    };
+    (host.id.unwrap(), stream)
 }
 
 #[test]
@@ -23,28 +47,7 @@ fn native_desktop() {
     let rt = runtime().unwrap();
     let credential = rt.block_on(register(invite, "Native fixture")).unwrap();
     let client = PairedClient::new(&origin, &credential).unwrap();
-    let handshake = || {
-        let socket = rt.block_on(client.session()).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut stream = std::io::BufReader::new(socket);
-        writeln!(
-            stream.get_mut(),
-            "{}",
-            serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
-        )
-        .unwrap();
-        let Server::Hello {
-            host: Some(host),
-            version: VERSION,
-            ..
-        } = read(&mut stream)
-        else {
-            panic!("expected compatible host");
-        };
-        (host.id.unwrap(), stream)
-    };
+    let handshake = || handshake(&client);
     let (id, mut stream) = handshake();
     assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
     writeln!(
@@ -217,6 +220,229 @@ fn native_desktop() {
     rt.block_on(client.revoke_self()).unwrap();
     assert!(rt.block_on(client.session()).is_err());
     credential.discard_key().unwrap();
+}
+
+#[test]
+#[ignore = "launched on either side of a restart by the native client fixture"]
+fn native_pairing_restart() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let phase = env::var("OX_TEST_NATIVE_RESTART_PHASE").unwrap();
+    let saved = root.join("fixture-credential.json");
+    let rt = runtime().unwrap();
+    let credential = match phase.as_str() {
+        "pair" => {
+            let invite =
+                Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap())
+                    .unwrap();
+            let credential = rt.block_on(register(invite, "Restart fixture")).unwrap();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&saved)
+                .unwrap();
+            serde_json::to_writer(file, &credential).unwrap();
+            credential
+        }
+        "reconnect" => serde_json::from_reader(fs::File::open(&saved).unwrap()).unwrap(),
+        _ => panic!("unknown native restart fixture phase"),
+    };
+
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let (id, catalog) = handshake(&client);
+    assert_eq!(id, fs::read_to_string(root.join("host-id")).unwrap().trim());
+    drop(catalog);
+    let response = rt
+        .block_on(client.settings(json!({"action":"devices"})))
+        .unwrap();
+    assert_eq!(response["devices"][0]["class"], "desktop");
+    if phase == "reconnect" {
+        rt.block_on(client.revoke_self()).unwrap();
+        assert!(rt.block_on(client.session()).is_err());
+        credential.discard_key().unwrap();
+        fs::remove_file(saved).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "launched by the isolated native continuity fixture"]
+fn native_continuity_approval() {
+    let origin = env::var("OX_TEST_ORIGIN").unwrap();
+    let root = PathBuf::from(env::var_os("OX_TEST_NATIVE_DIR").unwrap());
+    let supplied: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("scope.json")).unwrap()).unwrap();
+    assert_eq!(
+        supplied.as_object().map(|scope| scope.len()),
+        Some(3),
+        "the fixture supplies exactly the canonical thread, project and route"
+    );
+    let thread = supplied["thread"]
+        .as_str()
+        .filter(|thread| !thread.is_empty())
+        .expect("the fixture supplies the exact canonical thread")
+        .to_owned();
+    assert!(
+        supplied["project"].is_string(),
+        "the fixture supplies the project"
+    );
+    assert!(
+        supplied["route"].is_object(),
+        "the fixture supplies the route"
+    );
+    let scope = json!({
+        "project": supplied["project"].clone(),
+        "route": supplied["route"].clone(),
+    });
+    let invite =
+        Invitation::parse(&origin, &fs::read_to_string(root.join("code")).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    let credential = rt.block_on(register(invite, "Native continuity")).unwrap();
+    let client = PairedClient::new(&origin, &credential).unwrap();
+    let host_id = fs::read_to_string(root.join("host-id")).unwrap();
+    let host_id = host_id.trim();
+    let handshake = || {
+        let socket = rt.block_on(client.session()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(75)))
+            .unwrap();
+        let mut stream = std::io::BufReader::new(socket);
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            serde_json::to_string(&Frame::Hello { version: VERSION }).unwrap()
+        )
+        .unwrap();
+        let Server::Hello {
+            host: Some(host),
+            version: VERSION,
+            ..
+        } = read(&mut stream)
+        else {
+            panic!("expected compatible host");
+        };
+        assert_eq!(host.id.as_deref(), Some(host_id));
+        stream
+    };
+    let subscribe = |stream: &mut std::io::BufReader<UnixStream>| {
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            serde_json::to_string(&json!({
+                "type": "subscribe", "scope": scope, "terminal": false, "after": null
+            }))
+            .unwrap()
+        )
+        .unwrap();
+    };
+    let mut stream = handshake();
+    subscribe(&mut stream);
+    let mut allow: Option<(Value, String, usize)> = None;
+    let mut finished = false;
+    while allow.is_none() || !finished {
+        let frame = serde_json::to_value(read(&mut stream)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        let asks = match frame["type"].as_str() {
+            Some("snapshot") => {
+                let state = frame["scopes"]
+                    .as_array()
+                    .and_then(|scopes| scopes.iter().find(|state| state["scope"] == scope))
+                    .unwrap_or_else(|| {
+                        panic!("host did not subscribe the supplied project and route: {scope}")
+                    });
+                state["asks"].as_array().cloned().unwrap_or_default()
+            }
+            Some("delta") => {
+                assert_eq!(frame["scope"], scope, "the host scoped the change exactly");
+                let changes = frame["changes"].as_array().cloned().unwrap_or_default();
+                finished = allow.is_some()
+                    && changes.iter().any(|change| {
+                        change["kind"] == "notification"
+                            && change["event"] == "finished"
+                            && change["thread"].as_str() == Some(thread.as_str())
+                    });
+                changes
+                    .iter()
+                    .filter(|change| change["kind"] == "asks")
+                    .flat_map(|change| change["asks"].as_array().cloned().unwrap_or_default())
+                    .collect()
+            }
+            _ => continue,
+        };
+        if allow.is_none()
+            && let Some(ask) = asks
+                .iter()
+                .find(|ask| ask["thread"].as_str() == Some(thread.as_str()))
+        {
+            let (id, token, choice) = stock_allow(ask);
+            writeln!(
+                stream.get_mut(),
+                "{}",
+                serde_json::to_string(&json!({
+                    "type": "act",
+                    "id": "continuity-allow",
+                    "scope": scope,
+                    "approval": &token,
+                    "action": {"answer_ask": [&id, choice]},
+                }))
+                .unwrap()
+            )
+            .unwrap();
+            allow = Some((id, token, choice));
+        }
+    }
+    let (ask_id, _, _) = allow.expect("the exact thread had a pending stock approval");
+    // A fresh subscription proves the host no longer lists the approval, rather
+    // than only that the allowed tool happened to finish.
+    drop(stream);
+    let mut check = handshake();
+    subscribe(&mut check);
+    loop {
+        let frame = serde_json::to_value(read(&mut check)).unwrap();
+        assert_ne!(frame["type"], "error", "{}", frame["message"]);
+        if frame["type"] != "snapshot" {
+            continue;
+        }
+        let state = frame["scopes"]
+            .as_array()
+            .and_then(|scopes| scopes.iter().find(|state| state["scope"] == scope))
+            .unwrap_or_else(|| {
+                panic!("host did not resubscribe the supplied project and route: {scope}")
+            });
+        assert!(
+            state["asks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|ask| ask["id"] != ask_id),
+            "the allowed approval must clear"
+        );
+        break;
+    }
+    drop(check);
+    rt.block_on(client.revoke_self()).unwrap();
+    assert!(rt.block_on(client.session()).is_err());
+    credential.discard_key().unwrap();
+}
+
+/// Read the stock Claude tool prompt's own decisions and choose Allow once.
+fn stock_allow(ask: &Value) -> (Value, String, usize) {
+    assert_eq!(
+        ask["title"], "Allow Claude tool call",
+        "the pending approval must be the stock Claude tool prompt"
+    );
+    let choice = ask["choices"]
+        .as_array()
+        .expect("the stock prompt lists its decisions")
+        .iter()
+        .position(|choice| choice.as_str() == Some("Allow once"))
+        .expect("the stock prompt offers Allow once");
+    let token = ask["token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .expect("the pending approval has its token")
+        .to_owned();
+    (ask["id"].clone(), token, choice)
 }
 
 fn stock_turn(

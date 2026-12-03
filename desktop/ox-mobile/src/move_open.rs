@@ -80,42 +80,52 @@ impl Receipt {
     }
 
     pub fn has_thread(&self, snapshot: &ScopeState) -> bool {
-        let archived = &snapshot.detail["archived"];
-        if !archived.is_null()
-            && archived.as_array().is_none_or(|ids| {
-                ids.iter()
-                    .any(|id| id.as_str().is_none_or(|id| id == self.thread))
-            })
-        {
-            return false;
-        }
-        let mut rows = snapshot.sessions.iter().filter(|row| row.id == self.thread);
-        let Some(row) = rows.next() else {
-            return false;
-        };
-        rows.next().is_none()
-            && row
-                .capabilities
-                .iter()
-                .any(|capability| capability == "open")
-            && row.detail.get("route").is_none_or(|route| {
-                serde_json::from_value::<Route>(route.clone())
-                    .is_ok_and(|route| route == self.scope.route)
-            })
-            && replica::row(row).is_some_and(|row| {
-                row.id == self.thread
-                    && !row.worker
-                    && row.parent_thread_id.is_none()
-                    && row.cwd.as_os_str() == self.scope.project.as_os_str()
-                    && snapshot.detail["provider"].as_str() == Some(row.model_provider.as_str())
-                    && match &self.scope.route.billing {
-                        Billing::Api(alias) => {
-                            row.model.as_ref().is_none_or(|model| model == alias)
-                        }
-                        Billing::Subscription => true,
-                    }
-            })
+        has_exact_openable_thread(snapshot, &self.scope, &self.thread)
     }
+}
+
+/// The exact scope snapshot has one openable row for this conversation.
+///
+/// A row must match the thread id, route and project of the already proven
+/// target. Its capability and replica metadata must describe a conversation a
+/// phone can select, not a worker or a subagent row.
+pub(crate) fn has_exact_openable_thread(
+    snapshot: &ScopeState,
+    scope: &Scope,
+    thread: &str,
+) -> bool {
+    let archived = &snapshot.detail["archived"];
+    if !archived.is_null()
+        && archived.as_array().is_none_or(|ids| {
+            ids.iter()
+                .any(|id| id.as_str().is_none_or(|id| id == thread))
+        })
+    {
+        return false;
+    }
+    let mut rows = snapshot.sessions.iter().filter(|row| row.id == thread);
+    let Some(row) = rows.next() else {
+        return false;
+    };
+    rows.next().is_none()
+        && row
+            .capabilities
+            .iter()
+            .any(|capability| capability == "open")
+        && row.detail.get("route").is_none_or(|route| {
+            serde_json::from_value::<Route>(route.clone()).is_ok_and(|route| route == scope.route)
+        })
+        && replica::row(row).is_some_and(|row| {
+            row.id == thread
+                && !row.worker
+                && row.parent_thread_id.is_none()
+                && row.cwd.as_os_str() == scope.project.as_os_str()
+                && snapshot.detail["provider"].as_str() == Some(row.model_provider.as_str())
+                && match &scope.route.billing {
+                    Billing::Api(alias) => row.model.as_ref().is_none_or(|model| model == alias),
+                    Billing::Subscription => true,
+                }
+        })
 }
 
 /// Accept a single snapshot for the exact project and route to be opened.
