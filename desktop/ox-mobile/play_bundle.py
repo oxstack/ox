@@ -73,16 +73,18 @@ class TransportError(PlayError):
 
 class ResponseError(PlayError):
     def __init__(self, status, reason=None):
+        safe = reason if reason and REASON.fullmatch(reason) else None
         transient = (
             status in (408, 429)
             or status >= 500
-            or reason in ("rateLimitExceeded", "backendError", "concurrentEditError")
+            or safe in ("rateLimitExceeded", "backendError", "concurrentEditError")
+            or (status == 409 and safe is None)
         )
         super().__init__(
             f"the Play API answered HTTP {status}"
-            + (f" ({reason})" if reason else ""),
+            + (f" ({safe})" if safe else ""),
             status=status,
-            reason=reason,
+            reason=safe,
             retryable=transient,
         )
 
