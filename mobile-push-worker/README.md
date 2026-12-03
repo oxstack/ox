@@ -20,7 +20,8 @@ node --test mobile-push-worker/test/*.test.js
   "eventRef": "<opaque reference, 16-128 base64url characters>",
   "expiresAt": 1800000000000,
   "pairingHint": "<optional, 43 base64url characters>",
-  "kind": "<optional: approval, question, finished, goal_reached or failed>"
+  "kind": "<optional: approval, question, finished, goal_reached or failed>",
+  "approvalActions": "<optional boolean: approval only>"
 }
 ```
 
@@ -30,6 +31,14 @@ tap can look the request up; the other kinds only open the app. The hint is
 data on all of them. Any other field is refused, so no caller text
 reaches a lock screen. `expiresAt` is Unix milliseconds, at most ten minutes
 ahead.
+
+`approvalActions: true` is accepted only for an approval (with `kind` omitted
+or `"approval"`) whose `eventRef` is a canonical 43-character approval
+reference and whose `pairingHint` is the canonical hint above. It adds one
+fixed `aps.category` of `OX_APPROVAL_ACTIONS`; the alert copy and reference
+fields stay exactly as they are. Absent or `false` sends the payload
+unchanged, and no custom category or content is a field. No host sends it
+yet: it is groundwork for a signed opt-in action flow.
 
 | Answer | Meaning |
 | --- | --- |

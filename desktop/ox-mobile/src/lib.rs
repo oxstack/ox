@@ -13,6 +13,8 @@ mod provider_keys;
 
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
+#[cfg(target_os = "android")]
+mod android_device_prompt;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
 #[cfg(target_os = "android")]
@@ -92,6 +94,8 @@ mod route_picker;
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_link;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_usage;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

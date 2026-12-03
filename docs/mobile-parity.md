@@ -131,8 +131,8 @@ and release evidence and the checks still open.
 
 | Gate | Evidence and remaining checks |
 | --- | --- |
-| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 1933.1 from main. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The installed build number is unverified. [TestFlight 1933.1](https://github.com/oxstack/ox/actions/runs/47004791256) |
-| G2 A signed app that can receive push | The 1933.1 TestFlight build was signed and uploaded with `aps-environment=production` in the provisioning profile and the app. The regular-use tester report supports real iPhone delivery. The locked cold-start and exact-request checks are tracked in G6. [1933.1 signing log](https://github.com/oxstack/ox/actions/runs/47002177883/job/143933299272) |
+| G1 TestFlight processing and tester access | App Store Connect reported `VALID` and `IN_BETA_TESTING` for signed build 2085.1 from main at `370fc50`. The delivery workflow advanced the TestFlight marker to that commit. On 2026-12-03, an iPhone tester reported regular use and confirmed that tapping notifications consistently opened OX Mobile. The tester’s installed build number is unverified. [TestFlight 2085.1](https://github.com/oxstack/ox/actions/runs/47136797192) · [Delivery record](https://github.com/oxstack/ox/actions/runs/47137065882) |
+| G2 A signed app that can receive push | The 2085.1 TestFlight signing job verified `aps-environment=production` in the signed build before uploading it. The regular-use tester report supports real iPhone delivery. The locked cold-start and exact-request checks are tracked in G6. [2085.1 signing log](https://github.com/oxstack/ox/actions/runs/47129039199/job/144354696439) |
 | G3 Camera QR scanning | iPhone QR (#101) linked with xtool on Linux and passed the iOS 27 simulator launch check. The Android camera implementation (#124) scanned a synthetic invitation in the Android 15 emulator and returned to the pairing form. Physical camera permission, rotation, and live pairing remain open. |
 | G4 A real iPhone: install, live host, end-to-end headless setup | The iOS 27 simulator verifies launch and Keychain access. A crash report for TestFlight 1689.1 identified a stack overflow in Settings. GPUI's `stacker` feature now moves deep layout, prepaint and paint onto heap stack segments, so nesting depth no longer depends on the 1,008 KiB main-thread stack. OX Mobile guarantees each protected call 2 MiB, about 1,100 levels of Taffy layout, because Taffy lays out a whole subtree inside one call. The simulator runs every screen at 512 KiB, half the device stack, and a 1,000-level `--stack-stress` tree must draw. Without `stacker` that tree crashed at 256 KiB and at 512 KiB while every real screen passed. Retest the current pilot build on the affected iPhone. End-to-end setup from a physical iPhone against a headless host remains open. [Crash and first fix](https://github.com/oxstack/ox/pull/299) · [stacker and the 2x margin test](https://github.com/oxstack/ox/pull/339) · [Main simulator run](https://github.com/oxstack/ox/actions/runs/46467580066/job/142049971553) |
 | G5 A real Android device: keyboard, camera, notifications, distribution | The API 36 emulator exercised keyboard typing and dismissal. A fixture-signed ARM64 release passed signature and 16 KiB alignment checks. An opt-in Firebase ARM64 package passed unsigned release checks (#235). The 1766 ARM64 APK from main contains the native conversation reader and composer and passes 16 KiB alignment. Its protected signing job was skipped. Signed installation and notification delivery on a physical Android device remain open. [1766 APK](https://github.com/oxstack/ox/actions/runs/46467580066/artifacts/15405837149) · [Signing job](https://github.com/oxstack/ox/actions/runs/46467580066/job/142056614579) |
@@ -145,6 +145,14 @@ and release evidence and the checks still open.
 ### Android internal testing evidence for G5
 
 The API 36 emulator exercised keyboard typing and dismissal. The dev.1933 ARM64 artifact passed the 16 KiB alignment check, and its locally signed APK exercised TalkBack at 200% text and opened the camera scanner. The first upload-signed Play bundle for `dev.ox.mobile` (version code `1933001`) passed bundletool validation, and an APK generated from it rendered the pairing screen on Android 16. Play Console upload, physical-device installation, and Firebase delivery remain open. This first bundle leaves Firebase out. [dev.1933 ARM64 artifact](https://github.com/oxstack/ox/actions/runs/47002177883/artifacts/15670777307)
+
+A local build from main at `f89bbf4` produced the standard Android App Bundle
+for `dev.ox.mobile`, version code `2097001` and version name `0.1.0`. Two
+builds produced the same unsigned bundle with SHA-256
+`ddc896a0551c772b2f9d096e58c0c0c7a11139654c85ff9b238ac7cf4bb1cfdd`.
+An APK generated with a fixture signing key cold-launched to the pairing screen
+on Android 16 with 16 KiB pages. This bundle uses the standard build without
+Firebase. Play delivery is tracked in [#389](https://github.com/oxstack/ox/pull/389).
 
 ## Retirement checklist
 
@@ -161,6 +169,37 @@ with the run that proved them:
       settings, with large Dynamic Type and the software keyboard open.
 - [ ] The replacement for every browser-only affordance is in place: QR
       camera, install flow, notification preferences and terminal grants.
-- [ ] The PWA routes, assets, manifest, service worker and install prompt are
-      removed together, with the browser tests updated or deleted for the
-      reason written down.
+- [ ] An existing browser install can update to the migration page. The native
+      host checks still pass after the PWA routes and assets are removed.
+
+## Retirement rollout
+
+Once the device gates above are closed, make the cutover in small releases:
+
+1. Give existing browser users a migration notice and the verified native
+   install and pairing instructions. Keep current installs working during the
+   notice period.
+2. Replace the browser shell with a small migration page and keep serving
+   `/sw.js` at its existing URL. The replacement service worker should release
+   control and clear only the old `ox-remote-shell-*` caches. Test an upgrade
+   from a previously installed PWA with a populated cache and an open tab.
+   Go offline, return online, then reopen the install and verify that it
+   reaches the migration page. Keep the small page and replacement worker
+   available so installs that skipped the migration release can still update.
+3. Remove legacy Web Push code and any remaining browser-only assets and tests.
+   Remove the [shell revision build hook](../desktop/ox-host-web/build.rs) when
+   deleting the assets it reads. Keep the signed HTTP and WebSocket endpoints
+   used by native apps and linked hosts, together with their Tailscale checks.
+   Preserve the ability to read existing host state and verify that upgrading
+   a host leaves existing native pairings usable. Keep the
+   [signed native integration suite](../desktop/ox-host-web/tests/native_client.py)
+   in CI as the browser-only checks are removed.
+
+The browser [assets directory](../desktop/ox-host-web/assets/) contains about
+676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
+the executable and serves them on demand. The macOS and Linux desktop packages
+include that host executable. The iPhone and Android apps already exclude these
+server assets. The [stylesheet](../desktop/ox-host-web/src/cartridges.rs)
+allocates its generated CSS on the first stylesheet request. Measure the
+`ox-host` executable, desktop package, and idle host memory before and after
+removal with matching release builds. The raw asset total measures source bytes.
