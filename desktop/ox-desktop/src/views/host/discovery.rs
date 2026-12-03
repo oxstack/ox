@@ -102,6 +102,13 @@ impl Hosted {
         })
     }
 }
+#[derive(PartialEq, Eq)]
+pub(super) struct IndexState {
+    revision: usize,
+    query: String,
+    selected: Option<(PathBuf, String)>,
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub rows: Vec<Saved>,
@@ -112,17 +119,19 @@ pub(super) struct Discovery {
     archived: HashMap<ox_desk_core::host_protocol::Scope, HashSet<String>>,
     watch: Option<platform::CatalogWatch>,
     pub revision: usize,
-    pub indexed: Option<(usize, String)>,
+    pub indexed: Option<IndexState>,
     pub pending: usize,
     /// The last discovery failure, so a later success can clear the banner it raised.
     pub error: Option<String>,
     removed: HashMap<Scope, HashMap<PathBuf, HashSet<String>>>,
-    /// Parents whose child rows are folded away, by project and thread id.
-    pub collapsed: HashSet<(PathBuf, String)>,
+    /// Explicit fold choices for parent rows, by project and thread id (`true` = expanded, `false` = collapsed).
+    pub fold_overrides: HashMap<(PathBuf, String), bool>,
     /// Day groups the user folded in the sidebar.
     pub folded_days: HashSet<Option<chrono::NaiveDate>>,
     /// Each indexed child's parent, by project and thread id, from the last index.
     pub parents: HashMap<(PathBuf, String), (PathBuf, String)>,
+    /// Ancestors of the currently selected thread from the last index, used to auto-expand its branch.
+    pub selected_ancestors: HashSet<(PathBuf, String)>,
     /// The projects this host defines; None for a host without them, which keeps one
     /// header per folder.
     pub defined: Option<crate::defined::Defined>,
@@ -142,8 +151,12 @@ pub(super) struct Discovery {
 pub(crate) struct Tree {
     /// Direct children.
     pub children: usize,
+    /// Total descendants at every depth.
+    pub descendants: usize,
     pub running: usize,
     pub waiting: usize,
+    /// Newest activity timestamp among descendants.
+    pub latest_activity: i64,
     /// The first running descendant, in catalog order.
     pub first_running: Option<String>,
 }
@@ -247,21 +260,59 @@ fn resolve_parent_key<'a, K: ?Sized>(
         })
 }
 
-/// Unfolds every collapsed ancestor of `start`. Returns whether any fold was removed.
-/// Bounded by the parent map's size, so a malformed parent cycle cannot spin.
-fn unfold_ancestors(
+/// Collects every ancestor of `start`, bounded by `parents.len()` so a malformed cycle terminates.
+pub(super) fn ancestor_chain(
     parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
-    collapsed: &mut HashSet<(PathBuf, String)>,
     start: (PathBuf, String),
-) -> bool {
-    let mut unfolded = false;
+) -> HashSet<(PathBuf, String)> {
+    let mut ancestors = HashSet::new();
     let mut at = start;
     for _ in 0..parents.len() {
         let Some(parent) = parents.get(&at).cloned() else {
             break;
         };
-        unfolded |= collapsed.remove(&parent);
+        if !ancestors.insert(parent.clone()) {
+            break;
+        }
         at = parent;
+    }
+    ancestors
+}
+
+/// Whether a parent row's worker/subagent branch should be expanded.
+///
+/// Branches start collapsed by default so leads stay easy to scan. They expand
+/// automatically while filtering, when a descendant needs user input, or when
+/// the currently selected session sits inside the branch — unless the user
+/// explicitly toggled that parent.
+pub(super) fn branch_expanded(
+    overrides: &HashMap<(PathBuf, String), bool>,
+    key: &(PathBuf, String),
+    tree: &Tree,
+    selected_ancestors: &HashSet<(PathBuf, String)>,
+    filtering: bool,
+) -> bool {
+    if filtering {
+        return true;
+    }
+    if let Some(&explicit) = overrides.get(key) {
+        return explicit;
+    }
+    tree.waiting > 0 || selected_ancestors.contains(key)
+}
+
+/// Explicitly unfolds every ancestor of `start`. Returns whether any override changed.
+/// Bounded by the parent map's size, so a malformed parent cycle cannot spin.
+fn unfold_ancestors(
+    parents: &HashMap<(PathBuf, String), (PathBuf, String)>,
+    overrides: &mut HashMap<(PathBuf, String), bool>,
+    start: (PathBuf, String),
+) -> bool {
+    let mut unfolded = false;
+    for parent in ancestor_chain(parents, start) {
+        if overrides.insert(parent, true) != Some(true) {
+            unfolded = true;
+        }
     }
     unfolded
 }
@@ -277,6 +328,7 @@ struct Indexed {
     quality: (bool, bool, bool, bool, bool, bool, i64),
     origin: Option<Origin>,
     result: Option<(HostScope, SessionResult)>,
+    matched: bool,
 }
 
 impl Indexed {
@@ -284,10 +336,12 @@ impl Indexed {
         // Display quality and activity can differ across catalogs. Preserve
         // the host stamp even when a native row has a better title.
         let order = self.order.max(incoming.order);
+        let matched = self.matched || incoming.matched;
         if incoming.quality > self.quality {
             std::mem::swap(self, &mut incoming);
         }
         self.order = order;
+        self.matched = matched;
         self.parent = self.parent.take().or(incoming.parent);
         self.origin = self.origin.take().or(incoming.origin);
         if incoming.result.as_ref().is_some_and(|(_, incoming)| {
@@ -320,13 +374,25 @@ impl Discovery {
         }
         self.revision += 1;
     }
-    /// Fold or unfold a parent's children in the sidebar.
-    pub(super) fn toggle(&mut self, project: PathBuf, id: String) {
-        let key = (project, id);
-        if !self.collapsed.remove(&key) {
-            self.collapsed.insert(key);
-        }
+    /// Fold or unfold a parent's children in the sidebar, flipping its current effective state.
+    pub(super) fn toggle(&mut self, project: PathBuf, id: String, currently_expanded: bool) {
+        self.fold_overrides
+            .insert((project, id), !currently_expanded);
         self.revision += 1;
+    }
+    pub(super) fn is_branch_expanded(
+        &self,
+        key: &(PathBuf, String),
+        tree: &Tree,
+        filtering: bool,
+    ) -> bool {
+        branch_expanded(
+            &self.fold_overrides,
+            key,
+            tree,
+            &self.selected_ancestors,
+            filtering,
+        )
     }
     pub(super) fn worker_notice(&self, project: &Path, route: &Route, id: &str) -> Option<&str> {
         let scope = ox_desk_core::host_protocol::Scope {
@@ -713,7 +779,7 @@ impl Host {
     }
 
     /// The launch stamp for an indexed row. Only host-owned sessions carry one.
-    fn origin_at(&self, loc: Location, cx: &App) -> Option<Origin> {
+    pub(super) fn origin_at(&self, loc: Location, cx: &App) -> Option<Origin> {
         match loc {
             Location::Live(pane, index) => {
                 let pane = self.panes.get(pane)?.read(cx);
@@ -830,13 +896,15 @@ impl Host {
         out: &mut HashMap<(PathBuf, String), Tree>,
     ) -> Tree {
         let mut total = Tree::default();
-        for (child, _, loc) in children.get(key).into_iter().flatten() {
+        for (child, ts, loc) in children.get(key).into_iter().flatten() {
             let own = self.status_at(*loc, cx);
             let below = self.walk_tree(child, children, cx, out);
             let running = own == Some("Running");
             total.children += 1;
+            total.descendants += 1 + below.descendants;
             total.running += below.running + usize::from(running);
             total.waiting += below.waiting + usize::from(own == Some("Needs you"));
+            total.latest_activity = total.latest_activity.max(*ts).max(below.latest_activity);
             if running {
                 total.first_running.get_or_insert_with(|| child.2.clone());
             }
@@ -870,12 +938,13 @@ impl Host {
         // any other folded ancestor. Unfold the whole chain so its row shows.
         let mut unfolded = selected.is_some_and(|selected| {
             self.discovery
-                .collapsed
-                .remove(&(project.clone(), selected))
+                .fold_overrides
+                .insert((project.clone(), selected), true)
+                != Some(true)
         });
         unfolded |= unfold_ancestors(
             &self.discovery.parents,
-            &mut self.discovery.collapsed,
+            &mut self.discovery.fold_overrides,
             (project.clone(), id.clone()),
         );
         if unfolded {
@@ -922,10 +991,21 @@ impl Host {
             .enumerate()
             .filter_map(|(i, p)| Some((i, p.read(cx).store.as_ref()?.catalog_revision())))
             .collect();
-        let query = self.filter.read(cx).value().trim().to_lowercase();
-        let state = (self.discovery.revision, query.clone());
+        let raw_query = self.filter.read(cx).value().trim().to_lowercase();
+        let active_selection = {
+            let pane = self.panes[self.active].read(cx);
+            pane.store
+                .as_ref()
+                .and_then(|s| s.selected())
+                .map(|id| (pane.project.clone(), id.to_owned()))
+        };
+        let state = IndexState {
+            revision: self.discovery.revision,
+            query: raw_query.clone(),
+            selected: active_selection.clone(),
+        };
         // `is:running`, `is:waiting` and `is:finished` filter by live status.
-        let (status_filter, query) = split_status_filter(&query);
+        let (status_filter, query) = split_status_filter(&raw_query);
         let running_only = status_filter == Some(StatusFilter::Running);
         if versions == self.catalog_versions && self.discovery.indexed.as_ref() == Some(&state) {
             return;
@@ -987,31 +1067,29 @@ impl Host {
                 continue;
             }
             let custom_title = meta.and_then(|m| m.custom_title.as_deref());
-            if !query.is_empty()
-                && !r.title().to_lowercase().contains(&query)
-                && !custom_title.is_some_and(|t| t.to_lowercase().contains(&query))
-                && !r.preview.to_lowercase().contains(&query)
-                && !project.to_string_lossy().to_lowercase().contains(&query)
-                && !matches!(loc, Location::Live(i, _) if self.panes[i].read(cx).query.to_lowercase() == query)
-            {
-                continue;
-            }
+            let text_match = query.is_empty()
+                || r.title().to_lowercase().contains(&query)
+                || custom_title.is_some_and(|t| t.to_lowercase().contains(&query))
+                || r.preview.to_lowercase().contains(&query)
+                || project.to_string_lossy().to_lowercase().contains(&query)
+                || matches!(loc, Location::Live(i, _) if self.panes[i].read(cx).query.to_lowercase() == query);
             let result = self.result_at(loc, r, cx);
-            if let Some(wanted) = status_filter {
-                let (_, status) = self.project_row_state(project, r, scope, cx);
-                let matches = match (wanted, status) {
-                    (StatusFilter::Running, Some("Running")) => true,
-                    (StatusFilter::Running, _) => result.is_some(),
-                    (StatusFilter::Waiting, Some("Needs you")) => true,
-                    (StatusFilter::Finished, Some("Running" | "Needs you")) => false,
-                    (StatusFilter::Finished, _) => true,
-                    (StatusFilter::Pinned, _) => meta.and_then(|m| m.pinned_at).is_some(),
-                    _ => false,
-                };
-                if !matches {
-                    continue;
+            let status_match = match status_filter {
+                None => true,
+                Some(wanted) => {
+                    let (_, status) = self.project_row_state(project, r, scope, cx);
+                    match (wanted, status) {
+                        (StatusFilter::Running, Some("Running")) => true,
+                        (StatusFilter::Running, _) => result.is_some(),
+                        (StatusFilter::Waiting, Some("Needs you")) => true,
+                        (StatusFilter::Finished, Some("Running" | "Needs you")) => false,
+                        (StatusFilter::Finished, _) => true,
+                        (StatusFilter::Pinned, _) => meta.and_then(|m| m.pinned_at).is_some(),
+                        _ => false,
+                    }
                 }
-            }
+            };
+            let matched = text_match && status_match;
             let key = (
                 project.to_owned(),
                 scope,
@@ -1040,6 +1118,7 @@ impl Host {
                 quality,
                 origin: self.origin_at(loc, cx),
                 result,
+                matched,
             };
             match entries.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
@@ -1050,8 +1129,8 @@ impl Host {
                 }
             }
         }
-        let mut ordered: Vec<_> = entries.keys().collect();
-        ordered.sort_unstable_by(|a, b| {
+        let mut all_ordered: Vec<_> = entries.keys().collect();
+        all_ordered.sort_unstable_by(|a, b| {
             entries[b]
                 .order
                 .cmp(&entries[a].order)
@@ -1070,26 +1149,10 @@ impl Host {
                 .then_some((key, result))
             })
             .collect();
-        let mut just_finished = Vec::new();
-        if running_only {
-            ordered.retain(|key| {
-                let status = self.status_at(entries[*key].loc, cx);
-                if status == Some("Running") {
-                    return true;
-                }
-                if let Some(result) = unseen_results.get(key) {
-                    just_finished.push((*key, result.completed_at));
-                }
-                false
-            });
-            just_finished.sort_by_key(|(_, completed_at)| std::cmp::Reverse(*completed_at));
-        }
-        let mut roots = Vec::new();
-        let mut children = HashMap::new();
-        let mut parents: HashMap<(PathBuf, String), (PathBuf, String)> = HashMap::new();
-        let mut links: HashMap<(PathBuf, String), ParentLink> = HashMap::new();
-        // A host-owned worker runs on its own route and may run in another
-        // checkout. Its origin names the exact parent scope and session.
+        let filtering = !query.is_empty() || status_filter.is_some();
+        // Resolve every parent edge across the full unfiltered catalog first so a worker
+        // that matches a filter (`is:running`, `is:waiting`, or search) still stays anchored
+        // under its lead conversation even when the lead itself is idle.
         let by_scope: HashMap<_, _> = entries
             .keys()
             .map(|k| ((k.0.clone(), k.1, k.2.clone()), k))
@@ -1098,13 +1161,10 @@ impl Host {
             .keys()
             .map(|k| ((k.0.clone(), k.2.clone()), k))
             .collect();
-        for key in ordered
-            .iter()
-            .copied()
-            .chain(just_finished.iter().map(|(key, _)| *key))
-        {
+        let mut resolved_parents: HashMap<&Key, &Key> = HashMap::new();
+        let mut links: HashMap<(PathBuf, String), ParentLink> = HashMap::new();
+        for &key in &all_ordered {
             let entry = &entries[key];
-            let node = (key, entry.order.0, entry.loc);
             let recorded = entry.origin.as_ref().and_then(ParentLink::from_origin);
             let mut resolved = recorded
                 .as_ref()
@@ -1122,6 +1182,9 @@ impl Host {
                     .or_else(|| by_project.get(&(key.0.clone(), parent.clone())))
                     .copied();
             }
+            if let Some(parent_key) = resolved.filter(|parent| *parent != key) {
+                resolved_parents.insert(key, parent_key);
+            }
             if let Some(mut link) = recorded {
                 if let Some((row, project, scope)) =
                     resolved.and_then(|k| self.located(entries[k].loc, cx))
@@ -1132,7 +1195,83 @@ impl Host {
                     }
                 }
                 links.insert((key.0.clone(), key.2.clone()), link);
+            } else if entry
+                .origin
+                .as_ref()
+                .is_none_or(|origin| origin.linked.is_none())
+                && let Some(parent_id) = &entry.parent
+            {
+                let (title, route, project) = resolved
+                    .and_then(|k| self.located(entries[k].loc, cx))
+                    .map_or_else(
+                        || (None, None, key.0.clone()),
+                        |(row, project, scope)| {
+                            (
+                                Some(row.title().to_owned()),
+                                self.project_row_state(project, row, scope, cx).0,
+                                project.to_path_buf(),
+                            )
+                        },
+                    );
+                links.insert(
+                    (key.0.clone(), key.2.clone()),
+                    ParentLink {
+                        project,
+                        route,
+                        id: parent_id.clone(),
+                        title,
+                    },
+                );
             }
+        }
+        let mut just_finished = Vec::new();
+        let mut matched_main: HashSet<&Key> = HashSet::new();
+        for &key in &all_ordered {
+            let entry = &entries[key];
+            if !entry.matched {
+                continue;
+            }
+            if running_only {
+                let status = self.status_at(entry.loc, cx);
+                if status == Some("Running") {
+                    matched_main.insert(key);
+                } else if let Some(result) = unseen_results.get(key) {
+                    just_finished.push((key, result.completed_at));
+                }
+            } else {
+                matched_main.insert(key);
+            }
+        }
+        just_finished.sort_by_key(|(_, completed_at)| std::cmp::Reverse(*completed_at));
+        let mut kept_main: HashSet<&Key> = matched_main.clone();
+        if filtering {
+            for &key in &matched_main {
+                let mut cursor = key;
+                for _ in 0..entries.len() {
+                    let Some(&parent_key) = resolved_parents.get(cursor) else {
+                        break;
+                    };
+                    if !kept_main.insert(parent_key) {
+                        break;
+                    }
+                    cursor = parent_key;
+                }
+            }
+        }
+        let ordered: Vec<&Key> = all_ordered
+            .iter()
+            .copied()
+            .filter(|key| matched_main.contains(key))
+            .collect();
+        let mut roots = Vec::new();
+        let mut children = HashMap::new();
+        let mut parents: HashMap<(PathBuf, String), (PathBuf, String)> = HashMap::new();
+        for &key in &all_ordered {
+            if !kept_main.contains(key) {
+                continue;
+            }
+            let entry = &entries[key];
+            let node = (key, entry.order.0, entry.loc);
             let mkey = ThreadMetaKey::new(key.0.clone(), key.1.runtime, key.2.clone());
             let promoted = self.sidebar.thread(&mkey).is_some_and(|m| {
                 m.pinned_at.is_some()
@@ -1140,14 +1279,11 @@ impl Host {
                         .as_deref()
                         .is_some_and(|id| self.sidebar.sections.iter().any(|s| s.id == id))
             });
-            if running_only && self.status_at(entry.loc, cx) != Some("Running") {
-                continue;
-            }
-            if running_only {
-                resolved = resolved
-                    .filter(|parent| self.status_at(entries[*parent].loc, cx) == Some("Running"));
-            }
-            if !promoted && let Some(parent_key) = resolved.filter(|parent| *parent != key) {
+            let parent_key = resolved_parents
+                .get(key)
+                .copied()
+                .filter(|parent| kept_main.contains(parent));
+            if !promoted && let Some(parent_key) = parent_key {
                 parents.insert(
                     (node.0.0.clone(), node.0.2.clone()),
                     (parent_key.0.clone(), parent_key.2.clone()),
@@ -1175,8 +1311,19 @@ impl Host {
             index.trees = tree;
             index.parents = links;
         });
+        let selected_ancestors = active_selection
+            .map(|sel| ancestor_chain(&parents, sel))
+            .unwrap_or_default();
         self.discovery.parents = parents;
-        let filtering = !query.is_empty() || status_filter.is_some();
+        self.discovery.selected_ancestors = selected_ancestors;
+        let tree_snapshot = self.workers.read(cx).trees.clone();
+        // Roll newest descendant activity onto each root so a lead whose workers are
+        // actively working stays near the top of its folder even when folded.
+        for (key, timestamp, _) in &mut roots {
+            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.2.clone())) {
+                *timestamp = (*timestamp).max(sub.latest_activity);
+            }
+        }
         let mut pinned_roots = Vec::new();
         let mut unpinned_roots = Vec::new();
         for root in roots {
@@ -1206,12 +1353,14 @@ impl Host {
                            key: &Key,
                            timestamp,
                            depth,
+                           is_last_child,
                            in_finished_shelf| {
             catalog.push(CatalogEntry::Thread {
                 loc: entries[key].loc,
                 timestamp,
                 ordinal: *ordinal,
                 depth,
+                is_last_child,
                 result: unseen_results.get(key).map(|result| result.outcome),
                 in_finished_shelf,
             });
@@ -1221,22 +1370,31 @@ impl Host {
                          children: &mut HashMap<&Key, Vec<(&Key, i64, Location)>>,
                          ordinal: &mut usize,
                          root: (&Key, i64, Location)| {
-            let mut stack = vec![(root.0, root.1, 0)];
-            while let Some((key, timestamp, depth)) = stack.pop() {
-                push_thread(catalog, ordinal, key, timestamp, depth, false);
-                if !filtering
-                    && self
-                        .discovery
-                        .collapsed
-                        .contains(&(key.0.clone(), key.2.clone()))
-                {
+            let mut stack = vec![(root.0, root.1, 0, true)];
+            while let Some((key, timestamp, depth, is_last_child)) = stack.pop() {
+                push_thread(
+                    catalog,
+                    ordinal,
+                    key,
+                    timestamp,
+                    depth,
+                    is_last_child,
+                    false,
+                );
+                let fold_key = (key.0.clone(), key.2.clone());
+                let expanded = tree_snapshot.get(&fold_key).is_some_and(|sub| {
+                    self.discovery.is_branch_expanded(&fold_key, sub, filtering)
+                });
+                if !expanded {
                     continue;
                 }
                 if let Some(next) = children.remove(key) {
+                    let count = next.len();
                     stack.extend(
                         next.into_iter()
+                            .enumerate()
                             .rev()
-                            .map(|(k, time, _)| (k, time, depth + 1)),
+                            .map(|(idx, (k, time, _))| (k, time, depth + 1, idx + 1 == count)),
                     );
                 }
             }
@@ -1259,7 +1417,6 @@ impl Host {
             }
             (running, waiting)
         };
-        let tree_snapshot = self.workers.read(cx).trees.clone();
         if !pinned_roots.is_empty() {
             let nodes: Vec<_> = pinned_roots.iter().map(|(_, _, r)| *r).collect();
             let empty_tree = HashMap::new();
@@ -1281,7 +1438,7 @@ impl Host {
                     if self.sidebar.grouping == GroupingMode::Folders {
                         push_tree(&mut catalog, &mut children, &mut ordinal, node);
                     } else {
-                        push_thread(&mut catalog, &mut ordinal, node.0, node.1, 0, false);
+                        push_thread(&mut catalog, &mut ordinal, node.0, node.1, 0, true, false);
                     }
                 }
             }
@@ -1310,7 +1467,7 @@ impl Host {
                     });
                     if !folded {
                         for &(_, timestamp, key) in rows {
-                            push_thread(&mut catalog, &mut ordinal, key, timestamp, 0, false);
+                            push_thread(&mut catalog, &mut ordinal, key, timestamp, 0, true, false);
                         }
                     }
                 }
@@ -1535,7 +1692,15 @@ impl Host {
             const VISIBLE_RESULTS: usize = 4;
             catalog.push(CatalogEntry::JustFinished);
             for (key, completed_at) in just_finished.iter().take(VISIBLE_RESULTS) {
-                push_thread(&mut catalog, &mut ordinal, key, *completed_at, 0, true);
+                push_thread(
+                    &mut catalog,
+                    &mut ordinal,
+                    key,
+                    *completed_at,
+                    0,
+                    true,
+                    true,
+                );
             }
             if just_finished.len() > VISIBLE_RESULTS {
                 catalog.push(CatalogEntry::ViewFinished);
@@ -1549,7 +1714,7 @@ impl Host {
 
 #[cfg(test)]
 mod unfold_tests {
-    use super::unfold_ancestors;
+    use super::{Tree, ancestor_chain, branch_expanded, unfold_ancestors};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -1561,25 +1726,97 @@ mod unfold_tests {
     fn unfolds_every_collapsed_ancestor_of_a_folded_worker() {
         // grandchild G sits under child C, which sits under parent P.
         let parents = HashMap::from([(key("G"), key("C")), (key("C"), key("P"))]);
-        let mut collapsed = HashSet::from([key("C"), key("P")]);
-        assert!(unfold_ancestors(&parents, &mut collapsed, key("G")));
-        assert!(collapsed.is_empty());
+        let mut overrides = HashMap::from([(key("C"), false), (key("P"), false)]);
+        assert!(unfold_ancestors(&parents, &mut overrides, key("G")));
+        assert_eq!(overrides.get(&key("C")), Some(&true));
+        assert_eq!(overrides.get(&key("P")), Some(&true));
     }
 
     #[test]
-    fn reports_nothing_to_do_without_folded_ancestors() {
+    fn reports_nothing_to_do_when_ancestors_are_already_expanded() {
         let parents = HashMap::from([(key("G"), key("C"))]);
-        let mut collapsed = HashSet::from([key("X")]);
-        assert!(!unfold_ancestors(&parents, &mut collapsed, key("G")));
-        assert_eq!(collapsed, HashSet::from([key("X")]));
+        let mut overrides = HashMap::from([(key("C"), true), (key("X"), false)]);
+        assert!(!unfold_ancestors(&parents, &mut overrides, key("G")));
+        assert_eq!(overrides.get(&key("X")), Some(&false));
     }
 
     #[test]
     fn a_parent_cycle_terminates() {
         let parents = HashMap::from([(key("A"), key("B")), (key("B"), key("A"))]);
-        let mut collapsed = HashSet::from([key("B")]);
-        assert!(unfold_ancestors(&parents, &mut collapsed, key("A")));
-        assert!(collapsed.is_empty());
+        let mut overrides = HashMap::from([(key("B"), false)]);
+        assert!(unfold_ancestors(&parents, &mut overrides, key("A")));
+        assert_eq!(overrides.get(&key("B")), Some(&true));
+    }
+
+    #[test]
+    fn branches_default_collapsed_and_auto_expand_for_waiting_selected_or_filter() {
+        let lead = key("lead");
+        let empty_overrides = HashMap::new();
+        let no_selected = HashSet::new();
+        let idle_tree = Tree {
+            children: 2,
+            descendants: 2,
+            running: 1,
+            waiting: 0,
+            latest_activity: 100,
+            first_running: Some("w1".into()),
+        };
+        // Quietly running or idle workers fold cleanly under the lead by default.
+        assert!(!branch_expanded(
+            &empty_overrides,
+            &lead,
+            &idle_tree,
+            &no_selected,
+            false
+        ));
+        // Filtering always expands so matching workers stay visible under their lead.
+        assert!(branch_expanded(
+            &empty_overrides,
+            &lead,
+            &idle_tree,
+            &no_selected,
+            true
+        ));
+        // Selecting a descendant expands its ancestor chain automatically.
+        let parents = HashMap::from([(key("w1"), lead.clone())]);
+        let selected_ancestors = ancestor_chain(&parents, key("w1"));
+        assert!(branch_expanded(
+            &empty_overrides,
+            &lead,
+            &idle_tree,
+            &selected_ancestors,
+            false
+        ));
+        // A waiting worker auto-expands so the user sees it immediately under its lead.
+        let waiting_tree = Tree {
+            waiting: 1,
+            ..idle_tree.clone()
+        };
+        assert!(branch_expanded(
+            &empty_overrides,
+            &lead,
+            &waiting_tree,
+            &no_selected,
+            false
+        ));
+        // Explicit user collapse overrides waiting/selected auto-expansion.
+        let manually_folded = HashMap::from([(lead.clone(), false)]);
+        assert!(!branch_expanded(
+            &manually_folded,
+            &lead,
+            &waiting_tree,
+            &selected_ancestors,
+            false
+        ));
+        // Explicit user expansion opens even an idle branch.
+        let manually_opened = HashMap::from([(lead.clone(), true)]);
+        assert!(branch_expanded(
+            &manually_opened,
+            &lead,
+            &idle_tree,
+            &no_selected,
+            false
+        ));
     }
 }
 
@@ -1833,6 +2070,7 @@ mod parent_link_tests {
                     )
                 }),
                 result: None,
+                matched: true,
             };
             let mut row = candidate(host_first);
             row.merge(candidate(!host_first));

@@ -179,6 +179,8 @@ pub(crate) struct Recent {
     pub status: Status,
     /// The live catalog lists it, so it opens without a history lookup.
     pub live: bool,
+    pub role: crate::session_tree::Role,
+    pub parent_hint: Option<String>,
 }
 
 /// Sessions outside every project, newest first. A session both the live catalog
@@ -608,6 +610,8 @@ mod tests {
             updated_at: at,
             status: Status::Idle,
             live,
+            role: crate::session_tree::Role::Lead,
+            parent_hint: None,
         }
     }
 

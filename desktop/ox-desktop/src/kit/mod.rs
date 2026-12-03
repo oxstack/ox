@@ -355,6 +355,52 @@ pub fn field(
 }
 
 pub type RowMenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub type BranchToggle = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Visual role of a subordinate session (host-owned worker or native runtime subagent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubordinateKind {
+    Worker,
+    Subagent,
+}
+
+impl SubordinateKind {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Worker => "WKR",
+            Self::Subagent => "SUB",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Worker => "Worker",
+            Self::Subagent => "Subagent",
+        }
+    }
+}
+
+/// Inline summary and toggle for a lead row's worker/subagent subtree.
+pub struct BranchBadge {
+    pub count: usize,
+    pub running: usize,
+    pub waiting: usize,
+    pub expanded: bool,
+    pub toggle: BranchToggle,
+}
+
+impl BranchBadge {
+    pub fn label(&self) -> String {
+        let chevron = if self.expanded { "▾" } else { "▸" };
+        if self.waiting > 0 {
+            format!("{chevron} {} · {} needs", self.count, self.waiting)
+        } else if self.running > 0 {
+            format!("{chevron} {} · {} live", self.count, self.running)
+        } else {
+            format!("{chevron} {}", self.count)
+        }
+    }
+}
 
 pub struct ListRow {
     pub cartridge: crate::activity::Cartridge,
@@ -366,6 +412,12 @@ pub struct ListRow {
     pub selected: bool,
     /// Nesting under a parent session; indents the content by one step per level.
     pub depth: usize,
+    /// True when this nested row is the final sibling under its parent, ending the rail at the elbow.
+    pub is_last_child: bool,
+    /// Subordinate role (worker or subagent). Kept even at depth 0 (Timeline, pinned, or orphaned).
+    pub subordinate: Option<SubordinateKind>,
+    /// Inline collapsible worker/subagent summary pill for lead rows with children.
+    pub branch: Option<BranchBadge>,
     /// Whether this row is in the Pinned section.
     pub pinned: bool,
     /// Optional custom arcade colour stripe on the left edge.
@@ -384,6 +436,9 @@ impl Default for ListRow {
             result: None,
             selected: false,
             depth: 0,
+            is_last_child: false,
+            subordinate: None,
+            branch: None,
             pinned: false,
             accent: None,
             project_tag: None,
@@ -419,7 +474,11 @@ impl ListRow {
     ) -> gpui::Div {
         use gpui::prelude::FluentBuilder;
         let hint = format!("{}\n{}", self.title, self.secondary());
-        let name = SharedString::from(self.title.clone());
+        let name = SharedString::from(match self.subordinate {
+            Some(kind) => format!("{}: {}", kind.label(), self.title),
+            None => self.title.clone(),
+        });
+        let is_subordinate = self.depth > 0 || self.subordinate.is_some();
         let running = self.status == Some("Running");
         let marker = match self.status {
             Some("Needs you") => Some(p.warning),
@@ -429,7 +488,7 @@ impl ListRow {
             _ => None,
         };
         let stripe_color = self.accent.map(|c| p.thread_accent(c));
-        let indent = self.depth.min(4) as f32 * SPACE_M;
+        let indent = self.depth.min(3) as f32 * 16.0;
         let has_result = self.result.is_some();
         let stacked_result = has_result && p.text_base <= 18;
         let result_color = if self.result == Some("Failed") {
@@ -437,10 +496,19 @@ impl ListRow {
         } else {
             p.accent
         };
+        let lead_ink = crate::appearance::mix(p.fg, p.muted, 18);
+        let title_ink = if self.selected {
+            p.fg
+        } else if is_subordinate {
+            p.quiet()
+        } else {
+            lead_ink
+        };
+        let title_step = if is_subordinate { Step::Meta } else { Step::Ui };
         let title = gpui::div()
             .truncate()
-            .text_size(p.text(Step::Ui))
-            .text_color(rgb(if self.selected { p.fg } else { p.muted }))
+            .text_size(p.text(title_step))
+            .text_color(rgb(title_ink))
             .when(self.selected, |d| d.font_weight(gpui::FontWeight::MEDIUM))
             .child(self.title);
         let title = if let Some(result) = self.result.filter(|_| stacked_result) {
@@ -457,7 +525,7 @@ impl ListRow {
                 }
             }
             crate::col()
-                .child(title.line_height(p.text(Step::Ui) + px(1.)))
+                .child(title.line_height(p.text(title_step) + px(1.)))
                 .child(
                     gpui::div()
                         .truncate()
@@ -469,6 +537,78 @@ impl ListRow {
         } else {
             title
         };
+        let id = id.into();
+        let rail_color = match self.status {
+            Some("Needs you") => p.warning,
+            Some("Running") => p.success,
+            _ => p.line_strong,
+        };
+        let branch_chip = self.branch.map(|branch| {
+            let label = branch.label();
+            let toggle = branch.toggle;
+            let (bg, border, ink) = if branch.waiting > 0 {
+                (
+                    crate::appearance::mix(p.nav, p.warning, 16),
+                    p.warning,
+                    p.warning,
+                )
+            } else if branch.running > 0 {
+                (
+                    crate::appearance::mix(p.nav, p.success, 14),
+                    p.success,
+                    p.success,
+                )
+            } else {
+                (p.surface(), p.line, p.muted)
+            };
+            let hover_bg = crate::appearance::mix(bg, p.accent, 18);
+            let branch_id = ElementId::Name(format!("branch-{id}").into());
+            let tip = format!(
+                "{} {} worker{}",
+                if branch.expanded { "Hide" } else { "Show" },
+                branch.count,
+                if branch.count == 1 { "" } else { "s" }
+            );
+            gpui::div()
+                .id(branch_id)
+                .flex_shrink_0()
+                .cursor_pointer()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(rgb(bg))
+                .border_1()
+                .border_color(rgb(border))
+                .font_family(LABEL_FONT)
+                .text_size(p.text(Step::Label) * 0.85)
+                .text_color(rgb(ink))
+                .hover(move |d| d.bg(rgb(hover_bg)))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    toggle(event, window, cx);
+                })
+                .child(label)
+        });
+        let subordinate_chip = self.subordinate.map(|kind| {
+            gpui::div()
+                .flex_shrink_0()
+                .px(px(4.))
+                .py(px(1.))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(rgb(crate::appearance::mix(p.nav, p.panel, 65)))
+                .border_1()
+                .border_color(rgb(p.line))
+                .font_family(LABEL_FONT)
+                .text_size(p.text(Step::Label) * 0.8)
+                .text_color(rgb(p.quiet()))
+                .child(kind.badge())
+        });
         let track = row()
             .relative()
             .w_full()
@@ -476,7 +616,7 @@ impl ListRow {
             .gap(px(SPACE_S))
             .pl(px(indent))
             .when(menu_builder.is_some(), |track| track.pr(px(20.)))
-            .when_some(stripe_color, |track, color| {
+            .when_some(stripe_color.filter(|_| !is_subordinate), |track, color| {
                 track.child(
                     gpui::div()
                         .absolute()
@@ -489,17 +629,32 @@ impl ListRow {
                 )
             })
             .when(self.depth > 0, |track| {
-                track.child(
-                    gpui::div()
-                        .absolute()
-                        .left(px(indent - SPACE_S))
-                        .top_0()
-                        .h(px(ROW_HEIGHT / 2.0))
-                        .w(px(SPACE_S - 2.0))
-                        .border_l_1()
-                        .border_b_1()
-                        .border_color(rgb(p.line)),
-                )
+                let stem_x = (indent - 10.0).max(2.0);
+                track
+                    // Continuous vertical tree rail for non-final siblings, half-height for the last sibling.
+                    .child(
+                        gpui::div()
+                            .absolute()
+                            .left(px(stem_x))
+                            .top_0()
+                            .h(px(if self.is_last_child {
+                                ROW_HEIGHT / 2.0
+                            } else {
+                                ROW_HEIGHT
+                            }))
+                            .w(px(1.))
+                            .bg(rgb(rail_color)),
+                    )
+                    // Horizontal branch connector from the rail to the worker cartridge.
+                    .child(
+                        gpui::div()
+                            .absolute()
+                            .left(px(stem_x))
+                            .top(px(ROW_HEIGHT / 2.0))
+                            .w(px(8.))
+                            .h(px(1.))
+                            .bg(rgb(rail_color)),
+                    )
             })
             .child(crate::activity::cartridge(
                 p,
@@ -507,6 +662,10 @@ impl ListRow {
                 self.selected || running,
             ))
             .child(title.flex_1().min_w_0())
+            .when_some(branch_chip, |d, chip| d.child(chip))
+            .when_some(subordinate_chip.filter(|_| !has_result), |d, chip| {
+                d.child(chip)
+            })
             .when_some(self.result.filter(|_| !stacked_result), |d, result| {
                 d.child(
                     gpui::div()
@@ -564,7 +723,7 @@ impl ListRow {
                         .child(self.age),
                 )
             });
-        let id = id.into();
+        let subordinate_bg = crate::appearance::mix(p.nav, p.bg, 48);
         let button = Button::new(id.clone())
             .ghost()
             .tab_stop(true)
@@ -572,6 +731,9 @@ impl ListRow {
             .h(px(ROW_HEIGHT))
             .px(px(SPACE_S))
             .rounded(px(CONTROL_RADIUS))
+            .when(is_subordinate && !self.selected, |b| {
+                b.bg(rgb(subordinate_bg))
+            })
             .when(self.selected, |b| b.bg(rgb(p.surface())))
             .child(track)
             .accessibility_label(name.clone())

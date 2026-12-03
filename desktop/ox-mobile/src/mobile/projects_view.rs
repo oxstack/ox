@@ -334,17 +334,53 @@ impl Mobile {
 
     /// Recent threads outside every project: live ones and the host's history.
     fn recent_unassigned(&self) -> Vec<Recent> {
-        let history = self.projects_ui.history.iter().map(|(scope, row)| Recent {
-            scope: scope.clone(),
-            id: row.id.clone(),
-            title: if row.title.is_empty() {
-                row.id.clone()
-            } else {
-                row.title.clone()
-            },
-            updated_at: row.updated_at,
-            status: defined::session_status(&row.status, false),
-            live: false,
+        let history = self.projects_ui.history.iter().map(|(scope, row)| {
+            let (role, origin) = crate::session_tree::classify_session(row);
+            let parent_hint = role
+                .is_subordinate()
+                .then(|| {
+                    if let Some(origin) = origin.as_ref() {
+                        if let Some(linked) = origin.linked.as_ref() {
+                            return if linked.host.trim().is_empty() {
+                                Some("Lead on another host".into())
+                            } else {
+                                Some(format!("Lead on {}", linked.host))
+                            };
+                        }
+                        if let Some(parent_id) = origin.parent.session.as_deref()
+                            && let Some(parent_scope) = origin.parent.scope.as_ref()
+                            && let Some(title) = self.catalog.title_for(parent_scope, parent_id)
+                        {
+                            return Some(format!("Under {title}"));
+                        }
+                        let leaf = origin
+                            .parent
+                            .project
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| origin.parent.project.display().to_string());
+                        return Some(format!("Lead in {leaf}"));
+                    }
+                    row.parent
+                        .as_deref()
+                        .and_then(|parent_id| self.catalog.title_for(scope, parent_id))
+                        .map(|title| format!("Under {title}"))
+                })
+                .flatten();
+            Recent {
+                scope: scope.clone(),
+                id: row.id.clone(),
+                title: if row.title.is_empty() {
+                    row.id.clone()
+                } else {
+                    row.title.clone()
+                },
+                updated_at: row.updated_at,
+                status: defined::session_status(&row.status, false),
+                live: false,
+                role,
+                parent_hint,
+            }
         });
         defined::recent_unassigned(
             self.defined(),
@@ -586,7 +622,7 @@ impl Mobile {
             recent.scope.clone(),
             recent.id,
             self.origin.clone(),
-            true,
+            Screen::Projects,
             recent.live,
         );
         if let Some(opened) = self.catalog.pending().cloned() {
@@ -1274,13 +1310,33 @@ impl Mobile {
         let has_projects = !self.defined().is_empty();
         let folder = recent.scope.project.clone();
         let join = folder.clone();
-        let kind = arcade::cartridge_for_route(&recent.scope.route);
+        let is_subordinate = recent.role.is_subordinate();
+        let kind = if is_subordinate {
+            ox_desk_core::cartridge::Cartridge::Worker
+        } else {
+            arcade::cartridge_for_route(&recent.scope.route)
+        };
         let title = recent.title.clone();
         let opened = recent.clone();
         let disabled = self.busy || pending;
         let active_bg = arcade::pressed_card_bg(palette);
+        let eyebrow =
+            is_subordinate.then(
+                || match (recent.role.eyebrow(), recent.parent_hint.as_deref()) {
+                    (Some(role), Some(parent)) => format!("{role} · {parent}"),
+                    (Some(role), None) => role,
+                    (None, Some(parent)) => format!("WORKER · {parent}"),
+                    (None, None) => "WORKER".into(),
+                },
+            );
+        let card_bg = if is_subordinate {
+            arcade::mix(palette.bg, palette.panel, 55)
+        } else {
+            palette.panel
+        };
         arcade::card(palette)
             .gap(px(8.))
+            .bg(rgb(card_bg))
             .border_color(rgb(catalog::status_border(palette, recent.status)))
             .child(
                 div()
@@ -1298,6 +1354,14 @@ impl Mobile {
                             app.open_recent(opened.clone(), window, cx);
                         }
                     }))
+                    .when_some(eyebrow, |card, text| {
+                        let tone = match recent.status {
+                            catalog::ProjectStatus::NeedsApproval => Tone::Warning,
+                            catalog::ProjectStatus::Live => Tone::Success,
+                            catalog::ProjectStatus::Idle => Tone::Muted,
+                        };
+                        card.child(arcade::eyebrow(palette, tone, text, cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1310,7 +1374,11 @@ impl Mobile {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(if is_subordinate {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::SEMIBOLD
+                                    })
                                     .text_color(rgb(palette.fg))
                                     .child(title),
                             )
@@ -1337,39 +1405,44 @@ impl Mobile {
                             .child(defined::compact_path(&folder)),
                     ),
             )
-            .child(
-                row()
-                    .child(
-                        button(("recent-make-project", index), "Make project")
-                            .flex_1()
-                            .disabled(self.busy)
-                            .accessibility_label("Make project from this folder")
-                            .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                                let name = projects::folder_name(&folder);
-                                app.send_edit(
-                                    Ok(defined::create_from_folder(&folder)),
-                                    After::Home(format!("Made project {name}.")),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .when(has_projects, |row| {
-                        row.child(
-                            button(("recent-join", index), "Add to project…")
+            .when(!is_subordinate, |card| {
+                card.child(
+                    row()
+                        .child(
+                            button(("recent-make-project", index), "Make project")
                                 .flex_1()
                                 .disabled(self.busy)
-                                .accessibility_label("Add folder to project")
+                                .accessibility_label("Make project from this folder")
                                 .on_click(window.listener_for(
                                     entity,
                                     move |app, _, window, cx| {
-                                        app.projects_ui.joining = Some(join.clone());
-                                        app.navigate(Screen::AddToProject, window, cx);
+                                        let name = projects::folder_name(&folder);
+                                        app.send_edit(
+                                            Ok(defined::create_from_folder(&folder)),
+                                            After::Home(format!("Made project {name}.")),
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                         )
-                    }),
-            )
+                        .when(has_projects, |row| {
+                            row.child(
+                                button(("recent-join", index), "Add to project…")
+                                    .flex_1()
+                                    .disabled(self.busy)
+                                    .accessibility_label("Add folder to project")
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |app, _, window, cx| {
+                                            app.projects_ui.joining = Some(join.clone());
+                                            app.navigate(Screen::AddToProject, window, cx);
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
     }
 
     fn home_footer(

@@ -137,6 +137,9 @@ mod move_destinations;
 mod catalog_rows;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod session_tree;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod file_change;
 #[cfg(any(test, all(target_os = "ios", feature = "live-activity")))]
 pub(crate) mod live_activity;

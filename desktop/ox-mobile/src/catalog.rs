@@ -8,10 +8,11 @@ use crate::{
     catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
     mobile::{
-        Mobile, button, column, keyboard,
+        Mobile, Screen, button, column, keyboard,
         scroll_rows::{ScrollRows, mobile_list},
     },
     remote::{self, CatalogEvent},
+    session_tree::{self, FoldState, Role, TreeCounts, TreeInput, TreeRow},
 };
 use gpui::{
     App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -34,6 +35,17 @@ use std::{
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
+/// A host-local worker or subagent discovered across scopes in the live catalog.
+#[derive(Clone)]
+pub(crate) struct HostChild {
+    pub(crate) scope: Scope,
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) role: Role,
+    pub(crate) status: String,
+    pub(crate) waiting: bool,
+}
+
 /// A row the user asked to open. `token` ties the request to one catalog
 /// session, so a completion from a screen or pairing that has since changed is
 /// discarded instead of navigating.
@@ -43,8 +55,8 @@ pub(crate) struct PendingOpen {
     pub(crate) thread: String,
     pub(crate) origin: String,
     pub(crate) token: u64,
-    /// Opened from Home's recent unassigned threads rather than this screen.
-    pub(crate) from_home: bool,
+    /// Screen that initiated the open, so navigating away cancels it cleanly.
+    pub(crate) from_screen: Screen,
     /// The live list had the row when it was opened, so it must still have it.
     pub(crate) live: bool,
 }
@@ -60,9 +72,11 @@ pub(crate) struct Catalog {
     /// they describe only the list currently on screen.
     filter: Filter,
     sort: Sort,
+    fold: FoldState,
     search: Entity<InputState>,
     scrolling: ScrollRows<(Scope, String)>,
-    display_rows: Vec<Row>,
+    display_rows: Vec<TreeRow<Row>>,
+    counts: TreeCounts,
     rows_dirty: bool,
     has_sessions: bool,
     approval_count: usize,
@@ -100,8 +114,10 @@ impl Catalog {
             waiting: HashMap::new(),
             filter: Filter::All,
             sort: Sort::Recent,
+            fold: FoldState::default(),
             scrolling: ScrollRows::new(Some(search.read(cx).focus_handle(cx))),
             display_rows: Vec::new(),
+            counts: TreeCounts::default(),
             rows_dirty: true,
             has_sessions: false,
             approval_count: 0,
@@ -123,7 +139,7 @@ impl Catalog {
         scope: Scope,
         thread: String,
         origin: String,
-        from_home: bool,
+        from_screen: Screen,
         live: bool,
     ) {
         self.pending = Some(PendingOpen {
@@ -131,9 +147,73 @@ impl Catalog {
             thread,
             origin,
             token: self.token,
-            from_home,
+            from_screen,
             live,
         });
+    }
+
+    pub(crate) fn title_for(&self, scope: &Scope, id: &str) -> Option<String> {
+        if !self.archived_id(scope, id)
+            && let Some(row) = self.sessions.get(scope).and_then(|map| map.get(id))
+            && !row.title.trim().is_empty()
+        {
+            return Some(row.title.clone());
+        }
+        // Fallback across scopes in the same project when the parent runs on another route.
+        for (candidate_scope, sessions) in &self.sessions {
+            if candidate_scope.project == scope.project
+                && !self.archived_id(candidate_scope, id)
+                && let Some(row) = sessions.get(id)
+                && !row.title.trim().is_empty()
+            {
+                return Some(row.title.clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn host_children_of(&self, parent_scope: &Scope, parent_id: &str) -> Vec<HostChild> {
+        let mut out = Vec::new();
+        for (scope, sessions) in &self.sessions {
+            for (id, session) in sessions {
+                if self.archived_id(scope, id)
+                    || !session_tree::is_host_child_of(scope, session, parent_scope, parent_id)
+                {
+                    continue;
+                }
+                let (role, _) = session_tree::classify_session(session);
+                let waiting = self
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|waiting| waiting.contains(id));
+                let title = if session.title.trim().is_empty() {
+                    id.clone()
+                } else {
+                    session.title.clone()
+                };
+                out.push(HostChild {
+                    scope: scope.clone(),
+                    id: id.clone(),
+                    title,
+                    role,
+                    status: session.status.clone(),
+                    waiting,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.waiting
+                .cmp(&a.waiting)
+                .then_with(|| (b.status == "running").cmp(&(a.status == "running")))
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    fn toggle_branch(&mut self, key: (Scope, String), currently_expanded: bool) {
+        self.fold.toggle(key, currently_expanded);
+        self.invalidate_rows();
     }
 
     pub(crate) fn clear_pending(&mut self) {
@@ -197,6 +277,38 @@ impl Catalog {
                     .waiting
                     .get(scope)
                     .is_some_and(|waiting| waiting.contains(id));
+                let (role, origin) = session_tree::classify_session(row);
+                let parent_hint = role
+                    .is_subordinate()
+                    .then(|| {
+                        if let Some(origin) = origin.as_ref() {
+                            if let Some(linked) = origin.linked.as_ref() {
+                                return if linked.host.trim().is_empty() {
+                                    Some("Lead on another host".into())
+                                } else {
+                                    Some(format!("Lead on {}", linked.host))
+                                };
+                            }
+                            if let Some(parent_id) = origin.parent.session.as_deref()
+                                && let Some(parent_scope) = origin.parent.scope.as_ref()
+                                && let Some(title) = self.title_for(parent_scope, parent_id)
+                            {
+                                return Some(format!("Under {title}"));
+                            }
+                            let leaf = origin
+                                .parent
+                                .project
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| origin.parent.project.display().to_string());
+                            return Some(format!("Lead in {leaf}"));
+                        }
+                        row.parent
+                            .as_deref()
+                            .and_then(|parent_id| self.title_for(scope, parent_id))
+                            .map(|title| format!("Under {title}"))
+                    })
+                    .flatten();
                 out.push(crate::defined_projects::Recent {
                     scope: scope.clone(),
                     id: id.clone(),
@@ -208,6 +320,8 @@ impl Catalog {
                     updated_at: row.updated_at,
                     status: crate::defined_projects::session_status(&row.status, waiting),
                     live: true,
+                    role,
+                    parent_hint,
                 });
             }
         }
@@ -259,7 +373,9 @@ impl Catalog {
         self.approval_count = 0;
         self.filter = Filter::All;
         self.sort = Sort::Recent;
+        self.fold.clear();
         self.display_rows.clear();
+        self.counts = TreeCounts::default();
         self.scrolling.replace(Vec::new());
         self.reset_query();
     }
@@ -391,6 +507,7 @@ impl Catalog {
                 self.sessions.clear();
                 self.archived.clear();
                 self.waiting.clear();
+                self.fold.clear();
             }
             LiveCatalogEvent::Archived(scope, ids) => {
                 self.archived.insert(scope, ids);
@@ -438,16 +555,18 @@ impl Catalog {
                     )
                 })
                 .collect();
-            self.display_rows = if matches!(self.state, State::Ready) {
+            let (display_rows, counts) = if matches!(self.state, State::Ready) {
                 self.rows(projects, cx)
             } else {
-                Vec::new()
+                (Vec::new(), TreeCounts::default())
             };
+            self.display_rows = display_rows;
+            self.counts = counts;
             self.has_sessions = self.has_sessions();
             self.scrolling.replace(
                 self.display_rows
                     .iter()
-                    .map(|row| (row.scope.clone(), row.id.clone()))
+                    .map(|row| (row.item.scope.clone(), row.item.id.clone()))
                     .collect(),
             );
             self.rows_dirty = false;
@@ -608,11 +727,25 @@ impl Catalog {
                             }),
                     );
                 } else {
-                    view = view.child(arcade::section_rule(
-                        palette,
-                        format!("ACTIVE SESSIONS · {}", rows.len()),
-                        cx,
-                    ));
+                    let heading = if self.counts.workers > 0 {
+                        let lead_noun = if self.counts.leads == 1 {
+                            "LEAD"
+                        } else {
+                            "LEADS"
+                        };
+                        let worker_noun = if self.counts.workers == 1 {
+                            "WORKER"
+                        } else {
+                            "WORKERS"
+                        };
+                        format!(
+                            "ACTIVE · {} {lead_noun} · {} {worker_noun}",
+                            self.counts.leads, self.counts.workers
+                        )
+                    } else {
+                        format!("ACTIVE SESSIONS · {}", rows.len())
+                    };
+                    view = view.child(arcade::section_rule(palette, heading, cx));
                 }
             }
         }
@@ -622,74 +755,265 @@ impl Catalog {
     fn session_row(
         &self,
         index: usize,
-        row: &Row,
+        node: &TreeRow<Row>,
         entity: &Entity<Mobile>,
         window: &Window,
         cx: &App,
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let row = &node.item;
         let scope = row.scope.clone();
         let id = row.id.clone();
-        let kind = arcade::cartridge_for_route(&scope.route);
         let disabled = self.pending.is_some();
-        let live = !row.waiting && row.status == "running";
-        let border = if row.waiting {
+        let is_subordinate = node.depth > 0 || node.role.is_subordinate();
+        let rolled_waiting = !node.expanded && node.rollup.waiting > 0;
+        let rolled_live = !node.expanded && node.rollup.running > 0;
+        let waiting = row.waiting || rolled_waiting;
+        let live = !waiting && (row.status == "running" || rolled_live);
+        let border = if waiting {
             palette.warning
         } else if live {
             palette.success
         } else {
             palette.line
         };
+
+        if is_subordinate {
+            let indent = px((node.depth.min(2) as f32) * 16.);
+            let rail = if row.waiting {
+                palette.warning
+            } else if !row.waiting && row.status == "running" {
+                palette.success
+            } else {
+                palette.line_strong
+            };
+            let recessed = arcade::mix(palette.bg, palette.panel, 55);
+            let active_bg = arcade::pressed_card_bg(palette);
+            let eyebrow_text = match (node.role.eyebrow(), node.parent_label.as_deref()) {
+                (Some(role), Some(parent)) => format!("{role} · {parent}"),
+                (Some(role), None) => role,
+                (None, Some(parent)) => format!("WORKER · {parent}"),
+                (None, None) => "WORKER".into(),
+            };
+            let eyebrow_tone = if row.waiting {
+                Tone::Warning
+            } else if !row.waiting && row.status == "running" {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            let bottom_pad = if node.is_last_sibling { px(8.) } else { px(4.) };
+            return column().pb(bottom_pad).pl(indent).child(
+                div()
+                    .id(("catalog-session", index))
+                    .flex()
+                    .flex_row()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .overflow_hidden()
+                    .rounded(px(arcade::CARD_RADIUS))
+                    .bg(rgb(recessed))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        if !disabled {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_catalog_row(scope.clone(), id.clone(), window, cx);
+                        }
+                    }))
+                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_center()
+                            .gap(px(4.))
+                            .pl(px(10.))
+                            .pr(px(12.))
+                            .py(px(8.))
+                            .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .child(arcade::cartridge(
+                                        palette,
+                                        ox_desk_core::cartridge::Cartridge::Worker,
+                                        row.waiting || row.status == "running",
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg))
+                                            .child(row.title.clone()),
+                                    )
+                                    .when(row.waiting, |item| {
+                                        item.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Warning,
+                                            "NEEDS YOU",
+                                            cx,
+                                        ))
+                                    })
+                                    .when(!row.waiting && row.status == "running", |item| {
+                                        item.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Success,
+                                            "LIVE",
+                                            cx,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_sm()
+                                            .text_color(rgb(palette.muted))
+                                            .child("›"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(22.))
+                                    .min_w_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!("{} · {}", row.project, row.route)),
+                            ),
+                    ),
+            );
+        }
+
+        let kind = arcade::cartridge_for_route(&scope.route);
+        let active_bg = arcade::pressed_card_bg(palette);
+        let has_children = node.rollup.children > 0;
+        let toggle_key = node.key.clone();
+        let expanded = node.expanded;
+        let branch_tone = if node.rollup.waiting > 0 {
+            Tone::Warning
+        } else if node.rollup.running > 0 {
+            Tone::Success
+        } else {
+            Tone::Muted
+        };
+        let branch_bg = arcade::mix(palette.bg, palette.panel, 45);
+        let branch_label = node.rollup.branch_label(expanded);
+
         column().pb_2().child(
-            arcade::tappable_card(("catalog-session", index), palette, false)
+            arcade::card(palette)
+                .p(px(0.))
+                .gap(px(0.))
+                .overflow_hidden()
                 .border_color(rgb(border))
-                .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                    if !disabled {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.open_catalog_row(scope.clone(), id.clone(), window, cx);
-                    }
-                }))
                 .child(
                     div()
+                        .id(("catalog-session", index))
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .min_w_0()
-                        .child(arcade::cartridge(palette, kind, true))
+                        .flex_col()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .justify_center()
+                        .gap(px(4.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .active(move |style| style.bg(rgb(active_bg)))
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            if !disabled {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.open_catalog_row(scope.clone(), id.clone(), window, cx);
+                            }
+                        }))
                         .child(
                             div()
-                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
                                 .min_w_0()
-                                .truncate()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(row.title.clone()),
+                                .child(arcade::cartridge(palette, kind, true))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(row.title.clone()),
+                                )
+                                .when(waiting, |item| {
+                                    item.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Warning,
+                                        "NEEDS YOU",
+                                        cx,
+                                    ))
+                                })
+                                .when(live, |item| {
+                                    item.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Success,
+                                        "LIVE",
+                                        cx,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child("›"),
+                                ),
                         )
-                        .when(row.waiting, |item| {
-                            item.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
-                        })
-                        .when(live, |item| {
-                            item.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
-                        })
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .pl(px(22.))
+                                .min_w_0()
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_sm()
+                                .text_xs()
+                                .truncate()
                                 .text_color(rgb(palette.muted))
-                                .child("›"),
+                                .child(format!("{} · {}", row.project, row.route)),
                         ),
                 )
-                .child(
-                    div()
-                        .pl(px(22.))
-                        .min_w_0()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .truncate()
-                        .text_color(rgb(palette.muted))
-                        .child(format!("{} · {}", row.project, row.route)),
-                ),
+                .when(has_children, |card| {
+                    card.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
+                        .child(
+                            div()
+                                .id(("catalog-branch", index))
+                                .flex()
+                                .items_center()
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .bg(rgb(branch_bg))
+                                .active(move |style| style.bg(rgb(active_bg)))
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.catalog.toggle_branch(toggle_key.clone(), expanded);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(branch_tone.color(palette)))
+                                        .child(branch_label),
+                                ),
+                        )
+                }),
         )
     }
 
@@ -771,9 +1095,10 @@ impl Catalog {
         column().child(filters).child(sorts)
     }
 
-    fn rows(&self, projects: &[Project], cx: &App) -> Vec<Row> {
+    fn rows(&self, projects: &[Project], cx: &App) -> (Vec<TreeRow<Row>>, TreeCounts) {
         let needle = self.search.read(cx).value().trim().to_lowercase();
-        let mut rows = Vec::new();
+        let filtering = !needle.is_empty() || self.filter != Filter::All;
+        let mut inputs = Vec::new();
         for (scope, sessions) in &self.sessions {
             for (id, session) in sessions {
                 if self.archived_id(scope, id) {
@@ -785,12 +1110,6 @@ impl Catalog {
                 } else {
                     session.title.clone()
                 };
-                if !needle.is_empty()
-                    && !title.to_lowercase().contains(&needle)
-                    && !project_path.to_lowercase().contains(&needle)
-                {
-                    continue;
-                }
                 // A defined project's name says more than its folder's.
                 let project = crate::defined_projects::owner_name(projects, &scope.project)
                     .map(str::to_owned)
@@ -800,28 +1119,47 @@ impl Catalog {
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                     })
-                    .unwrap_or(project_path);
+                    .unwrap_or_else(|| project_path.clone());
                 let waiting = self
                     .waiting
                     .get(scope)
                     .is_some_and(|waiting| waiting.contains(id));
-                rows.push(Row {
+                let text_matches = needle.is_empty()
+                    || title.to_lowercase().contains(&needle)
+                    || project_path.to_lowercase().contains(&needle)
+                    || project.to_lowercase().contains(&needle);
+                // The filter reads the same signed status and waiting set the row
+                // draws, never anything this screen inferred.
+                let matched = text_matches && self.filter.keeps(&session.status, waiting);
+                let (role, origin) = session_tree::classify_session(session);
+                let parent =
+                    session_tree::parent_lookup(scope, origin.as_ref(), session.parent.as_deref());
+                let running = !waiting && session.status == "running";
+                let row = Row {
                     scope: scope.clone(),
                     id: id.clone(),
-                    title,
+                    title: title.clone(),
                     project,
                     route: scope.route.label(),
                     status: session.status.clone(),
                     updated_at: session.updated_at,
                     waiting,
+                };
+                let updated_at = row.updated_at;
+                inputs.push(TreeInput {
+                    key: (scope.clone(), id.clone()),
+                    item: row,
+                    title,
+                    role,
+                    parent,
+                    updated_at,
+                    running,
+                    waiting,
+                    matched,
                 });
             }
         }
-        // The filter reads the same signed status and waiting set the row
-        // draws, never anything this screen inferred.
-        rows.retain(|row| self.filter.keeps(&row.status, row.waiting));
-        catalog_rows::order(&mut rows, self.sort);
-        rows
+        session_tree::build_tree(inputs, self.sort, filtering, &self.fold)
     }
 }
 

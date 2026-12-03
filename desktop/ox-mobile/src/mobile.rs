@@ -17,12 +17,13 @@ use crate::key_transfer;
 use crate::native_transcript;
 use crate::preferences::{self, Appearance, TextSize};
 use crate::{
-    catalog, composer_mentions, destination_review, handoff, host_connection, keyboard_on_tap,
-    move_destinations, move_open, move_status,
+    catalog, catalog_rows, composer_mentions, destination_review, handoff, host_connection,
+    keyboard_on_tap, move_destinations, move_open, move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
     route_picker, running,
+    session_tree::{self, FoldState, ParentDestination, Role, TreeCounts, TreeInput, TreeRow},
     terminal::Terminal,
     turn_review, updates,
 };
@@ -113,7 +114,7 @@ mod worker_launch;
 use memory_view::ProjectMemoryState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Screen {
+pub(crate) enum Screen {
     Usage,
     SessionDetails,
     Model,
@@ -538,6 +539,9 @@ pub(crate) struct Mobile {
     creating: bool,
     sessions_list: scroll_rows::ScrollRows<String>,
     sessions_revision: Option<u64>,
+    sessions_fold: FoldState,
+    sessions_rows: Vec<TreeRow<ThreadRow>>,
+    sessions_counts: TreeCounts,
     list: ListState,
     list_owner: Option<String>,
     list_len: usize,
@@ -1002,6 +1006,9 @@ impl Mobile {
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
             sessions_revision: None,
+            sessions_fold: FoldState::default(),
+            sessions_rows: Vec::new(),
+            sessions_counts: TreeCounts::default(),
             list,
             list_owner: None,
             list_len: 0,
@@ -2123,13 +2130,7 @@ impl Mobile {
             self.find_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let opening_from = self.catalog.pending().map(|pending| {
-            if pending.from_home {
-                Screen::Projects
-            } else {
-                Screen::Catalog
-            }
-        });
+        let opening_from = self.catalog.pending().map(|pending| pending.from_screen);
         if opening_from == Some(self.screen) && screen != self.screen {
             self.request = None;
             self.busy = false;
@@ -2750,6 +2751,9 @@ impl Mobile {
         self.sessions_list.replace(Vec::new());
         self.sessions_list.scroll_to_start();
         self.sessions_revision = None;
+        self.sessions_fold.clear();
+        self.sessions_rows.clear();
+        self.sessions_counts = TreeCounts::default();
         self.list.reset(0);
         self.list_owner = None;
         self.list_len = 0;
@@ -3135,12 +3139,7 @@ impl Mobile {
                 )))]
                 let from_tap = false;
                 if let Some(opened) = opened
-                    && (app.screen
-                        != if opened.from_home {
-                            Screen::Projects
-                        } else {
-                            Screen::Catalog
-                        }
+                    && (app.screen != opened.from_screen
                         || opened.origin != app.origin
                         || app.catalog.pending() != Some(opened))
                 {
@@ -3431,6 +3430,9 @@ impl Mobile {
                 if app.scope.as_ref() != Some(&resolved) {
                     app.sessions_list.replace(Vec::new());
                     app.sessions_list.scroll_to_start();
+                    app.sessions_fold.clear();
+                    app.sessions_rows.clear();
+                    app.sessions_counts = TreeCounts::default();
                 }
                 app.sessions_revision = None;
                 app.recovery = if recovering {
@@ -3666,8 +3668,51 @@ impl Mobile {
             );
             return;
         }
+        self.catalog.begin_open(
+            scope.clone(),
+            id,
+            self.origin.clone(),
+            Screen::Catalog,
+            true,
+        );
+        if let Some(opened) = self.catalog.pending().cloned() {
+            self.interrupt_tap();
+            self.connect(scope, SessionOpen::Catalog(opened), window, cx);
+        }
+    }
+
+    /// Open a session on the current paired host from any screen (e.g. jumping
+    /// back to a lead in another checkout/route, or opening a cross-scope worker).
+    fn open_host_session(
+        &mut self,
+        scope: Scope,
+        id: String,
+        from_screen: Screen,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scope.as_ref() == Some(&scope)
+            && self.store().is_some_and(|store| {
+                store.state() == &Connection::Ready
+                    && store.threads().iter().any(|thread| thread.id == id)
+            })
+        {
+            self.open_thread(id, window, cx);
+            return;
+        }
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        if live && !self.catalog.row_exists(&scope, &id) {
+            self.failure(
+                io::Error::other("That session is no longer in the live list."),
+                cx,
+            );
+            return;
+        }
         self.catalog
-            .begin_open(scope.clone(), id, self.origin.clone(), false, true);
+            .begin_open(scope.clone(), id, self.origin.clone(), from_screen, live);
         if let Some(opened) = self.catalog.pending().cloned() {
             self.interrupt_tap();
             self.connect(scope, SessionOpen::Catalog(opened), window, cx);
@@ -3675,16 +3720,12 @@ impl Mobile {
     }
 
     /// Select the opened thread once the shared subscription reports it, and
-    /// only while this catalog screen is still the one in front.
+    /// only while the screen that initiated the open is still in front.
     fn advance_catalog_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.catalog.pending().cloned() else {
             return;
         };
-        let from = if pending.from_home {
-            Screen::Projects
-        } else {
-            Screen::Catalog
-        };
+        let from = pending.from_screen;
         if self.screen != from || self.scope.as_ref() != Some(&pending.scope) {
             return;
         }
@@ -3730,7 +3771,13 @@ impl Mobile {
         // The authoritative thread changed under the open list (a different
         // conversation was selected or the connection was replaced). Close it
         // rather than keep showing another thread's workers.
-        if self.screen == Screen::LinkedWorkers && !self.linked_workers_current() {
+        if self.screen == Screen::LinkedWorkers
+            && !self.linked_workers_current()
+            && self
+                .catalog
+                .pending()
+                .is_none_or(|pending| pending.from_screen != Screen::LinkedWorkers)
+        {
             self.navigate(Screen::Conversation, window, cx);
             return;
         }
@@ -7258,16 +7305,66 @@ impl Mobile {
         )
     }
 
+    fn toggle_sessions_branch(&mut self, key: (Scope, String), currently_expanded: bool) {
+        self.sessions_fold.toggle(key, currently_expanded);
+        self.sessions_revision = None;
+    }
+
     fn sessions_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
         let revision = self.store().map(Store::catalog_revision);
         if revision != self.sessions_revision {
-            let keys = self
-                .store()
-                .into_iter()
-                .flat_map(Store::threads)
-                .map(|thread| thread.id.clone())
-                .collect();
-            self.sessions_list.replace(keys);
+            if let (Some(store), Some(scope)) = (self.store(), self.scope.clone()) {
+                let inputs = store
+                    .threads()
+                    .iter()
+                    .map(|thread| {
+                        let origin = store.origin(&thread.id);
+                        let role = session_tree::classify_thread(thread, origin);
+                        let parent = session_tree::parent_lookup(
+                            &scope,
+                            origin,
+                            thread.parent_thread_id.as_deref(),
+                        );
+                        let waiting = store
+                            .asks()
+                            .iter()
+                            .any(|ask| ask.thread.as_deref() == Some(thread.id.as_str()));
+                        let running = !waiting
+                            && (store
+                                .transcript(&thread.id)
+                                .is_some_and(|t| t.active_turn().is_some())
+                                || thread
+                                    .status
+                                    .as_ref()
+                                    .is_some_and(|status| status.kind == "active"));
+                        TreeInput {
+                            key: (scope.clone(), thread.id.clone()),
+                            item: thread.clone(),
+                            title: thread.title().to_owned(),
+                            role,
+                            parent,
+                            updated_at: thread.updated_at,
+                            running,
+                            waiting,
+                            matched: true,
+                        }
+                    })
+                    .collect();
+                let (rows, counts) = session_tree::build_tree(
+                    inputs,
+                    catalog_rows::Sort::Recent,
+                    false,
+                    &self.sessions_fold,
+                );
+                let keys = rows.iter().map(|node| node.item.id.clone()).collect();
+                self.sessions_rows = rows;
+                self.sessions_counts = counts;
+                self.sessions_list.replace(keys);
+            } else {
+                self.sessions_rows.clear();
+                self.sessions_counts = TreeCounts::default();
+                self.sessions_list.replace(Vec::new());
+            }
             self.sessions_revision = revision;
         }
         let view = cx.weak_entity();
@@ -7282,10 +7379,10 @@ impl Mobile {
             let Some(store) = app.store() else {
                 return div().into_any_element();
             };
-            if let Some(thread) = store.threads().get(index - 1) {
+            if let Some(node) = app.sessions_rows.get(index - 1) {
                 #[cfg(all(target_os = "ios", target_abi = "sim"))]
                 scroll_test::record_row(index);
-                app.session_row(store, thread, &entity, window, cx)
+                app.session_row(index, store, node, &entity, window, cx)
                     .into_any_element()
             } else if store.has_more() {
                 button("more-conversations", "Load more conversations")
@@ -7410,7 +7507,28 @@ impl Mobile {
                         }
                     })),
             )
-            .child(arcade::section_rule(palette, "CONVERSATIONS", cx))
+            .child(arcade::section_rule(
+                palette,
+                if self.sessions_counts.workers > 0 {
+                    let lead_noun = if self.sessions_counts.leads == 1 {
+                        "LEAD"
+                    } else {
+                        "LEADS"
+                    };
+                    let worker_noun = if self.sessions_counts.workers == 1 {
+                        "WORKER"
+                    } else {
+                        "WORKERS"
+                    };
+                    format!(
+                        "CONVERSATIONS · {} {lead_noun} · {} {worker_noun}",
+                        self.sessions_counts.leads, self.sessions_counts.workers
+                    )
+                } else {
+                    "CONVERSATIONS".into()
+                },
+                cx,
+            ))
             .when(
                 store.is_some_and(|store| store.threads().is_empty()),
                 |view| {
@@ -7438,31 +7556,35 @@ impl Mobile {
 
     fn session_row(
         &self,
+        index: usize,
         store: &Store,
-        thread: &ThreadRow,
+        node: &TreeRow<ThreadRow>,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let thread = &node.item;
         let route_cartridge = self
             .scope
             .as_ref()
             .map(|scope| arcade::cartridge_for_route(&scope.route))
             .unwrap_or(ox_desk_core::cartridge::Cartridge::Codex);
         let id = thread.id.clone();
-        let waiting = store
+        let own_waiting = store
             .asks()
             .iter()
             .any(|ask| ask.thread.as_deref() == Some(id.as_str()));
-        let live = store
+        let own_live = store
             .transcript(&id)
-            .is_some_and(|t| t.active_turn().is_some());
-        let kind = if thread.worker || thread.parent_thread_id.is_some() {
-            ox_desk_core::cartridge::Cartridge::Worker
-        } else {
-            route_cartridge
-        };
+            .is_some_and(|t| t.active_turn().is_some())
+            || thread
+                .status
+                .as_ref()
+                .is_some_and(|status| status.kind == "active");
+        let is_subordinate = node.depth > 0 || node.role.is_subordinate();
+        let waiting = own_waiting || (!node.expanded && node.rollup.waiting > 0);
+        let live = !waiting && (own_live || (!node.expanded && node.rollup.running > 0));
         let border = if waiting {
             palette.warning
         } else if live {
@@ -7470,62 +7592,245 @@ impl Mobile {
         } else {
             palette.line
         };
-        column().pb_2().child(
-            arcade::tappable_card(
-                (
-                    gpui::ElementId::from("thread"),
-                    SharedString::from(id.clone()),
-                ),
-                palette,
-                false,
-            )
-            .border_color(rgb(border))
-            .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                app.open_thread(id.clone(), window, cx)
-            }))
-            .child(
+
+        if is_subordinate {
+            let indent = px((node.depth.min(2) as f32) * 16.);
+            let bottom_pad = if node.is_last_sibling { px(8.) } else { px(4.) };
+            let rail = if own_waiting {
+                palette.warning
+            } else if !own_waiting && own_live {
+                palette.success
+            } else {
+                palette.line_strong
+            };
+            let recessed = arcade::mix(palette.bg, palette.panel, 55);
+            let active_bg = arcade::pressed_card_bg(palette);
+            let eyebrow_text = match (node.role.eyebrow(), node.parent_label.as_deref()) {
+                (Some(role), Some(parent)) => format!("{role} · {parent}"),
+                (Some(role), None) => role,
+                (None, Some(parent)) => format!("WORKER · {parent}"),
+                (None, None) => "WORKER".into(),
+            };
+            let eyebrow_tone = if own_waiting {
+                Tone::Warning
+            } else if !own_waiting && own_live {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            return column().pb(bottom_pad).pl(indent).child(
                 div()
+                    .id((
+                        gpui::ElementId::from("thread"),
+                        SharedString::from(id.clone()),
+                    ))
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(arcade::cartridge(palette, kind, waiting || live))
+                    .flex_row()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .overflow_hidden()
+                    .rounded(px(arcade::CARD_RADIUS))
+                    .bg(rgb(recessed))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_thread(id.clone(), window, cx)
+                    }))
+                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(thread.title().to_owned()),
-                    )
-                    .when(waiting, |row| {
-                        row.child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
-                    })
-                    .when(!waiting && live, |row| {
-                        row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("›"),
+                            .justify_center()
+                            .gap(px(4.))
+                            .pl(px(10.))
+                            .pr(px(12.))
+                            .py(px(8.))
+                            .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .child(arcade::cartridge(
+                                        palette,
+                                        ox_desk_core::cartridge::Cartridge::Worker,
+                                        own_waiting || own_live,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg))
+                                            .child(thread.title().to_owned()),
+                                    )
+                                    .when(own_waiting, |row| {
+                                        row.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Warning,
+                                            "NEEDS YOU",
+                                            cx,
+                                        ))
+                                    })
+                                    .when(!own_waiting && own_live, |row| {
+                                        row.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Success,
+                                            "LIVE",
+                                            cx,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_sm()
+                                            .text_color(rgb(palette.muted))
+                                            .child("›"),
+                                    ),
+                            )
+                            .when(!thread.preview.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .pl(px(22.))
+                                        .min_w_0()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(rgb(palette.muted))
+                                        .child(thread.preview.clone()),
+                                )
+                            }),
                     ),
-            )
-            .when(!thread.preview.is_empty(), |row| {
-                row.child(
+            );
+        }
+
+        let active_bg = arcade::pressed_card_bg(palette);
+        let has_children = node.rollup.children > 0;
+        let toggle_key = node.key.clone();
+        let expanded = node.expanded;
+        let branch_tone = if node.rollup.waiting > 0 {
+            Tone::Warning
+        } else if node.rollup.running > 0 {
+            Tone::Success
+        } else {
+            Tone::Muted
+        };
+        let branch_bg = arcade::mix(palette.bg, palette.panel, 45);
+        let branch_label = node.rollup.branch_label(expanded);
+        column().pb_2().child(
+            arcade::card(palette)
+                .p(px(0.))
+                .gap(px(0.))
+                .overflow_hidden()
+                .border_color(rgb(border))
+                .child(
                     div()
-                        .pl(px(22.))
-                        .min_w_0()
-                        .text_xs()
-                        .truncate()
-                        .text_color(rgb(palette.muted))
-                        .child(thread.preview.clone()),
+                        .id((
+                            gpui::ElementId::from("thread"),
+                            SharedString::from(id.clone()),
+                        ))
+                        .flex()
+                        .flex_col()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .justify_center()
+                        .gap(px(4.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .active(move |style| style.bg(rgb(active_bg)))
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(id.clone(), window, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(arcade::cartridge(palette, route_cartridge, waiting || live))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(thread.title().to_owned()),
+                                )
+                                .when(waiting, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Warning,
+                                        "NEEDS YOU",
+                                        cx,
+                                    ))
+                                })
+                                .when(!waiting && live, |row| {
+                                    row.child(arcade::status_pill(
+                                        palette,
+                                        Tone::Success,
+                                        "LIVE",
+                                        cx,
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child("›"),
+                                ),
+                        )
+                        .when(!thread.preview.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .pl(px(22.))
+                                    .min_w_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(palette.muted))
+                                    .child(thread.preview.clone()),
+                            )
+                        }),
                 )
-            }),
+                .when(has_children, |card| {
+                    card.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
+                        .child(
+                            div()
+                                .id(("session-branch", index))
+                                .flex()
+                                .items_center()
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .bg(rgb(branch_bg))
+                                .active(move |style| style.bg(rgb(active_bg)))
+                                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.toggle_sessions_branch(toggle_key.clone(), expanded);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(branch_tone.color(palette)))
+                                        .child(branch_label),
+                                ),
+                        )
+                }),
         )
     }
 
@@ -8832,11 +9137,31 @@ impl Mobile {
                         && row.id != parent
                         && row.cwd == scope.project
                         && store.has_capability(&row.id, "open")
-                        && store
+                        && (store
                             .origin(&row.id)
                             .is_some_and(|origin| origin.is_local_worker_of(scope, parent))
+                            || (row.parent_thread_id.as_deref() == Some(parent)
+                                && store.origin(&row.id).is_none_or(|origin| {
+                                    origin.relation != ox_desk_core::origin::Relation::Handoff
+                                        && origin.handoff.is_none()
+                                })))
                 })
             })
+    }
+
+    /// Host-local workers for this conversation running in another checkout or
+    /// billing route on the same paired host, discovered via the live catalog.
+    fn host_workers(&self) -> Vec<catalog::HostChild> {
+        let (Some(scope), Some(owner)) = (self.scope.as_ref(), self.owner()) else {
+            return Vec::new();
+        };
+        let local_ids: std::collections::HashSet<&str> =
+            self.local_workers().map(|row| row.id.as_str()).collect();
+        self.catalog
+            .host_children_of(scope, owner)
+            .into_iter()
+            .filter(|child| !(child.scope == *scope && local_ids.contains(child.id.as_str())))
+            .collect()
     }
 
     /// The active conversation's linked-worker roster. It comes only from the
@@ -8853,7 +9178,7 @@ impl Mobile {
             .unwrap_or_default()
     }
 
-    /// Open workers already in this scope and show summaries from linked hosts.
+    /// Open workers already on this host and show summaries from linked hosts.
     fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         let view = scroll("linked-workers");
@@ -8870,10 +9195,10 @@ impl Mobile {
                 cx,
             ));
         };
-        if !self
+        let Some(store) = self
             .store()
-            .is_some_and(|store| store.state() == &Connection::Ready)
-        {
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
             return view.child(arcade::banner(
                 palette,
                 Tone::Warning,
@@ -8881,10 +9206,16 @@ impl Mobile {
                 "Reconnect to the host to see workers.",
                 cx,
             ));
-        }
+        };
+        let lead_title = self
+            .owner()
+            .and_then(|id| store.catalog_row(id))
+            .map(|row| row.title().to_owned())
+            .unwrap_or_else(|| "Lead conversation".into());
         let workers = self.linked_workers();
         let local = self.local_workers().collect::<Vec<_>>();
-        if workers.is_empty() && local.is_empty() {
+        let host_other = self.host_workers();
+        if workers.is_empty() && local.is_empty() && host_other.is_empty() {
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
@@ -8893,18 +9224,64 @@ impl Mobile {
                 cx,
             ));
         }
-        view.when(!local.is_empty(), |view| {
+        view.child(
+            arcade::card(palette)
+                .child(arcade::eyebrow(
+                    palette,
+                    Tone::Accent,
+                    "WORKERS UNDER LEAD",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(lead_title),
+                ),
+        )
+        .when(!local.is_empty() || !host_other.is_empty(), |view| {
             view.child(arcade::section_rule(palette, "THIS HOST", cx))
                 .children(local.into_iter().map(|row| {
                     let id = row.id.clone();
                     let open_id = id.clone();
                     let binding = binding.clone();
                     let title = row.title().to_owned();
+                    let role = session_tree::classify_thread(row, store.origin(&row.id));
+                    let waiting = store
+                        .asks()
+                        .iter()
+                        .any(|ask| ask.thread.as_deref() == Some(id.as_str()));
+                    let live = !waiting
+                        && (store
+                            .transcript(&id)
+                            .is_some_and(|t| t.active_turn().is_some())
+                            || row
+                                .status
+                                .as_ref()
+                                .is_some_and(|status| status.kind == "active"));
+                    let eyebrow = role.eyebrow().unwrap_or_else(|| "WORKER".into());
+                    let tone = if waiting {
+                        Tone::Warning
+                    } else if live {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    };
                     arcade::tappable_card(
                         SharedString::from(format!("local-worker-{id}")),
                         palette,
                         false,
                     )
+                    .bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
+                    .border_color(rgb(if waiting {
+                        palette.warning
+                    } else if live {
+                        palette.success
+                    } else {
+                        palette.line
+                    }))
                     .justify_center()
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if app.screen == Screen::LinkedWorkers
@@ -8915,6 +9292,7 @@ impl Mobile {
                             app.open_thread(open_id.clone(), window, cx);
                         }
                     }))
+                    .child(arcade::eyebrow(palette, tone, eyebrow, cx))
                     .child(
                         div()
                             .flex()
@@ -8924,17 +9302,29 @@ impl Mobile {
                             .child(arcade::cartridge(
                                 palette,
                                 ox_desk_core::cartridge::Cartridge::Worker,
-                                true,
+                                waiting || live,
                             ))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
                                     .child(title),
                             )
+                            .when(waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -8943,6 +9333,108 @@ impl Mobile {
                                     .text_color(rgb(palette.muted))
                                     .child("›"),
                             ),
+                    )
+                }))
+                .children(host_other.into_iter().enumerate().map(|(idx, child)| {
+                    let scope = child.scope.clone();
+                    let id = child.id.clone();
+                    let binding = binding.clone();
+                    let live = !child.waiting && child.status == "running";
+                    let eyebrow = child.role.eyebrow().unwrap_or_else(|| "WORKER".into());
+                    let tone = if child.waiting {
+                        Tone::Warning
+                    } else if live {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    };
+                    let project = child
+                        .scope
+                        .project
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| child.scope.project.display().to_string());
+                    let meta = format!("{project} · {}", child.scope.route.label());
+                    arcade::tappable_card(
+                        SharedString::from(format!("host-worker-{idx}-{}", child.id)),
+                        palette,
+                        false,
+                    )
+                    .bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
+                    .border_color(rgb(if child.waiting {
+                        palette.warning
+                    } else if live {
+                        palette.success
+                    } else {
+                        palette.line
+                    }))
+                    .justify_center()
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.screen == Screen::LinkedWorkers
+                            && app.worker_binding().as_ref() == Some(&binding)
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_host_session(
+                                scope.clone(),
+                                id.clone(),
+                                Screen::LinkedWorkers,
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(arcade::eyebrow(palette, tone, eyebrow, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(
+                                palette,
+                                ox_desk_core::cartridge::Cartridge::Worker,
+                                child.waiting || live,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(child.title),
+                            )
+                            .when(child.waiting, |row| {
+                                row.child(arcade::status_pill(
+                                    palette,
+                                    Tone::Warning,
+                                    "NEEDS YOU",
+                                    cx,
+                                ))
+                            })
+                            .when(live, |row| {
+                                row.child(arcade::status_pill(palette, Tone::Success, "LIVE", cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(meta),
                     )
                 }))
         })
@@ -9002,11 +9494,35 @@ impl Mobile {
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
         let worker_count = self.conversation_worker_count.get().unwrap_or_else(|| {
-            let count = self.linked_workers().len() + self.local_workers().count();
+            let count = self.linked_workers().len()
+                + self.local_workers().count()
+                + self.host_workers().len();
             self.conversation_worker_count.set(Some(count));
             count
         });
-        let title = owner.and_then(|id| store?.catalog_row(id)).map_or(
+        let current_row = owner.and_then(|id| store?.catalog_row(id));
+        let current_origin = owner.and_then(|id| store?.origin(id));
+        let current_role = current_row.map_or(Role::Lead, |row| {
+            session_tree::classify_thread(row, current_origin)
+        });
+        let parent_dest = if current_role.is_subordinate() {
+            self.scope.as_ref().and_then(|scope| {
+                session_tree::parent_destination(
+                    scope,
+                    current_origin,
+                    current_row.and_then(|row| row.parent_thread_id.as_deref()),
+                    |pid| {
+                        store
+                            .and_then(|s| s.threads().iter().find(|t| t.id == pid))
+                            .map(|t| t.title().to_owned())
+                    },
+                    |sc, pid| self.catalog.title_for(sc, pid),
+                )
+            })
+        } else {
+            None
+        };
+        let title = current_row.map_or(
             if owner.is_some() {
                 "Session"
             } else {
@@ -9085,17 +9601,97 @@ impl Mobile {
             .scope
             .as_ref()
             .map(|scope| compact_project_path(std::path::Path::new(&scope.project)));
+        let header_cartridge = if current_role.is_subordinate() {
+            ox_desk_core::cartridge::Cartridge::Worker
+        } else {
+            route_cartridge
+        };
+        let worker_eyebrow = current_role.eyebrow();
+        let back_to_lead_disabled = self.busy || self.catalog.pending().is_some();
         let header_card = arcade::card(palette)
             .flex_shrink_0()
             .py(px(8.))
             .gap(px(6.))
+            .when(current_role.is_subordinate(), |card| {
+                card.border_color(rgb(palette.accent))
+            })
+            .when_some(worker_eyebrow, |card, eyebrow| {
+                let caption = parent_dest
+                    .as_ref()
+                    .and_then(ParentDestination::linked_caption);
+                card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(arcade::eyebrow(palette, Tone::Accent, eyebrow, cx))
+                        .when_some(caption, |row, caption| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(caption),
+                            )
+                        }),
+                )
+            })
+            .when_some(
+                parent_dest
+                    .clone()
+                    .and_then(|dest| dest.button_label().map(|label| (dest, label))),
+                |card, (dest, label)| {
+                    card.child(
+                        arcade::tappable_card("back-to-lead", palette, true)
+                            .py(px(8.))
+                            .justify_center()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if back_to_lead_disabled {
+                                    return;
+                                }
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                match &dest {
+                                    ParentDestination::SameScope { id, .. } => {
+                                        app.open_thread(id.clone(), window, cx);
+                                    }
+                                    ParentDestination::HostScope { scope, id, .. } => {
+                                        app.open_host_session(
+                                            scope.clone(),
+                                            id.clone(),
+                                            Screen::Conversation,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    ParentDestination::LinkedHost { .. } => {}
+                                }
+                            }))
+                            .child(
+                                div().flex().items_center().gap(px(8.)).min_w_0().child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.accent))
+                                        .child(label),
+                                ),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(arcade::cartridge(palette, route_cartridge, true))
+                    .child(arcade::cartridge(palette, header_cartridge, true))
                     .child(
                         div()
                             .flex_1()
@@ -9149,7 +9745,8 @@ impl Mobile {
                                 cx.listener(|app, _, window, cx| {
                                     if let Some(binding) = app.worker_binding()
                                         && (!app.linked_workers().is_empty()
-                                            || app.local_workers().next().is_some())
+                                            || app.local_workers().next().is_some()
+                                            || !app.host_workers().is_empty())
                                     {
                                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                         app.linked_workers_owner = Some(binding);
