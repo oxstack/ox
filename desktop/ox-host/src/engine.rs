@@ -2461,6 +2461,19 @@ impl Engine {
                     row,
                 )
             })?;
+        // A worker that reports its result to a parent agent does not alert the
+        // operator about its own failed turn: the failure reaches the agent as
+        // a tool result and the agent decides what happens next.
+        changes.retain(|change| {
+            !matches!(
+                change,
+                Change::Notification {
+                    thread,
+                    event: wire::NotificationKind::Failed,
+                    ..
+                } if self.workers.reports_to_parent(scope, thread)
+            )
+        });
         crate::yolo::merge(
             &self.asking,
             self.mode_requests
