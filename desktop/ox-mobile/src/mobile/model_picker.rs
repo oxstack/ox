@@ -16,7 +16,7 @@ use ox_desk_core::{
 
 pub(super) use crate::session_usage::Binding;
 
-fn store_for<'a>(app: &'a Mobile, binding: &Binding) -> Option<&'a Store> {
+pub(super) fn store_for<'a>(app: &'a Mobile, binding: &Binding) -> Option<&'a Store> {
     let client = app.client.as_ref()?;
     let store = app.store()?;
     (binding.matches(client.local_pairing_id(), app.scope.as_ref(), app.owner())

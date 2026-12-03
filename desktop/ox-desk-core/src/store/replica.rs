@@ -857,6 +857,16 @@ impl Store {
                 self.changed.mark(Changed::THREADS);
             }
             Change::Asks { asks } => {
+                // A request can move or clear without a session-row update.
+                // The sidebar caches its waiting rows and count by catalog revision.
+                if self
+                    .asks
+                    .iter()
+                    .filter_map(|ask| ask.thread.as_ref())
+                    .ne(asks.iter().filter_map(|ask| ask.thread.as_ref()))
+                {
+                    self.catalog_revision += 1;
+                }
                 self.remote_mut().tokens.clear();
                 self.asks = asks
                     .into_iter()

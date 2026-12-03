@@ -2348,6 +2348,7 @@ impl Mobile {
             }
         }
         if screen != Screen::Model
+            && !(screen == Screen::Routes && self.route_back == Some(Screen::Model))
             && self.model_open.take().is_some()
             && screen == Screen::Conversation
         {
@@ -10189,6 +10190,48 @@ impl Mobile {
         view
     }
 
+    fn select_find_result(
+        &mut self,
+        binding: &crate::session_usage::Binding,
+        key: &ItemKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen != Screen::FindTranscript
+            || self.find_binding().as_ref() != Some(binding)
+            || self.find_owner.as_ref() != Some(binding)
+        {
+            return;
+        }
+        use crate::transcript_find::{matches, query};
+        let needle = query(self.find_input.read(cx).value().as_ref());
+        let jump = self
+            .store()
+            .and_then(|store| store.transcript(binding.thread()))
+            .and_then(|current| {
+                let index = current.row_index(key)?;
+                let all: Vec<ItemKey> = matches(current, &needle)
+                    .map(|found| found.key.clone())
+                    .collect();
+                let at = all.iter().position(|item| item == key)?;
+                Some((index, all, at))
+            });
+        let Some((index, all, at)) = jump else { return };
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.navigate(Screen::Conversation, window, cx);
+        self.find_jump = Some(FindJump {
+            binding: binding.clone(),
+            needle,
+            matches: all,
+            at,
+        });
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
     fn find_result_row(
         &self,
         index: usize,
@@ -10232,42 +10275,9 @@ impl Mobile {
                     .on_click(window.listener_for(
                         entity,
                         move |app, _, window, cx| {
-                            let Some(binding) = binding.as_ref() else {
-                                return;
-                            };
-                            if app.screen != Screen::FindTranscript
-                                || app.find_binding().as_ref() != Some(binding)
-                                || app.find_owner.as_ref() != Some(binding)
-                            {
-                                return;
+                            if let Some(binding) = binding.as_ref() {
+                                app.select_find_result(binding, &key, window, cx);
                             }
-                            use crate::transcript_find::{matches, query};
-                            let needle = query(app.find_input.read(cx).value().as_ref());
-                            let jump = app
-                                .store()
-                                .and_then(|store| store.transcript(binding.thread()))
-                                .and_then(|current| {
-                                    let index = current.row_index(&key)?;
-                                    let all: Vec<ItemKey> = matches(current, &needle)
-                                        .map(|found| found.key.clone())
-                                        .collect();
-                                    let at = all.iter().position(|item| item == &key)?;
-                                    Some((index, all, at))
-                                });
-                            let Some((index, all, at)) = jump else { return };
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.navigate(Screen::Conversation, window, cx);
-                            app.find_jump = Some(FindJump {
-                                binding: binding.clone(),
-                                needle,
-                                matches: all,
-                                at,
-                            });
-                            app.list.scroll_to(gpui::ListOffset {
-                                item_ix: index,
-                                offset_in_item: px(0.),
-                            });
-                            cx.notify();
                         },
                     )),
                 )
