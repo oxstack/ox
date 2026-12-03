@@ -1054,6 +1054,18 @@ async fn a_relay_with_a_credential_is_never_sent_the_route() {
     let scenario = json!([{"status": 202, "body": {"status": "queued"}}]);
     let (mut server, port) = spawn_server(dir.path(), &scenario);
     let client = client_with("https://relay.fixture.test", fixture_http(dir.path(), port));
+    // A queued notification built for the stateless worker must survive a
+    // concurrent relay change without ever becoming an approval.
+    let pending_session = routed(unix_ms() + 60_000).with_route(
+        Provider::Apns,
+        RoutingToken::new("routing-token-fixture").unwrap(),
+        None,
+        Kind::GoalReached,
+    );
+    assert_eq!(
+        client.queue(&pending_session).await,
+        Err(Error::SessionAlertsUnavailable)
+    );
     assert_eq!(
         client.queue(&routed(unix_ms() + 60_000)).await,
         Ok(QueueStatus::Queued)

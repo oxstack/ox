@@ -580,6 +580,11 @@ const NATIVE_SESSION_TTL: Duration = Duration::from_secs(600);
 /// Bounded per-connection native queue. A full queue drops the alert.
 const NATIVE_QUEUE: usize = 32;
 
+enum RelayAlert {
+    Ordinary(Notification),
+    Session(SessionNotification),
+}
+
 /// The one relay operation this sender needs. The real implementation is
 /// [`push_relay::Client`]; tests use a local fake with no network.
 trait QueueRelay: Send + Sync {
@@ -837,44 +842,36 @@ async fn native_notifications<F>(
             let Some(expires_at) = native_expiry(ttl, relay.lifetime()) else {
                 continue;
             };
-            let provider = delivery.provider();
-            let session_notification = match session_kind {
+            let alert = match session_kind {
                 Some(kind) => {
                     let Ok(reference) = SessionRef::new(&ask.reference) else {
                         continue;
                     };
-                    match SessionNotification::new(
-                        current.clone(),
-                        reference,
-                        expires_at,
-                        kind,
-                        generation,
-                    ) {
-                        Ok(notification) => Some(notification),
-                        Err(_) => continue,
-                    }
+                    let Ok(notification) =
+                        SessionNotification::new(current, reference, expires_at, kind, generation)
+                    else {
+                        continue;
+                    };
+                    RelayAlert::Session(notification)
                 }
-                None => None,
-            };
-            let notification = if session_notification.is_some() {
-                None
-            } else {
-                let hint = current.routing_hint_v1();
-                let Ok(notification) =
-                    Notification::new(current.clone(), event_ref.clone(), expires_at).and_then(
-                        |notification| notification.with_registration_version(generation),
-                    )
-                else {
-                    continue;
-                };
-                // Only a stateless worker is sent the route; a relay with a
-                // credential already holds it and the client leaves it out.
-                Some(notification.with_route(
-                    provider,
-                    delivery.routing_token().clone(),
-                    Some(hint),
-                    native_kind(event),
-                ))
+                None => {
+                    let hint = current.routing_hint_v1();
+                    let Ok(notification) =
+                        Notification::new(current, event_ref.clone(), expires_at).and_then(
+                            |notification| notification.with_registration_version(generation),
+                        )
+                    else {
+                        continue;
+                    };
+                    // Only a stateless worker is sent the route; a relay with
+                    // a credential already holds it and the client leaves it out.
+                    RelayAlert::Ordinary(notification.with_route(
+                        delivery.provider(),
+                        delivery.routing_token().clone(),
+                        Some(hint),
+                        native_kind(event),
+                    ))
+                }
             };
             // Record the exact recipient before queueing: a fast tap can reach
             // the host before the relay returns.
@@ -899,10 +896,9 @@ async fn native_notifications<F>(
                 let result = tokio::select! { biased;
                     _ = answered(ask.done.clone()) => break,
                     result = async {
-                        match (&session_notification, &notification) {
-                            (Some(session), _) => relay.queue_session(session).await,
-                            (None, Some(notification)) => relay.queue(notification).await,
-                            (None, None) => Err(push_relay::Error::BadRequest),
+                        match &alert {
+                            RelayAlert::Session(notification) => relay.queue_session(notification).await,
+                            RelayAlert::Ordinary(notification) => relay.queue(notification).await,
                         }
                     } => result,
                 };
@@ -950,8 +946,10 @@ async fn native_notifications<F>(
                         .lock()
                         .unwrap()
                         .allows_fcm_session_alerts(&target.device);
+                let selected_event = ask.event_for(&app, &target.device);
                 if !live_phone(&app, &target.device)
-                    || ask.event_for(&app, &target.device).is_none()
+                    || selected_event.is_none()
+                    || (durable_session && selected_event != Some(event))
                     || !still_opted_in
                     || !service
                         .current_delivery(&target.device)

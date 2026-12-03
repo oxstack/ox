@@ -852,6 +852,14 @@ impl Client {
         if self.is_stateless() {
             return self.push(notification).await;
         }
+        if matches!(
+            notification.kind(),
+            Some(Kind::Finished | Kind::Failed | Kind::GoalReached)
+        ) {
+            // A pending stateless send can race a switch to a durable relay.
+            // Its session reference cannot be sent as an ordinary approval.
+            return Err(Error::SessionAlertsUnavailable);
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Body<'a> {
