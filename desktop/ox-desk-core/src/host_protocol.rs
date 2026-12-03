@@ -970,6 +970,36 @@ fn approval_is_additive_to_the_notification_change() {
 
 #[cfg(test)]
 #[test]
+fn held_for_parent_is_additive_to_the_v1_ask() {
+    #[derive(Deserialize)]
+    struct LegacyAsk {
+        token: String,
+    }
+    let legacy = serde_json::json!({
+        "id": 1,
+        "token": "0a",
+        "thread": "t",
+        "turn": null,
+        "item": null,
+        "choice_details": [null, null],
+        "title": "Run command",
+        "detail": "cargo test",
+        "choices": ["Allow", "Decline"],
+        "questions": [],
+    });
+    let parsed: AskView = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!parsed.held_for_parent);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+    let mut held = parsed.clone();
+    held.held_for_parent = true;
+    let next = serde_json::to_value(&held).unwrap();
+    assert_eq!(next["held_for_parent"], true);
+    let LegacyAsk { token } = serde_json::from_value(next).unwrap();
+    assert_eq!(token, "0a");
+}
+
+#[cfg(test)]
+#[test]
 fn goal_reached_is_additive_to_the_v1_finished_notification() {
     #[derive(Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1009,36 +1039,6 @@ fn goal_reached_is_additive_to_the_v1_finished_notification() {
         (thread.as_str(), title.as_str(), event),
         ("t", "Example", NotificationKind::Finished)
     );
-}
-
-#[cfg(test)]
-#[test]
-fn held_for_parent_is_additive_to_the_v1_ask() {
-    #[derive(Deserialize)]
-    struct LegacyAsk {
-        token: String,
-    }
-    let legacy = serde_json::json!({
-        "id": 1,
-        "token": "0a",
-        "thread": "t",
-        "turn": null,
-        "item": null,
-        "choice_details": [null, null],
-        "title": "Run command",
-        "detail": "cargo test",
-        "choices": ["Allow", "Decline"],
-        "questions": [],
-    });
-    let parsed: AskView = serde_json::from_value(legacy.clone()).unwrap();
-    assert!(!parsed.held_for_parent);
-    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
-    let mut held = parsed.clone();
-    held.held_for_parent = true;
-    let next = serde_json::to_value(&held).unwrap();
-    assert_eq!(next["held_for_parent"], true);
-    let LegacyAsk { token } = serde_json::from_value(next).unwrap();
-    assert_eq!(token, "0a");
 }
 
 use std::io::{self, BufRead as _};
