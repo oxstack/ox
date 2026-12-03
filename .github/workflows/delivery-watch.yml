@@ -1,0 +1,80 @@
+name: Check delivery age
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  processing:
+    name: Recheck submitted TestFlight builds
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: apple-release
+    outputs:
+      verified_sha: ${{ steps.check.outputs.verified_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          APPLE_KEY_FILE="$(mktemp)"
+          export APPLE_KEY_FILE
+          trap 'rm -f "$APPLE_KEY_FILE"' EXIT
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_KEY_FILE"
+          unset APPLE_API_KEY_P8
+          python3 app/ci/delivery.py recheck
+
+  record:
+    name: Record confirmed TestFlight delivery
+    needs: processing
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.processing.outputs.verified_sha != '' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 app/ci/delivery.py advance testflight "$VERIFIED_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_SHA: ${{ needs.processing.outputs.verified_sha }}
+
+  age:
+    name: Check oldest outstanding change by channel
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    needs: [processing, record]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 app/ci/delivery.py age
+        env:
+          GH_TOKEN: ${{ github.token }}

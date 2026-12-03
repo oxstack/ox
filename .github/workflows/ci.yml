@@ -7,11 +7,11 @@ name: CI
 # A separate native matrix then builds the locked release binary on Linux
 # x86_64/ARM64 and macOS Intel/Apple silicon, runs it, and uploads one `ox`
 # archive, native updater binary, and checksums per platform. The matrix uses
-# the read-only token. On a pull request it builds Linux x86_64 only; the
-# other three platforms build for main, tags and manual runs, which are the
-# release builds. fmt, clippy, unit tests and the installer lint
-# run in the fast lane (fast.yml). Only the two publication jobs can write
-# Releases:
+# a read-only token. A scoped code PR builds the Linux x86_64 CLI. A full-ci
+# PR or code merge candidate builds all four. Main builds the release targets
+# when dev has outstanding changes. Stable tags and manual main runs also
+# build all four. fmt, clippy, unit tests and installer lint run in fast.yml.
+# The two release publication jobs write GitHub Releases.
 #   - release builds of main replace the rolling pre-release tagged `dev`, whose
 #     version is the latest stable release plus one patch, `-dev.<run number>`;
 #   - a pushed tag vMAJOR.MINOR.PATCH publishes that stable release.
@@ -21,8 +21,8 @@ on:
     tags: ["v*"]
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
-  # The merge queue tests main plus the queued pull requests with the same
-  # lanes a pull request gets, so a branch need not be brought up to date by
+  # The merge queue tests the full unsigned release matrix for integrated code
+  # and the docs lane for guides. A branch need not be brought up to date by
   # hand. `OX merge check` is the one required status for both.
   merge_group:
   workflow_dispatch:
@@ -54,6 +54,10 @@ env:
 jobs:
   version:
     name: Resolve the build version
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -67,7 +71,10 @@ jobs:
       focused: ${{ steps.scope.outputs.focused }}
       full: ${{ steps.scope.outputs.full }}
       mobile: ${{ steps.scope.outputs.mobile }}
-      docs_only: ${{ steps.scope.outputs.docs_only || steps.docs.outputs.docs_only }}
+      docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
+      dev_due: ${{ steps.delivery.outputs.dev_due }}
+      testflight_due: ${{ steps.delivery.outputs.testflight_due }}
+      android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
       REF: ${{ github.ref }}
@@ -77,7 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
           persist-credentials: false
       - name: Select tests for the proposed merge commit
         id: scope
@@ -89,22 +96,12 @@ jobs:
         run: |
           if [ -n "${SCOPE_BASE}" ]; then git fetch --no-tags --depth=1 origin "${SCOPE_BASE}"; fi
           python3 app/ci/pr_scope.py
-      # When everything since the released commit is documentation, the
-      # binaries would be the same, so this push builds and publishes nothing.
-      # The comparison starts at the released commit, not at the push before
-      # this one: a push cancels the build of the push before it, so code that
-      # was merged but never published must still be released by this run.
-      - name: Detect a documentation-only push to main
-        id: docs
+      - name: Select outstanding deliveries on main
+        id: delivery
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          set -euo pipefail
-          docs_only=false
-          released="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/dev" --jq .object.sha 2>/dev/null || true)"
-          if [ -n "${released}" ] && git fetch --no-tags --depth=1 origin "${released}"; then
-            docs_only="$(SCOPE_BASE="${released}" PYTHONPATH=app/ci python3 -c 'import os; from pr_scope import changed_paths, documentation_only; print(str(documentation_only(changed_paths(os.environ["SCOPE_BASE"]))).lower())')"
-          fi
-          echo "docs_only=${docs_only}" >> "${GITHUB_OUTPUT}"
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 app/ci/delivery.py plan --before "$BEFORE"
       # A guard against a mistaken tag, not a security boundary: who may create
       # v* tags is set by the repository's tag ruleset.
       - name: Require a release tag to point at a commit on main
@@ -157,13 +154,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           FULL: ${{ steps.scope.outputs.full }}
         run: |
-          # Pull requests build Linux x86_64 only, unless they carry the full-ci
-          # label, which asks for main's four platforms. GitHub's macOS arm64 pool
-          # is capacity-limited: twice in one day a PR job was never given a
-          # runner and was cancelled after 15 minutes ("not acquired by Runner
-          # of type hosted"), which turned the PR red for nothing. macOS builds
-          # run for main, tags and manual runs, and the nightly OX Desktop run
-          # builds the same ox binary on macos-26 inside its package.
+          # Scoped PRs build the CLI on Linux x86_64. The
+          # scope planner sets FULL for code candidates and explicit full-ci PRs.
+          # The release job below skips docs and main pushes without dev work.
           if { [ "${EVENT}" = pull_request ] || [ "${EVENT}" = merge_group ]; } && [ "${FULL}" != true ]; then
             echo 'platforms=[{"platform":"linux-x86_64","runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","file_type":"x86-64","macos_deployment_target":""}]' >> "${GITHUB_OUTPUT}"
           else
@@ -508,7 +501,7 @@ jobs:
           cargo test --locked --offline --test shared_gateway -- --ignored --nocapture
 
   release:
-    if: github.event_name != 'schedule' && needs.version.outputs.docs_only != 'true'
+    if: github.event_name != 'schedule' && needs.version.outputs.docs_only != 'true' && needs.version.outputs.dev_due != 'false'
     needs: version
     name: Release binaries (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -881,7 +874,7 @@ jobs:
     name: Build matching desktop packages
     needs: version
     if: >-
-      needs.version.outputs.docs_only != 'true' && (
+      needs.version.outputs.docs_only != 'true' && needs.version.outputs.dev_due != 'false' && (
       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       needs.version.outputs.packages == 'true')
@@ -900,14 +893,43 @@ jobs:
     name: Check and deliver OX Mobile
     needs: version
     if: >-
-      needs.version.outputs.mobile == 'true' ||
-      (github.ref == 'refs/heads/main' && needs.version.outputs.docs_only != 'true' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+      needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
+      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
+    with:
+      build_android: ${{ needs.version.outputs.android != 'false' }}
+      build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
+      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+
+  testflight-position:
+    name: Record TestFlight processing result
+    needs: mobile
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      contains(fromJSON('["VALID","INVALID","FAILED"]'), needs.mobile.outputs.processing)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 app/ci/delivery.py advance testflight "$GITHUB_SHA"
+        if: needs.mobile.outputs.processing == 'VALID'
+      - run: python3 app/ci/delivery.py reject "$GITHUB_SHA" "$RECEIPT_ID" "$STATE"
+        if: needs.mobile.outputs.processing == 'INVALID' || needs.mobile.outputs.processing == 'FAILED'
+        env:
+          RECEIPT_ID: ${{ needs.mobile.outputs.receipt_id }}
+          STATE: ${{ needs.mobile.outputs.processing }}
 
   # The publish jobs run for the first time on main or a tag. This runs their
-  # asset check on the artifacts of a full-ci pull request, which builds the
+  # asset check on full-ci PRs and integrated code candidates, which build the
   # same four platforms, so a renamed artifact or file is caught before merge.
   # It downloads and reads; it holds the read-only token and publishes nothing.
   release-assets:
@@ -968,9 +990,9 @@ jobs:
 
   publish-dev:
     name: Publish the rolling dev pre-release
-    # Every push to main, and a manual run on main to repair a missing release.
+    # Publish outstanding dev work on main. A manual main run can repair a release.
     if: >-
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/main' && needs.version.outputs.dev_due != 'false' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [version, fast, verify, release, start-signed-cli, desktop-release, native]
     runs-on: ubuntu-24.04
@@ -990,6 +1012,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Replace the dev pre-release
@@ -1058,8 +1081,15 @@ jobs:
           # prone part, and a draft is invisible, so the public dev release is
           # untouched until every asset is in place.
           staging="dev-staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          releases="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq '.[] | [.id, .draft, .tag_name] | @tsv')"
+          # Ordering by creation includes drafts that have no publication date.
+          releases="$(gh api --paginate graphql -f owner="${repo%/*}" -f name="${repo#*/}" \
+            -f query='query($owner:String!,$name:String!,$endCursor:String){
+              repository(owner:$owner,name:$name){
+                releases(first:100,after:$endCursor,orderBy:{field:CREATED_AT,direction:DESC}){
+                  nodes{databaseId isDraft tagName} pageInfo{hasNextPage endCursor}
+                }
+              }
+            }' --jq '.data.repository.releases.nodes[] | [.databaseId, .isDraft, .tagName] | @tsv')"
           # Remove drafts left behind by a failed or cancelled earlier run.
           while IFS=$'\t' read -r id draft tag; do
             if [ "${draft}" = "true" ] && [[ "${tag}" == dev-staging-* ]]; then
@@ -1068,12 +1098,7 @@ jobs:
           done <<< "${releases}"
           gh release create "${staging}" --repo "${repo}" --draft --prerelease \
             --target "${GITHUB_SHA}" --title "ox ${VERSION} (dev)" --notes-file "${notes}" "${files[@]}"
-          staged_id="$(gh api --paginate "repos/${repo}/releases?per_page=100" \
-            --jq ".[] | select(.draft and .tag_name == \"${staging}\") | .id")"
-          if [[ ! "${staged_id}" =~ ^[0-9]+$ ]]; then
-            echo "::error::could not find the staged draft release ${staging}"
-            exit 1
-          fi
+          staged_id="$(app/ci/staged-release-id.sh "${staging}" "${GITHUB_SHA}" "${#files[@]}")"
 
           # The swap: three quick API calls. If it stops half-way, the staged
           # draft is cleaned up and the swap is redone by the next run or by
@@ -1125,6 +1150,10 @@ jobs:
             sleep 10
           done
           test "${installed}" = "ox ${VERSION}"
+
+      - name: Record the publicly installed dev version
+        if: steps.publish.outputs.published == 'true'
+        run: python3 app/ci/delivery.py advance dev "$GITHUB_SHA"
 
   publish:
     name: Publish a tagged release

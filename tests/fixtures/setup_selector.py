@@ -121,6 +121,11 @@ fi
             "OPENROUTER_API_KEY": "dummy-fixture-credential",
             "ANTHROPIC_API_KEY": "dummy-anthropic-credential",
             "ALIBABA_API_KEY": "dummy-alibaba-credential",
+            # Launching an explicit model prewarms its HTTPS connection. Keep
+            # provider DNS out of this terminal fixture and allow its local servers.
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "NO_PROXY": "127.0.0.1,localhost",
         }
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
