@@ -10,6 +10,7 @@ use ox_desk_core::host_protocol::{Cursor, NotificationKind, Scope};
 use std::{
     collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,6 +33,7 @@ struct StoredSettings {
     goal: bool,
     titles: bool,
     details: bool,
+    actions: bool,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -45,6 +47,7 @@ pub(crate) struct Settings {
     pub goal: bool,
     pub titles: bool,
     pub details: bool,
+    pub actions: bool,
 }
 impl From<StoredSettings> for Settings {
     fn from(saved: StoredSettings) -> Self {
@@ -59,6 +62,7 @@ impl From<StoredSettings> for Settings {
             goal: saved.goal,
             titles: saved.titles,
             details: saved.details,
+            actions: saved.actions,
         }
     }
 }
@@ -86,6 +90,7 @@ impl From<Settings> for StoredSettings {
             goal: settings.goal,
             titles: settings.titles,
             details: settings.details,
+            actions: settings.actions,
         }
     }
 }
@@ -175,6 +180,89 @@ mod tests {
         assert!(!restored.enabled);
         assert!(!restored.selected(NotificationKind::Question));
         assert!(restored.selected(NotificationKind::Approval));
+    }
+
+    fn flags(settings: Settings) -> [bool; 9] {
+        [
+            settings.enabled,
+            settings.approval,
+            settings.question,
+            settings.finished,
+            settings.failed,
+            settings.goal,
+            settings.titles,
+            settings.details,
+            settings.actions,
+        ]
+    }
+
+    #[test]
+    fn every_saved_value_comes_back_exactly_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        for bits in 0..(1u16 << 9) {
+            let bit = |n: u16| bits & (1 << n) != 0;
+            let saved = Settings {
+                enabled: bit(0),
+                approval: bit(1),
+                question: bit(2),
+                finished: bit(3),
+                failed: bit(4),
+                goal: bit(5),
+                titles: bit(6),
+                details: bit(7),
+                actions: bit(8),
+            };
+            crate::workspace_state::write_json(&path, &saved).unwrap();
+            assert_eq!(flags(load_at(&path)), flags(saved), "bits {bits:09b}");
+        }
+    }
+
+    #[test]
+    fn files_written_before_details_and_actions_keep_their_meaning() {
+        let before: Settings = serde_json::from_str(
+            r#"{"events":"attention","enabled":true,"approval":true,"question":true,"finished":false,"failed":true,"goal":true,"titles":true}"#,
+        )
+        .unwrap();
+        assert!(before.enabled && before.goal && before.titles);
+        assert!(!before.details && !before.actions);
+        assert!(!before.selected(NotificationKind::Finished));
+        let oldest: Settings = serde_json::from_str(r#"{"events":"off"}"#).unwrap();
+        assert!(!oldest.enabled && !oldest.titles && !oldest.details && !oldest.actions);
+    }
+
+    #[test]
+    fn a_missing_settings_file_means_defaults_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        assert_eq!(flags(load_at(&path)), flags(Settings::default()));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_invalid_settings_file_is_kept_aside_before_defaults_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let written = br#"{"titles": tru"#;
+        std::fs::write(&path, written).unwrap();
+        assert_eq!(flags(load_at(&path)), flags(Settings::default()));
+        assert!(!path.exists(), "the next save must not overwrite the file");
+        let kept = dir.path().join("notifications.json.invalid");
+        assert_eq!(std::fs::read(kept).unwrap(), written);
+    }
+
+    #[test]
+    fn a_valid_settings_file_loads_what_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.json");
+        let saved = Settings {
+            details: true,
+            actions: true,
+            ..Settings::default()
+        };
+        crate::workspace_state::write_json(&path, &saved).unwrap();
+        assert_eq!(flags(load_at(&path)), flags(saved));
+        assert!(path.exists());
     }
 
     #[test]
@@ -342,10 +430,33 @@ pub(super) fn remove_unpaired(cx: &mut App) {
     });
 }
 pub(crate) fn init(cx: &mut App) {
-    cx.set_global(
-        crate::workspace_state::read_preference::<Settings>("notifications.json")
-            .unwrap_or_default(),
-    );
+    let settings = ox_desk_core::desktop_behavior::directory()
+        .map_or_else(Settings::default, |dir| {
+            load_at(&dir.join("notifications.json"))
+        });
+    cx.set_global(settings);
+}
+
+/// The settings saved at `path`. A missing file means the defaults. A file that
+/// exists but cannot be read or parsed is renamed to `<path>.invalid` before the
+/// defaults are used, so the next save cannot overwrite what the user wrote.
+fn load_at(path: &Path) -> Settings {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(settings) => return settings,
+            Err(_) => set_aside(path),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => set_aside(path),
+    }
+    Settings::default()
+}
+
+fn set_aside(path: &Path) {
+    let mut invalid = path.as_os_str().to_owned();
+    invalid.push(".invalid");
+    // Best effort: when the rename fails the file stays where it was.
+    let _ = std::fs::rename(path, invalid);
 }
 pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
     let workspace = cx.weak_entity();
