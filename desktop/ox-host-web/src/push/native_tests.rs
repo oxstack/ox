@@ -824,10 +824,11 @@ fn a_finished_or_failed_session_is_a_native_event_that_nothing_answers() {
     for event in &native {
         assert!(event.done.is_none());
         assert!(event.live());
+        assert_eq!(event.session.as_deref(), Some("t"));
         assert!(EventRef::new(&event.reference).is_ok());
-        // The reference is random, never the thread or the title.
+        // Validate the canonical opaque format. Short substrings of a title
+        // can occur by chance in a random base64url reference.
         assert!(session_alert::reference_suffix(&event.reference).is_some());
-        assert!(!event.reference.contains("Fix"));
     }
     // The same thread at another feed position is another event.
     assert_ne!(native[0].reference, native[2].reference);
