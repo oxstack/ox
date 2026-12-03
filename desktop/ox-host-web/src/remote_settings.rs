@@ -91,6 +91,10 @@ enum DeviceAction {
     NativeFcmSessionAlerts {
         enabled: Option<bool>,
     },
+    /// Read or change the authenticated phone's notification-action opt-in.
+    NativePushApprovalActions {
+        enabled: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -262,6 +266,13 @@ pub(super) async fn settings(
                         }
                     })?
                 )),
+                DeviceAction::NativePushApprovalActions { enabled } => {
+                    let enabled = state
+                        .approval_actions(&id, *enabled)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                        .ok_or(DENY)?;
+                    Some(json!({ "enabled": enabled }))
+                }
                 DeviceAction::HostModePolicy { set, before } => {
                     let policy = match (set, before) {
                         (Some(set), Some(before)) => state.save_mode_policy(*set, *before),
@@ -1094,6 +1105,53 @@ mod lookup_tests {
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
         settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+    }
+
+    #[tokio::test]
+    async fn approval_action_opt_in_requires_the_phones_signed_request() {
+        use crate::admin::DeviceClass;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("missing.sock"));
+        let phone_key = SigningKey::random(&mut OsRng);
+        let desktop_key = SigningKey::random(&mut OsRng);
+        let ((phone, phone_cookie), (desktop, desktop_cookie)) = {
+            let mut state = app.state.lock().unwrap();
+            (
+                pair(&mut state, &phone_key, "Phone", DeviceClass::Phone),
+                pair(&mut state, &desktop_key, "Desktop", DeviceClass::Desktop),
+            )
+        };
+        let read = r#"{"action":"native_push_approval_actions"}"#;
+        let enable = r#"{"action":"native_push_approval_actions","enabled":true}"#;
+        let mut tampered = signed(&app, &phone, &phone_key, read);
+        tampered.request = enable.to_owned().into();
+        assert_eq!(
+            call(app.clone(), &phone_cookie, tampered)
+                .await
+                .unwrap_err(),
+            DENY
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                &desktop_cookie,
+                signed(&app, &desktop, &desktop_key, enable)
+            )
+            .await
+            .unwrap_err(),
+            DENY
+        );
+        for (request, enabled) in [(read, false), (enable, true), (read, true)] {
+            let reply = call(
+                app.clone(),
+                &phone_cookie,
+                signed(&app, &phone, &phone_key, request),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.0, json!({ "enabled": enabled }));
+        }
     }
 
     #[tokio::test]

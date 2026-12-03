@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from browser import Forward, ThreadedTCP, admin, managed_server, wait
+from tailnet_fixture import Forward, ThreadedTCP, admin, managed_server, wait
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from host_fixture import session_host
 
@@ -30,6 +30,15 @@ def certificate(root, hostname="studio.fixture.ts.net"):
                                      "extendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
             "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "server.pem")
+
+
+def local_environment(home, package):
+    env = dict(HOME=str(home), CODEX_HOME=str(home / ".codex"), SHELL="/bin/sh",
+               PATH=str(package), CLAUDE_CONFIG_DIR=str(home / ".claude"))
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[name] = env[name.lower()] = "http://127.0.0.1:1"
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    return env
 
 
 def parent_inventory(env, project, host_id):
@@ -51,6 +60,55 @@ def parent_inventory(env, project, host_id):
             row, = reply["result"]["hosts"]
             assert row["host"]["id"] == host_id
             assert row["parent_host"] and row["has_project"] and row["status"] == "online"
+
+
+def approve_continuity(host_state, root, env, harness, thread, project, route, stack):
+    """Allow exactly this thread's pending stock prompt from a signed native client."""
+    state_dir = Path(host_state)
+    root = Path(root)
+    if not state_dir.is_dir() or not thread:
+        raise AssertionError("Expected a running disposable session host and an exact thread")
+    wait(lambda: (state_dir / "remote-admin.sock").exists())
+    if admin(state_dir, {"type": "status"})["devices"]:
+        raise AssertionError("Expected a fresh disposable remote state")
+    root.mkdir(parents=True, exist_ok=True)
+    public = ThreadedTCP(("127.0.0.1", 0), Forward)
+    port = public.server_address[1]
+    origin = f"https://studio.fixture.ts.net:{port}"
+    public.backend = admin(state_dir, {"type": "enable", "origin": origin, "port": 0})["port"]
+    stack.callback(admin, state_dir, {"type": "disable"})
+
+    def revoke():
+        for device in admin(state_dir, {"type": "status"})["devices"]:
+            admin(state_dir, {"type": "revoke", "id": device["id"]})
+
+    stack.callback(revoke)
+    invitation = admin(state_dir, {"type": "pair", "login": "phone@example.test"})["pairing"]
+    (root / "code").write_text(invitation["short_code"])
+    (root / "host-id").write_text((state_dir / "host-id").read_text())
+    (root / "scope.json").write_text(
+        json.dumps({"thread": thread, "project": str(project), "route": route})
+    )
+    certificate(root)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.num_tickets = 0
+    tls.load_cert_chain(root / "server.pem", root / "server.key")
+    public.socket = tls.wrap_socket(public.socket, server_side=True)
+    managed_server(stack, public)
+    subprocess.run(
+        [harness, "--exact", "client::fixture::native_continuity_approval", "--ignored"],
+        check=True,
+        timeout=180,
+        env=dict(
+            env,
+            OX_TEST_NATIVE_DIR=str(root),
+            OX_TEST_LOOPBACK=f"127.0.0.1:{port}",
+            OX_TEST_ORIGIN=origin,
+        ),
+    )
+    assert not admin(state_dir, {"type": "status"})["devices"], (
+        "native approval fixture did not revoke its device"
+    )
 
 
 def run(host, cli, harness, stock=None):
@@ -77,11 +135,7 @@ def run(host, cli, harness, stock=None):
         else:
             package.mkdir()
             home.mkdir()
-            env = dict(HOME=str(home), CODEX_HOME=str(home / ".codex"), SHELL="/bin/sh",
-                       PATH=str(package), CLAUDE_CONFIG_DIR=str(home / ".claude"))
-            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-                env[name] = env[name.lower()] = "http://127.0.0.1:1"
-            env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+            env = local_environment(home, package)
         # The host locates the settings helper beside its own binary.
         for src, name in [(host, "ox-host"), (cli, "ox")]:
             shutil.copy2(src, package / name)
@@ -128,11 +182,67 @@ def run(host, cli, harness, stock=None):
               "remote PTY review and exit, device revocation", flush=True)
 
 
+def check_pairing_restart(previous_host, host, cli, harness):
+    with tempfile.TemporaryDirectory(prefix="ox-native-restart-") as tmp, ExitStack() as stack:
+        root = Path(tmp)
+        home, package = root / "home", root / "bin"
+        home.mkdir()
+        package.mkdir()
+        executable = package / "ox-host"
+        shutil.copy2(previous_host, executable)
+        shutil.copy2(cli, package / "ox")
+        env = local_environment(home, package)
+        env.update(XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(home / "config"),
+                   XDG_DATA_HOME=str(home / "data"), OX_NO_BACKGROUND_UPDATE="1")
+        certificate(root)
+        public = ThreadedTCP(("127.0.0.1", 0), Forward)
+        port = public.server_address[1]
+        origin = f"https://studio.fixture.ts.net:{port}"
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.num_tickets = 0
+        tls.load_cert_chain(root / "server.pem", root / "server.key")
+        public.socket = tls.wrap_socket(public.socket, server_side=True)
+        managed_server(stack, public)
+
+        def native(phase):
+            subprocess.run(
+                [harness, "--exact", "client::fixture::native_pairing_restart", "--ignored"],
+                check=True, timeout=60,
+                env=dict(env, OX_TEST_NATIVE_DIR=tmp, OX_TEST_ORIGIN=origin,
+                         OX_TEST_LOOPBACK=f"127.0.0.1:{port}", OX_TEST_NATIVE_RESTART_PHASE=phase),
+            )
+
+        with session_host(executable, root, env):
+            state = Path(env["OX_HOST_STATE_DIR"])
+            wait(lambda: admin(state, {"type": "status"}))
+            public.backend = admin(state, {"type": "enable", "origin": origin, "port": 0})["port"]
+            invitation = admin(state, {"type": "pair", "login": "phone@example.test",
+                                       "terminal": True})["pairing"]
+            (root / "code").write_text(invitation["short_code"])
+            (root / "host-id").write_text((state / "host-id").read_text())
+            native("pair")
+            device, = admin(state, {"type": "status"})["devices"]
+        (root / "code").unlink()
+
+        shutil.copy2(host, executable)
+        with session_host(executable, root, env):
+            status = wait(lambda: admin(state, {"type": "status"}))
+            assert status["enabled"] and status["origin"] == origin, status
+            assert [row["id"] for row in status["devices"]] == [device["id"]]
+            public.backend = status["port"]
+            native("reconnect")
+            assert not admin(state, {"type": "status"})["devices"]
+        print("PASS signed native pairing reopened after host restart and could revoke itself", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ["host", "cli", "harness"]:
         parser.add_argument(name, type=Path)
     parser.add_argument("--stock", nargs=2, type=Path, metavar=("CODEX", "CLAUDE"))
+    parser.add_argument("--previous-host", type=Path,
+                        help="start the restart check with this older host binary")
     args = parser.parse_args()
-    run(args.host.resolve(), args.cli.resolve(), args.harness.resolve(),
-        [path.resolve() for path in args.stock] if args.stock else None)
+    host, cli, harness = (path.resolve() for path in (args.host, args.cli, args.harness))
+    run(host, cli, harness, [path.resolve() for path in args.stock] if args.stock else None)
+    check_pairing_restart((args.previous_host or host).resolve(), host, cli, harness)

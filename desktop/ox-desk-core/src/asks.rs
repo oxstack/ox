@@ -81,12 +81,75 @@ fn multi_select_adds_and_removes_choices_in_the_existing_answer_format() {
     assert_eq!(toggle_choice(&answer, "Single", false), "Single");
 }
 
+#[cfg(test)]
+#[test]
+fn a_lock_screen_pair_needs_two_distinct_existing_decisions_and_no_questions() {
+    let pair = LockScreenDecisions {
+        allow_once: 0,
+        deny: 1,
+    };
+    assert_eq!(pair.validate(2, 0), Some(pair));
+    assert_eq!(
+        LockScreenDecisions {
+            allow_once: 1,
+            deny: 0,
+        }
+        .validate(2, 0)
+        .map(|p| (p.allow_once, p.deny)),
+        Some((1, 0))
+    );
+    assert_eq!(pair.validate(1, 0), None, "deny index is out of bounds");
+    assert_eq!(
+        pair.validate(3, 0),
+        None,
+        "a third choice makes the ask ineligible, even for indices 0 and 1"
+    );
+    assert_eq!(
+        LockScreenDecisions {
+            allow_once: 1,
+            deny: 1,
+        }
+        .validate(2, 0),
+        None,
+        "the pair must name distinct decisions"
+    );
+    assert_eq!(
+        pair.validate(2, 1),
+        None,
+        "questions have no lock-screen pair"
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CommandApproval {
     pub command: String,
     pub cwd: Option<std::path::PathBuf>,
     pub decline: usize,
+}
+
+/// Exact decision indices a lock-screen approval action may send: the one that
+/// allows this action once and the one that denies it. The host sets this only
+/// when the runtime offered exactly those two machine decisions and no other
+/// choice, and never by reading their labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LockScreenDecisions {
+    pub allow_once: usize,
+    pub deny: usize,
+}
+
+impl LockScreenDecisions {
+    /// The pair stands only when the ask offers exactly those two decisions,
+    /// they are distinct and in bounds, and there are no questions to answer.
+    pub fn validate(self, decisions: usize, questions: usize) -> Option<Self> {
+        (decisions == 2
+            && questions == 0
+            && self.allow_once != self.deny
+            && self.allow_once < decisions
+            && self.deny < decisions)
+            .then_some(self)
+    }
 }
 
 #[derive(Debug)]
@@ -100,6 +163,8 @@ pub struct Ask {
     pub detail: String,
     pub questions: Vec<Question>,
     pub(crate) decisions: Vec<Decision>,
+    /// The exact stock allow-once/deny pair the host proved, if any.
+    pub(crate) lock_screen: Option<LockScreenDecisions>,
 }
 /// Request-id prefix of the approval the host raises for a worker that waits
 /// for YOLO acceptance on its parent session (see the host's yolo module).
@@ -108,6 +173,12 @@ pub const YOLO_REQUEST_PREFIX: &str = "ox-yolo-";
 impl Ask {
     pub fn decisions(&self) -> &[Decision] {
         &self.decisions
+    }
+    /// The exact allow-once/deny pair a lock-screen action may send, when the
+    /// host proved it and it still matches this ask's decisions and questions.
+    pub fn lock_screen(&self) -> Option<LockScreenDecisions> {
+        self.lock_screen
+            .and_then(|pair| pair.validate(self.decisions.len(), self.questions.len()))
     }
     /// Whether this approval is a worker waiting for YOLO acceptance.
     pub fn waits_for_yolo(&self) -> bool {
