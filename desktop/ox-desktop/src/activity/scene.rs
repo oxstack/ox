@@ -17,6 +17,9 @@ pub enum Scene {
     Web,
     Tool,
     Worker,
+    Memory,
+    Review,
+    Shipping,
     Waiting,
     Done,
     GameOver,
@@ -39,7 +42,7 @@ pub enum Ink {
 
 impl Scene {
     #[cfg(test)]
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::Loading,
         Self::Thinking,
         Self::Typing,
@@ -50,6 +53,9 @@ impl Scene {
         Self::Web,
         Self::Tool,
         Self::Worker,
+        Self::Memory,
+        Self::Review,
+        Self::Shipping,
         Self::Waiting,
         Self::Done,
         Self::GameOver,
@@ -69,6 +75,9 @@ impl Scene {
             Self::Web => "Searching the web",
             Self::Tool => "Using a tool",
             Self::Worker => "Delegating to a worker",
+            Self::Memory => "Checking OX Memory",
+            Self::Review => "Asking Antigravity",
+            Self::Shipping => "Shipping to GitHub",
             Self::Waiting => "Waiting for you · INSERT COIN",
             Self::Done => "Done · HIGH SCORE",
             Self::GameOver => "GAME OVER · turn failed",
@@ -96,7 +105,7 @@ impl Scene {
     pub fn key_frame(self) -> u8 {
         match self {
             Self::Building | Self::Testing | Self::Web | Self::Worker => 7,
-            Self::Thinking => 4,
+            Self::Thinking | Self::Memory | Self::Review | Self::Shipping => 4,
             _ => 0,
         }
     }
@@ -123,9 +132,17 @@ impl Scene {
     }
 }
 
-/// Claude and Codex tool names. Anything unknown is the generic tool scene.
+/// Claude, Codex, and OX MCP tool names. Anything unknown is the generic tool scene.
 pub fn for_tool(tool: &str) -> Scene {
-    match tool.to_ascii_lowercase().as_str() {
+    let lower = tool.to_ascii_lowercase();
+    let bare = lower
+        .rsplit("__")
+        .next()
+        .unwrap_or(&lower)
+        .rsplit([':', '/'])
+        .next()
+        .unwrap_or(&lower);
+    match bare {
         "read" | "glob" | "grep" | "ls" | "notebookread" | "read_file" | "list_dir" | "view" => {
             Scene::Reading
         }
@@ -136,7 +153,13 @@ pub fn for_tool(tool: &str) -> Scene {
             Scene::Terminal
         }
         "websearch" | "webfetch" | "web_search" | "web_fetch" => Scene::Web,
-        "task" | "agent" | "workflow" | "spawn_agent" => Scene::Worker,
+        "task" | "agent" | "workflow" | "spawn_agent" | "start_ox_worker" | "list_ox_workers"
+        | "steer_ox_worker" | "ox_worker_status" | "answer_ox_worker" | "cancel_ox_worker"
+        | "list_ox_models" | "ask_ox_model" => Scene::Worker,
+        "recall_ox_memory" | "save_ox_memory" | "forget_ox_memory" | "ox_memory" => Scene::Memory,
+        "ask_ox_antigravity" | "ask_antigravity" | "consult_antigravity" | "antigravity_review" => {
+            Scene::Review
+        }
         _ => Scene::Tool,
     }
 }
@@ -160,6 +183,19 @@ pub fn for_command(command: &str) -> Scene {
     });
     if runs_tests {
         return Scene::Testing;
+    }
+    let ships_code = words.iter().enumerate().any(|(i, word)| {
+        let next = words.get(i + 1).copied().unwrap_or_default();
+        let after = words.get(i + 2).copied().unwrap_or_default();
+        (*word == "git" && next == "push")
+            || (*word == "gh" && next == "pr" && matches!(after, "create" | "merge"))
+    });
+    if ships_code {
+        return Scene::Shipping;
+    }
+    let checks_memory = words.windows(2).any(|pair| pair == ["ox", "memory"]);
+    if checks_memory {
+        return Scene::Memory;
     }
     // Codex wraps commands as `bash -lc "…"`: skip the shell and its flags.
     // A leading `cd dir`, flags and `KEY=value` words are not the program either.
@@ -192,7 +228,8 @@ pub fn seed(thread: &str, turn: &str) -> u64 {
         })
 }
 
-pub const THINKING_VARIANTS: u64 = 4;
+pub const THINKING_VARIANTS: u64 = 5;
+pub const BONUS_KINDS: u8 = 3;
 const VARIANT_SECONDS: u64 = 12;
 
 /// Which thinking sprite to show: the turn picks the first, the clock moves on every 12 s.
@@ -274,7 +311,7 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
                 }
             }
             // The ox ponders: dots rise to a question mark.
-            _ => {
+            3 => {
                 face(r, 2, 4);
                 if b >= 1 {
                     r(10, 6, 1, 1, Fg);
@@ -289,6 +326,36 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
                     r(15, 4, 1, 2, ink);
                     r(15, 7, 1, 1, ink);
                 }
+            }
+            // Breakout: paddle bounces a ball into arcade bricks.
+            _ => {
+                const BALL: [(i32, i32); 8] = [
+                    (5, 8),
+                    (7, 6),
+                    (9, 4),
+                    (11, 3),
+                    (13, 5),
+                    (14, 7),
+                    (11, 8),
+                    (8, 7),
+                ];
+                let (bx, by) = BALL[b as usize];
+                for col in 0..4 {
+                    let hit = b >= 3 && col == 2;
+                    if !hit {
+                        r(
+                            2 + col * 4,
+                            1,
+                            3,
+                            1,
+                            if col % 2 == 0 { Accent } else { Success },
+                        );
+                    }
+                    r(3 + col * 4, 3, 2, 1, Line);
+                }
+                let paddle = (bx - 2).clamp(2, 14);
+                r(paddle, 9, 4, 1, Fg);
+                r(bx, by, 1, 1, Warning);
             }
         },
         Scene::Typing | Scene::Tool => {
@@ -400,6 +467,66 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
                 }
             }
         }
+        // A retro cassette tape spins both reels while recalling memory.
+        Scene::Memory => {
+            r(2, 1, 16, 9, Accent);
+            r(3, 2, 14, 5, Panel);
+            r(5, 8, 10, 2, Panel);
+            r(6, 9, 2, 1, Line);
+            r(12, 9, 2, 1, Line);
+            for cx in [6, 13] {
+                r(cx - 1, 3, 3, 3, Line);
+                r(cx, 4, 1, 1, Panel);
+                let (sx, sy) = match b % 4 {
+                    0 => (cx, 3),
+                    1 => (cx + 1, 4),
+                    2 => (cx, 5),
+                    _ => (cx - 1, 4),
+                };
+                r(sx, sy, 1, 1, Warning);
+            }
+            r(9, 4, 2, 1, Fg);
+        }
+        // A hovering prism scans a blueprint sheet during an Antigravity review.
+        Scene::Review => {
+            let hover = i32::from(matches!(b, 2 | 3 | 6 | 7));
+            r(9, hover, 2, 1, Fg);
+            r(8, 1 + hover, 4, 1, Accent);
+            r(7, 2 + hover, 6, 1, Accent);
+            r(9, 2 + hover, 2, 1, Warning);
+            r(8, 3 + hover, 4, 1, Accent);
+            r(9, 4 + hover, 2, 1, Fg);
+            // Blueprint sheet below with a sweeping highlight line.
+            r(4, 7, 12, 4, Panel);
+            r(4, 7, 12, 1, Line);
+            r(4, 10, 12, 1, Line);
+            r(6 + (b % 4) * 2, 8, 2, 1, Warning);
+            r(6, 9, 8, 1, Accent);
+        }
+        // An 8-bit pixel rocket lifts off with flickering exhaust sparks.
+        Scene::Shipping => {
+            let lift = if b < 4 { 3 - b } else { 0 };
+            let top = lift;
+            r(9, top, 2, 1, Fg);
+            r(8, top + 1, 4, 4, Fg);
+            r(9, top + 2, 2, 1, Accent);
+            r(7, top + 3, 1, 2, Accent);
+            r(12, top + 3, 1, 2, Accent);
+            if top + 5 < GRID.1 {
+                let flame_h = (GRID.1 - (top + 5)).min(2 + b % 2);
+                r(
+                    9,
+                    top + 5,
+                    2,
+                    flame_h,
+                    if b % 2 == 0 { Warning } else { Error },
+                );
+            }
+            // Twinkling stars.
+            r(2, (b + 1) % 9, 1, 1, Line);
+            r(16, (b + 5) % 9, 1, 1, if b % 2 == 0 { Fg } else { Line });
+            r(4, (b + 6) % 9, 1, 1, Warning);
+        }
         // PLAYER 1 blinks while a coin hangs over the slot.
         Scene::Waiting => {
             if b % 2 == 0 {
@@ -461,6 +588,75 @@ pub fn draw(scene: Scene, variant: u8, frame: u8, r: &mut impl FnMut(i32, i32, i
     }
 }
 
+/// Tap easter eggs cycled when clicking the live arcade sprite.
+pub fn draw_bonus(kind: u8, frame: u8, r: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
+    use Ink::*;
+    let b = i32::from(frame % 8);
+    match kind % BONUS_KINDS {
+        // 0: Classic hovering arcade saucer dropping a laser shot.
+        0 => {
+            let lift = i32::from((2..6).contains(&(frame % 8)));
+            r(8, 1 + lift, 4, 1, Fg);
+            r(6, 2 + lift, 8, 2, Accent);
+            r(3, 4 + lift, 14, 2, Fg);
+            r(5, 6 + lift, 10, 1, Accent);
+            for i in 0..3 {
+                r(
+                    6 + i * 3,
+                    5 + lift,
+                    1,
+                    1,
+                    if (b / 2) % 3 == i { Warning } else { Line },
+                );
+            }
+            r(7 + b % 6, 8, 1, 2, Warning);
+        }
+        // 1: Hungry mini Pac-Ox chomping glowing pellets across the cabinet.
+        1 => {
+            let ox_x = 1 + b * 2;
+            let body_w = (GRID.0 - ox_x).min(5);
+            if body_w >= 3 {
+                r(ox_x, 4, body_w, 4, Accent);
+                r(ox_x, 3, 1, 1, Fg);
+                r(ox_x + 2, 3, 1, 1, Fg);
+                if b % 2 == 0 && ox_x + 4 < GRID.0 {
+                    // Open mouth chomp.
+                    r(ox_x + 3, 5, 2, 2, Panel);
+                }
+                r(ox_x + 1, 5, 1, 1, OnAccent);
+            }
+            for dot_x in [5, 9, 13, 17] {
+                if dot_x > ox_x + 3 {
+                    r(dot_x, 5, 2, 2, Warning);
+                }
+            }
+            r(0, 9, GRID.0, 1, Line);
+        }
+        // 2: Rising 1UP badge with 8-bit fireworks sparks.
+        _ => {
+            let y = (5 - b / 2).max(2);
+            // "1"
+            r(3, y, 1, 5, Success);
+            r(2, y + 1, 1, 1, Success);
+            // "U"
+            r(6, y, 1, 5, Success);
+            r(9, y, 1, 5, Success);
+            r(7, y + 4, 2, 1, Success);
+            // "P"
+            r(12, y, 1, 5, Success);
+            r(13, y, 2, 1, Success);
+            r(15, y + 1, 1, 1, Success);
+            r(13, y + 2, 2, 1, Success);
+            // Twinkling firework bursts around the badge.
+            let spark = if b % 2 == 0 { Warning } else { Accent };
+            r(1, (y + 3).min(9), 1, 1, spark);
+            r(17, y.saturating_sub(1), 1, 1, spark);
+            r(18, (y + 2).min(9), 1, 1, Fg);
+            r(10, y.saturating_sub(2), 1, 1, Warning);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +688,12 @@ mod tests {
             ("WebFetch", Scene::Web),
             ("web_search", Scene::Web),
             ("Workflow", Scene::Worker),
+            ("start_ox_worker", Scene::Worker),
+            ("mcp__ox_workers__steer_ox_worker", Scene::Worker),
+            ("recall_ox_memory", Scene::Memory),
+            ("mcp__ox_workers__save_ox_memory", Scene::Memory),
+            ("ask_ox_antigravity", Scene::Review),
+            ("mcp__ox_workers__ask_ox_antigravity", Scene::Review),
             ("SomethingNew", Scene::Tool),
         ] {
             assert_eq!(Scene::for_item(Some(&tool(name))), scene, "{name}");
@@ -516,6 +718,9 @@ mod tests {
             ("make test", Scene::Testing),
             ("just test", Scene::Testing),
             ("curl -s https://example.com", Scene::Web),
+            ("git push origin main", Scene::Shipping),
+            ("gh pr create --fill", Scene::Shipping),
+            ("ox memory brief", Scene::Memory),
             ("", Scene::Terminal),
         ] {
             assert_eq!(
@@ -576,10 +781,15 @@ mod tests {
         // Stable inside a window, different in the next, and every variant comes round.
         assert_eq!(thinking_variant(a, 0), thinking_variant(a, 11));
         assert_ne!(thinking_variant(a, 11), thinking_variant(a, 12));
-        let mut seen: Vec<u8> = (0..4).map(|i| thinking_variant(a, i * 12)).collect();
+        let mut seen: Vec<u8> = (0..THINKING_VARIANTS)
+            .map(|i| thinking_variant(a, i * 12))
+            .collect();
         seen.sort_unstable();
-        assert_eq!(seen, [0, 1, 2, 3]);
-        assert_eq!(thinking_variant(a, 0), thinking_variant(a, 48));
+        assert_eq!(seen, (0..THINKING_VARIANTS as u8).collect::<Vec<_>>());
+        assert_eq!(
+            thinking_variant(a, 0),
+            thinking_variant(a, THINKING_VARIANTS * 12)
+        );
     }
 
     #[test]
@@ -607,6 +817,19 @@ mod tests {
             }
             assert!(scene.key_frame() < 8);
             assert!(!scene.label().is_empty());
+        }
+        for kind in 0..BONUS_KINDS {
+            for frame in 0..8 {
+                let mut count = 0;
+                draw_bonus(kind, frame, &mut |x, y, w, h, _| {
+                    count += 1;
+                    assert!(
+                        x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= GRID.0 && y + h <= GRID.1,
+                        "bonus {kind} frame {frame}: {x},{y} {w}x{h}"
+                    );
+                });
+                assert!(count > 0 && count <= 40, "bonus {kind} draws {count} rects");
+            }
         }
     }
 
