@@ -183,6 +183,8 @@ impl Store {
                 detail: a.detail.clone(),
                 choices: a.decisions().iter().map(|v| v.label.clone()).collect(),
                 questions: a.questions.clone(),
+                // Core does not know workers; the host decorates a held row.
+                held_for_parent: false,
                 lock_screen: a.lock_screen(),
             })
             .collect()
@@ -1198,6 +1200,7 @@ mod session_change_tests {
             choices: vec![],
             questions: vec![],
             lock_screen: None,
+            held_for_parent: false,
         };
         assert_eq!(approval_detail(&ask), "Run command: cargo test --locked");
         ask.command = None;

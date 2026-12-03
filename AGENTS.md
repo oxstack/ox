@@ -286,7 +286,8 @@ you call it done.
   the merge gate makes a requested pull request a draft and ready again.
 - **Tests that share a binary share a process.** A test that depends on a
   file descriptor being closed can be broken by a sibling test that spawns a
-  child at the same moment.
+  child at the same moment. Explicitly unlock an installer guard on drop. A
+  child between fork and exec can keep the lock alive through its inherited descriptor.
 - **A test that writes a script and runs it can get "Text file busy".** The
   sibling's child holds the script's write descriptor until its exec. Write
   it with `executable::write` from `tests/common/executable.rs`.

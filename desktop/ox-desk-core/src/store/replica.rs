@@ -1187,6 +1187,7 @@ mod local_command_tests {
                     title: "Start a Codex worker in YOLO?".into(),
                     detail: String::new(),
                     questions: vec![],
+                    held_for_parent: false,
                     lock_screen: None,
                 }],
             })
@@ -1238,6 +1239,7 @@ mod local_command_tests {
             title: "Run command".into(),
             detail: String::new(),
             questions: vec![],
+            held_for_parent: false,
             lock_screen: None,
         };
         store
@@ -1288,6 +1290,7 @@ mod local_command_tests {
             detail: String::new(),
             choices: vec!["Allow once".into(), "Deny".into()],
             questions: vec![],
+            held_for_parent: false,
             lock_screen: Some(pair),
         };
         store
