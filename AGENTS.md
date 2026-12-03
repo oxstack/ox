@@ -247,7 +247,7 @@ you call it done.
   On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
   queue runs, none caused by its pull request. Stock clients install through
   `desktop/ci/npm.sh`, which reads the downloads `main` saved today or
-  yesterday before asking the registry.
+  yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
