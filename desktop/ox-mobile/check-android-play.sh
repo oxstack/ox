@@ -18,7 +18,11 @@ for script in "$mobile/play_bundle.py" "$mobile/sign-android-bundle.sh"; do
 done
 [[ -x "$mobile/sign-android-bundle.sh" ]] || die "$mobile/sign-android-bundle.sh is not executable"
 bash -n "$mobile/sign-android-bundle.sh"
-python3 -m py_compile "$mobile/play_bundle.py" "$mobile/tests/test_play_bundle.py"
+python3 - "$mobile/play_bundle.py" "$mobile/tests/test_play_bundle.py" <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    compile(pathlib.Path(name).read_text(), name, "exec")
+PY
 
 # The publisher has one Play host and one OAuth host, both fixed. A URL from
 # an environment variable or an argument would send a bearer token elsewhere.

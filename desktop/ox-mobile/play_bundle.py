@@ -216,6 +216,8 @@ def access_token(service_account_path):
     document = json_body(payload)
     token = document.get("access_token")
     expires = document.get("expires_in")
+    if isinstance(expires, str) and expires.isdigit():
+        expires = int(expires)
     if not isinstance(token, str) or not ACCESS_TOKEN.fullmatch(token):
         raise PlayError("the token endpoint returned no access token")
     if not isinstance(expires, int) or not 0 < expires <= 24 * 60 * 60:
@@ -301,14 +303,22 @@ class Publisher:
             if not isinstance(release, dict):
                 raise PlayError("the Play API returned an unexpected release")
             codes = release.get("versionCodes", [])
-            if not isinstance(codes, list) or not all(
-                isinstance(code, str) and code.isdigit() for code in codes
-            ):
+            if not isinstance(codes, list):
                 raise PlayError("the Play API returned an unexpected version code")
+            normalized = []
+            for code in codes:
+                if isinstance(code, bool):
+                    raise PlayError("the Play API returned an unexpected version code")
+                if isinstance(code, int) and code > 0:
+                    normalized.append(str(code))
+                elif isinstance(code, str) and code.isdigit():
+                    normalized.append(code)
+                else:
+                    raise PlayError("the Play API returned an unexpected version code")
             result.append({
                 "name": release.get("name") if isinstance(release.get("name"), str) else "",
                 "status": release.get("status") if isinstance(release.get("status"), str) else "",
-                "version_codes": codes,
+                "version_codes": normalized,
             })
         return result
 
@@ -323,6 +333,8 @@ class Publisher:
         with open(bundle, "rb") as handle:
             document = self.call("POST", f"/{edit}/bundles?uploadType=media", upload=handle)
         code = document.get("versionCode")
+        if isinstance(code, str) and code.isdigit():
+            code = int(code)
         if isinstance(code, bool) or not isinstance(code, int) or code <= 0:
             raise PlayError("the Play API did not report the uploaded version code")
         return code
