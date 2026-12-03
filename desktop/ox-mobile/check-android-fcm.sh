@@ -82,7 +82,8 @@ PYMANIFEST
 # The normal no-config build and the emulator check stay in place.
 grep -Fq 'build-android.sh x86_64-linux-android' .github/workflows/mobile.yml || die "the Android CI build step is missing"
 grep -Fq 'OXMobile-debug.apk' .github/workflows/mobile.yml || die "the Android emulator install step is missing"
-grep -Fq 'pidof dev.ox.mobile' .github/workflows/mobile.yml || die "the Android launch check is missing"
+grep -Fq 'desktop/ox-mobile/check-android-relaunch.sh' .github/workflows/mobile.yml || die "the Android relaunch check is missing"
+bash -n "$mobile/check-android-relaunch.sh" || die "the Android relaunch check has invalid shell syntax"
 grep -Fq 'check-android-fcm.sh' .github/workflows/mobile.yml || die "the Firebase static check is not in Android CI"
 grep -Fq '"$tools/zipalign" -f -P 16 4' "$mobile/build-android.sh" || die "the normal APK lost 16 KiB zip alignment"
 grep -Fq -- '--min-sdk-version 28' "$mobile/build-android.sh" || die "the normal APK lost minSdk 28"
