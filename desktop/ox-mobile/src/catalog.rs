@@ -727,23 +727,28 @@ impl Catalog {
                             }),
                     );
                 } else {
-                    let heading = if self.counts.workers > 0 {
-                        let lead_noun = if self.counts.leads == 1 {
-                            "LEAD"
-                        } else {
-                            "LEADS"
-                        };
-                        let worker_noun = if self.counts.workers == 1 {
-                            "WORKER"
-                        } else {
-                            "WORKERS"
-                        };
-                        format!(
-                            "ACTIVE · {} {lead_noun} · {} {worker_noun}",
-                            self.counts.leads, self.counts.workers
-                        )
-                    } else {
-                        format!("ACTIVE SESSIONS · {}", rows.len())
+                    let heading = match self.filter {
+                        Filter::NeedsApproval => {
+                            format!("NEEDS APPROVAL · {}", self.counts.matched)
+                        }
+                        Filter::Running => format!("RUNNING · {}", self.counts.matched),
+                        Filter::All if self.counts.workers > 0 => {
+                            let lead_noun = if self.counts.leads == 1 {
+                                "LEAD"
+                            } else {
+                                "LEADS"
+                            };
+                            let worker_noun = if self.counts.workers == 1 {
+                                "WORKER"
+                            } else {
+                                "WORKERS"
+                            };
+                            format!(
+                                "ACTIVE · {} {lead_noun} · {} {worker_noun}",
+                                self.counts.leads, self.counts.workers
+                            )
+                        }
+                        Filter::All => format!("ACTIVE SESSIONS · {}", rows.len()),
                     };
                     view = view.child(arcade::section_rule(palette, heading, cx));
                 }
@@ -780,9 +785,9 @@ impl Catalog {
 
         if is_subordinate {
             let indent = px((node.depth.min(2) as f32) * 16.);
-            let rail = if row.waiting {
+            let rail = if waiting {
                 palette.warning
-            } else if !row.waiting && row.status == "running" {
+            } else if live {
                 palette.success
             } else {
                 palette.line_strong
@@ -795,32 +800,39 @@ impl Catalog {
                 (None, Some(parent)) => format!("WORKER · {parent}"),
                 (None, None) => "WORKER".into(),
             };
-            let eyebrow_tone = if row.waiting {
+            let eyebrow_tone = if waiting {
                 Tone::Warning
-            } else if !row.waiting && row.status == "running" {
+            } else if live {
                 Tone::Success
             } else {
                 Tone::Muted
             };
-            let bottom_pad = if node.is_last_sibling { px(8.) } else { px(4.) };
+            let has_children = node.rollup.children > 0;
+            let toggle_key = node.key.clone();
+            let expanded = node.expanded;
+            let branch_tone = if node.rollup.waiting > 0 {
+                Tone::Warning
+            } else if node.rollup.running > 0 {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            let branch_bg = arcade::mix(palette.bg, palette.panel, 38);
+            let branch_label = node.rollup.branch_label(expanded);
+            let bottom_pad = if node.is_last_sibling && !expanded {
+                px(8.)
+            } else {
+                px(4.)
+            };
             return column().pb(bottom_pad).pl(indent).child(
                 div()
-                    .id(("catalog-session", index))
                     .flex()
                     .flex_row()
-                    .min_h(px(arcade::TOUCH_TARGET))
                     .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(recessed))
                     .border_1()
                     .border_color(rgb(border))
-                    .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        if !disabled {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_catalog_row(scope.clone(), id.clone(), window, cx);
-                        }
-                    }))
                     .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
                     .child(
                         div()
@@ -828,68 +840,135 @@ impl Catalog {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .justify_center()
-                            .gap(px(4.))
-                            .pl(px(10.))
-                            .pr(px(12.))
-                            .py(px(8.))
-                            .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                             .child(
                                 div()
+                                    .id(("catalog-session", index))
                                     .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w_0()
-                                    .child(arcade::cartridge(
-                                        palette,
-                                        ox_desk_core::cartridge::Cartridge::Worker,
-                                        row.waiting || row.status == "running",
+                                    .flex_col()
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .pl(px(10.))
+                                    .pr(px(12.))
+                                    .py(px(8.))
+                                    .active(move |style| style.bg(rgb(active_bg)))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |app, _, window, cx| {
+                                            if !disabled {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.open_catalog_row(
+                                                    scope.clone(),
+                                                    id.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
                                     ))
+                                    .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
                                             .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg))
-                                            .child(row.title.clone()),
+                                            .child(arcade::cartridge(
+                                                palette,
+                                                ox_desk_core::cartridge::Cartridge::Worker,
+                                                waiting || live,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(row.title.clone()),
+                                            )
+                                            .when(waiting, |item| {
+                                                item.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Warning,
+                                                    "NEEDS YOU",
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(live, |item| {
+                                                item.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Success,
+                                                    "LIVE",
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_sm()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child("›"),
+                                            ),
                                     )
-                                    .when(row.waiting, |item| {
-                                        item.child(arcade::status_pill(
-                                            palette,
-                                            Tone::Warning,
-                                            "NEEDS YOU",
-                                            cx,
-                                        ))
-                                    })
-                                    .when(!row.waiting && row.status == "running", |item| {
-                                        item.child(arcade::status_pill(
-                                            palette,
-                                            Tone::Success,
-                                            "LIVE",
-                                            cx,
-                                        ))
-                                    })
                                     .child(
                                         div()
-                                            .flex_shrink_0()
+                                            .pl(px(22.))
+                                            .min_w_0()
                                             .font_family(cx.theme().mono_font_family.clone())
-                                            .text_sm()
+                                            .text_xs()
+                                            .truncate()
                                             .text_color(rgb(palette.muted))
-                                            .child("›"),
+                                            .child(format!("{} · {}", row.project, row.route)),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .pl(px(22.))
-                                    .min_w_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(rgb(palette.muted))
-                                    .child(format!("{} · {}", row.project, row.route)),
-                            ),
+                            .when(has_children, |col| {
+                                col.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
+                                    .child(
+                                        div()
+                                            .id(("catalog-branch", index))
+                                            .flex()
+                                            .items_center()
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .pl(px(10.))
+                                            .pr(px(12.))
+                                            .py(px(8.))
+                                            .bg(rgb(branch_bg))
+                                            .active(move |style| style.bg(rgb(active_bg)))
+                                            .on_click(window.listener_for(
+                                                entity,
+                                                move |app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.catalog.toggle_branch(
+                                                        toggle_key.clone(),
+                                                        expanded,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(branch_tone.color(palette)))
+                                                    .child(branch_label),
+                                            ),
+                                    )
+                            }),
                     ),
             );
         }

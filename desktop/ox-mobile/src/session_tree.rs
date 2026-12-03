@@ -324,15 +324,38 @@ pub(crate) struct TreeRow<T> {
     pub(crate) is_last_sibling: bool,
     pub(crate) rollup: TreeRollup,
     pub(crate) expanded: bool,
+    /// True when this row matched the active filter/search directly (false for an idle parent anchor).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) matched: bool,
     /// Readable parent reference for an orphaned or linked-host worker shown at depth 0.
     pub(crate) parent_label: Option<String>,
 }
 
-/// Summary counts of visible leads and subordinate sessions.
+/// Summary counts of visible leads, subordinate sessions, and direct filter matches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TreeCounts {
     pub(crate) leads: usize,
     pub(crate) workers: usize,
+    /// Rows that matched the current filter/search directly (excludes non-matching parent anchors).
+    pub(crate) matched: usize,
+}
+
+/// Cache signature for a single-scope session tree so approval arrivals (`Changed::ASK`)
+/// and live-turn transitions invalidate the tree even when `catalog_revision` is unchanged.
+pub(crate) type StoreTreeSignature = (u64, Vec<String>, Vec<String>);
+
+pub(crate) fn store_tree_signature(
+    catalog_revision: u64,
+    waiting_threads: impl IntoIterator<Item = String>,
+    live_threads: impl IntoIterator<Item = String>,
+) -> StoreTreeSignature {
+    let mut waiting: Vec<String> = waiting_threads.into_iter().collect();
+    waiting.sort();
+    waiting.dedup();
+    let mut live: Vec<String> = live_threads.into_iter().collect();
+    live.sort();
+    live.dedup();
+    (catalog_revision, waiting, live)
 }
 
 fn folder_leaf(path: &Path) -> String {
@@ -447,6 +470,9 @@ pub(crate) fn build_tree<T>(
         if !kept[idx] {
             continue;
         }
+        if inputs[idx].matched {
+            counts.matched += 1;
+        }
         if inputs[idx].role.is_subordinate() {
             counts.workers += 1;
         } else {
@@ -539,6 +565,7 @@ pub(crate) fn build_tree<T>(
                 is_last_sibling,
                 rollup,
                 expanded,
+                matched: input.matched,
                 parent_label,
             });
             if expanded {
@@ -703,7 +730,8 @@ mod tests {
             counts,
             TreeCounts {
                 leads: 2,
-                workers: 1
+                workers: 1,
+                matched: 3,
             }
         );
         let ids: Vec<&str> = rows.iter().map(|r| r.key.1.as_str()).collect();
@@ -813,7 +841,8 @@ mod tests {
             counts,
             TreeCounts {
                 leads: 1,
-                workers: 1
+                workers: 1,
+                matched: 2,
             }
         );
         assert_eq!(rows.len(), 2);
@@ -1035,5 +1064,128 @@ mod tests {
             &TreeRollup::default(),
             false
         ));
+    }
+
+    #[test]
+    fn explicitly_collapsed_lead_still_reveals_waiting_worker_in_needs_approval_without_double_counting()
+     {
+        let sc = scope("/work/ox", Route::CODEX_SUBSCRIPTION);
+        let origin = worker_origin(
+            Some(sc.clone()),
+            "/work/ox",
+            "lead",
+            1,
+            Relation::Worker,
+            None,
+        );
+        let make_inputs = |needs_approval_filter: bool| {
+            vec![
+                TreeInput {
+                    key: (sc.clone(), "lead".into()),
+                    item: ("lead", false),
+                    title: "Orchestrator".into(),
+                    role: Role::Lead,
+                    parent: None,
+                    updated_at: 10,
+                    running: false,
+                    waiting: false,
+                    matched: !needs_approval_filter,
+                },
+                TreeInput {
+                    key: (sc.clone(), "worker-1".into()),
+                    item: ("worker-1", true),
+                    title: "Apply patch".into(),
+                    role: classify(Some(&origin), true, None),
+                    parent: parent_lookup(&sc, Some(&origin), None),
+                    updated_at: 20,
+                    running: false,
+                    waiting: true,
+                    matched: true,
+                },
+            ]
+        };
+
+        // User explicitly collapsed the lead while viewing All.
+        let mut fold = FoldState::default();
+        fold.toggle((sc.clone(), "lead".into()), true);
+        let (all_rows, _) = build_tree(make_inputs(false), Sort::Recent, false, &fold);
+        assert_eq!(all_rows.len(), 1);
+        assert_eq!(all_rows[0].key.1, "lead");
+        assert!(!all_rows[0].expanded);
+        assert_eq!(all_rows[0].rollup.waiting, 1);
+
+        // Home's "Needs approval" shortcut switches Activity to Filter::NeedsApproval
+        // (filtering = true). The explicit collapse is overridden so the waiting worker
+        // is directly reachable under the idle lead anchor, and only the 1 waiting worker
+        // counts as a matched pending conversation.
+        let (pending_rows, counts) = build_tree(make_inputs(true), Sort::Recent, true, &fold);
+        assert_eq!(counts.matched, 1);
+        assert_eq!(pending_rows.len(), 2);
+        assert_eq!(pending_rows[0].key.1, "lead");
+        assert!(pending_rows[0].expanded);
+        assert!(!pending_rows[0].matched);
+        assert!(!pending_rows[0].item.1);
+        assert_eq!(pending_rows[1].key.1, "worker-1");
+        assert_eq!(pending_rows[1].depth, 1);
+        assert!(pending_rows[1].matched);
+        assert!(pending_rows[1].item.1);
+    }
+
+    #[test]
+    fn nested_subordinate_exposes_rollup_and_reveals_grandchildren_when_expanded() {
+        let sc = scope("/work/ox", Route::CODEX_SUBSCRIPTION);
+        let make_inputs = || {
+            vec![
+                lead_input(&sc, "lead", "Lead", 10),
+                TreeInput {
+                    key: (sc.clone(), "worker".into()),
+                    item: "worker",
+                    title: "Worker".into(),
+                    role: Role::Worker { job_id: Some(1) },
+                    parent: parent_lookup(&sc, None, Some("lead")),
+                    updated_at: 20,
+                    running: false,
+                    waiting: false,
+                    matched: true,
+                },
+                TreeInput {
+                    key: (sc.clone(), "grandchild".into()),
+                    item: "grandchild",
+                    title: "Subagent".into(),
+                    role: Role::Subagent,
+                    parent: parent_lookup(&sc, None, Some("worker")),
+                    updated_at: 30,
+                    running: true,
+                    waiting: false,
+                    matched: true,
+                },
+            ]
+        };
+
+        let mut fold = FoldState::default();
+        fold.toggle((sc.clone(), "lead".into()), false);
+        let (rows, _) = build_tree(make_inputs(), Sort::Recent, false, &fold);
+        let ids: Vec<&str> = rows.iter().map(|r| r.key.1.as_str()).collect();
+        assert_eq!(ids, ["lead", "worker"]);
+        assert_eq!(rows[1].rollup.children, 1);
+        assert_eq!(rows[1].rollup.running, 1);
+        assert!(!rows[1].expanded);
+
+        // Expanding the intermediate subordinate reveals its grandchild.
+        fold.toggle((sc.clone(), "worker".into()), false);
+        let (rows, _) = build_tree(make_inputs(), Sort::Recent, false, &fold);
+        let ids: Vec<(&str, usize)> = rows.iter().map(|r| (r.key.1.as_str(), r.depth)).collect();
+        assert_eq!(ids, [("lead", 0), ("worker", 1), ("grandchild", 2)]);
+        assert!(rows[1].expanded);
+    }
+
+    #[test]
+    fn store_tree_signature_changes_when_approvals_or_live_turns_change() {
+        let idle = store_tree_signature(7, Vec::<String>::new(), Vec::<String>::new());
+        let ask_arrived = store_tree_signature(7, vec!["w1".into(), "w1".into()], Vec::new());
+        let turn_started = store_tree_signature(7, Vec::new(), vec!["w2".into()]);
+        assert_ne!(idle, ask_arrived);
+        assert_ne!(idle, turn_started);
+        assert_eq!(ask_arrived.1, vec!["w1".to_owned()]);
     }
 }

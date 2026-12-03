@@ -538,7 +538,7 @@ pub(crate) struct Mobile {
     device_protection_request: Option<Task<()>>,
     creating: bool,
     sessions_list: scroll_rows::ScrollRows<String>,
-    sessions_revision: Option<u64>,
+    sessions_signature: Option<session_tree::StoreTreeSignature>,
     sessions_fold: FoldState,
     sessions_rows: Vec<TreeRow<ThreadRow>>,
     sessions_counts: TreeCounts,
@@ -1005,7 +1005,7 @@ impl Mobile {
             device_protection_request: None,
             creating: false,
             sessions_list: scroll_rows::ScrollRows::new(None),
-            sessions_revision: None,
+            sessions_signature: None,
             sessions_fold: FoldState::default(),
             sessions_rows: Vec::new(),
             sessions_counts: TreeCounts::default(),
@@ -2750,7 +2750,7 @@ impl Mobile {
         self.start_thread_in = None;
         self.sessions_list.replace(Vec::new());
         self.sessions_list.scroll_to_start();
-        self.sessions_revision = None;
+        self.sessions_signature = None;
         self.sessions_fold.clear();
         self.sessions_rows.clear();
         self.sessions_counts = TreeCounts::default();
@@ -3434,7 +3434,7 @@ impl Mobile {
                     app.sessions_rows.clear();
                     app.sessions_counts = TreeCounts::default();
                 }
-                app.sessions_revision = None;
+                app.sessions_signature = None;
                 app.recovery = if recovering {
                     Recovery::Reopened
                 } else {
@@ -7307,12 +7307,25 @@ impl Mobile {
 
     fn toggle_sessions_branch(&mut self, key: (Scope, String), currently_expanded: bool) {
         self.sessions_fold.toggle(key, currently_expanded);
-        self.sessions_revision = None;
+        self.sessions_signature = None;
     }
 
     fn sessions_screen(&mut self, cx: &Context<Self>) -> impl IntoElement {
-        let revision = self.store().map(Store::catalog_revision);
-        if revision != self.sessions_revision {
+        let signature = self.store().map(|store| {
+            let waiting = store.asks().iter().filter_map(|ask| ask.thread.clone());
+            let live = store.threads().iter().filter_map(|thread| {
+                (store
+                    .transcript(&thread.id)
+                    .is_some_and(|t| t.active_turn().is_some())
+                    || thread
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| status.kind == "active"))
+                .then(|| thread.id.clone())
+            });
+            session_tree::store_tree_signature(store.catalog_revision(), waiting, live)
+        });
+        if signature != self.sessions_signature {
             if let (Some(store), Some(scope)) = (self.store(), self.scope.clone()) {
                 let inputs = store
                     .threads()
@@ -7365,7 +7378,7 @@ impl Mobile {
                 self.sessions_counts = TreeCounts::default();
                 self.sessions_list.replace(Vec::new());
             }
-            self.sessions_revision = revision;
+            self.sessions_signature = signature;
         }
         let view = cx.weak_entity();
         mobile_list(self.sessions_list.list.clone(), move |index, window, cx| {
@@ -7595,10 +7608,26 @@ impl Mobile {
 
         if is_subordinate {
             let indent = px((node.depth.min(2) as f32) * 16.);
-            let bottom_pad = if node.is_last_sibling { px(8.) } else { px(4.) };
-            let rail = if own_waiting {
+            let has_children = node.rollup.children > 0;
+            let toggle_key = node.key.clone();
+            let expanded = node.expanded;
+            let branch_tone = if node.rollup.waiting > 0 {
+                Tone::Warning
+            } else if node.rollup.running > 0 {
+                Tone::Success
+            } else {
+                Tone::Muted
+            };
+            let branch_bg = arcade::mix(palette.bg, palette.panel, 38);
+            let branch_label = node.rollup.branch_label(expanded);
+            let bottom_pad = if node.is_last_sibling && !expanded {
+                px(8.)
+            } else {
+                px(4.)
+            };
+            let rail = if waiting {
                 palette.warning
-            } else if !own_waiting && own_live {
+            } else if live {
                 palette.success
             } else {
                 palette.line_strong
@@ -7611,32 +7640,22 @@ impl Mobile {
                 (None, Some(parent)) => format!("WORKER · {parent}"),
                 (None, None) => "WORKER".into(),
             };
-            let eyebrow_tone = if own_waiting {
+            let eyebrow_tone = if waiting {
                 Tone::Warning
-            } else if !own_waiting && own_live {
+            } else if live {
                 Tone::Success
             } else {
                 Tone::Muted
             };
             return column().pb(bottom_pad).pl(indent).child(
                 div()
-                    .id((
-                        gpui::ElementId::from("thread"),
-                        SharedString::from(id.clone()),
-                    ))
                     .flex()
                     .flex_row()
-                    .min_h(px(arcade::TOUCH_TARGET))
                     .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(recessed))
                     .border_1()
                     .border_color(rgb(border))
-                    .active(move |style| style.bg(rgb(active_bg)).border_color(rgb(palette.accent)))
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.open_thread(id.clone(), window, cx)
-                    }))
                     .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
                     .child(
                         div()
@@ -7644,68 +7663,131 @@ impl Mobile {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .justify_center()
-                            .gap(px(4.))
-                            .pl(px(10.))
-                            .pr(px(12.))
-                            .py(px(8.))
-                            .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w_0()
-                                    .child(arcade::cartridge(
-                                        palette,
-                                        ox_desk_core::cartridge::Cartridge::Worker,
-                                        own_waiting || own_live,
+                                    .id((
+                                        gpui::ElementId::from("thread"),
+                                        SharedString::from(id.clone()),
                                     ))
+                                    .flex()
+                                    .flex_col()
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .pl(px(10.))
+                                    .pr(px(12.))
+                                    .py(px(8.))
+                                    .active(move |style| style.bg(rgb(active_bg)))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |app, _, window, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.open_thread(id.clone(), window, cx)
+                                        },
+                                    ))
+                                    .child(arcade::eyebrow(palette, eyebrow_tone, eyebrow_text, cx))
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
                                             .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg))
-                                            .child(thread.title().to_owned()),
+                                            .child(arcade::cartridge(
+                                                palette,
+                                                ox_desk_core::cartridge::Cartridge::Worker,
+                                                waiting || live,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(thread.title().to_owned()),
+                                            )
+                                            .when(waiting, |row| {
+                                                row.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Warning,
+                                                    "NEEDS YOU",
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(live, |row| {
+                                                row.child(arcade::status_pill(
+                                                    palette,
+                                                    Tone::Success,
+                                                    "LIVE",
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_sm()
+                                                    .text_color(rgb(palette.muted))
+                                                    .child("›"),
+                                            ),
                                     )
-                                    .when(own_waiting, |row| {
-                                        row.child(arcade::status_pill(
-                                            palette,
-                                            Tone::Warning,
-                                            "NEEDS YOU",
-                                            cx,
-                                        ))
-                                    })
-                                    .when(!own_waiting && own_live, |row| {
-                                        row.child(arcade::status_pill(
-                                            palette,
-                                            Tone::Success,
-                                            "LIVE",
-                                            cx,
-                                        ))
-                                    })
+                                    .when(!thread.preview.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .pl(px(22.))
+                                                .min_w_0()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(rgb(palette.muted))
+                                                .child(thread.preview.clone()),
+                                        )
+                                    }),
+                            )
+                            .when(has_children, |col| {
+                                col.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_sm()
-                                            .text_color(rgb(palette.muted))
-                                            .child("›"),
-                                    ),
-                            )
-                            .when(!thread.preview.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .pl(px(22.))
-                                        .min_w_0()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(rgb(palette.muted))
-                                        .child(thread.preview.clone()),
-                                )
+                                            .id(("session-branch", index))
+                                            .flex()
+                                            .items_center()
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .pl(px(10.))
+                                            .pr(px(12.))
+                                            .py(px(8.))
+                                            .bg(rgb(branch_bg))
+                                            .active(move |style| style.bg(rgb(active_bg)))
+                                            .on_click(window.listener_for(
+                                                entity,
+                                                move |app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.toggle_sessions_branch(
+                                                        toggle_key.clone(),
+                                                        expanded,
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(branch_tone.color(palette)))
+                                                    .child(branch_label),
+                                            ),
+                                    )
                             }),
                     ),
             );
