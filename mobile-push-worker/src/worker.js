@@ -20,6 +20,11 @@ export const COPY = Object.freeze({
 });
 export const NOTIFICATION_TITLE = COPY.approval.title;
 export const NOTIFICATION_BODY = COPY.approval.body;
+/**
+ * The one notification category this worker may set. It is fixed here, never
+ * supplied by the caller, and only an approval may carry it.
+ */
+export const APPROVAL_ACTIONS_CATEGORY = 'OX_APPROVAL_ACTIONS';
 /** These wait for an answer in the paired app; a tap looks the request up. */
 const ASKS = new Set(['approval', 'question']);
 const SESSION_ALERTS = new Set(['finished', 'goal_reached', 'failed']);
@@ -35,7 +40,7 @@ const MAX_LIFETIME_MS = 10 * 60_000;
 const JWT_REUSE_MS = 45 * 60_000;
 const JWT_KV_TTL_SECONDS = 3600;
 
-const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint', 'kind']);
+const FIELDS = new Set(['provider', 'routingToken', 'eventRef', 'expiresAt', 'pairingHint', 'kind', 'approvalActions']);
 const APNS_TOKEN = /^[0-9a-f]{64,200}$/;
 const EVENT_REF = /^[A-Za-z0-9_-]{16,128}$/;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
@@ -109,7 +114,9 @@ export async function handle(request, env, deps = {}) {
         ...(alert.eventRef.length <= 64 ? { 'apns-collapse-id': alert.eventRef } : {}),
         'content-type': 'application/json',
       },
-      body: JSON.stringify(buildApnsPayload(alert.eventRef, alert.pairingHint, alert.kind)),
+      body: JSON.stringify(
+        buildApnsPayload(alert.eventRef, alert.pairingHint, alert.kind, alert.approvalActions),
+      ),
       // Workers accept only 'follow' and 'manual'. A redirect is returned as it
       // is and refused below like any other unexpected answer.
       redirect: 'manual',
@@ -139,8 +146,13 @@ export async function handle(request, env, deps = {}) {
  * The alert copy is fixed. An ask carries its opaque request reference.
  * A marked session reference can be looked up by the paired phone.
  */
-export function buildApnsPayload(eventRef, pairingHint, kind = 'approval') {
+export function buildApnsPayload(eventRef, pairingHint, kind = 'approval', approvalActions = false) {
   const { title, body } = COPY[kind];
+  // The category is fixed and belongs to an approval alone, even if a future
+  // caller of this exported builder passes the flag for another kind.
+  const category = approvalActions === true && kind === 'approval'
+    ? { category: APPROVAL_ACTIONS_CATEGORY }
+    : {};
   const sessionRef = SESSION_ALERTS.has(kind) && eventRef.startsWith(SESSION_REF_PREFIX)
     ? eventRef.slice(SESSION_REF_PREFIX.length)
     : '';
@@ -148,7 +160,7 @@ export function buildApnsPayload(eventRef, pairingHint, kind = 'approval') {
     && BASE64URL_32.test(pairingHint)
     && BASE64URL_32.test(sessionRef);
   return {
-    aps: { alert: { title, body } },
+    aps: { alert: { title, body }, ...category },
     ox: {
       ...(ASKS.has(kind) ? { approval_ref: eventRef } : {}),
       ...(routedSession ? { session_ref: sessionRef } : {}),
@@ -192,7 +204,15 @@ async function readBody(request) {
 function readAlert(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
   for (const field of Object.keys(input)) if (!FIELDS.has(field)) return undefined;
-  const { provider, routingToken, eventRef, expiresAt, pairingHint, kind = 'approval' } = input;
+  const {
+    provider,
+    routingToken,
+    eventRef,
+    expiresAt,
+    pairingHint,
+    kind = 'approval',
+    approvalActions = false,
+  } = input;
   if (provider !== 'apns') return undefined;
   if (typeof routingToken !== 'string' || !APNS_TOKEN.test(routingToken)) return undefined;
   if (typeof eventRef !== 'string' || !EVENT_REF.test(eventRef)) return undefined;
@@ -201,7 +221,15 @@ function readAlert(input) {
     return undefined;
   }
   if (typeof kind !== 'string' || !Object.hasOwn(COPY, kind)) return undefined;
-  return { routingToken, eventRef, expiresAt, pairingHint, kind };
+  if (typeof approvalActions !== 'boolean') return undefined;
+  // The later opt-in action flow needs a canonical approval reference and a
+  // pairing hint to route its answers. Anything else keeps the plain alert.
+  if (approvalActions) {
+    if (kind !== 'approval') return undefined;
+    if (!BASE64URL_32.test(eventRef)) return undefined;
+    if (typeof pairingHint !== 'string' || !BASE64URL_32.test(pairingHint)) return undefined;
+  }
+  return { routingToken, eventRef, expiresAt, pairingHint, kind, approvalActions };
 }
 
 function readConfig(env) {

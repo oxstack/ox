@@ -3,6 +3,7 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { test } from 'node:test';
 
 import {
+  APPROVAL_ACTIONS_CATEGORY,
   COPY,
   NOTIFICATION_BODY,
   NOTIFICATION_TITLE,
@@ -117,6 +118,92 @@ test('the pairing hint is optional and a long reference sends no collapse id', a
   const { init } = provider.calls[0];
   assert.equal('apns-collapse-id' in init.headers, false);
   assert.deepEqual(JSON.parse(init.body).ox, { approval_ref: longRef });
+});
+
+test('approvalActions adds only the fixed category to a canonical approval', async () => {
+  // Both the omitted kind and the explicit approval kind are approvals.
+  for (const kind of [undefined, 'approval']) {
+    const provider = apns();
+    const result = await run(post(alert({ kind, pairingHint: HINT, approvalActions: true })), env(), provider);
+    assert.deepEqual(result, { status: 200, body: { status: 'delivered' } }, kind);
+
+    const { init } = provider.calls[0];
+    assert.equal(init.headers['apns-collapse-id'], EVENT_REF, kind);
+    // The copy, the reference and the hint are unchanged; category is the
+    // only addition, and it is the one fixed id.
+    assert.deepEqual(JSON.parse(init.body), {
+      aps: { alert: { title: COPY.approval.title, body: COPY.approval.body }, category: 'OX_APPROVAL_ACTIONS' },
+      ox: { approval_ref: EVENT_REF, pairing_hint: HINT },
+    }, kind);
+  }
+  assert.equal(APPROVAL_ACTIONS_CATEGORY, 'OX_APPROVAL_ACTIONS');
+});
+
+test('an absent or false approvalActions keeps the payload byte-for-byte', async () => {
+  const absent = apns();
+  await run(post(alert({ pairingHint: HINT })), env(), absent);
+  const explicit = apns();
+  await run(post(alert({ pairingHint: HINT, approvalActions: false })), env(), explicit);
+  const question = apns();
+  await run(post(alert({ kind: 'question', pairingHint: HINT, approvalActions: false })), env(), question);
+  const questionAbsent = apns();
+  await run(post(alert({ kind: 'question', pairingHint: HINT })), env(), questionAbsent);
+
+  assert.equal(explicit.calls[0].init.body, absent.calls[0].init.body);
+  assert.equal(question.calls[0].init.body, questionAbsent.calls[0].init.body);
+  assert.equal('category' in JSON.parse(absent.calls[0].init.body).aps, false);
+  assert.equal(absent.calls[0].init.body.includes('OX_APPROVAL_ACTIONS'), false);
+  assert.equal(question.calls[0].init.body.includes('OX_APPROVAL_ACTIONS'), false);
+});
+
+test('approvalActions true is refused outside an approval or without canonical fields', async () => {
+  const bad = [
+    // Only an approval (explicit or defaulted) may ask for action buttons.
+    alert({ kind: 'question', pairingHint: HINT, approvalActions: true }),
+    alert({ kind: 'finished', pairingHint: HINT, approvalActions: true }),
+    alert({ kind: 'goal_reached', pairingHint: HINT, approvalActions: true }),
+    alert({ kind: 'failed', pairingHint: HINT, approvalActions: true }),
+    // The hint is required, and it must be the existing canonical form.
+    alert({ approvalActions: true }),
+    alert({ approvalActions: true, pairingHint: 'x' }),
+    alert({ approvalActions: true, pairingHint: HINT.slice(0, 42) }),
+    alert({ approvalActions: true, pairingHint: `${HINT.slice(0, -1)}R` }),
+    alert({ approvalActions: true, pairingHint: `${HINT}=` }),
+    // The reference must be exactly one canonical 43-character base64url.
+    alert({ approvalActions: true, pairingHint: HINT, eventRef: 'A'.repeat(42) }),
+    alert({ approvalActions: true, pairingHint: HINT, eventRef: 'A'.repeat(44) }),
+    alert({ approvalActions: true, pairingHint: HINT, eventRef: `${'A'.repeat(42)}B` }),
+    alert({ approvalActions: true, pairingHint: HINT, eventRef: `${EVENT_REF}=` }),
+    alert({ approvalActions: true, pairingHint: HINT, eventRef: MARKED_REF }),
+    // Only the boolean is accepted; content and categories are not fields.
+    alert({ approvalActions: 'true' }),
+    alert({ approvalActions: 1 }),
+    alert({ approvalActions: null }),
+    alert({ approvalActions: [] }),
+    alert({ approvalActions: {} }),
+    alert({ approvalActions: true, pairingHint: HINT, category: 'CUSTOM' }),
+    alert({ approvalActions: true, pairingHint: HINT, title: 'caller text' }),
+    alert({ category: 'OX_APPROVAL_ACTIONS' }),
+  ];
+  for (const body of bad) {
+    const provider = apns();
+    const result = await run(post(body), env(), provider);
+    assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } }, JSON.stringify(body));
+    assert.equal(provider.calls.length, 0, JSON.stringify(body));
+  }
+});
+
+test('an invalid approvalActions combination is refused before config and auth', async () => {
+  const provider = apns();
+  // A configured env would still send; a keyless one answers not_configured.
+  // Either way the shape is rejected first, so neither path runs.
+  const result = await run(
+    post(alert({ kind: 'question', pairingHint: HINT, approvalActions: true })),
+    env({ APNS_KEY_P8: undefined }),
+    provider,
+  );
+  assert.deepEqual(result, { status: 400, body: { status: 'invalid_request' } });
+  assert.equal(provider.calls.length, 0);
 });
 
 test('the provider token is reused from KV and re-signed after 45 minutes', async () => {
