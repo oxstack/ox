@@ -12,6 +12,12 @@ on:
       deliver_testflight:
         type: boolean
         default: false
+      deliver_android:
+        type: boolean
+        default: false
+      build_version:
+        type: string
+        default: ''
     outputs:
       processing:
         description: App Store Connect processing state for the exact uploaded build
@@ -19,6 +25,15 @@ on:
       receipt_id:
         description: Artifact ID of the submitted build number
         value: ${{ jobs.upload.outputs.receipt_id }}
+      android_state:
+        description: Google Play internal-track state for the exact uploaded bundle
+        value: ${{ jobs.publish-android.outputs.state }}
+      android_receipt_id:
+        description: Artifact ID of the submitted Android build
+        value: ${{ jobs.publish-android.outputs.receipt_id }}
+      android_version_code:
+        description: Android version code delivered to the internal track
+        value: ${{ jobs.publish-android.outputs.version_code }}
 
 permissions:
   contents: read
@@ -104,6 +119,9 @@ jobs:
     timeout-minutes: 40
     outputs:
       unsigned_release_artifact_id: ${{ steps.unsigned_release_artifact.outputs.artifact-id }}
+      unsigned_bundle_artifact_id: ${{ steps.unsigned_bundle_artifact.outputs.artifact-id }}
+      version_code: ${{ steps.version.outputs.code }}
+      version_name: ${{ steps.version.outputs.name }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
     steps:
@@ -129,6 +147,10 @@ jobs:
           desktop/ox-mobile/build-android.sh x86_64-linux-android
       - name: Check the opt-in Firebase pilot packaging
         run: desktop/ox-mobile/check-android-fcm.sh
+      - name: Check the Google Play delivery path
+        run: |
+          python3 -m unittest discover -s desktop/ox-mobile/tests -p 'test_play_*.py'
+          desktop/ox-mobile/check-android-play.sh
       - name: Launch OX Mobile in a headless emulator
         env:
           ANDROID_SERIAL: emulator-5554
@@ -185,6 +207,27 @@ jobs:
           path: |
             ${{ runner.temp }}/ox-android-target/x86_64-linux-android/OXMobile-debug.apk
             ${{ runner.temp }}/mobile-emulator.log
+      # The release version is shared with the desktop release for this commit.
+      # The version code is a separate sequence that only rises: every workflow
+      # run and attempt gets its own block of 1,000 codes.
+      - name: Resolve the Android version
+        id: version
+        env:
+          BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          set -euo pipefail
+          if ((GITHUB_RUN_ATTEMPT >= 1000)); then
+            echo "::error::Too many attempts to assign an Android version code to this run."
+            exit 1
+          fi
+          code=$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))
+          name="${BUILD_VERSION:-0.1.0}"
+          if [[ ! "$name" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::The shared release version is not usable as an Android version name: $name"
+            exit 1
+          fi
+          printf 'code=%s\nname=%s\n' "$code" "$name" >> "$GITHUB_OUTPUT"
+          printf 'Android version code %s, version name %s\n' "$code" "$name" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build unsigned Android arm64 release
         if: >-
           github.ref == 'refs/heads/main' &&
@@ -192,17 +235,13 @@ jobs:
         env:
           OX_ANDROID_RELEASE_VARIANT: ${{ vars.OX_ANDROID_RELEASE_VARIANT }}
           OX_ANDROID_FCM_CLIENT_CONFIG_JSON: ${{ vars.OX_ANDROID_FCM_CLIENT_CONFIG_JSON }}
+          OX_ANDROID_VERSION_CODE: ${{ steps.version.outputs.code }}
+          OX_ANDROID_VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
           set -euo pipefail
           export JAVA_HOME="$JAVA_HOME_21_X64"
           unset ANDROID_NDK_HOME
           rustup target add --toolchain 1.100.0 aarch64-linux-android
-          if ((GITHUB_RUN_ATTEMPT >= 1000)); then
-            echo "::error::Too many attempts to assign an Android version code to this run."
-            exit 1
-          fi
-          export OX_ANDROID_VERSION_CODE=$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))
-          export OX_ANDROID_VERSION_NAME=0.1.0
           apk_dir="$CARGO_TARGET_DIR/aarch64-linux-android"
           case "${OX_ANDROID_RELEASE_VARIANT:-standard}" in
             standard)
@@ -237,6 +276,69 @@ jobs:
         with:
           name: mobile-android-arm64-unsigned
           path: ${{ runner.temp }}/ox-android-release/OXMobile-unsigned.apk
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build the unsigned Android app bundle for Google Play
+        if: >-
+          inputs.deliver_android && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          OX_ANDROID_RELEASE_VARIANT: ${{ vars.OX_ANDROID_RELEASE_VARIANT }}
+          OX_ANDROID_FCM_CLIENT_CONFIG_JSON: ${{ vars.OX_ANDROID_FCM_CLIENT_CONFIG_JSON }}
+          OX_ANDROID_VERSION_CODE: ${{ steps.version.outputs.code }}
+          OX_ANDROID_VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          unset ANDROID_NDK_HOME
+          rustup target add --toolchain 1.100.0 aarch64-linux-android
+          bundle_dir="$CARGO_TARGET_DIR/aarch64-linux-android"
+          case "${OX_ANDROID_RELEASE_VARIANT:-standard}" in
+            standard)
+              desktop/ox-mobile/build-android-fcm.sh --bundle
+              bundle="$bundle_dir/OXMobile-unsigned.aab"
+              ;;
+            fcm)
+              : "${OX_ANDROID_FCM_CLIENT_CONFIG_JSON:?Set the Android Firebase client configuration for the FCM bundle}"
+              config="$(mktemp "$RUNNER_TEMP/ox-firebase-app.XXXXXX")"
+              trap 'rm -f -- "$config"' EXIT
+              printf '%s\n' "$OX_ANDROID_FCM_CLIENT_CONFIG_JSON" > "$config"
+              unset OX_ANDROID_FCM_CLIENT_CONFIG_JSON
+              OX_FIREBASE_GOOGLE_SERVICES_JSON="$config" \
+                desktop/ox-mobile/build-android-fcm.sh --bundle
+              bundle="$bundle_dir/OXMobile-fcm-unsigned.aab"
+              ;;
+            *)
+              echo '::error::OX_ANDROID_RELEASE_VARIANT must be standard or fcm.'
+              exit 1
+              ;;
+          esac
+          [[ -f "$bundle" ]] || { echo '::error::The Gradle build produced no app bundle.'; exit 1; }
+          entries="$(unzip -Z1 "$bundle")"
+          for required in BundleConfig.pb base/manifest/AndroidManifest.xml \
+            base/dex/classes.dex base/lib/arm64-v8a/libox_mobile.so; do
+            grep -Fxq "$required" <<< "$entries" ||
+              { echo "::error::The app bundle is missing $required."; exit 1; }
+          done
+          other_abis="$(awk -F/ '/^base\/lib\// && $3 != "arm64-v8a" { print $3 }' <<< "$entries" | sort -u)"
+          if [[ -n "$other_abis" ]]; then
+            echo "::error::The app bundle contains unexpected ABIs: $other_abis"
+            exit 1
+          fi
+          if grep -Ei '^META-INF/([^/]+\.(SF|RSA|DSA|EC)|SIG-[^/]+)$' <<< "$entries" >/dev/null; then
+            echo '::error::The unsigned app bundle already contains signing entries.'
+            exit 1
+          fi
+          install -Dm644 "$bundle" "$RUNNER_TEMP/ox-android-bundle/OXMobile-unsigned.aab"
+      - name: Upload the unsigned Android app bundle
+        id: unsigned_bundle_artifact
+        if: >-
+          inputs.deliver_android && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mobile-android-arm64-unsigned-bundle
+          path: ${{ runner.temp }}/ox-android-bundle/OXMobile-unsigned.aab
           if-no-files-found: error
           compression-level: 0
 
@@ -305,6 +407,112 @@ jobs:
           path: ${{ runner.temp }}/ox-android-signed/OXMobile.apk
           if-no-files-found: error
           compression-level: 0
+
+  publish-android:
+    name: Sign and deliver the Android bundle to Google Play
+    needs: android
+    if: >-
+      inputs.deliver_android && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # Same release credential environment as the APK signer. The upload key is
+    # the existing release key; no job creates, exports or moves key material.
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      state: ${{ steps.deliver.outputs.state }}
+      version_code: ${{ needs.android.outputs.version_code }}
+      version_name: ${{ needs.android.outputs.version_name }}
+      receipt_id: ${{ steps.receipt.outputs.artifact-id }}
+    steps:
+      - name: Require the unsigned bundle artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.android.outputs.unsigned_bundle_artifact_id }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Expected one artifact ID from the Android bundle build.'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: desktop/ox-mobile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.android.outputs.unsigned_bundle_artifact_id }}
+          path: ${{ runner.temp }}/ox-android-unsigned-bundle
+          digest-mismatch: error
+      - name: Require the downloaded unsigned bundle
+        run: |
+          shopt -s dotglob nullglob
+          directory="$RUNNER_TEMP/ox-android-unsigned-bundle"
+          files=("$directory"/*)
+          bundle="$directory/OXMobile-unsigned.aab"
+          if [[ ${#files[@]} -ne 1 || ! -f "$bundle" || -L "$bundle" ]]; then
+            echo '::error::Expected one unsigned Android app bundle at the release path.'
+            exit 1
+          fi
+      - name: Sign the bundle and deliver it to the internal track
+        id: deliver
+        env:
+          OX_ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.OX_ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          OX_ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.OX_ANDROID_SIGNING_STORE_PASSWORD }}
+          OX_ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.OX_ANDROID_SIGNING_KEY_PASSWORD }}
+          OX_ANDROID_SIGNING_ALIAS: ${{ vars.OX_ANDROID_SIGNING_ALIAS }}
+          OX_ANDROID_SIGNING_CERT_SHA256: ${{ vars.OX_ANDROID_SIGNING_CERT_SHA256 }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          VERSION_CODE: ${{ needs.android.outputs.version_code }}
+          VERSION_NAME: ${{ needs.android.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          : "${OX_ANDROID_SIGNING_KEYSTORE_BASE64:?Missing Android release keystore}"
+          : "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:?Missing Google Play service account}"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/ox-android-play.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          export OX_ANDROID_SIGNING_KEYSTORE="$work/keystore"
+          printf '%s' "$OX_ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$OX_ANDROID_SIGNING_KEYSTORE"
+          unset OX_ANDROID_SIGNING_KEYSTORE_BASE64
+          account="$work/google-play-service-account.json"
+          printf '%s\n' "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" > "$account"
+          chmod 600 "$account"
+          unset GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+          mkdir -p "$RUNNER_TEMP/ox-android-signed" "$RUNNER_TEMP/ox-android-receipt"
+          desktop/ox-mobile/sign-android-bundle.sh \
+            "$RUNNER_TEMP/ox-android-unsigned-bundle/OXMobile-unsigned.aab" \
+            "$RUNNER_TEMP/ox-android-signed/OXMobile.aab"
+          status=0
+          python3 desktop/ox-mobile/play_bundle.py \
+            --service-account "$account" \
+            --version-code "$VERSION_CODE" \
+            --version-name "$VERSION_NAME" \
+            --track internal \
+            deliver "$RUNNER_TEMP/ox-android-signed/OXMobile.aab" \
+            --receipt "$RUNNER_TEMP/ox-android-receipt/android-submission.json" \
+            --source-sha "$GITHUB_SHA" || status=$?
+          case "$status" in
+            0) state=DELIVERED ;;
+            1) state=PENDING ;;
+            *) state=REJECTED ;;
+          esac
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "Google Play internal track for version code $VERSION_CODE ($VERSION_NAME): $state" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$state" != DELIVERED ]]; then
+            echo "::error::The exact Android bundle is not confirmed on the internal track ($state)."
+            exit 1
+          fi
+      - name: Retain the exact submitted Android build
+        id: receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ox-android-submission
+          path: ${{ runner.temp }}/ox-android-receipt/android-submission.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
   upload:
     name: Sign and upload to TestFlight
