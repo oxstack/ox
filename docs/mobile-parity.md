@@ -161,6 +161,37 @@ with the run that proved them:
       settings, with large Dynamic Type and the software keyboard open.
 - [ ] The replacement for every browser-only affordance is in place: QR
       camera, install flow, notification preferences and terminal grants.
-- [ ] The PWA routes, assets, manifest, service worker and install prompt are
-      removed together, with the browser tests updated or deleted for the
-      reason written down.
+- [ ] An existing browser install can update to the migration page. The native
+      host checks still pass after the PWA routes and assets are removed.
+
+## Retirement rollout
+
+Once the device gates above are closed, make the cutover in small releases:
+
+1. Give existing browser users a migration notice and the verified native
+   install and pairing instructions. Keep current installs working during the
+   notice period.
+2. Replace the browser shell with a small migration page and keep serving
+   `/sw.js` at its existing URL. The replacement service worker should release
+   control and clear only the old `ox-remote-shell-*` caches. Test an upgrade
+   from a previously installed PWA with a populated cache and an open tab.
+   Go offline, return online, then reopen the install and verify that it
+   reaches the migration page. Keep the small page and replacement worker
+   available so installs that skipped the migration release can still update.
+3. Remove legacy Web Push code and any remaining browser-only assets and tests.
+   Remove the [shell revision build hook](../desktop/ox-host-web/build.rs) when
+   deleting the assets it reads. Keep the signed HTTP and WebSocket endpoints
+   used by native apps and linked hosts, together with their Tailscale checks.
+   Preserve the ability to read existing host state and verify that upgrading
+   a host leaves existing native pairings usable. Keep the
+   [signed native integration suite](../desktop/ox-host-web/tests/native_client.py)
+   in CI as the browser-only checks are removed.
+
+The browser [assets directory](../desktop/ox-host-web/assets/) contains about
+676 KiB of uncompressed assets as of `fdd084e`. The host embeds most of them in
+the executable and serves them on demand. The macOS and Linux desktop packages
+include that host executable. The iPhone and Android apps already exclude these
+server assets. The [stylesheet](../desktop/ox-host-web/src/cartridges.rs)
+allocates its generated CSS on the first stylesheet request. Measure the
+`ox-host` executable, desktop package, and idle host memory before and after
+removal with matching release builds. The raw asset total measures source bytes.
