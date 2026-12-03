@@ -37,9 +37,13 @@ checked_in_key="$(find . -path ./.git -prune -o -path '*/target' -prune -o -path
 manifest="$mobile/android/AndroidManifest.xml"
 grep -Fq 'package="dev.ox.mobile"' "$manifest" || die "the manifest lost package dev.ox.mobile"
 grep -Fq 'android.permission.CAMERA' "$manifest" || die "the manifest lost the camera permission"
+grep -Fq 'android.permission.USE_BIOMETRIC' "$manifest" || die "the manifest lost the biometric permission"
 grep -Fq 'android.hardware.camera.autofocus' "$manifest" || die "the manifest lost the camera features"
 grep -Fq 'android:name="android.app.lib_name" android:value="ox_mobile"' "$manifest" || die "the manifest lost the native library name"
 grep -Fq 'dev.ox.mobile.OXQrScannerActivity' "$manifest" || die "the manifest lost the QR scanner activity"
+grep -Fq 'dev.ox.mobile.OXDevicePromptActivity' "$manifest" || die "the manifest lost the device authentication activity"
+grep -A6 'android:name="dev.ox.mobile.OXDevicePromptActivity"' "$manifest" | grep -Fq 'android:exported="false"' ||
+    die "the device authentication activity must not be exported"
 if grep -Fiq 'firebase' "$manifest"; then
     die "the normal manifest must not name Firebase; the pilot merges it from the SDK"
 fi
@@ -123,14 +127,59 @@ grep -Fq 'OX_ANDROID_NATIVE_ONLY' "$normal_build" || die "the pilot cannot build
 if grep -Fq 'fcm-pilot' "$normal_build"; then
     die "the normal no-config build must not include the Firebase pilot project"
 fi
-for source in OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java; do
+for source in OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java \
+    OXDevicePrompt.java OXDevicePromptActivity.java; do
     grep -Fq "android/java/dev/ox/mobile/$source" "$normal_build" || die "the normal build lost $source"
 done
+
+# Device-owner authentication is the system prompt only. Its platform bridge
+# stays in the shared Java tree so the normal APK and the Firebase pilot use
+# the same Activity paired with the same non-exported manifest entry.
+device_prompt="$mobile/android/java/dev/ox/mobile/OXDevicePrompt.java"
+device_prompt_activity="$mobile/android/java/dev/ox/mobile/OXDevicePromptActivity.java"
+for source in "$device_prompt" "$device_prompt_activity"; do
+    [[ -f "$source" ]] || die "the Android device authentication bridge is missing $(basename "$source")"
+done
+grep -Fq 'BiometricManager.Authenticators.BIOMETRIC_STRONG' "$device_prompt_activity" ||
+    die "the device prompt lost the strong biometric request"
+grep -Fq 'BiometricManager.Authenticators.DEVICE_CREDENTIAL' "$device_prompt_activity" ||
+    die "the device prompt lost the device credential request"
+grep -Fq 'createConfirmDeviceCredentialIntent' "$device_prompt_activity" ||
+    die "the API 28 credential fallback is missing"
+grep -Fq 'RESULT_ALLOWED = 0' "$device_prompt" || die "the allowed result code is not zero"
+grep -Fq 'nativeResult' "$device_prompt" || die "the one-shot native callback is missing"
+grep -Fq 'Unlock the OX host terminal.' "$device_prompt_activity" ||
+    die "the terminal operation reason is missing"
+grep -Fq 'Send the selected keys to the reviewed host.' "$device_prompt_activity" ||
+    die "the key-transfer operation reason is missing"
+if grep -Eq 'getSharedPreferences|SharedPreferences|setResult\(' "$device_prompt" "$device_prompt_activity"; then
+    die "device authentication must mint no persistent authorization"
+fi
 grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target"' "$mobile/build-android-fcm.sh" || die "the pilot must build the adapter library explicitly"
 grep -Fq 'OX_ANDROID_FCM_ADAPTER=1 OX_ANDROID_NATIVE_ONLY=1 ./build-android.sh "$target" --unsigned' "$mobile/build-android-fcm.sh" ||
     die "the unsigned pilot must build the release Rust adapter without the normal packaging"
 grep -Fq ':app:assembleRelease' "$mobile/build-android-fcm.sh" ||
     die "the unsigned pilot must assemble the release variant"
+# The Google Play bundle reuses the same native staging and Gradle project.
+# A standard bundle keeps Firebase out of the plugin, manifest, dependency and
+# source set; only an explicit app configuration selects the FCM bundle.
+grep -Fq -- '--bundle' "$mobile/build-android-fcm.sh" || die "--bundle is not accepted"
+grep -Fq ':app:bundleRelease' "$mobile/build-android-fcm.sh" ||
+    die "the bundle path must use bundleRelease"
+grep -Fq 'OXMobile-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the standard bundle artifact is missing"
+grep -Fq 'OXMobile-fcm-unsigned.aab' "$mobile/build-android-fcm.sh" ||
+    die "the FCM bundle artifact is missing"
+grep -Fq 'BundleConfig.pb' "$mobile/build-android-fcm.sh" ||
+    die "the bundle validation does not check BundleConfig.pb"
+grep -Fq -- '-Pox.fcm="$fcm_enabled"' "$mobile/build-android-fcm.sh" ||
+    die "the bundle does not select its Firebase source set explicitly"
+grep -Fq 'val fcmEnabled = providers.gradleProperty("ox.fcm").getOrElse("true").toBoolean()' \
+    "$pilot/app/build.gradle.kts" || die "the pilot does not default to the existing FCM build"
+grep -Fq 'apply(plugin = "com.google.gms.google-services")' "$pilot/app/build.gradle.kts" ||
+    die "the FCM plugin is not applied conditionally"
+grep -Fq 'if (fcmEnabled) {' "$pilot/app/build.gradle.kts" ||
+    die "the Firebase dependency and source set are not conditional"
 grep -Fq 'android-fcm = []' "$mobile/Cargo.toml" || die "the adapter Cargo feature is missing"
 grep -Fq 'cfg(all(target_os = "android", feature = "android-fcm"))' "$mobile/src/lib.rs" || die "the adapter is not feature gated"
 grep -Fq 'capture_launch_intent' "$mobile/src/lib.rs" || die "the launch-intent capture is not wired"

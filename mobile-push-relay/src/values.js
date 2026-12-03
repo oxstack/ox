@@ -18,3 +18,17 @@ export function isCanonicalBase64Url32(value) {
   return typeof value === 'string' && value.length === 43 &&
     Buffer.from(value, 'base64url').toString('base64url') === value;
 }
+
+/** A session alert reference is `s1_` plus one canonical 32-byte base64url value. */
+export const SESSION_REF_PREFIX = 's1_';
+
+/**
+ * The canonical 43-character suffix of a session event reference, or
+ * `undefined` when the value is not exactly `s1_` followed by one canonical
+ * 32-byte base64url digest.
+ */
+export function sessionRefSuffix(value) {
+  if (typeof value !== 'string' || !value.startsWith(SESSION_REF_PREFIX)) return undefined;
+  const suffix = value.slice(SESSION_REF_PREFIX.length);
+  return isCanonicalBase64Url32(suffix) ? suffix : undefined;
+}
