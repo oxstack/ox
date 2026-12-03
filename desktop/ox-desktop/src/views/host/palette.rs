@@ -871,6 +871,7 @@ impl Host {
                 );
             }
         }
+        let search_query = query;
         let query = query.to_lowercase();
         let selection = crate::app::fleet::Query::parse(&query);
         let scoped = !query.starts_with('/') && selection.scoped();
@@ -1088,21 +1089,13 @@ impl Host {
                 Some((score, item))
             })
             .collect();
-        let thread_matched = !query.is_empty()
-            && (!fleet.is_empty()
-                || matches.iter().any(|(_, item)| {
-                    matches!(item.target, Target::Thread(..) | Target::Saved(..))
-                }));
         matches.extend(fleet);
-        // Older pages only matter after a thread actually matched.
-        if thread_matched
-            && self.panes.iter().any(|p| {
-                p.read(cx)
-                    .store
-                    .as_ref()
-                    .is_some_and(|s| s.palette_has_more())
-            })
-        {
+        if self.panes.iter().any(|pane| {
+            pane.read(cx)
+                .store
+                .as_ref()
+                .is_some_and(|store| store.palette_has_more_for(search_query))
+        }) {
             let mut more = Item::new(
                 "More matching threads".into(),
                 "Search older sessions".into(),
@@ -1149,7 +1142,9 @@ impl Host {
             Target::More => {
                 for pane in &self.panes {
                     pane.update(cx, |p, _| {
-                        if let Some(store) = &mut p.store {
+                        if let Some(store) = &mut p.store
+                            && store.palette_has_more_for(query)
+                        {
                             if let Err(e) = store.palette_more() {
                                 self.message = Some(e.to_string());
                             }
@@ -1369,7 +1364,7 @@ impl Host {
                         (
                             s.catalog_revision(),
                             s.palette_rows().len(),
-                            s.palette_has_more(),
+                            s.palette_has_more_for(&query),
                         )
                     })
                 })
