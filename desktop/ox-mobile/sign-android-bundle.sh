@@ -75,7 +75,10 @@ fi
     -storepass:env OX_ANDROID_SIGNING_STORE_PASSWORD "${key_password[@]}" \
     -digestalg SHA-256 \
     -signedjar "$stage" "$input" "$OX_ANDROID_SIGNING_ALIAS"
-"$jarsigner" -verify -strict "$stage" >/dev/null
+# Android upload certificates can be self-signed. Verify against the
+# selected key in the release keystore, then pin its exact certificate below.
+"$jarsigner" -verify -strict -keystore "$OX_ANDROID_SIGNING_KEYSTORE" \
+    -storepass:env OX_ANDROID_SIGNING_STORE_PASSWORD "$stage" "$OX_ANDROID_SIGNING_ALIAS" >/dev/null
 
 actual="$("$keytool" -printcert -jarfile "$stage" |
     awk -F'SHA256: ' '/SHA256: / { print $2; exit }' |
