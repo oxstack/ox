@@ -8,8 +8,7 @@ static NSString *const OXSessionRefKey = @"session_ref";
 static NSString *const OXAlertKindKey = @"kind";
 static NSString *const OXPairingHintKey = @"pairing_hint";
 
-// Contract ids for lock-screen approval actions. They are fixed identifiers,
-// never localized button titles, and this bridge registers no actions yet.
+// Contract ids for lock-screen approval actions, separate from the button titles.
 static NSString *const OXApprovalActionsCategory = @"OX_APPROVAL_ACTIONS";
 static NSString *const OXAllowOnceActionIdentifier = @"AllowOnce";
 static NSString *const OXDenyActionIdentifier = @"Deny";
@@ -99,8 +98,6 @@ static const NSUInteger OXMaxResponseIdentifierLength = 256;
 
 - (void)captureResponse:(UNNotificationResponse *)response {
     // The two action ids are the only custom responses this bridge understands.
-    // It registers no actions, so they can only arrive from notification
-    // content that already names this category.
     OXPushAlertIntent intent;
     if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
         intent = OXPushAlertIntentDefault;
@@ -190,7 +187,25 @@ static OXPushBridge *OXSharedPushBridge(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         bridge = [[OXPushBridge alloc] init];
-        UNUserNotificationCenter.currentNotificationCenter.delegate = bridge;
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        center.delegate = bridge;
+        // The app needs a foreground signed lookup and a live subscription to
+        // verify the exact request. iOS unlocks the device before handing it over.
+        UNNotificationActionOptions options =
+            UNNotificationActionOptionAuthenticationRequired | UNNotificationActionOptionForeground;
+        UNNotificationAction *allow =
+            [UNNotificationAction actionWithIdentifier:OXAllowOnceActionIdentifier
+                                                title:@"Allow once" options:options];
+        UNNotificationAction *deny =
+            [UNNotificationAction actionWithIdentifier:OXDenyActionIdentifier
+                                                title:@"Deny"
+                                              options:options | UNNotificationActionOptionDestructive];
+        UNNotificationCategory *category =
+            [UNNotificationCategory categoryWithIdentifier:OXApprovalActionsCategory
+                                                   actions:@[allow, deny]
+                                         intentIdentifiers:@[]
+                                                   options:0];
+        [center setNotificationCategories:[NSSet setWithObject:category]];
     });
     return bridge;
 }
