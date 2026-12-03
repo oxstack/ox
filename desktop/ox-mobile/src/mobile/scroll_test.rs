@@ -210,8 +210,24 @@ impl Mobile {
                     );
                     eprintln!("Sessions midpoint layout built {count} rows");
                     view.upgrade().unwrap().update(cx, |app, cx| {
-                        app.screen = Screen::Conversation;
+                        let scope = app.scope.clone().unwrap();
+                        let child = SessionView {
+                            id: "catalog-child".into(),
+                            title: "Catalog-only worker".into(),
+                            parent: Some(THREAD.into()),
+                            status: "running".into(),
+                            updated_at: 1,
+                            capabilities: vec![],
+                            detail: json!({}),
+                        };
+                        app.catalog.seed_alignment_rows(scope.clone(), vec![child.clone()], cx);
+                        app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
+                        assert_eq!(app.worker_count(), 1, "conversation lost its host catalog");
+                        app.catalog.seed_alignment_rows(scope.clone(), vec![], cx);
+                        assert_eq!(app.worker_count(), 0, "removed worker remained visible");
+                        app.catalog.seed_alignment_rows(scope, vec![child], cx);
+                        assert_eq!(app.worker_count(), 1, "catalog-only arrival stayed hidden");
                         app.list.scroll_to(ListOffset {
                             item_ix: TOOLS / 2,
                             offset_in_item: px(0.),

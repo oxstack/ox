@@ -627,7 +627,7 @@ pub(crate) struct Mobile {
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
     conversation_tools_open: bool,
-    conversation_worker_count: Cell<Option<usize>>,
+    conversation_worker_count: Cell<Option<(u64, usize)>>,
     copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
     gallery_scene: Option<arcade::gallery::GalleryScene>,
 }
@@ -2156,13 +2156,17 @@ impl Mobile {
         if screen != Screen::Routes {
             self.route_pick = RoutePick::Folder;
         }
-        // Keep the host-wide catalog watch running across the top-level tabs so
-        // the bottom LIVE badge reflects pending approvals from every project.
-        let top_level_tab = matches!(
+        // Top-level badges and the conversation's cross-checkout worker list
+        // both read the host-wide catalog.
+        let uses_catalog = matches!(
             screen,
-            Screen::Projects | Screen::Catalog | Screen::Settings
+            Screen::Projects
+                | Screen::Catalog
+                | Screen::Settings
+                | Screen::Conversation
+                | Screen::LinkedWorkers
         );
-        if !top_level_tab {
+        if !uses_catalog {
             self.catalog.stop();
         } else if !self.catalog.is_active()
             && let Some(client) = self.client.clone()
@@ -9648,17 +9652,24 @@ impl Mobile {
         }))
     }
 
+    fn worker_count(&self) -> usize {
+        let revision = self.catalog.data_revision();
+        if let Some((cached_revision, count)) = self.conversation_worker_count.get()
+            && cached_revision == revision
+        {
+            return count;
+        }
+        let count =
+            self.linked_workers().len() + self.local_workers().count() + self.host_workers().len();
+        self.conversation_worker_count.set(Some((revision, count)));
+        count
+    }
+
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
-        let worker_count = self.conversation_worker_count.get().unwrap_or_else(|| {
-            let count = self.linked_workers().len()
-                + self.local_workers().count()
-                + self.host_workers().len();
-            self.conversation_worker_count.set(Some(count));
-            count
-        });
+        let worker_count = self.worker_count();
         let current_row = owner.and_then(|id| store?.catalog_row(id));
         let current_origin = owner.and_then(|id| store?.origin(id));
         let current_role = current_row.map_or(Role::Lead, |row| {
