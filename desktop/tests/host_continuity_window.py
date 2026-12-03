@@ -9,7 +9,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 from claude_stock_session import setup
 from host_fixture import session_host
@@ -115,6 +114,11 @@ def phone_send(js, text):
         document.querySelector('#composer').requestSubmit();return true;"""), 25)
 
 
+def approval_written(marker):
+    # Shell redirection may create the file before echo writes the witness.
+    return marker.read_text().strip() == "accepted"
+
+
 def live_session(window, provider, env, root):
     import threading
     beta = root / "Beta"
@@ -138,8 +142,7 @@ def live_session(window, provider, env, root):
         thread=s["selected_thread"]
         assert not marker.exists()
         window.key("ctrl+alt+1")
-        wait(lambda: marker.exists() and js("return !document.querySelector('#asks .ask')"), 30)
-        assert marker.read_text().strip()=="accepted"
+        wait(lambda: approval_written(marker) and js("return !document.querySelector('#asks .ask')"), 30)
         wait(lambda: js("return document.querySelector('#timeline').innerText.includes('Fixture completed.')"),30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "completed phone thread")
         window.prompt("LIVE-SPLIT desktop message")
@@ -157,8 +160,7 @@ def live_session(window, provider, env, root):
         window.word("YOLO", bottom=True)
         marker.unlink()
         phone_send(js,"APPROVAL verify confirmed full access")
-        wait(marker.exists,30)
-        assert marker.read_text().strip()=="accepted"
+        wait(lambda: approval_written(marker), 30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "confirmed YOLO allowed native tool")
         window.word("YOLO", click=True, bottom=True)
         window.word("Default", click=True, bottom=True)
@@ -221,10 +223,7 @@ def run(gui, claude, root, capture=None):
             marker = project / "approved.txt"
             assert not marker.exists()
             answer_from_phone(Path(env["OX_HOST_SOCKET"]), Path(env["OX_HOST_STATE_DIR"]), thread, env)
-            deadline = time.monotonic() + 15
-            while not marker.exists() and time.monotonic() < deadline:
-                time.sleep(.05)
-            assert marker.read_text().strip() == "accepted"
+            wait(lambda: approval_written(marker), 15)
             with desktop_window(gui,root,env,project,"reopened") as restored:
                 snap = restored.snapshot()
                 if snap["selected_thread"] != thread:
