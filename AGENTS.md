@@ -253,6 +253,11 @@ you call it done.
   yesterday before asking the registry. A job on `main` deletes older days.
 - **A failed prerequisite of `publish-dev` holds every desktop platform.**
   TestFlight delivery is independent. Read the failed job before a manual retry.
+- **A pinned download is fetched once, not on every run.** A required job
+  failed on 2026-12-03 downloading a pinned Claude Code release; `curl
+  --retry` does not repeat an HTTP/2 stream error. Fetch a file whose SHA-256
+  you know with `desktop/ci/fetch-verified.sh`: it keeps a verified copy and
+  tries each source with `--retry-all-errors`.
 - **`cargo test -p one-package` is not a slice of `--workspace`.** Cargo
   resolves features for the packages it is asked for, so the narrower build
   compiles the shared crates and the test again. The package job builds every
