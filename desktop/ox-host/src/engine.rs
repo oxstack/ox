@@ -290,6 +290,9 @@ const PARENT_ANSWER_GRACE: Duration = Duration::from_secs(90);
 /// The request is listed and answerable throughout; only the alert is delayed.
 struct HeldAlert {
     scope: Scope,
+    /// The ask generation this hold belongs to. A runtime may resolve a request
+    /// and reuse its id for another one; the token tells the two apart.
+    token: String,
     thread: String,
     ask: RequestId,
     change: Change,
@@ -2662,14 +2665,27 @@ impl Engine {
                 let token = match live.tokens.remove(&ask.id) {
                     Some(existing) => existing,
                     None => {
-                        minted.push((ask.id.clone(), ask.thread.clone(), ask.questions.is_empty()));
-                        nonce()?
+                        let token = nonce()?;
+                        minted.push((
+                            ask.id.clone(),
+                            ask.thread.clone(),
+                            ask.questions.is_empty(),
+                            token.clone(),
+                        ));
+                        token
                     }
                 };
                 ask.token.clone_from(&token);
                 tokens.insert(ask.id.clone(), token);
             }
             live.tokens = tokens;
+            // A hold belongs to the ask generation that minted its token, not to
+            // the id alone. A request that was resolved, or replaced by another
+            // one reusing its id on the same thread, leaves a token no ask here
+            // carries; its hold must not announce or answer for the replacement.
+            self.held_alerts.retain(|held| {
+                held.scope != *scope || live.tokens.get(&held.ask) == Some(&held.token)
+            });
         }
         // A new request the parent agent may answer holds only its alert; the
         // request itself is still listed and answerable.
@@ -2682,6 +2698,7 @@ impl Engine {
                 ask.held_for_parent = self.held_alerts.iter().any(|held| {
                     held.scope == *scope
                         && held.ask == ask.id
+                        && held.token == ask.token
                         && ask.thread.as_deref() == Some(held.thread.as_str())
                 });
             }
@@ -3308,7 +3325,7 @@ impl Engine {
     fn hold_parent_answerable_alerts(
         &mut self,
         scope: &Scope,
-        minted: Vec<(RequestId, Option<String>, bool)>,
+        minted: Vec<(RequestId, Option<String>, bool, String)>,
         changes: &mut Vec<Change>,
     ) {
         let now = Instant::now();
@@ -3325,26 +3342,17 @@ impl Engine {
             };
             let Some(pos) = pool
                 .iter()
-                .position(|(_, t, a)| t.as_deref() == Some(thread.as_str()) && *a == approval)
+                .position(|(_, t, a, _)| t.as_deref() == Some(thread.as_str()) && *a == approval)
             else {
                 return true;
             };
-            let (ask, _, _) = pool.remove(pos);
-            // A runtime reconnect re-lists a still-pending request and repeats
-            // its notification. The hold from the first listing already raises
-            // it once, so swallow the repeat.
-            if self
-                .held_alerts
-                .iter()
-                .any(|held| held.scope == *scope && held.thread == *thread && held.ask == ask)
-            {
-                return false;
-            }
+            let (ask, _, _, token) = pool.remove(pos);
             if !self.parent_may_answer_alert(scope, thread, &ask) {
                 return true;
             }
             held.push(HeldAlert {
                 scope: scope.clone(),
+                token,
                 thread: thread.clone(),
                 ask,
                 change: change.clone(),
@@ -3374,6 +3382,11 @@ impl Engine {
             let Some(live) = self.running.get_mut(&held.scope) else {
                 continue;
             };
+            // The id may belong to a later request now. Only the generation that
+            // minted this hold's token is the one its alert describes.
+            if live.tokens.get(&held.ask) != Some(&held.token) {
+                continue;
+            }
             let pending = live.store.asks().iter().any(|ask| {
                 ask.id == held.ask && ask.thread.as_deref() == Some(held.thread.as_str())
             });
@@ -3382,7 +3395,10 @@ impl Engine {
                 continue;
             }
             for ask in &mut live.state.asks {
-                if ask.id == held.ask && ask.thread.as_deref() == Some(held.thread.as_str()) {
+                if ask.id == held.ask
+                    && ask.token == held.token
+                    && ask.thread.as_deref() == Some(held.thread.as_str())
+                {
                     ask.held_for_parent = false;
                 }
             }
@@ -5539,6 +5555,30 @@ mod tests {
             }
             (notifications, asks)
         }
+        /// The notifications sent so far, with their titles, plus the last ask
+        /// listing a subscribed client received.
+        fn observed(
+            frames: &std::sync::mpsc::Receiver<crate::transport::Packet>,
+        ) -> (Vec<(wire::NotificationKind, String)>, Vec<AskView>) {
+            let mut notifications = Vec::new();
+            let mut asks = Vec::new();
+            for packet in frames.try_iter() {
+                let Ok(Server::Delta { changes, .. }) = serde_json::from_slice::<Server>(&packet)
+                else {
+                    continue;
+                };
+                for change in changes {
+                    match change {
+                        Change::Notification { event, title, .. } => {
+                            notifications.push((event, title));
+                        }
+                        Change::Asks { asks: listed } => asks = listed,
+                        _ => {}
+                    }
+                }
+            }
+            (notifications, asks)
+        }
         fn asks_arrive(
             engine: &mut Engine,
             scope: &Scope,
@@ -6229,35 +6269,136 @@ mod tests {
         }
 
         #[test]
-        fn a_request_already_held_is_not_held_twice() {
+        fn a_reused_request_id_does_not_hold_the_replacement_for_the_old_request() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Write);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            let (notifications, listed) = seen(&frames);
+            assert_eq!(notifications, Vec::<wire::NotificationKind>::new());
+            assert!(listed[0].held_for_parent);
+            assert_eq!(engine.held_alerts.len(), 1);
+
+            // The request is answered, then its id is reused on the same thread by
+            // a request the parent may not answer.
+            asks_arrive(&mut engine, &worker, 2, vec![]).unwrap();
+            assert_eq!(
+                engine.held_alerts.len(),
+                0,
+                "the answered request's hold is dropped"
+            );
+            let mut replacement = ask_view(9, "w");
+            replacement.title = "Write file".into();
+            replacement.detail = "x".repeat(crate::workers::REQUEST_DETAIL_LIMIT + 1);
+            asks_arrive(&mut engine, &worker, 3, vec![replacement]).unwrap();
+
+            // The replacement alerts the operator at once, unheld. The alert
+            // carries the thread's notification, never the answered request's.
+            let (notifications, listed) = observed(&frames);
+            assert_eq!(
+                notifications,
+                [(wire::NotificationKind::Approval, "w".to_string())]
+            );
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].held_for_parent);
+            assert_eq!(engine.held_alerts.len(), 0, "nothing held the replacement");
+
+            // The old hold never raises anything.
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(120))
+                .unwrap();
+            assert!(observed(&frames).0.is_empty());
+            assert_eq!(engine.held_alerts.len(), 0);
+        }
+
+        #[test]
+        fn a_reused_request_id_holds_the_replacement_as_its_own_generation() {
             let root = tempfile::tempdir().unwrap();
             let (mut engine, _parent, worker) =
                 worker_with_parent(root.path(), "yolo", Ceiling::Write);
             let frames = subscriber(&mut engine, 1, &worker);
             asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
             assert_eq!(engine.held_alerts.len(), 1);
-            // A runtime reconnect re-lists the same pending request and repeats
-            // its notification while the first hold still waits.
-            let ask = engine.running[&worker].state.asks[0].clone();
-            let mut changes = vec![Change::Notification {
-                thread: "w".into(),
-                title: "Run command".into(),
-                event: wire::NotificationKind::Approval,
-                goal_reached: false,
-            }];
-            engine.hold_parent_answerable_alerts(
-                &worker,
-                vec![(ask.id.clone(), ask.thread.clone(), true)],
-                &mut changes,
-            );
-            assert!(changes.is_empty(), "the repeated notification is swallowed");
-            assert_eq!(engine.held_alerts.len(), 1, "the request is held once");
 
+            // The request is answered, then its id is reused on the same thread by
+            // another request the parent may answer.
+            asks_arrive(&mut engine, &worker, 2, vec![]).unwrap();
+            let mut replacement = ask_view(9, "w");
+            replacement.title = "Write file".into();
+            asks_arrive(&mut engine, &worker, 3, vec![replacement]).unwrap();
+            assert_eq!(
+                engine.held_alerts.len(),
+                1,
+                "only the replacement's generation is held"
+            );
+            let live_token = engine.running[&worker].state.asks[0].token.clone();
+            assert!(
+                engine
+                    .held_alerts
+                    .iter()
+                    .all(|held| held.token == live_token),
+                "the surviving hold belongs to the replacement"
+            );
+            assert!(
+                observed(&frames).0.is_empty(),
+                "the replacement's alert waits for the parent"
+            );
+
+            // After the grace exactly one alert goes out, for the replacement.
             engine
                 .raise_held_alerts(Instant::now() + Duration::from_secs(120))
                 .unwrap();
-            let (notifications, _) = seen(&frames);
-            assert_eq!(notifications, [wire::NotificationKind::Approval]);
+            assert_eq!(
+                observed(&frames).0,
+                [(wire::NotificationKind::Approval, "w".to_string())]
+            );
+            assert_eq!(engine.held_alerts.len(), 0);
+        }
+
+        #[test]
+        fn re_listing_a_held_request_with_a_fresh_token_keeps_one_hold() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, _parent, worker) =
+                worker_with_parent(root.path(), "yolo", Ceiling::Write);
+            let frames = subscriber(&mut engine, 1, &worker);
+            asks_arrive(&mut engine, &worker, 1, vec![ask_view(9, "w")]).unwrap();
+            assert_eq!(engine.held_alerts.len(), 1);
+
+            // A runtime reconnect re-lists the still-pending request: the host
+            // knows neither its previous token nor its previous listing, so it
+            // mints a fresh generation and repeats the notification.
+            let live = engine.running.get_mut(&worker).unwrap();
+            live.tokens.clear();
+            live.state.asks.clear();
+            engine.process(&worker, vec![], true).unwrap();
+            assert_eq!(
+                engine.held_alerts.len(),
+                1,
+                "the fresh listing is held once"
+            );
+            let live_token = engine.running[&worker].state.asks[0].token.clone();
+            assert!(
+                engine
+                    .held_alerts
+                    .iter()
+                    .all(|held| held.token == live_token),
+                "the hold follows the fresh token"
+            );
+            let (notifications, listed) = observed(&frames);
+            assert!(notifications.is_empty(), "the repeat waits for the parent");
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].held_for_parent);
+
+            // At most one alert goes out across the old and new generations.
+            engine
+                .raise_held_alerts(Instant::now() + Duration::from_secs(120))
+                .unwrap();
+            assert_eq!(
+                observed(&frames).0,
+                [(wire::NotificationKind::Approval, "w".to_string())]
+            );
+            assert_eq!(engine.held_alerts.len(), 0);
         }
 
         #[test]
