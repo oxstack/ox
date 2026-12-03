@@ -185,6 +185,18 @@ impl Registry {
     pub fn get_mut(&mut self, scope: &Scope, id: &str) -> Option<&mut Entry> {
         self.sessions.get_mut(&(scope.clone(), id.to_owned()))
     }
+    /// Whether this session's turn results are delivered to a parent agent.
+    /// Such a session's failure reaches the agent as a tool result, so it does
+    /// not raise a native failure alert of its own.
+    pub fn reports_to_parent(&self, scope: &Scope, id: &str) -> bool {
+        self.get(scope, id).is_some_and(|entry| {
+            let origin = &entry.origin;
+            origin.relation == Relation::Worker
+                && !origin.by_operator
+                && (origin.linked.is_some()
+                    || (origin.parent.scope.is_some() && origin.parent.session.is_some()))
+        })
+    }
     /// A stamp is written once. A second stamp for the same session is refused.
     pub fn stamp(&mut self, scope: &Scope, id: &str, origin: Origin) -> bool {
         let key = (scope.clone(), id.to_owned());
@@ -774,6 +786,32 @@ mod tests {
 
     fn level(r: Result<modes::Resolved, String>) -> Result<(Level, Access), String> {
         r.map(|r| (r.level, r.access))
+    }
+
+    #[test]
+    fn only_a_worker_that_reports_to_its_parent_hides_its_own_failure_alert() {
+        let scope = scope(Route::CODEX_SUBSCRIPTION);
+        let mut registry = Registry::default();
+        let base = worker(Level::Read, Runtime::Codex);
+
+        let mut child = base.clone();
+        child.job_id = 7;
+        registry.stamp(&scope, "child", child);
+        assert!(registry.reports_to_parent(&scope, "child"));
+
+        let mut operator = base.clone();
+        operator.job_id = 8;
+        operator.by_operator = true;
+        registry.stamp(&scope, "operator", operator);
+
+        let mut detached = base;
+        detached.job_id = 9;
+        detached.parent.session = None;
+        registry.stamp(&scope, "detached", detached);
+
+        assert!(!registry.reports_to_parent(&scope, "operator"));
+        assert!(!registry.reports_to_parent(&scope, "detached"));
+        assert!(!registry.reports_to_parent(&scope, "unknown"));
     }
 
     #[test]

@@ -1,0 +1,165 @@
+//! A session link pasted into an already paired host.
+//!
+//! The desktop's "Copy session link" prints one canonical HTTPS `.ts.net`
+//! origin and exactly one `#thread=<target>` fragment. This parser accepts
+//! nothing else: no pairing code, no other or duplicate fragment key, no
+//! query or path, and no credentials. Keeping the check here lets the phone
+//! reject a link before it signs anything.
+use ox_host_web::{client::canonical_origin, phone_link::SessionTarget};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub(crate) origin: String,
+    pub(crate) target: SessionTarget,
+}
+
+/// What a pasted clipboard value means for the host the phone shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Paste {
+    /// A canonical link for the exact origin already selected.
+    Current(Link),
+    /// A canonical link for some other origin. The phone keeps its host.
+    OtherHost(String),
+    /// Anything that is not a session link this phone accepts.
+    Invalid,
+}
+
+pub(crate) fn classify(text: &str, current_origin: &str) -> Paste {
+    let Some(link) = parse(text) else {
+        return Paste::Invalid;
+    };
+    if link.origin == current_origin {
+        Paste::Current(link)
+    } else {
+        Paste::OtherHost(link.origin)
+    }
+}
+
+fn parse(text: &str) -> Option<Link> {
+    let (address, fragment) = text.trim().split_once('#')?;
+    if fragment.is_empty() || fragment.contains('#') {
+        return None;
+    }
+    let mut pairs = url::form_urlencoded::parse(fragment.as_bytes());
+    let (name, value) = pairs.next()?;
+    if name != "thread" || pairs.next().is_some() {
+        return None;
+    }
+    // Re-encoding must reproduce the fragment byte for byte. That rejects a
+    // trailing `&`, a raw `=`, a non-canonical percent escape and an encoded
+    // key, all of which the desktop's serializer would have written another
+    // way.
+    let mut canonical = url::form_urlencoded::Serializer::new(String::new());
+    canonical.append_pair("thread", &value);
+    if canonical.finish() != fragment {
+        return None;
+    }
+    Some(Link {
+        origin: canonical_origin(address)?,
+        target: SessionTarget::parse(&value)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::{host_protocol::Scope, runtime::Route};
+    use ox_host_web::phone_link::{session_target, session_url};
+
+    const ORIGIN: &str = "https://studio.fixture.ts.net";
+
+    fn target() -> String {
+        session_target(
+            &Scope {
+                project: "/fixture".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+            },
+            "thread-1",
+        )
+        .unwrap()
+    }
+
+    /// The exact link the desktop's "Copy session link" prints.
+    fn link(origin: &str, target: &str) -> String {
+        session_url(&format!("{origin}/"), target).unwrap()
+    }
+
+    /// The one accepted fragment, encoded the way the desktop writes it.
+    fn fragment(target: &str) -> String {
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        encoded.append_pair("thread", target);
+        encoded.finish()
+    }
+
+    #[test]
+    fn accepts_a_canonical_link_for_the_current_host() {
+        let target = target();
+        let Paste::Current(parsed) = classify(&link(ORIGIN, &target), ORIGIN) else {
+            panic!("canonical link was rejected");
+        };
+        assert_eq!(parsed.origin, ORIGIN);
+        assert_eq!(parsed.target.as_str(), target);
+        assert_eq!(parsed.target.thread(), "thread-1");
+        // The digest itself is URL-safe and decodes to a canonical target.
+        assert!(parsed.target.as_str().contains('~'));
+        // A trailing newline is what a phone clipboard usually carries.
+        assert!(matches!(
+            classify(&format!("{}\n", link(ORIGIN, &target)), ORIGIN),
+            Paste::Current(_)
+        ));
+    }
+
+    #[test]
+    fn a_link_for_another_host_is_named_and_the_current_host_is_kept() {
+        let other = "https://other.fixture.ts.net";
+        assert_eq!(
+            classify(&link(other, &target()), ORIGIN),
+            Paste::OtherHost(other.into())
+        );
+    }
+
+    #[test]
+    fn rejects_anything_but_a_canonical_https_ts_net_thread_fragment() {
+        let target = target();
+        let encoded = fragment(&target);
+        let texts = [
+            String::new(),
+            link(ORIGIN, &target).replace("https://", "http://"),
+            link(ORIGIN, &target).replace("studio.fixture.ts.net", "studio.example.test"),
+            link("https://user:pass@studio.fixture.ts.net", &target),
+            link("https://user@studio.fixture.ts.net", &target),
+            format!("https://studio.fixture.ts.net:443/#{encoded}"),
+            link(&format!("{ORIGIN}/project"), &target),
+            link(&format!("{ORIGIN}/?view=1"), &target),
+            format!("{ORIGIN}/#pair=0123456789AB&{encoded}"),
+            format!("{ORIGIN}/#thread=thread-1"),
+            format!("{ORIGIN}/#{encoded}&{encoded}"),
+            format!("{ORIGIN}/#{encoded}&unknown=1"),
+            format!("{ORIGIN}/#{encoded}&"),
+            format!("{ORIGIN}/#unknown={target}"),
+            format!("{ORIGIN}/#pair=0123456789AB"),
+            format!("{ORIGIN}/#"),
+            format!("{ORIGIN}/#thread="),
+            format!(
+                "{ORIGIN}/#{}",
+                fragment(&format!("thread-1~{}", "a".repeat(42)))
+            ),
+            format!("{ORIGIN}/#{}", fragment(&format!("~{}", "a".repeat(43)))),
+            format!("{ORIGIN}/#thread=~{}", "a".repeat(43)),
+            // The serializer writes `=` as `%3D`; a raw one is not canonical.
+            format!("{ORIGIN}/#thread=a=b~{}", "a".repeat(43)),
+            // `%41` decodes to `A` but the serializer writes `A` literally.
+            format!(
+                "{ORIGIN}/#{}",
+                encoded.replacen("thread=thread", "thread=%74hread", 1)
+            ),
+        ];
+        for (index, text) in texts.into_iter().enumerate() {
+            assert_eq!(
+                classify(&text, ORIGIN),
+                Paste::Invalid,
+                "accepted {text} at {index}"
+            );
+        }
+    }
+}
