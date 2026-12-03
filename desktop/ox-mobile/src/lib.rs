@@ -167,16 +167,20 @@ fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElem
 /// Room a protected GPUI call is guaranteed before it runs. GPUI moves `Div`
 /// layout, prepaint and paint onto a heap segment when less than this remains,
 /// but Taffy then lays out the whole subtree below that call without coming back
-/// through a protected entry point, recursing several frames per level. The
-/// crate's 128 KiB default left the 1000-level `--stack-stress` tree overflowing
-/// a 2 MiB segment inside Taffy; 8 MiB covers it with room to spare.
+/// through a protected entry point. It needs about 1.8 KiB per level at
+/// `opt-level = 1`, so 2 MiB covers about 1,100 levels. The crate's 128 KiB
+/// default let the 1000-level `--stack-stress` tree overflow inside Taffy.
 #[cfg(any(target_os = "ios", target_os = "android"))]
-const MINIMUM_STACK: usize = 8 << 20;
-/// Size of each heap segment. Its pages are committed only as they are touched,
-/// and a protected call nested inside a segment reuses it until less than
-/// [`MINIMUM_STACK`] remains.
+const MINIMUM_STACK: usize = 2 << 20;
+/// Size of each heap segment. A protected call nested inside a segment reuses it
+/// until less than [`MINIMUM_STACK`] remains, so each segment holds about 2 MiB
+/// of nested `Div` frames (about 6 KiB per level). `stacker` cannot read the
+/// main thread's stack limit on iOS, so there every top-level protected call
+/// maps a fresh segment. Mapping costs more as segments grow: on an iPhone 4 MiB
+/// segments cost about 0.3 ms of main-thread time per frame more than 2 MiB,
+/// and 32 MiB segments about 0.8 ms more.
 #[cfg(any(target_os = "ios", target_os = "android"))]
-const STACK_SEGMENT: usize = 32 << 20;
+const STACK_SEGMENT: usize = 4 << 20;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 fn launch(cx: &mut App) {
