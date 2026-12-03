@@ -455,8 +455,9 @@ impl Mobile {
     }
 
     /// Read the host's opt-in once this pairing's alerts are enrolled. A host
-    /// that predates the setting refuses it and the control stays hidden; no
-    /// timer retries the read.
+    /// that predates the setting refuses it, and a host whose relay cannot
+    /// deliver the actions answers without support; either way the control
+    /// stays hidden and no timer retries the read.
     fn read_approval_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notifications.approval_actions.needs_read() {
             self.request_approval_actions(None, window, cx);

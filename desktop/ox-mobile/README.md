@@ -60,7 +60,9 @@ saves your choice on the phone and updates the current host. Use **Check
 again** after reconnecting if an update could not reach the host. Once alerts
 are on, **Approval actions** lets this phone show **Allow once** and **Deny**
 on eligible approval alerts. It is off by default. The switch appears when the
-paired host supports it.
+paired host supports it and sends through the built-in OX relay. This first
+release does not verify approval-action delivery for a self-operated relay or
+a relay with a host credential, so the switch stays hidden there.
 
 ## Home and projects
 
