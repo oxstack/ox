@@ -119,6 +119,45 @@ class DeliveryPositions(unittest.TestCase):
             self.assertFalse(delivery.plan("o/r", self.docs, self.shared)["android_due"])
             self.assertTrue(delivery.plan("o/r", android, self.docs)["android_due"])
 
+    def test_recovery_plans_only_unconfirmed_marker_backed_deliveries(self):
+        delivery.advance("android", self.shared)
+        # Nightly workflow passes HEAD as both endpoints: recover release
+        # channels without mistaking the previous push for a new Android build.
+        delivery.advance("dev", self.initial)
+        delivery.advance("testflight", self.initial)
+        with patch.object(delivery, "submissions", return_value=[(self.shared, 1, 101)]):
+            self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+                "dev_due": True, "testflight_due": False, "android_due": False, "android": False, "docs_only": False,
+            })
+        delivery.advance("dev", self.shared)
+        with patch.object(delivery, "submissions", return_value=[]):
+            self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+                "dev_due": False, "testflight_due": True, "android_due": False, "android": False, "docs_only": False,
+            })
+        delivery.advance("testflight", self.shared)
+        self.assertEqual(delivery.plan("o/r", self.shared, self.shared), {
+            "dev_due": False, "testflight_due": False, "android_due": False, "android": False, "docs_only": True,
+        })
+
+    def test_android_recovery_uses_outstanding_inputs_and_receipts(self):
+        android = self.commit("desktop/ox-mobile/android/build.gradle")
+        delivery.git("push", "-q", "origin", "main")
+        delivery.advance("dev", android)
+        delivery.advance("testflight", android)
+        with patch.object(delivery, "submissions", return_value=[]) as receipts:
+            for before in (android, ""):  # Nightly recovery and manual dispatch.
+                self.assertTrue(delivery.plan("o/r", android, before)["android_due"])
+                self.assertFalse(delivery.plan("o/r", android, before, play_enabled=False)["android_due"])
+            delivery.advance("android", self.initial)
+            self.assertTrue(delivery.plan("o/r", android, android)["android_due"])
+            receipts.return_value = [(android, 1, 200)]
+            self.assertFalse(delivery.plan("o/r", android, android)["android_due"])
+            self.assertFalse(delivery.plan("o/r", android, "")["android_due"])
+            receipts.return_value = []
+            delivery.advance("android", android)
+            self.assertFalse(delivery.plan("o/r", android, android)["android_due"])
+            self.assertFalse(delivery.plan("o/r", android, "")["android_due"])
+
     def test_rejected_receipt_allows_rebuild_and_replacement_on_same_sha_suppresses_it(self):
         delivery.advance("dev", self.shared)
         delivery.advance("testflight", self.initial)
@@ -167,7 +206,7 @@ class DeliveryPositions(unittest.TestCase):
     def test_android_recheck_advances_only_for_the_exact_track_build(self):
         receipt = self.checkout / "android-outputs"
         env = {"GITHUB_OUTPUT": str(receipt), "GOOGLE_PLAY_SERVICE_ACCOUNT_FILE": "fixture.json"}
-        for state, status in (("DELIVERED", 0), ("PENDING", 1), ("MISSING", 2), ("SUPERSEDED", 2)):
+        for state, status in (("DELIVERED", 0), ("PENDING", 1), ("UNAVAILABLE", 2), ("MISSING", 2), ("SUPERSEDED", 2)):
             with self.subTest(state=state):
                 receipt.write_text("")
                 response = subprocess.CompletedProcess([], status, json.dumps({"state": state}))

@@ -444,13 +444,13 @@ locally, use bundletool to generate installable APKs.
 `main` signs the unsigned ARM64 bundle and publishes it to the `internal`
 track. The same job confirms the result before CI records it as delivered.
 
-The bundle uses the release version the desktop release resolves for that
-commit (`X.Y.Z`, or `X.Y.Z-dev.<run number>`). Its Android version code is a
-separate sequence, `workflow run number * 1000 + workflow attempt`, so it only
-rises and does not depend on the semantic version. Every run and attempt gets
-its own block of 1,000 codes; the publisher also refuses a code that is not
-higher than any code already used by the app on any Play track, so a late
-retry cannot replace a newer build.
+The bundle and desktop release use the same visible version. Main CI records
+that version and the Play version code in the commit status
+`delivery/release-version` before building. The Play code is the original
+main push's CI run number times 1,000 plus one. Every retry of that SHA uses
+the recorded pair, including recovery after a lost commit response. The APK
+continues to use its run and attempt number. The Play publisher checks every
+track before uploading and refuses to replace a newer build.
 
 Signing uses the release keystore from the APK path. The upload is the Play
 upload key; Google Play App Signing signs the APKs served to testers. The build
@@ -473,8 +473,9 @@ in **Play Console → Users and permissions**, and store its JSON key only in
 existing one: the same fingerprint must remain the app's upload certificate.
 Set the repository variable `OX_ANDROID_PLAY_RELEASE` to `1` when those values
 are in place. Until it is set, `main` builds the Android artifacts when their
-inputs change but uploads nothing to Play. A manual CI run on `main` starts the
-first upload after the variable is set.
+inputs change but uploads nothing to Play. Pushes, manual runs and nightly recovery all honor the verified Android
+marker and pending receipts. Before the first marker exists, a change to
+Android inputs makes the first upload due.
 
 The job uploads, commits, and then opens a fresh edit to read the `internal`
 track. It succeeds only when the exact version code and version name are on

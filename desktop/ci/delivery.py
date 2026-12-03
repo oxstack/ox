@@ -118,26 +118,32 @@ def submissions(repo, channel, position, head):
     return sorted(receipts, key=lambda r: (rank[r[0]], -r[1]))
 
 
-def plan(repo, head, before):
+def plan(repo, head, before, *, play_enabled=True):
     dev = remote_position("dev")
     ios = remote_position("testflight")
-    android_pos = remote_position("android")
     dev_due = not dev or bool(oldest_relevant("dev", dev, head))
     ios_due = not ios or bool(oldest_relevant("testflight", ios, head))
     paths = changed_paths(before, head) if before and before.strip("0") else changed_paths(f"{head}^1", head)
     android_build = any(android_input(path) for path in paths)
-    # The first Android delivery bootstraps the marker on the next change that
-    # needs an Android build. A missing marker alone does not make every main
-    # push, including a documentation-only one, look like outstanding work.
-    android_due = android_build if not android_pos else bool(oldest_relevant("android", android_pos, head))
+    android_due = False
+    if play_enabled:
+        android_pos = remote_position("android")
+        if android_pos:
+            android_due = bool(oldest_relevant("android", android_pos, head))
+        elif before == head:
+            # Recovery has no push delta. Bootstrap only for an Android change
+            # on the requested SHA, without forcing an unrelated APK rebuild.
+            android_due = any(android_input(path) for path in changed_paths(f"{head}^1", head))
+        else:
+            android_due = android_build
+        if android_due:
+            receipts = submissions(repo, "android", android_pos, head)
+            if receipts:
+                android_due = bool(oldest_relevant("android", receipts[0][0], head))
     if ios_due:
         receipts = submissions(repo, "testflight", ios, head)
         if receipts:
             ios_due = bool(oldest_relevant("testflight", receipts[0][0], head))
-    if android_due:
-        receipts = submissions(repo, "android", android_pos, head)
-        if receipts:
-            android_due = bool(oldest_relevant("android", receipts[0][0], head))
     return {"dev_due": dev_due, "testflight_due": ios_due, "android_due": android_due, "android": android_build,
             "docs_only": not (dev_due or ios_due or android_build or android_due)}
 
@@ -250,10 +256,6 @@ def recheck(repo, head, channel):
                 failed = True
                 print(f"::error::Google Play {state} for version code {code} at {sha}")
                 mark_rejected(repo, name, sha, receipt_id, state)
-            elif check.returncode == 2:
-                failed = True
-                print(f"::error::Google Play rejected version code {code} at {sha}")
-                mark_rejected(repo, name, sha, receipt_id, "REJECTED")
     return int(failed)
 
 
@@ -282,7 +284,8 @@ if __name__ == "__main__":
     elif args.command == "recheck":
         sys.exit(recheck(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD"), args.channel))
     else:
-        flags = plan(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD"), args.before)
+        flags = plan(os.environ["GITHUB_REPOSITORY"], git("rev-parse", "HEAD"), args.before,
+                     play_enabled=os.environ.get("OX_ANDROID_PLAY_RELEASE") == "1")
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             for name, value in flags.items():
                 print(f"{name}={json.dumps(value)}", file=out)

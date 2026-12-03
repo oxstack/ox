@@ -15,6 +15,10 @@ on:
       deliver_android:
         type: boolean
         default: false
+      play_code:
+        description: Play version code reserved for this main SHA
+        type: string
+        default: ''
       build_version:
         type: string
         default: ''
@@ -120,7 +124,6 @@ jobs:
     outputs:
       unsigned_release_artifact_id: ${{ steps.unsigned_release_artifact.outputs.artifact-id }}
       unsigned_bundle_artifact_id: ${{ steps.unsigned_bundle_artifact.outputs.artifact-id }}
-      version_code: ${{ steps.version.outputs.code }}
       version_name: ${{ steps.version.outputs.name }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
@@ -286,7 +289,7 @@ jobs:
         env:
           OX_ANDROID_RELEASE_VARIANT: ${{ vars.OX_ANDROID_RELEASE_VARIANT }}
           OX_ANDROID_FCM_CLIENT_CONFIG_JSON: ${{ vars.OX_ANDROID_FCM_CLIENT_CONFIG_JSON }}
-          OX_ANDROID_VERSION_CODE: ${{ steps.version.outputs.code }}
+          OX_ANDROID_VERSION_CODE: ${{ inputs.play_code }}
           OX_ANDROID_VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
           set -euo pipefail
@@ -422,7 +425,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       state: ${{ steps.deliver.outputs.state }}
-      version_code: ${{ needs.android.outputs.version_code }}
+      version_code: ${{ inputs.play_code }}
       version_name: ${{ needs.android.outputs.version_name }}
       receipt_id: ${{ steps.receipt.outputs.artifact-id }}
     steps:
@@ -462,7 +465,7 @@ jobs:
           OX_ANDROID_SIGNING_ALIAS: ${{ vars.OX_ANDROID_SIGNING_ALIAS }}
           OX_ANDROID_SIGNING_CERT_SHA256: ${{ vars.OX_ANDROID_SIGNING_CERT_SHA256 }}
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
-          VERSION_CODE: ${{ needs.android.outputs.version_code }}
+          VERSION_CODE: ${{ inputs.play_code }}
           VERSION_NAME: ${{ needs.android.outputs.version_name }}
         run: |
           set -euo pipefail

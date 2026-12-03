@@ -55,10 +55,11 @@ fi
 grep -Fq 'jarsigner' "$mobile/sign-android-bundle.sh" || die "the bundle is not signed with jarsigner"
 grep -Fq -- '-verify -strict' "$mobile/sign-android-bundle.sh" || die "the signed bundle is not verified"
 
-# The version code is a separate monotonic sequence. The release version is the
-# shared one from the CI version job, never a second Android-only version scheme.
-grep -Fq 'GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT' .github/workflows/mobile.yml ||
-    die "the Android version code is not the separate monotonic run sequence"
+# Use the same reserved Play code in the AAB and its publishing request.
+grep -Fq 'OX_ANDROID_VERSION_CODE: ${{ inputs.play_code }}' .github/workflows/mobile.yml ||
+    die "the bundle does not use the reserved Play version code"
+grep -Fxq '          VERSION_CODE: ${{ inputs.play_code }}' .github/workflows/mobile.yml ||
+    die "the publisher does not use the reserved Play version code"
 if grep -Fq 'OX_ANDROID_VERSION_NAME=0.1.0' .github/workflows/mobile.yml; then
     die "the Android release still pins a private version name"
 fi

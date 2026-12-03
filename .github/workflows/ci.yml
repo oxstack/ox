@@ -26,6 +26,11 @@ on:
   # hand. `OX merge check` is the one required status for both.
   merge_group:
   workflow_dispatch:
+    inputs:
+      recovery_sha:
+        description: Recover outstanding dev and TestFlight deliveries for this exact main SHA
+        required: false
+        type: string
   schedule:
     - cron: "27 6 * * *"
 
@@ -43,7 +48,7 @@ concurrency:
   # cancelled by the next merge and no release was published for hours. A
   # run on main now finishes and publishes, the next merge waits behind it,
   # and only a run that is still waiting is replaced by a newer one.
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'nightly' || 'change' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.recovery_sha && inputs.recovery_sha != github.sha && 'stale-recovery' || github.event_name == 'schedule' && 'nightly' || 'change' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -52,17 +57,45 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  main-version:
+    name: Record the release identity for this main commit
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (!inputs.recovery_sha || inputs.recovery_sha == github.sha)
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      play_code: ${{ steps.identity.outputs.play_code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: desktop/ci
+      - id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 desktop/ci/release_version.py --main
+
   version:
+    needs: main-version
     name: Resolve the build version
     permissions:
       contents: read
       actions: read
       statuses: read
-    if: github.event_name != 'schedule'
+    if: >-
+      !cancelled() && needs.main-version.result != 'failure' && github.event_name != 'schedule' &&
+      (!inputs.recovery_sha || (github.ref == 'refs/heads/main' && inputs.recovery_sha == github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      play_code: ${{ needs.main-version.outputs.play_code }}
       channel: ${{ steps.resolve.outputs.channel }}
       platforms: ${{ steps.platforms.outputs.platforms }}
       native: ${{ steps.scope.outputs.native }}
@@ -74,18 +107,18 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
       dev_due: ${{ steps.delivery.outputs.dev_due }}
       testflight_due: ${{ steps.delivery.outputs.testflight_due }}
-      android_due: ${{ steps.delivery.outputs.android_due }}
+      android_due: ${{ steps.delivery.outputs.android_due || steps.manual_play.outputs.android_due }}
       android: ${{ steps.delivery.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
       REF: ${{ github.ref }}
       REF_NAME: ${{ github.ref_name }}
-      RUN_NUMBER: ${{ github.run_number }}
+      OX_ANDROID_PLAY_RELEASE: ${{ vars.OX_ANDROID_PLAY_RELEASE }}
+      MAIN_VERSION: ${{ needs.main-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
-          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
+          fetch-depth: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && '0' || '2' }}
           persist-credentials: false
       - name: Select tests for the proposed merge commit
         id: scope
@@ -99,10 +132,15 @@ jobs:
           python3 desktop/ci/pr_scope.py
       - name: Select outstanding deliveries on main
         id: delivery
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.recovery_sha)
         env:
-          BEFORE: ${{ github.event.before }}
+          # Recovery covers channels with delivery markers, not this push's Android build.
+          BEFORE: ${{ inputs.recovery_sha || github.event.before }}
         run: python3 desktop/ci/delivery.py plan --before "$BEFORE"
+      - name: Check Play delivery on a manual main run
+        id: manual_play
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha && vars.OX_ANDROID_PLAY_RELEASE == '1'
+        run: python3 desktop/ci/delivery.py plan --before ""
       # A guard against a mistaken tag, not a security boundary: who may create
       # v* tags is set by the repository's tag ruleset.
       - name: Require a release tag to point at a commit on main
@@ -127,18 +165,12 @@ jobs:
             fi
             version="${REF_NAME#v}"
             channel="stable"
+          elif [[ "$REF" == refs/heads/main ]]; then
+            version="${MAIN_VERSION:?Missing persisted release version}"
+            channel=dev
           else
-            # Highest published stable release: not a draft, not a pre-release,
-            # tagged vMAJOR.MINOR.PATCH. No stable release yet means 0.0.0.
-            tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
-            latest="$(printf '%s\n' "${tags}" | grep -E "${stable_tag}" | sed 's/^v//' |
-              sort -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1 || true)"
-            latest="${latest:-0.0.0}"
-            IFS=. read -r major minor patch <<< "${latest}"
-            version="${major}.${minor}.$((patch + 1))-dev.${RUN_NUMBER}"
-            channel="dev"
-            echo "Latest stable release: ${latest}"
+            version="$(python3 desktop/ci/release_version.py)"
+            channel=dev
           fi
           if [[ ! "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]*)?$ ]]; then
             echo "::error::resolved an invalid version: ${version}"
@@ -896,14 +928,15 @@ jobs:
     if: >-
       needs.version.outputs.mobile == 'true' || needs.version.outputs.testflight_due == 'true' ||
       (needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1') ||
-      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
+      needs.version.outputs.android == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha)
     uses: ./.github/workflows/mobile.yml
     secrets: inherit
     with:
-      build_android: ${{ needs.version.outputs.android != 'false' || ((needs.version.outputs.android_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')) && vars.OX_ANDROID_PLAY_RELEASE == '1') }}
+      build_android: ${{ needs.version.outputs.android != 'false' || (needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1') }}
       build_ios: ${{ needs.version.outputs.testflight_due != 'false' }}
-      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
-      deliver_android: ${{ (needs.version.outputs.android_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')) && vars.OX_ANDROID_PLAY_RELEASE == '1' }}
+      deliver_testflight: ${{ needs.version.outputs.testflight_due == 'true' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && !inputs.recovery_sha) }}
+      deliver_android: ${{ needs.version.outputs.android_due == 'true' && vars.OX_ANDROID_PLAY_RELEASE == '1' }}
+      play_code: ${{ needs.version.outputs.play_code }}
       build_version: ${{ needs.version.outputs.version }}
 
   testflight-position:

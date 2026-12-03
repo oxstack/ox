@@ -110,6 +110,8 @@ jobs:
       - run: python3 -m unittest discover -s desktop/ci -p test_pr_scope.py
       - run: python3 -m unittest discover -s desktop/ci -p test_auto_queue.py
       - run: bash -n desktop/ci/release-assets.sh && test -x desktop/ci/release-assets.sh && python3 -m unittest discover -s desktop/ci -p test_release_assets.py
+      - run: python3 -m unittest discover -s desktop/ci -p test_delivery.py
+      - run: python3 -m unittest discover -s desktop/ci -p test_release_version.py
       - run: python3 -m unittest discover -s desktop/ci -p test_candidate_build.py
       - run: python3 desktop/ci/contract.py --final
       - run: cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings

@@ -72,6 +72,20 @@ class DeliveryTests(unittest.TestCase):
             play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
         self.assertEqual(publisher.calls, [("read-all",)])
 
+    def test_retry_after_play_commits_but_the_response_and_receipt_are_lost(self):
+        class LostResponse(FakePublisher):
+            def commit(self, edit):
+                super().commit(edit)
+                raise play.TransportError(play.API_HOST)
+
+        publisher = LostResponse(uploaded_code=40001)
+        with self.assertRaises(play.TransportError):
+            play.deliver(publisher, "bundle.aab", "internal", 40001, "1.2.3-dev.40")
+        with patch("builtins.print"):
+            play.deliver(publisher, "rebuilt.aab", "internal", 40001, "1.2.3-dev.40")
+        self.assertEqual([call[0] for call in publisher.calls].count("upload"), 1)
+        self.assertEqual(publisher.calls[-1], ("read-all",))
+
     def test_a_code_already_on_the_track_under_another_name_is_refused(self):
         publisher = FakePublisher([release("1.2.3-dev.39", 40001)], uploaded_code=40001)
         with self.assertRaisesRegex(play.PlayError, "1.2.3-dev.39"):
