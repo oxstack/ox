@@ -1432,15 +1432,19 @@ impl Mobile {
         };
         if matches!(event.kind, EventKind::Open) {
             if entry.open(event.request)
-                && let Some(transcript) = self
-                    .owner()
-                    .and_then(|thread| self.store()?.transcript(thread))
+                && let Some(owner) = self.owner()
+                && let Some(store) = self.store()
+                && let Some(transcript) = store.transcript(owner)
             {
+                let sent = store
+                    .session_mark(owner, "session_messages")
+                    .map(ox_desk_core::session_message::recorded)
+                    .unwrap_or_default();
                 window.blur(cx);
                 native_transcript::show(
                     event.ticket,
                     event.request,
-                    native_transcript::snapshot(transcript),
+                    native_transcript::snapshot(transcript, sent),
                 );
                 self.publish_native_transcript();
             }
@@ -9041,6 +9045,7 @@ impl Mobile {
         // Only the opened thread's signed detail projection is read, and only the
         // labels it already carries. A missing or malformed entry leaves the rest
         // of the conversation untouched.
+        let session_messages = owner.and_then(|id| store?.session_mark(id, "session_messages"));
         let memory_activity = owner.and_then(|id| {
             let labels = ox_desk_core::memory::recent_activity_labels(
                 store?.session_mark(id, "memory_activity")?,
@@ -9229,6 +9234,32 @@ impl Mobile {
             .min_h_0()
             .child(header_card)
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(session_messages, |view, messages| {
+                view.child(
+                    column()
+                        .id("sent-session-messages")
+                        .flex_shrink_0()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .gap(px(4.))
+                        .children(
+                            ox_desk_core::session_message::recorded(messages)
+                                .into_iter()
+                                .map(|message| {
+                                    arcade::card(palette)
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Accent,
+                                            message.to_label(),
+                                            cx,
+                                        ))
+                                        .child(
+                                            div().text_color(rgb(palette.fg)).child(message.text),
+                                        )
+                                }),
+                        ),
+                )
+            })
             .when(!self.recovery.in_progress(), |view| {
                 view.child(self.connection(&cx.entity(), window, cx))
             })
@@ -9952,6 +9983,17 @@ impl Mobile {
                         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()))
                         .collect::<Vec<_>>()
                         .join("\n");
+                    if let Some(message) = ox_desk_core::session_message::received(&text) {
+                        return arcade::card(palette)
+                            .child(arcade::eyebrow(
+                                palette,
+                                Tone::Accent,
+                                message.from_label(),
+                                cx,
+                            ))
+                            .child(div().text_color(rgb(palette.fg)).child(message.text))
+                            .into_any_element();
+                    }
                     div()
                         .py(px(6.))
                         .child(
