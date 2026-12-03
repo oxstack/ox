@@ -263,6 +263,7 @@ you call it done.
   lists an approval until the host has taken the answer. A loop that answers
   "whenever an approval is listed" answers twice if any event arrives in
   between, and the host refuses the second as already resolved.
+- If a fixture treats the appearance of a file as a ready signal, close a temporary file and rename it into place. The linked-worker test caught an empty result between file creation and the first write.
 - **A fake of an outside service proves your reading of it, not the
   service.** The merge gate's tests passed while it required a field that
   Codex leaves empty; every labelled pull request would have been held. Read
