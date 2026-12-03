@@ -129,7 +129,7 @@ jobs:
           desktop/ox-mobile/build-android.sh x86_64-linux-android
       - name: Check the opt-in Firebase pilot packaging
         run: desktop/ox-mobile/check-android-fcm.sh
-      - name: Launch, finish and relaunch OX Mobile in a headless emulator
+      - name: Launch OX Mobile in a headless emulator
         env:
           ANDROID_SERIAL: emulator-5554
         run: |
@@ -180,9 +180,9 @@ jobs:
         with:
           name: mobile-android-debug
           path: |
+            ${{ runner.temp }}/android-relaunch
             ${{ runner.temp }}/ox-android-target/x86_64-linux-android/OXMobile-debug.apk
             ${{ runner.temp }}/mobile-emulator.log
-            ${{ runner.temp }}/android-relaunch
       - name: Build unsigned Android arm64 release
         if: >-
           github.ref == 'refs/heads/main' &&
