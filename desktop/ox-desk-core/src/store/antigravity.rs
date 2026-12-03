@@ -1085,6 +1085,7 @@ impl Store {
             command,
             questions: vec![],
             decisions,
+            lock_screen: None,
         });
         self.agy_mut().permissions.insert(ask_id, (generation, id));
         self.changed.mark(Changed::ASK | Changed::THREADS);

@@ -80,6 +80,7 @@ pub(crate) fn view(a: &Asking) -> AskView {
         ],
         questions: vec![],
         held_for_parent: false,
+        lock_screen: None,
     }
 }
 

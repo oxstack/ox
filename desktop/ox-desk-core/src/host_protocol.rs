@@ -1,7 +1,7 @@
 //! Shared device protocol. Only this versioned projection crosses the host boundary.
 use crate::{
     actions::Action,
-    asks::Question,
+    asks::{LockScreenDecisions, Question},
     runtime::{RequestId, Route},
 };
 use serde::{Deserialize, Serialize};
@@ -777,6 +777,11 @@ pub struct AskView {
     /// and may answer it, but do not alert for it yet. Absent on older hosts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held_for_parent: bool,
+    /// The exact allow-once and deny decision indices a lock-screen action may
+    /// send, when the host proved that pair. Absent on older hosts and for
+    /// every approval that is not the stock two-decision form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_screen: Option<LockScreenDecisions>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1188,5 +1193,42 @@ mod project_discovery_tests {
             Server::Projects { new_thread_route: Some(r), .. } if r.runtime == crate::runtime::Runtime::Antigravity
         ));
         assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+    }
+
+    #[test]
+    fn an_ask_lock_screen_pair_is_omitted_when_absent_and_read_when_present() {
+        let view = AskView {
+            command: None,
+            id: RequestId::Number(1),
+            token: "t".into(),
+            thread: None,
+            turn: None,
+            item: None,
+            choice_details: Vec::new(),
+            title: "Run command".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: Vec::new(),
+            lock_screen: None,
+            held_for_parent: false,
+        };
+        let old = serde_json::to_value(&view).unwrap();
+        assert!(
+            old.get("lock_screen").is_none(),
+            "an absent pair keeps the earlier wire shape"
+        );
+        let parsed: AskView = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.lock_screen, None);
+
+        let mut with_pair = serde_json::to_value(&view).unwrap();
+        with_pair["lock_screen"] = serde_json::json!({"allow_once":0,"deny":1});
+        let parsed: AskView = serde_json::from_value(with_pair).unwrap();
+        assert_eq!(
+            parsed.lock_screen,
+            Some(crate::asks::LockScreenDecisions {
+                allow_once: 0,
+                deny: 1,
+            })
+        );
     }
 }

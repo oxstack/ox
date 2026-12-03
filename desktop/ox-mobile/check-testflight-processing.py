@@ -71,18 +71,32 @@ def raw_signature(der):
     return result
 
 
-def token(key, key_id, issuer, route, query, method="GET"):
+def token(key, key_id, issuer, route, query):
+    # App Store Connect matches filters and field selectors in the scope.
+    # Pagination parameters such as limit are ignored.
+    scope = f"GET {route}"
+    if query:
+        scope += "?" + urllib.parse.urlencode(query, safe="[],")
+    return _sign_token(key, key_id, issuer, 300, [scope])
+
+
+def write_token(key, key_id, issuer):
+    # Apple supports only GET in the scope claim. A write uses the API key's
+    # role and a separate short-lived token minted immediately before the call.
+    return _sign_token(key, key_id, issuer, 120, None)
+
+
+def _sign_token(key, key_id, issuer, lifetime, scope):
     now = int(time.time())
     header = {"alg": "ES256", "kid": key_id, "typ": "JWT"}
     payload = {
         "iss": issuer,
         "iat": now,
-        "exp": now + 300,
+        "exp": now + lifetime,
         "aud": "appstoreconnect-v1",
-        # App Store Connect matches filters and field selectors in the scope.
-        # Pagination parameters such as limit are ignored.
-        "scope": [f"{method} {route}" + (f"?{urllib.parse.urlencode(query, safe='[],')}" if query else "")],
     }
+    if scope is not None:
+        payload["scope"] = scope
     unsigned = b".".join(
         base64url(json.dumps(part, separators=(",", ":")).encode())
         for part in (header, payload)

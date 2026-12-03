@@ -195,6 +195,7 @@ mod tests {
             choices: Vec::new(),
             questions: Vec::<Question>::new(),
             held_for_parent: false,
+            lock_screen: None,
         }
     }
 

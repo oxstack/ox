@@ -5615,6 +5615,7 @@ mod tests {
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
                 held_for_parent: false,
+                lock_screen: None,
             }
         }
 
@@ -6031,6 +6032,7 @@ mod tests {
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
                 held_for_parent: false,
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -6449,6 +6451,7 @@ mod tests {
                 choices: vec!["Allow".into(), "Decline".into()],
                 questions: vec![],
                 held_for_parent: false,
+                lock_screen: None,
             };
             let (l, log) = live(
                 &worker,
@@ -7874,6 +7877,7 @@ mod tests {
                 choices: vec!["Allow".into()],
                 questions: vec![],
                 held_for_parent: false,
+                lock_screen: None,
             };
             engine.running.insert(
                 source.clone(),

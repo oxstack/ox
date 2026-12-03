@@ -862,6 +862,20 @@ impl Store {
                     .into_iter()
                     .map(|v| {
                         self.remote_mut().tokens.insert(v.id.clone(), v.token);
+                        let questions = v.questions;
+                        let decisions = v
+                            .choices
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, label)| {
+                                let mut d = Decision::new(label, Value::Null);
+                                d.detail = v.choice_details.get(index).cloned().flatten();
+                                d
+                            })
+                            .collect::<Vec<_>>();
+                        let lock_screen = v
+                            .lock_screen
+                            .and_then(|pair| pair.validate(decisions.len(), questions.len()));
                         Ask {
                             command: v.command,
                             id: v.id,
@@ -870,17 +884,9 @@ impl Store {
                             item: v.item,
                             title: v.title,
                             detail: v.detail,
-                            questions: v.questions,
-                            decisions: v
-                                .choices
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, label)| {
-                                    let mut d = Decision::new(label, Value::Null);
-                                    d.detail = v.choice_details.get(index).cloned().flatten();
-                                    d
-                                })
-                                .collect(),
+                            questions,
+                            decisions,
+                            lock_screen,
                         }
                     })
                     .collect();
@@ -1096,7 +1102,7 @@ pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> 
 mod local_command_tests {
     use super::*;
     use crate::{
-        asks::CommandApproval,
+        asks::{CommandApproval, LockScreenDecisions, Question},
         host_protocol::{AskView, Change},
     };
     #[test]
@@ -1182,6 +1188,7 @@ mod local_command_tests {
                     detail: String::new(),
                     questions: vec![],
                     held_for_parent: false,
+                    lock_screen: None,
                 }],
             })
             .unwrap();
@@ -1233,6 +1240,7 @@ mod local_command_tests {
             detail: String::new(),
             questions: vec![],
             held_for_parent: false,
+            lock_screen: None,
         };
         store
             .apply_change(Change::Asks {
@@ -1254,6 +1262,98 @@ mod local_command_tests {
             .unwrap();
         assert!(store.decline_reviewed_command(&id, "new-ask").is_err());
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_paired_replica_keeps_only_a_valid_lock_screen_pair() {
+        let mut store = Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        let pair = LockScreenDecisions {
+            allow_once: 0,
+            deny: 1,
+        };
+        let mut view = AskView {
+            command: None,
+            id: RequestId::Number(1),
+            token: "t".into(),
+            thread: Some("t".into()),
+            turn: None,
+            item: None,
+            choice_details: vec![],
+            title: "Run command".into(),
+            detail: String::new(),
+            choices: vec!["Allow once".into(), "Deny".into()],
+            questions: vec![],
+            held_for_parent: false,
+            lock_screen: Some(pair),
+        };
+        store
+            .apply_change(Change::Asks {
+                asks: vec![view.clone()],
+            })
+            .unwrap();
+        assert_eq!(store.asks()[0].lock_screen, Some(pair));
+
+        for (choices, questions, pair) in [
+            (
+                vec![
+                    "Allow once".to_owned(),
+                    "Deny".to_owned(),
+                    "Cancel turn".to_owned(),
+                ],
+                vec![],
+                pair,
+            ),
+            (
+                vec!["Allow once".to_owned(), "Deny".to_owned()],
+                vec![],
+                LockScreenDecisions {
+                    allow_once: 2,
+                    deny: 1,
+                },
+            ),
+            (
+                vec!["Only decision".to_owned()],
+                vec![],
+                LockScreenDecisions {
+                    allow_once: 0,
+                    deny: 0,
+                },
+            ),
+            (
+                vec!["Allow once".to_owned(), "Deny".to_owned()],
+                vec![Question {
+                    id: "q".into(),
+                    question: "Which file?".into(),
+                    header: "File".into(),
+                    is_other: false,
+                    is_secret: false,
+                    multi_select: false,
+                    options: None,
+                }],
+                pair,
+            ),
+        ] {
+            view.choices = choices;
+            view.questions = questions;
+            view.lock_screen = Some(pair);
+            store
+                .apply_change(Change::Asks {
+                    asks: vec![view.clone()],
+                })
+                .unwrap();
+            assert_eq!(
+                store.asks()[0].lock_screen,
+                None,
+                "the replica validates in-bounds, distinct decisions and no questions"
+            );
+        }
     }
 
     #[test]

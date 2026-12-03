@@ -234,6 +234,7 @@ pub(super) fn asks(
                 choice_details: Vec::new(),
                 questions: Vec::new(),
                 held_for_parent: false,
+                lock_screen: None,
             };
             match ask {
                 NativeAsk::Permission(ask) => {

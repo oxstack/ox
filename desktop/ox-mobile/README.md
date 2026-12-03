@@ -40,6 +40,16 @@ grant into an opt-out, and a status read cannot cancel the prompt that was
 started after it. The bridge adds no APNs entitlement, so the unsigned
 simulator launch check runs without one.
 
+The relay may mark an approval alert with the fixed `OX_APPROVAL_ACTIONS`
+category. If such an alert returns the fixed `AllowOnce` or `Deny` action
+identifiers, the bridge accepts them only as the exact approval envelope: an
+approval reference with no session reference or `kind` field, a canonical
+43-character reference and its canonical pairing hint. Those responses become
+a typed `AlertIntent` on the buffered tap. This slice registers no
+notification actions, so it cannot create the buttons, and it dispatches no
+decision: the existing review path opens as it does for an ordinary tap.
+Question and session alerts never produce an action intent.
+
 On iPhone, open **Host settings → Notifications** on a paired host. Until the
 phone has said yes or no for a pairing, the home screen offers to turn alerts
 on. The card also chooses which kinds arrive (approvals, questions, finished,
@@ -375,6 +385,60 @@ artifact by the producer's artifact ID in the same run and publishes
 `mobile-android-arm64-signed` after checking the release certificate and
 alignment. Keep the signing key for future updates.
 
+### Build an Android App Bundle for a Google Play internal test
+
+The Gradle pilot project can also produce an unsigned ARM64 App Bundle (`.aab`)
+for Google Play internal testing. It reuses `build-android.sh` for the release
+Rust library and the same staging and Gradle project as the APKs, and runs
+Gradle's `bundleRelease` task. Sign the bundle with the Play upload key
+before uploading it. Google Play App Signing signs the APKs it serves to
+testers. [Play App Signing](https://developer.android.com/studio/publish/app-signing)
+
+Build the standard bundle, which keeps Firebase out of the plugin, dependency,
+manifest overlay and Java source set:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+  desktop/ox-mobile/build-android-fcm.sh --bundle
+```
+
+That writes
+`desktop/ox-mobile/target/aarch64-linux-android/OXMobile-unsigned.aab`.
+
+To build the Firebase bundle, pass the same validated app configuration as the
+Firebase APK. The file must stay outside the checkout:
+
+```sh
+OX_ANDROID_VERSION_CODE=42 OX_ANDROID_VERSION_NAME=0.1.0 \
+OX_FIREBASE_GOOGLE_SERVICES_JSON=/absolute/path/outside/checkout/google-services.json \
+  desktop/ox-mobile/build-android-fcm.sh --bundle
+```
+
+That writes
+`desktop/ox-mobile/target/aarch64-linux-android/OXMobile-fcm-unsigned.aab`.
+`--bundle` implies `--unsigned`, defaults to `aarch64-linux-android` and refuses
+another target. Both bundles keep package `dev.ox.mobile`, minSdk 28, targetSdk
+36 and the version code and name from the environment.
+
+Before moving the bundle, the script checks that it has `BundleConfig.pb`, the
+base manifest and dex, the emoji assets, only `arm64-v8a` native libraries
+including the Rust library, and no `META-INF` signing entries. Package, minSdk,
+targetSdk and the version come from the existing Gradle sources and the version
+variables. The standard bundle excludes the Firebase plugin, dependency,
+manifest overlay and Java source set; the FCM bundle includes them.
+
+For an independent manifest and structure check, point `OX_BUNDLETOOL_JAR` at
+a bundletool jar you already have. The script then runs `bundletool dump
+manifest` to enforce the package, version and SDK range plus the Firebase or
+non-Firebase manifest, and `bundletool validate`. Without that variable, run
+`bundletool validate --bundle=<path>` yourself before uploading. Play also
+validates the bundle on upload. The existing APK debug, release and
+`--validate-config` paths are unchanged.
+
+Upload the signed bundle to the Play Console internal testing track. To test
+locally, use bundletool to generate installable APKs.
+[Play internal testing](https://support.google.com/googleplay/android-developer/answer/9845334)
+
 ## Opt-in Android Firebase pilot
 
 The normal Android build above stays config-free. A separately configured
@@ -498,8 +562,8 @@ identifier is bounded and redacted from `Debug`, and neither side logs it.
 
 Rust receives typed events (`Registered`, `Unregistered`,
 `RegistrationFailed`, `NotificationPermission`, `RegistrationHint`,
-`ApprovalRef`) through a bounded inbox, matching the GPUI activity/JNI style
-used by the QR bridge. Every completion that can change enrollment carries
+`ApprovalRef`, `SessionAlert`) through a bounded inbox, matching the GPUI
+activity/JNI style used by the QR bridge. Every completion that can change enrollment carries
 the operation id of the explicit request that produced it, so a late result
 from before an opt-out or a second opt-in is rejected even when the pairing
 and generation match. `android_fcm::events()` is the single subscription; a
@@ -527,6 +591,19 @@ typed `approval_ref` and optional `pairing_hint` extras at app start. Both
 values use the canonical 43-character base64url spelling of a 32-byte digest.
 The pilot keeps a bounded 16-entry set of recently seen tap envelopes. The
 app applies the same saved-pairing and signed status checks used on iOS.
+
+In a launch intent, a session alert is a `session_ref` with a known `kind`
+(`finished`, `failed` or `goal_reached`) and its exact `pairing_hint`; it
+cannot also carry `approval_ref`, and a session without that hint is refused
+rather than falling back to legacy unpaired routing. Only that valid explicit
+launch reaches the shared signed follow-tap session branch. Received data
+messages and background messages are not read, and no display or tap action
+happens for them. The existing activity and capture remain in place: the
+relay's `NEW_TASK | CLEAR_TOP` click action can recreate the standard-mode
+activity for a background-warm tap, which uses the same capture path and is
+to be verified on a device. A foreground tap delivered as `onNewIntent` is
+not covered by this slice. The relay does not send a session reference yet,
+and this slice adds no Android session alert opt-in control.
 
 ### Opt-in approval alerts in Android Settings
 

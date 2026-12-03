@@ -22,6 +22,9 @@ export const NOTIFICATION_TITLE = COPY.approval.title;
 export const NOTIFICATION_BODY = COPY.approval.body;
 /** These wait for an answer in the paired app; a tap looks the request up. */
 const ASKS = new Set(['approval', 'question']);
+const SESSION_ALERTS = new Set(['finished', 'goal_reached', 'failed']);
+// Older hosts use unmarked event references for APNs collapse only.
+const SESSION_REF_PREFIX = 's1_';
 
 const APNS_ORIGIN = 'https://api.push.apple.com';
 const MAX_BODY_BYTES = 4096;
@@ -133,15 +136,22 @@ export async function handle(request, env, deps = {}) {
 }
 
 /**
- * The alert copy is fixed. An ask carries its opaque reference, which the
- * phone uses to look the request up; the other kinds only open the app.
+ * The alert copy is fixed. An ask carries its opaque request reference.
+ * A marked session reference can be looked up by the paired phone.
  */
 export function buildApnsPayload(eventRef, pairingHint, kind = 'approval') {
   const { title, body } = COPY[kind];
+  const sessionRef = SESSION_ALERTS.has(kind) && eventRef.startsWith(SESSION_REF_PREFIX)
+    ? eventRef.slice(SESSION_REF_PREFIX.length)
+    : '';
+  const routedSession = typeof pairingHint === 'string'
+    && BASE64URL_32.test(pairingHint)
+    && BASE64URL_32.test(sessionRef);
   return {
     aps: { alert: { title, body } },
     ox: {
       ...(ASKS.has(kind) ? { approval_ref: eventRef } : {}),
+      ...(routedSession ? { session_ref: sessionRef } : {}),
       ...(kind === 'approval' ? {} : { kind }),
       ...(pairingHint === undefined ? {} : { pairing_hint: pairingHint }),
     },

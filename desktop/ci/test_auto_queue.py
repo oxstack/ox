@@ -56,7 +56,8 @@ def thread(body, resolved=False, author="chatgpt-codex-connector", kind="Bot"):
 
 class AutoQueue(unittest.TestCase):
     def decide(self, *, pull=None, comments=None, threads=None, more_threads=False, dry_run=False, fail=None,
-               event=None, reason=None, queued=False, consent=True, run_head=HEAD, latest_run_id=123, removed_at=None):
+               event=None, reason=None, queued=False, consent=True, run_head=HEAD, latest_run_id=123,
+               removed_at=None, earlier_run=None):
         base = {"node_id": "PR_38", "auto_merge": None, "merged": False, "state": "open", "draft": False, "user": {"login": "maintainer"},
                 "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "o/r"}}, "labels": [{"name": "full-ci"}],
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
@@ -74,9 +75,11 @@ class AutoQueue(unittest.TestCase):
             (tmp / "threads.json").write_text(json.dumps(
                 {"data": {"repository": {"pullRequest": {"reviewThreads": {
                     "pageInfo": {"hasNextPage": more_threads}, "nodes": threads or []}}}}}))
-            latest_run = {"id": latest_run_id, "event": "pull_request", "head_sha": run_head, "status": "completed",
+            latest_run = {"id": latest_run_id, "run_number": 2, "event": "pull_request",
+                          "created_at": "2026-11-27T12:00:00Z", "head_sha": run_head, "status": "completed",
                           "head_repository": {"full_name": "o/r"}, "conclusion": "success", "path": ".github/workflows/ci.yml"}
-            (tmp / "runs.json").write_text(json.dumps({"workflow_runs": [latest_run]}))
+            runs = [dict(latest_run, run_number=1, **earlier_run)] if earlier_run else []
+            (tmp / "runs.json").write_text(json.dumps({"workflow_runs": [*runs, latest_run]}))
             nodes = [{"createdAt": removed_at}] if removed_at else []
             (tmp / "timeline.json").write_text(json.dumps({"data": {"node": {"timelineItems": {"nodes": nodes}}}}))
             if queued:
@@ -284,9 +287,13 @@ class AutoQueue(unittest.TestCase):
         self.assertIn("--disable-auto", calls)
 
     def test_previous_green_run_on_the_same_head_cannot_admit_its_replacement(self):
-        _, calls = self.decide(latest_run_id=124)
+        _, calls = self.decide(latest_run_id=124, earlier_run={"id": 123})
         self.assertNotIn("enqueuePullRequest", calls)
         self.assertIn("waiting for required checks", calls)
+
+    def test_same_second_cancelled_run_can_precede_the_latest_green_run(self):
+        _, calls = self.decide(earlier_run={"id": 122, "conclusion": "cancelled"})
+        self.assertIn("enqueuePullRequest", calls)
 
     def test_only_fresh_exact_head_consent_from_maintainer_can_queue(self):
         for login, sha in (("someone", HEAD), ("maintainer", "0" * 40)):

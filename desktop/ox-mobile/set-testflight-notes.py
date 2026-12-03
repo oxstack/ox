@@ -80,7 +80,7 @@ def set_notes(build, text, key, key_id, issuer):
             return "unchanged"
         target = f"{LOCALIZATION_ROUTE}/{localization}"
         with processing.verification("signing the localization update token"):
-            bearer = processing.token(key, key_id, issuer, target, None, method="PATCH")
+            bearer = processing.write_token(key, key_id, issuer)
         with processing.verification("updating the What to Test text"):
             processing.send("PATCH", target, {"data": {
                 "type": "betaBuildLocalizations",
@@ -89,7 +89,7 @@ def set_notes(build, text, key, key_id, issuer):
             }}, bearer)
         return "updated"
     with processing.verification("signing the localization create token"):
-        bearer = processing.token(key, key_id, issuer, LOCALIZATION_ROUTE, None, method="POST")
+        bearer = processing.write_token(key, key_id, issuer)
     with processing.verification("creating the What to Test text"):
         processing.send("POST", LOCALIZATION_ROUTE, {"data": {
             "type": "betaBuildLocalizations",

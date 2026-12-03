@@ -76,6 +76,7 @@ use crate::{
     file_change,
     preferences::EnterKey,
     reconnect::Recovery,
+    session_link,
 };
 
 #[cfg(target_os = "ios")]
@@ -197,6 +198,10 @@ enum SessionOpen {
     Normal,
     Recover,
     Catalog(catalog::PendingOpen),
+    Invitation {
+        origin: String,
+        thread: String,
+    },
     Moved(MovedOpen),
     LinkedWorker(Box<linked_worker::Opening>),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -206,6 +211,8 @@ enum SessionOpen {
         destination: Option<Box<remote::ApprovalPairing>>,
     },
 }
+
+const OPEN_SESSION_NOTE: &str = "That conversation could not be opened. It may have moved or closed. You can open it from Activity.";
 
 #[derive(Clone)]
 struct MoveSource {
@@ -551,6 +558,12 @@ pub(crate) struct Mobile {
     /// displayed.
     damaged_pairing: Option<remote::DamagedPairing>,
     pub(crate) notice: Option<String>,
+    /// A pairing invitation or pasted session link could not open a conversation.
+    /// Kept separate from a host error because the host and its pairing are fine.
+    open_note: Option<String>,
+    /// A new pairing's conversation target, consumed after the directory read.
+    invitation_pending: crate::pairing_open::Pending,
+    invitation_opening: bool,
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
@@ -595,7 +608,7 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     android_tap_booting: bool,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
-    pending_android_tap: Option<crate::android_fcm::ApprovalRef>,
+    pending_android_tap: Option<crate::android_fcm::AlertTap>,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     alerts: android_alerts::Alerts,
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -825,17 +838,11 @@ impl Mobile {
                             if !events.controls.is_empty() {
                                 app.android_alert_events(events.controls, window, cx);
                             }
-                            if let Some(reference) = events.tap {
+                            if let Some(tap) = events.tap {
                                 if app.android_tap_booting {
-                                    app.pending_android_tap = Some(reference);
+                                    app.pending_android_tap = Some(tap);
                                 } else {
-                                    app.follow_tap(
-                                        AlertKind::Approval,
-                                        reference.as_str(),
-                                        reference.pairing_hint(),
-                                        window,
-                                        cx,
-                                    );
+                                    app.follow_android_tap(tap, window, cx);
                                 }
                             }
                         })
@@ -1009,6 +1016,9 @@ impl Mobile {
             unreadable_storage: false,
             damaged_pairing: None,
             notice: None,
+            open_note: None,
+            invitation_pending: Default::default(),
+            invitation_opening: false,
             request: None,
             events: None,
             recovery: Recovery::default(),
@@ -1187,7 +1197,7 @@ impl Mobile {
                 }
                 match result {
                     Ok(Some((pairing, origin, client, identity))) => {
-                        app.connected(pairing, origin, client, identity, window, cx)
+                        app.connected(pairing, origin, client, identity, None, window, cx)
                     }
                     Ok(None) => {
                         #[cfg(any(
@@ -1215,13 +1225,7 @@ impl Mobile {
                         app.tapped(window, cx);
                         #[cfg(all(target_os = "android", feature = "android-fcm"))]
                         if let Some(tap) = app.pending_android_tap.take() {
-                            app.follow_tap(
-                                AlertKind::Approval,
-                                tap.as_str(),
-                                tap.pairing_hint(),
-                                window,
-                                cx,
-                            );
+                            app.follow_android_tap(tap, window, cx);
                         }
                     }
                 }
@@ -2080,6 +2084,9 @@ impl Mobile {
     }
 
     fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if screen != Screen::Projects {
+            self.cancel_invitation_open();
+        }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
             self.interrupt_tap();
@@ -2340,6 +2347,7 @@ impl Mobile {
         self.navigation_locked = true;
         self.error = None;
         self.notice = None;
+        self.open_note = None;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::pair(address, code) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -2348,7 +2356,7 @@ impl Mobile {
                 app.busy = false;
                 app.navigation_locked = false;
                 match result {
-                    Ok((pairing, origin, client, identity)) => {
+                    Ok(paired) => {
                         // Taps buffered while the pairing was in flight
                         // belong to no host; drop them before this one is
                         // followed.
@@ -2358,7 +2366,15 @@ impl Mobile {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         app.code
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        app.connected(pairing, origin, client, identity, window, cx);
+                        app.connected(
+                            paired.pairing,
+                            paired.origin,
+                            paired.client,
+                            paired.identity,
+                            paired.target,
+                            window,
+                            cx,
+                        );
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
@@ -2451,13 +2467,19 @@ impl Mobile {
         origin: String,
         client: PairedClient,
         identity: String,
+        invitation: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let binding = client.local_pairing_id().to_owned();
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
-        let alert_pairing = client.local_pairing_id().to_owned();
+        let alert_pairing = binding.clone();
         self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
+        if let Some(target) = invitation {
+            self.invitation_pending
+                .arm(target, self.origin.clone(), binding, self.pairing_epoch);
+        }
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
@@ -2469,15 +2491,131 @@ impl Mobile {
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
         {
             self.bind_android_alerts(window, cx);
-            if let Some(reference) = self.pending_android_tap.take() {
-                self.follow_tap(
-                    AlertKind::Approval,
-                    reference.as_str(),
-                    reference.pairing_hint(),
-                    window,
-                    cx,
-                );
+            if let Some(tap) = self.pending_android_tap.take() {
+                self.follow_android_tap(tap, window, cx);
             }
+        }
+    }
+
+    fn cancel_invitation_open(&mut self) {
+        self.invitation_pending.clear();
+        if std::mem::take(&mut self.invitation_opening) {
+            self.request = None;
+            self.busy = false;
+        }
+    }
+
+    /// Resolve an invitation's conversation after its pairing is already saved.
+    ///
+    /// The user may leave Projects while this one-shot catalog read is
+    /// in flight. Leaving, switching hosts or replacing the pairing wins; the
+    /// saved credential and the host's projects remain available.
+    fn open_invitation(
+        &mut self,
+        target: String,
+        origin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.open_note = None;
+        let epoch = self.pairing_epoch;
+        let pairing = client.local_pairing_id().to_owned();
+        let resolving_origin = origin.clone();
+        self.invitation_opening = true;
+        self.busy = true;
+        let task = cx
+            .background_spawn(async move { remote::resolve_invitation(&client, &origin, &target) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.invitation_opening = false;
+                app.busy = false;
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing)
+                    || app.origin != resolving_origin.as_str()
+                    || app.screen != Screen::Projects
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(resolved) => app.connect(
+                        resolved.scope,
+                        SessionOpen::Invitation {
+                            origin: resolved.origin,
+                            thread: resolved.thread,
+                        },
+                        window,
+                        cx,
+                    ),
+                    Err(_) => {
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Read a session link from the clipboard after the user asked to paste it.
+    ///
+    /// The clipboard is never read at any other point. A link for another host
+    /// is reported without switching hosts, because the person must select
+    /// that paired host first; the resolution path is the same one a pairing
+    /// invitation uses once its directory read has finished.
+    fn paste_session_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        // A new attempt replaces whatever the previous one reported.
+        self.open_note = None;
+        let Some(text) = Self::read_clipboard(cx) else {
+            self.open_note = Some("The clipboard has no text to open.".into());
+            cx.notify();
+            return;
+        };
+        match session_link::classify(&text, &self.origin) {
+            session_link::Paste::Current(link) => {
+                self.open_invitation(link.target.as_str().to_owned(), link.origin, window, cx);
+            }
+            session_link::Paste::OtherHost(origin) => {
+                self.open_note = Some(format!(
+                    "That session link is for {origin}. Select that paired host in Hosts first, then paste it again."
+                ));
+                cx.notify();
+            }
+            session_link::Paste::Invalid => {
+                self.open_note = Some(
+                    "That is not a session link. Copy the link shown for a session on its host, then paste it again."
+                        .into(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// The user-triggered clipboard read for [`Self::paste_session_link`].
+    fn read_clipboard(cx: &mut Context<Self>) -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = cx;
+            // GPUI's Android store is in-process; the package reads the system
+            // clipboard a link was copied to.
+            gpui_mobile::packages::clipboard::get_text().ok().flatten()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            cx.read_from_clipboard().and_then(|item| item.text())
         }
     }
 
@@ -2532,6 +2670,8 @@ impl Mobile {
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
+        self.cancel_invitation_open();
+        self.open_note = None;
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
@@ -2681,7 +2821,7 @@ impl Mobile {
                 app.navigation_locked = false;
                 match result {
                     Ok((origin, client, identity)) => {
-                        app.connected(selected.clone(), origin, client, identity, window, cx)
+                        app.connected(selected.clone(), origin, client, identity, None, window, cx)
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -2773,6 +2913,16 @@ impl Mobile {
                         app.projects_loaded(_window, cx);
                     }
                     Err(error) => app.failure(error, cx),
+                }
+                let invitation = app.invitation_pending.after_directory(
+                    app.busy,
+                    app.pairing_epoch,
+                    app.screen == Screen::Projects,
+                    app.client.as_ref().map(|client| client.local_pairing_id()),
+                    &app.origin,
+                );
+                if let Some((target, origin)) = invitation {
+                    app.open_invitation(target, origin, _window, cx);
                 }
                 #[cfg(any(
                     target_os = "ios",
@@ -2905,6 +3055,12 @@ impl Mobile {
             SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
             _ => None,
         };
+        let invitation = match &intent {
+            SessionOpen::Invitation { origin, thread } => Some((origin.clone(), thread.clone())),
+            _ => None,
+        };
+        self.invitation_opening = invitation.is_some();
+        let invitation_task = invitation.clone();
         let task = cx.background_spawn(async move {
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             if switching_for_tap {
@@ -2922,6 +3078,11 @@ impl Mobile {
                 })
                 .await
                 .map(|subscription| (subscription, None));
+            }
+            if let Some((origin, thread)) = invitation_task {
+                return remote::subscribe_invitation(&client, &origin, subscribing, thread)
+                    .map(|verified| (verified.session, None))
+                    .map_err(|_| remote::invitation_unavailable());
             }
             if let Some((receipt, saved)) = target {
                 remote::subscribe_move(&receipt, &saved)
@@ -2986,6 +3147,15 @@ impl Mobile {
                     return;
                 }
                 app.busy = false;
+                if invitation.is_some() {
+                    app.invitation_opening = false;
+                }
+                if invitation.as_ref().is_some_and(|(origin, _)| {
+                    app.origin != origin.as_str() || app.screen != Screen::Projects
+                }) {
+                    cx.notify();
+                    return;
+                }
                 if moved.is_some_and(|moved| {
                     moved.generation != app.move_offer_generation
                         || app.move_source().as_ref() != Some(&moved.source)
@@ -3018,6 +3188,11 @@ impl Mobile {
                         }
                         if from_catalog {
                             app.catalog.clear_pending();
+                        }
+                        if invitation.is_some() {
+                            app.open_note = Some(OPEN_SESSION_NOTE.into());
+                            cx.notify();
+                            return;
                         }
                         // A tapped approval that cannot be opened says so
                         // calmly; it is not a red host error the user caused.
@@ -3182,6 +3357,16 @@ impl Mobile {
                     } else {
                         None
                     };
+                let invitation_snapshot = if invitation.is_some() {
+                    let Ok(first) = incoming.try_recv() else {
+                        app.open_note = Some(OPEN_SESSION_NOTE.into());
+                        cx.notify();
+                        return;
+                    };
+                    Some(first)
+                } else {
+                    None
+                };
                 if !app.directory.projects.contains(&resolved.project) {
                     app.directory.projects.push(resolved.project.clone());
                     app.projects_ui.invalidate_home();
@@ -3234,7 +3419,7 @@ impl Mobile {
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
                 }
-                let first = moved_snapshot.or(worker_snapshot);
+                let first = moved_snapshot.or(worker_snapshot).or(invitation_snapshot);
                 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
                 let first = first.or(tap_snapshot);
                 let draft_changed = first.is_some_and(|first| {
@@ -3425,6 +3610,9 @@ impl Mobile {
                 }));
                 if let Some(moved) = moved {
                     app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
+                if let Some((_, thread)) = invitation {
+                    app.open_thread(thread, window, cx);
                 }
                 app.refresh_conversation(window, cx);
                 #[cfg(any(
@@ -4429,6 +4617,38 @@ impl Mobile {
         }
     }
 
+    /// Follow one typed Android launch tap through the shared tap path.
+    ///
+    /// A session alert is only produced for an explicit launch envelope with
+    /// its exact per-pairing hint, so it takes the signed session branch. An
+    /// approval keeps its existing legacy and routed behaviour.
+    #[cfg(all(target_os = "android", feature = "android-fcm"))]
+    fn follow_android_tap(
+        &mut self,
+        tap: crate::android_fcm::AlertTap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::android_fcm::AlertTap;
+
+        match &tap {
+            AlertTap::Approval(reference) => self.follow_tap(
+                AlertKind::Approval,
+                reference.as_str(),
+                reference.pairing_hint(),
+                window,
+                cx,
+            ),
+            AlertTap::Session(alert) => self.follow_tap(
+                AlertKind::Session,
+                alert.as_str(),
+                alert.pairing_hint(),
+                window,
+                cx,
+            ),
+        }
+    }
+
     fn follow_tap(
         &mut self,
         kind: AlertKind,
@@ -5357,6 +5577,30 @@ impl Render for Mobile {
                     .pl(insets.left + padding)
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner(palette, Tone::Warning, "ALERT", notice, cx))
+                    })
+                    .when_some(self.open_note.as_ref(), |root, note| {
+                        root.child(
+                            arcade::banner(
+                                palette,
+                                Tone::Warning,
+                                "OPEN SESSION",
+                                note.clone(),
+                                cx,
+                            )
+                            .child(
+                                div().flex().items_center().pr(px(8.)).child(
+                                    button("dismiss-open-session-note", "Dismiss")
+                                        .ghost()
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            app.open_note = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                        )
                     })
                     .when_some(
                         self.session_actions.feedback().map(str::to_owned),
