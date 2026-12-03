@@ -72,6 +72,11 @@ pub(crate) struct Preferences {
     pub(crate) finished: bool,
     pub(crate) goal_reached: bool,
     pub(crate) failed: bool,
+    /// The optional per-phone opt-in for durable FCM session alerts. A host
+    /// that predates the key omits it; an explicit `false` means the host
+    /// supports the setting and this phone has it off.
+    #[serde(default)]
+    pub(crate) fcm_session_alerts: Option<bool>,
 }
 
 impl Default for Preferences {
@@ -83,6 +88,7 @@ impl Default for Preferences {
             finished: true,
             goal_reached: false,
             failed: true,
+            fcm_session_alerts: None,
         }
     }
 }
@@ -112,8 +118,25 @@ fn read_request() -> Value {
     json!({"action": "push_preferences"})
 }
 
-fn change_request(event: Event, value: bool) -> Value {
-    json!({"action": "push_preferences", "change": {"event": event.key(), "value": value}})
+fn change_request(event: &'static str, value: bool) -> Value {
+    json!({"action": "push_preferences", "change": {"event": event, "value": value}})
+}
+
+/// One signed preference change. Session alerts are a separate per-phone
+/// opt-in, not one of the per-kind [`Event`] switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Event(Event, bool),
+    FcmSessionAlerts(bool),
+}
+
+impl Change {
+    fn request(self) -> Value {
+        match self {
+            Self::Event(event, value) => change_request(event.key(), value),
+            Self::FcmSessionAlerts(value) => change_request("fcm_session_alerts", value),
+        }
+    }
 }
 
 fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
@@ -127,10 +150,10 @@ fn parse_preferences(reply: &Value) -> io::Result<Preferences> {
 /// Read this device's choices, or change one and read the result.
 pub(crate) fn preferences(
     client: &PairedClient,
-    change: Option<(Event, bool)>,
+    change: Option<Change>,
 ) -> io::Result<Preferences> {
     let request = match change {
-        Some((event, value)) => change_request(event, value),
+        Some(change) => change.request(),
         None => read_request(),
     };
     parse_preferences(&client::runtime()?.block_on(client.settings(request))?)
@@ -181,8 +204,12 @@ mod tests {
             ["approval", "question", "finished", "goal_reached", "failed"]
         );
         assert_eq!(
-            change_request(Event::GoalReached, true),
+            Change::Event(Event::GoalReached, true).request(),
             json!({"action": "push_preferences", "change": {"event": "goal_reached", "value": true}})
+        );
+        assert_eq!(
+            Change::FcmSessionAlerts(false).request(),
+            json!({"action": "push_preferences", "change": {"event": "fcm_session_alerts", "value": false}})
         );
     }
 
@@ -208,6 +235,33 @@ mod tests {
         );
         assert!(parse_preferences(&json!({"status": "disabled"})).is_err());
         assert!(parse_preferences(&json!({"preferences": "all"})).is_err());
+    }
+
+    #[test]
+    fn session_alerts_are_absent_on_an_old_host_and_an_explicit_false_is_supported() {
+        let old = parse_preferences(&json!({"preferences": {"enabled": true}})).unwrap();
+        assert_eq!(old.fcm_session_alerts, None);
+
+        let off =
+            parse_preferences(&json!({"preferences": {"fcm_session_alerts": false}})).unwrap();
+        assert_eq!(off.fcm_session_alerts, Some(false));
+        assert_eq!(
+            off,
+            Preferences {
+                fcm_session_alerts: Some(false),
+                ..Preferences::default()
+            }
+        );
+
+        let on = parse_preferences(&json!({"preferences": {"fcm_session_alerts": true}})).unwrap();
+        assert_eq!(on.fcm_session_alerts, Some(true));
+        assert_eq!(
+            on,
+            Preferences {
+                fcm_session_alerts: Some(true),
+                ..Preferences::default()
+            }
+        );
     }
 
     #[test]

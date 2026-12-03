@@ -78,6 +78,47 @@ impl HostStatus {
     }
 }
 
+/// The paired host's optional typed session-alert opt-in, as this phone knows
+/// it.
+///
+/// A host that predates the preference answers successfully without the key,
+/// so [`Self::Unsupported`] is a definite answer and hides the control for
+/// this lifecycle. [`Self::Unknown`] is a read that failed or has not run, so
+/// only it may be retried. An explicit `false` is stored and shown as off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SessionAlerts {
+    #[default]
+    Unknown,
+    Unsupported,
+    Off,
+    On,
+}
+
+impl SessionAlerts {
+    pub(crate) fn from_reply(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::Unsupported,
+        }
+    }
+
+    /// Whether the host has the setting and the control belongs on the card.
+    pub(crate) fn supported(self) -> bool {
+        matches!(self, Self::Off | Self::On)
+    }
+
+    pub(crate) fn is_on(self) -> bool {
+        self == Self::On
+    }
+
+    /// A failed or not-yet-issued read may be tried again; an old host's
+    /// successful reply may not.
+    pub(crate) fn needs_read(self) -> bool {
+        self == Self::Unknown
+    }
+}
+
 /// The pairing, lifecycle generation and monotonic operation one asynchronous
 /// callback belongs to.
 ///
@@ -402,6 +443,26 @@ mod tests {
             before_enable
         );
     }
+
+    #[test]
+    fn an_old_host_hides_session_alerts_but_an_explicit_false_stays_supported_off() {
+        assert_eq!(SessionAlerts::from_reply(None), SessionAlerts::Unsupported);
+        assert!(!SessionAlerts::Unsupported.supported());
+        assert!(!SessionAlerts::Unsupported.needs_read());
+
+        assert_eq!(SessionAlerts::from_reply(Some(false)), SessionAlerts::Off);
+        assert!(SessionAlerts::Off.supported());
+        assert!(!SessionAlerts::Off.is_on());
+        assert!(!SessionAlerts::Off.needs_read());
+
+        assert_eq!(SessionAlerts::from_reply(Some(true)), SessionAlerts::On);
+        assert!(SessionAlerts::On.supported());
+        assert!(SessionAlerts::On.is_on());
+
+        assert!(SessionAlerts::Unknown.needs_read());
+        assert!(!SessionAlerts::Unknown.supported());
+    }
+
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},

@@ -1,4 +1,4 @@
-//! Settings opt-in for native Android approval alerts.
+//! Settings opt-in for native Android approval and session alerts.
 //!
 //! The local preference and the signed host enrollment are separate. A record
 //! is bound to the exact local pairing id and carries a lifecycle generation;
@@ -14,21 +14,24 @@
 //! No Firebase registration, permission prompt or host request runs at
 //! import time. `Turn on` is the only path that asks Android for the
 //! notification permission, and registration follows only after that opt-in.
+//! The session-alert switch only changes the host's optional per-phone
+//! preference; it never enrolls, prompts or turns itself on.
 //! The Android event pump sends only enrollment controls here. A notification
 //! reference is handled by the paired approval navigation in the mobile view.
 
 use super::{Mobile, button};
 use crate::approval_routing::{self, PairingHint};
 use crate::{
-    android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
+    alert_settings::{self, Change},
+    android_alerts::{self, Attempt, HostStatus, Intent, Revocation, SessionAlerts},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
     arcade::{self, Palette, Tone},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder, rgb,
+    prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::Disableable as _;
+use gpui_component::{Disableable as _, switch::Switch};
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
 use std::{
@@ -51,6 +54,22 @@ fn next_enrollment() -> u64 {
             .wrapping_add(1);
         if enrollment != 0 {
             return enrollment;
+        }
+    }
+}
+
+/// Process-wide owner for the one in-flight session-alert preference request.
+/// Like [`NEXT_ENROLLMENT`], it outlives a replaced settings state, so a late
+/// read or write cannot land in the state that replaced the one that sent it.
+static NEXT_SESSION_ALERTS: AtomicU64 = AtomicU64::new(0);
+
+fn next_session_alerts() -> u64 {
+    loop {
+        let request = NEXT_SESSION_ALERTS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if request != 0 {
+            return request;
         }
     }
 }
@@ -135,6 +154,13 @@ pub(super) struct Alerts {
     /// Owns the single in-flight host request and its busy flag.
     enrollment: u64,
     busy: bool,
+    /// The host's optional typed session-alert opt-in. `Unknown` and
+    /// `Unsupported` both hide the control; only `Unknown` is retried.
+    session_alerts: SessionAlerts,
+    session_alerts_request: u64,
+    session_alerts_busy: bool,
+    session_alerts_error: Option<&'static str>,
+    session_alerts_task: Option<Task<()>>,
     error: Option<&'static str>,
     checks_remaining: u8,
     task: Option<Task<()>>,
@@ -250,6 +276,12 @@ impl Mobile {
         let status_text = alerts.status();
         let needs_banner = alerts.error.is_some()
             || (alerts.on && alerts.permission == Some(NotificationPermission::Denied));
+        let show_session_alerts = alerts.on
+            && alerts.host == Some(HostStatus::Enabled)
+            && alerts
+                .permission
+                .is_some_and(NotificationPermission::allows_alerts)
+            && alerts.session_alerts.supported();
         arcade::card(p)
             .child(
                 div()
@@ -314,6 +346,52 @@ impl Mobile {
                             })),
                     ),
             )
+            .when(show_session_alerts, |card| {
+                let on = alerts.session_alerts.is_on();
+                let busy = alerts.session_alerts_busy || alerts.busy;
+                let error = alerts.session_alerts_error;
+                card.child(arcade::section_rule(p, "SESSION ALERTS", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.fg))
+                                            .child("Session alerts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child("Finished, failed and goal alerts."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("android-session-alerts")
+                                    .accessibility_label("Session alerts")
+                                    .checked(on)
+                                    .disabled(busy)
+                                    .on_change(cx.listener(|app, on: &bool, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.set_session_alerts(*on, window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(error, |card, error| {
+                        card.child(div().text_xs().text_color(rgb(p.error)).child(error))
+                    })
+            })
     }
 
     /// Bind the saved preference to the current pairing and ask the host for
@@ -484,6 +562,11 @@ impl Mobile {
         self.alerts.checks_remaining = 0;
         self.alerts.poll = None;
         self.alerts.disable_retry = None;
+        self.alerts.session_alerts = SessionAlerts::default();
+        self.alerts.session_alerts_request = 0;
+        self.alerts.session_alerts_busy = false;
+        self.alerts.session_alerts_error = None;
+        self.alerts.session_alerts_task = None;
         if on {
             // The new opt-in replaces any host revocation that was still
             // owed. An in-flight local unregistration is deliberately kept:
@@ -519,6 +602,112 @@ impl Mobile {
         self.alerts.error = None;
         self.refresh_android_permission();
         self.enroll_android(EnrollmentCommand::Status, window, cx);
+    }
+
+    /// Read the host's optional session-alert opt-in once this host is a
+    /// confirmed FCM enrollment. The read is not polled: a failed read leaves
+    /// the control hidden until the user checks again.
+    fn read_session_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.alerts.binding.as_deref() != Some(binding.as_str())
+            || self.alerts.busy
+            || self.alerts.session_alerts_busy
+            || !self.alerts.session_alerts.needs_read()
+            || !self.alerts.on
+            || self.alerts.host != Some(HostStatus::Enabled)
+        {
+            return;
+        }
+        let generation = self.alerts.generation;
+        let request = next_session_alerts();
+        self.alerts.session_alerts_request = request;
+        self.alerts.session_alerts_busy = true;
+        self.alerts.session_alerts_error = None;
+        let task = cx.background_spawn(async move { alert_settings::preferences(&client, None) });
+        self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.alerts.session_alerts_request != request
+                    || app.alerts.generation != generation
+                {
+                    return;
+                }
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.alerts.session_alerts_busy = false;
+                if let Ok(preferences) = result {
+                    app.alerts.session_alerts =
+                        SessionAlerts::from_reply(preferences.fcm_session_alerts);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Change only the host's per-phone session-alert opt-in. The local
+    /// enrollment, permission and per-event choices are untouched.
+    fn set_session_alerts(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.alerts.binding.as_deref() != Some(binding.as_str())
+            || self.alerts.busy
+            || self.alerts.session_alerts_busy
+            || !self.alerts.on
+            || self.alerts.host != Some(HostStatus::Enabled)
+            || !self.alerts.session_alerts.supported()
+            || self.alerts.session_alerts.is_on() == on
+        {
+            return;
+        }
+        let generation = self.alerts.generation;
+        let request = next_session_alerts();
+        self.alerts.session_alerts_request = request;
+        self.alerts.session_alerts_busy = true;
+        self.alerts.session_alerts_error = None;
+        let task = cx.background_spawn(async move {
+            alert_settings::preferences(&client, Some(Change::FcmSessionAlerts(on)))
+        });
+        self.alerts.session_alerts_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.alerts.session_alerts_request != request
+                    || app.alerts.generation != generation
+                {
+                    return;
+                }
+                if app
+                    .client
+                    .as_ref()
+                    .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.alerts.session_alerts_busy = false;
+                match result {
+                    Ok(preferences) => {
+                        app.alerts.session_alerts =
+                            SessionAlerts::from_reply(preferences.fcm_session_alerts);
+                    }
+                    Err(_) => {
+                        app.alerts.session_alerts_error =
+                            Some("Could not change session alerts for this host.");
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn refresh_android_permission(&mut self) {
@@ -745,6 +934,17 @@ impl Mobile {
                             app.poll_pending_android_alerts(window, cx);
                         }
                         app.sync_android_alerts(window, cx);
+                        if status == HostStatus::Enabled
+                            && !app.alerts.busy
+                            && app.alerts.on
+                            && app
+                                .alerts
+                                .permission
+                                .is_some_and(NotificationPermission::allows_alerts)
+                            && app.alerts.session_alerts.needs_read()
+                        {
+                            app.read_session_alerts(window, cx);
+                        }
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::PermissionDenied {

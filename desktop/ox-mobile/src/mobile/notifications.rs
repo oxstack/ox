@@ -3,7 +3,7 @@
 
 use super::{Mobile, Screen, button};
 use crate::{
-    alert_settings::{self, Event, Preferences},
+    alert_settings::{self, Change, Event, Preferences},
     arcade::{self, Palette, Tone},
     push::{
         self, AuthorizationOptions, AuthorizationStatus, DeviceToken, PushEvent,
@@ -250,7 +250,11 @@ impl Mobile {
                                             arcade::haptics::trigger(
                                                 arcade::haptics::Haptic::Light,
                                             );
-                                            app.alert_preferences(Some((event, next)), window, cx)
+                                            app.alert_preferences(
+                                                Some(Change::Event(event, next)),
+                                                window,
+                                                cx,
+                                            )
                                         }))
                                 })),
                         )
@@ -324,7 +328,7 @@ impl Mobile {
     /// Read which kinds this phone gets, or change one.
     fn alert_preferences(
         &mut self,
-        change: Option<(Event, bool)>,
+        change: Option<Change>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
