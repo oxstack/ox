@@ -2,12 +2,30 @@ name: OX Mobile
 
 on:
   workflow_call:
+    inputs:
+      build_ios:
+        type: boolean
+        default: true
+      build_android:
+        type: boolean
+        default: true
+      deliver_testflight:
+        type: boolean
+        default: false
+    outputs:
+      processing:
+        description: App Store Connect processing state for the exact uploaded build
+        value: ${{ jobs.upload.outputs.processing }}
+      receipt_id:
+        description: Artifact ID of the submitted build number
+        value: ${{ jobs.upload.outputs.receipt_id }}
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: inputs.build_ios
     name: Build unsigned iPhone app
     runs-on: xcode-27
     timeout-minutes: 40
@@ -27,7 +45,7 @@ jobs:
       - name: Select the TestFlight package
         id: package_mode
         env:
-          LIVE_ACTIVITY: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.OX_IOS_TESTFLIGHT_LIVE_ACTIVITY == '1' && '1' || '0' }}
+          LIVE_ACTIVITY: ${{ (github.event_name == 'merge_group' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) && vars.OX_IOS_TESTFLIGHT_LIVE_ACTIVITY == '1' && '1' || '0' }}
         run: printf 'live_activity=%s\n' "$LIVE_ACTIVITY" >> "$GITHUB_OUTPUT"
       - name: Build the app and compile the icon
         env:
@@ -43,6 +61,7 @@ jobs:
           compression-level: 0
 
   launch:
+    if: inputs.build_ios
     name: Launch on an iOS 27 simulator
     runs-on: xcode-27
     # A cold build and simulator install can consume the old 20-minute budget
@@ -79,6 +98,7 @@ jobs:
           path: ${{ runner.temp }}/ox-ios-launch
 
   android:
+    if: inputs.build_android
     name: Build and launch on Android
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -290,8 +310,11 @@ jobs:
     name: Sign and upload to TestFlight
     needs: [build, launch]
     if: >-
-      github.ref == 'refs/heads/main' &&
+      inputs.deliver_testflight && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    outputs:
+      processing: ${{ steps.processing.outputs.state }}
+      receipt_id: ${{ steps.receipt.outputs.artifact-id }}
     # Use the macOS 15 keychain that signed the previous delivery successfully.
     runs-on: macos-15
     timeout-minutes: 30
@@ -339,13 +362,38 @@ jobs:
             echo '::error::App Store Connect did not report a successful upload.'
             exit 1
           fi
-          if ! processing_status="$(python3 desktop/ox-mobile/check-testflight-processing.py \
-            "$RUNNER_TEMP/OXMobile.ipa" "$API_PRIVATE_KEYS_DIR/AuthKey_${APPLE_API_KEY_ID}.p8" \
-            "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID")"; then
-            echo '::warning::See the App Store Connect processing report below.'
-          fi
-          printf '%s\n' "$processing_status"
-          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-            printf '%s\n' "$processing_status" >> "$GITHUB_STEP_SUMMARY" ||
-              echo '::warning::Could not write the App Store Connect processing summary.'
-          fi
+          python3 desktop/ox-mobile/check-testflight-processing.py --number-from-ipa "$RUNNER_TEMP/OXMobile.ipa" > "$RUNNER_TEMP/build-number.txt"
+      - name: Retain the exact submitted build for later status checks
+        id: receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ox-testflight-submission
+          path: ${{ runner.temp }}/build-number.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Confirm App Store Connect processing
+        id: processing
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          unset APPLE_API_KEY_P8
+          number="$(cat "$RUNNER_TEMP/build-number.txt")"
+          status=0
+          response="$(python3 desktop/ox-mobile/check-testflight-processing.py --json --build "$number" "$key" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID")" || status=$?
+          state="$(jq -er .state <<< "$response")"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "TestFlight build $number at $GITHUB_SHA is $state." | tee -a "$GITHUB_STEP_SUMMARY"
+          case "$state" in
+            VALID) exit "$status" ;;
+            INVALID|FAILED) echo "::error::TestFlight rejected build $number ($state)"; exit 1 ;;
+            PROCESSING|NOT_VISIBLE|UNAVAILABLE) echo "::notice::The hourly job will recheck build $number." ;;
+            *) echo "::error::Unexpected processing state"; exit 1 ;;
+          esac

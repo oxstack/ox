@@ -239,6 +239,12 @@ def timed_out(*_):
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ["--number-from-ipa"] and len(args) == 2:
+        print(build_number(args[1]))
+        return 0
+    machine = args[:1] == ["--json"]
+    if machine:
+        args = args[1:]
     internal_beta = args[:1] == ["--internal-beta"]
     by_number = internal_beta or args[:1] == ["--build"]
     if by_number:
@@ -254,13 +260,20 @@ def main():
     try:
         number, state, build = check(*args, by_number=by_number)
     except VerificationError as error:
-        print(f"App Store Connect processing status could not be verified while {error}.")
+        if machine:
+            print(json.dumps({"state": "UNAVAILABLE"}))
+        print(f"App Store Connect processing status could not be verified while {error}.", file=sys.stderr if machine else sys.stdout)
         return 1
     except TimeoutError:
-        print("App Store Connect processing status check timed out.")
+        if machine:
+            print(json.dumps({"state": "UNAVAILABLE"}))
+        print("App Store Connect processing status check timed out.", file=sys.stderr if machine else sys.stdout)
         return 1
     finally:
         signal.alarm(0)
+    if machine:
+        print(json.dumps({"number": number, "state": state}))
+        return int(state in {"FAILED", "INVALID"})
     if state == "NOT_VISIBLE":
         print(f"App Store Connect has not listed OX Mobile build {number} yet.")
     else:

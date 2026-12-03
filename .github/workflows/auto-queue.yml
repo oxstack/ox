@@ -5,12 +5,12 @@ name: Auto queue
 # The environment's token must be restricted to main. Never run PR code in this job.
 on:
   pull_request_target:
-    types: [labeled, unlabeled, ready_for_review, converted_to_draft, synchronize, dequeued]
+    types: [ready_for_review, converted_to_draft, synchronize, dequeued]
   workflow_run:
     workflows: [CI]
     types: [completed]
   issue_comment:
-    types: [created, edited]
+    types: [created, edited, deleted]
 
 permissions:
   contents: read
@@ -25,8 +25,8 @@ jobs:
     name: Queue when green and reviewed
     # Only the maintainer's own pull requests from this repository get past
     # this line, so a pull request from a fork never starts a job that names
-    # the token. Comments matter only on a pull request and only from the
-    # reviewer, whose summary comment changes when a review starts and ends.
+    # the token. Re-evaluate reviewer summaries and the maintainer's queue
+    # command when those PR comments change.
     if: >-
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.pull_requests[0].number &&
@@ -36,8 +36,9 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.issue.user.login == 'n0rpan' &&
-       github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
-       github.event.comment.user.type == 'Bot')
+       ((github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && github.event.comment.user.type == 'Bot') ||
+        (github.event.comment.user.login == 'n0rpan' && github.event.comment.user.type == 'User' &&
+         (startsWith(github.event.comment.body, '/queue ') || startsWith(github.event.changes.body.from, '/queue ')))))
     runs-on: ubuntu-24.04
     environment: auto-queue
     timeout-minutes: 5
