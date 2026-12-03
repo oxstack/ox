@@ -6,6 +6,8 @@ OX starts the official CLIs on a per-user host so you can close the window, foll
 
 ## Install and first run
 
+**iPhone (beta).** Install [TestFlight from the App Store](https://apps.apple.com/app/testflight/id899247664) on your iPhone. Open the [OX Mobile beta invitation](https://testflight.apple.com/join/rFUxRdY8) on the same phone, then tap **Accept** and **Install** in TestFlight. Once OX Mobile opens, scan a pairing QR code from your OX host or enter the invitation under **Add host**.
+
 **macOS 11 or later.** Download the DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications. While it’s open, OX Desktop downloads signed updates and restarts when local agents are idle. If you installed from an older DMG, install the latest one once to enable automatic updates.
 
 **Linux (glibc 2.39 or later, x86-64 or ARM64) and macOS terminal installs.** Use the installer for CLI commands and background updates:
