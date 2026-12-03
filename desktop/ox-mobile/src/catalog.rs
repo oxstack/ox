@@ -234,6 +234,30 @@ impl Catalog {
         self.approval_count
     }
 
+    /// How many rows this catalog's own "Needs approval" filter would draw
+    /// right now. Home's shortcut is shown only while this is non-zero, so a
+    /// loading, disconnected, archived or no-longer-listed row never leaves a
+    /// stale shortcut behind.
+    pub(crate) fn visible_waiting_count(&self) -> usize {
+        if !matches!(self.state, State::Ready) {
+            return 0;
+        }
+        self.waiting
+            .iter()
+            .map(|(scope, ids)| {
+                catalog_rows::visible_waiting(
+                    ids.iter().map(String::as_str),
+                    |id| {
+                        self.sessions
+                            .get(scope)
+                            .is_some_and(|sessions| sessions.contains_key(id))
+                    },
+                    |id| self.archived_id(scope, id),
+                )
+            })
+            .sum()
+    }
+
     fn count_approvals(&self) -> usize {
         self.waiting
             .iter()
@@ -398,6 +422,21 @@ impl Catalog {
     fn set_filter(&mut self, filter: Filter) {
         if self.filter != filter {
             self.filter = filter;
+            self.reset_query();
+        }
+    }
+
+    /// Home's "N conversations need you": show the existing Needs approval
+    /// filter on this list. Only the old search is cleared; the sort and the
+    /// running watch stay exactly as they were.
+    pub(crate) fn show_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
+        // A changed chip already resets the derived rows; otherwise the
+        // cleared search needs the one reset. Never both.
+        let changed = self.filter != Filter::NeedsApproval;
+        self.set_filter(Filter::NeedsApproval);
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if !changed {
             self.reset_query();
         }
     }

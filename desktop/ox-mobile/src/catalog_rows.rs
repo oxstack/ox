@@ -113,6 +113,22 @@ pub(crate) fn order(rows: &mut [Row], sort: Sort) {
     });
 }
 
+/// How many waiting ids the "Needs approval" filter can draw: the catalog
+/// still lists the row and has not archived it. The filter visits only rows
+/// in the catalog, so a waiting id with no visible row (stale, or from a
+/// scope the host removed) is not counted either. Walks the host's waiting
+/// set, which is small, instead of every session in the catalog.
+pub(crate) fn visible_waiting<'a>(
+    waiting: impl IntoIterator<Item = &'a str>,
+    listed: impl Fn(&str) -> bool,
+    archived: impl Fn(&str) -> bool,
+) -> usize {
+    waiting
+        .into_iter()
+        .filter(|id| listed(id) && !archived(id))
+        .count()
+}
+
 /// What the list says when it has no row to draw.
 pub(crate) fn empty_message(filter: Filter, searching: bool) -> &'static str {
     match (filter, searching) {
@@ -129,7 +145,7 @@ pub(crate) fn empty_message(filter: Filter, searching: bool) -> &'static str {
 mod tests {
     use super::*;
     use ox_desk_core::runtime::Route;
-    use std::path::PathBuf;
+    use std::{collections::HashSet, path::PathBuf};
 
     fn row(id: &str, status: &str, updated_at: i64, waiting: bool) -> Row {
         Row {
@@ -172,6 +188,40 @@ mod tests {
         assert!(Filter::NeedsApproval.keeps("needs_input", true));
         assert!(!Filter::NeedsApproval.keeps("running", false));
         assert!(!Filter::NeedsApproval.keeps("idle", false));
+    }
+
+    #[test]
+    fn visible_waiting_counts_only_rows_the_filter_can_draw() {
+        let sessions: HashSet<String> =
+            ["waiting", "archived", "running"].map(str::to_owned).into();
+        let waiting: HashSet<String> = ["waiting", "archived", "stale"].map(str::to_owned).into();
+        let archived: HashSet<String> = ["archived"].map(str::to_owned).into();
+        // The archived waiting row and the waiting id with no row are not
+        // visible with the filter on, so neither is counted.
+        assert_eq!(
+            visible_waiting(
+                waiting.iter().map(String::as_str),
+                |id| sessions.contains(id),
+                |id| archived.contains(id),
+            ),
+            1
+        );
+        assert_eq!(
+            visible_waiting(
+                waiting.iter().map(String::as_str),
+                |id| sessions.contains(id),
+                |_| false,
+            ),
+            2
+        );
+        assert_eq!(
+            visible_waiting(
+                waiting.iter().map(String::as_str),
+                |_| false,
+                |id| archived.contains(id),
+            ),
+            0
+        );
     }
 
     #[test]

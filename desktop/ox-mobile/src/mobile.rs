@@ -3652,6 +3652,57 @@ impl Mobile {
         }
     }
 
+    /// Home's "N conversations need you": the Activity tab's ordinary
+    /// navigation, with its existing Needs approval filter chosen and the old
+    /// search cleared. It approves nothing, opens no session and switches no
+    /// host; the sort and the running catalog watch are left alone.
+    fn open_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+            || self.catalog.visible_waiting_count() == 0
+        {
+            return;
+        }
+        self.interrupt_tap();
+        self.catalog.show_needs_approval(window, cx);
+        self.open_catalog(window, cx);
+    }
+
+    /// The compact secondary action Home shows while this paired host's ready
+    /// catalog lists sessions waiting for the user. It is the same waiting and
+    /// per-scope archived row facts as Activity's Needs approval filter.
+    fn needs_you_action(&self, entity: &Entity<Self>, window: &Window) -> Option<impl IntoElement> {
+        if self.client.is_none()
+            || self.busy
+            || self.navigation_locked
+            || self.catalog.pending().is_some()
+        {
+            return None;
+        }
+        let count = self.catalog.visible_waiting_count();
+        if count == 0 {
+            return None;
+        }
+        let label = match count {
+            1 => "1 conversation needs you".to_owned(),
+            count => format!("{count} conversations need you"),
+        };
+        let spoken = format!("{label}. Open Activity showing sessions that need approval.");
+        Some(
+            div().flex().flex_wrap().gap_2().child(
+                button("home-needs-you", label)
+                    .flex_1()
+                    .accessibility_label(spoken)
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_needs_approval(window, cx);
+                    })),
+            ),
+        )
+    }
+
     /// Retry reads the catalog again on a fresh link; nothing is polled.
     pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self
@@ -6424,6 +6475,7 @@ impl Mobile {
             );
         column().pb_2()
             .child(host_bar)
+            .children(self.needs_you_action(entity, window))
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
