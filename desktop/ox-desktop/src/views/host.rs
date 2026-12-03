@@ -209,7 +209,7 @@ pub struct Host {
     api_provider: Option<String>,
     native_account: bool,
     favorite_models: Vec<String>,
-    catalog_versions: Vec<(usize, u64)>,
+    catalog_versions: Vec<discovery::PaneCatalogVersion>,
     catalog: Vec<CatalogEntry>,
     seen_results: SeenResults,
     fleet_tree: crate::app::fleet::tree::Tree,
@@ -3695,7 +3695,8 @@ impl Host {
             self.max_range = self.max_range.max(measured);
         }
         if range.end > 0 && range.end + 3 >= self.catalog.len() {
-            for &(i, _) in &self.catalog_versions {
+            for version in &self.catalog_versions {
+                let i = version.pane;
                 let pane = self.panes[i].clone();
                 if pane.read(cx).store.as_ref().is_some_and(|s| s.has_more()) {
                     cx.defer(move |cx| {

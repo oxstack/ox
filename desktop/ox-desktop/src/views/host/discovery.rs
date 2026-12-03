@@ -102,6 +102,30 @@ impl Hosted {
         })
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PaneCatalogVersion {
+    pub(super) pane: usize,
+    revision: u64,
+    waiting: Vec<String>,
+}
+
+impl PaneCatalogVersion {
+    fn capture(pane: usize, store: &ox_desk_core::store::Store) -> Self {
+        let mut waiting: Vec<_> = store
+            .asks()
+            .iter()
+            .filter_map(|ask| ask.thread.clone())
+            .collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        Self {
+            pane,
+            revision: store.catalog_revision(),
+            waiting,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct IndexState {
     revision: usize,
@@ -992,7 +1016,7 @@ impl Host {
             .panes
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| Some((i, p.read(cx).store.as_ref()?.catalog_revision())))
+            .filter_map(|(i, p)| Some(PaneCatalogVersion::capture(i, p.read(cx).store.as_ref()?)))
             .collect();
         let raw_query = self.filter.read(cx).value().trim().to_lowercase();
         let active_selection = {
@@ -1036,7 +1060,8 @@ impl Host {
         let locations = self
             .catalog_versions
             .iter()
-            .flat_map(|&(i, _)| {
+            .flat_map(|version| {
+                let i = version.pane;
                 (0..self.panes[i]
                     .read(cx)
                     .store
@@ -1723,6 +1748,52 @@ mod unfold_tests {
 
     fn key(id: &str) -> (PathBuf, String) {
         (PathBuf::from("/work/app"), id.to_owned())
+    }
+
+    #[test]
+    fn standalone_approval_changes_invalidate_the_pane_catalog_version() {
+        use super::PaneCatalogVersion;
+        use ox_desk_core::{
+            host_protocol::{Change, Cursor, Scope, Server},
+            links::LinkEvent,
+            runtime::Route,
+            store::{Profile, Store},
+        };
+        let scope = Scope {
+            project: "/work/app".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let mut store = Store::remote_client(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            |_, _| Ok("fixture".into()),
+        );
+        let version = PaneCatalogVersion::capture(0, &store);
+        let delta = |seq, asks| {
+            LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "fixture".into(),
+                    seq,
+                },
+                scope: scope.clone(),
+                changes: vec![Change::Asks { asks }],
+            }))
+        };
+        let ask = serde_json::from_value(serde_json::json!({
+            "id": "a", "token": "fixture", "thread": "worker", "choice_details": [],
+            "title": "Approve?", "detail": "", "choices": ["Allow", "Deny"], "questions": []
+        }))
+        .unwrap();
+        store.apply(delta(1, vec![ask]));
+        let pending = PaneCatalogVersion::capture(0, &store);
+        assert_eq!(pending.revision, version.revision);
+        assert_eq!(pending.waiting, ["worker"]);
+        assert_ne!(pending, version);
+        store.apply(delta(2, vec![]));
+        assert_eq!(PaneCatalogVersion::capture(0, &store), version);
     }
 
     #[test]
