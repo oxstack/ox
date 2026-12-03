@@ -212,6 +212,14 @@ impl Preferences {
             tested_provider: None,
             new_threads: Default::default(),
         };
+        // All operations sharing `saving` notify the view on completion.
+        // Drain a queued star edit once, even after a provider test or reload.
+        cx.observe_in(&cx.entity(), window, |s, _, window, cx| {
+            if !s.saving && std::mem::take(&mut s.resave) {
+                s.save_favorites(window, cx);
+            }
+        })
+        .detach();
         ui.reload(window, cx);
         ui.load_new_threads(cx);
         ui
@@ -395,9 +403,8 @@ impl Preferences {
                         .patch(&[SEARCH], false, cx)
                         .is_ok_and(|p| p.is_empty())
                 });
-        let favorites = all
-            || page == Some(Page::Favorites)
-            || advanced && self.favorites == self.settings.favorites;
+        let favorites = page == Some(Page::Favorites)
+            || !self.resave && (all || advanced && self.favorites == self.settings.favorites);
         let legacy = all
             || page == Some(Page::Legacy)
             || advanced
@@ -433,7 +440,9 @@ impl Preferences {
             data.revisions.registry = self.settings.revisions.registry.clone();
         }
         if favorites {
-            self.favorites.clone_from(&data.favorites);
+            if !self.resave {
+                self.favorites.clone_from(&data.favorites);
+            }
         } else {
             data.favorites.clone_from(&self.settings.favorites);
             data.revisions.favorites = self.settings.revisions.favorites.clone()
@@ -488,6 +497,7 @@ impl Preferences {
             // list even when the rail moved to another page while the save ran.
             if is_favorites_edit(&request) {
                 self.resave = true;
+                cx.notify();
             }
             return;
         }
@@ -514,10 +524,11 @@ impl Preferences {
             }).await;
             let _ = view.update_in(cx, |s, w, cx| {
                 s.saving = false;
-                // The queue is about the star list, not the page that happens
-                // to be visible when the save completes.
-                let local = std::mem::take(&mut s.resave).then(|| s.favorites.clone());
                 if !matches!(&result, Ok(Ok(_))) {
+                    if page == Page::Favorites {
+                        // A failed write leaves the draft for an explicit retry.
+                        s.resave = false;
+                    }
                     s.restore_key(request, cx);
                 }
                 match result {
@@ -551,12 +562,6 @@ impl Preferences {
                         s.report(Err("Changed on disk. Your draft is still here. Save again to apply your edits to the new revision, or discard the draft and reload.".into()), "", cx);
                     }
                     Err(message) => s.report(Err(message), "", cx),
-                }
-                if let Some(local) = local {
-                    // Keep the stars changed during the save and submit them
-                    // against the favorites revision, whatever page is shown.
-                    s.favorites = local;
-                    s.save_favorites(w, cx);
                 }
             });
         }).detach();
@@ -1543,94 +1548,6 @@ fn favorites_request(revision: String, models: Vec<String>) -> Request {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        Edit, Page, Request, clear_conflict_for, favorites_request, is_favorites_edit, model,
-        page_revision, request_page,
-    };
-
-    #[test]
-    fn a_star_edit_queued_during_a_save_is_recognised_by_its_edit() {
-        let stars = Request::Edit {
-            revision: "favorites-1".into(),
-            edit: Edit::Favorites {
-                models: vec!["openai/a".into()],
-            },
-        };
-        assert!(is_favorites_edit(&stars));
-        let providers = Request::Edit {
-            revision: "registry-1".into(),
-            edit: Edit::Providers { changes: vec![] },
-        };
-        assert!(!is_favorites_edit(&providers));
-    }
-
-    #[test]
-    fn a_queued_star_save_installs_on_the_favorites_page() {
-        let request = favorites_request("favorites-3".into(), vec!["openai/a".into()]);
-        assert_eq!(request_page(&request, Page::Providers), Page::Favorites);
-
-        let providers = Request::Edit {
-            revision: "registry-1".into(),
-            edit: Edit::Providers { changes: vec![] },
-        };
-        assert_eq!(request_page(&providers, Page::Favorites), Page::Providers);
-    }
-
-    #[test]
-    fn favorites_use_their_own_revision_when_another_page_conflicted() {
-        let revisions = model::Revisions {
-            registry: "registry-1".into(),
-            favorites: "favorites-1".into(),
-            legacy: String::new(),
-            keys: String::new(),
-        };
-        let providers_conflict = (Page::Providers, "registry-2".to_owned());
-        assert_eq!(
-            page_revision(Page::Favorites, Some(&providers_conflict), &revisions, ""),
-            "favorites-1"
-        );
-        let favorites_conflict = (Page::Favorites, "favorites-2".to_owned());
-        assert_eq!(
-            page_revision(Page::Favorites, Some(&favorites_conflict), &revisions, ""),
-            "favorites-2"
-        );
-    }
-
-    #[test]
-    fn a_favorites_success_keeps_a_provider_conflict_and_its_revision() {
-        let mut conflict = Some((Page::Providers, "registry-2".to_owned()));
-        clear_conflict_for(&mut conflict, Page::Favorites);
-        assert_eq!(
-            conflict,
-            Some((Page::Providers, "registry-2".to_owned())),
-            "the provider draft still needs its conflict revision"
-        );
-        clear_conflict_for(&mut conflict, Page::Providers);
-        assert_eq!(conflict, None);
-    }
-
-    #[test]
-    fn favorites_follow_up_is_a_favorites_edit_with_the_favorites_revision() {
-        let request = favorites_request(
-            "favorites-3".into(),
-            vec!["openai/a".into(), "openai/b".into()],
-        );
-        assert!(is_favorites_edit(&request));
-        match request {
-            Request::Edit {
-                revision,
-                edit: Edit::Favorites { models },
-            } => {
-                assert_eq!(revision, "favorites-3");
-                assert_eq!(models, ["openai/a", "openai/b"]);
-            }
-            _ => panic!("favorites_request must build a favorites edit"),
-        }
-    }
-}
-
 fn input_row(label: &'static str, input: &Entity<InputState>, disabled: bool, p: Palette) -> Div {
     div()
         .flex()
@@ -1907,5 +1824,93 @@ impl Preferences {
                     .child(rail)
                     .child(div().flex().flex_1().min_w_0().min_h_0().child(body)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Edit, Page, Request, clear_conflict_for, favorites_request, is_favorites_edit, model,
+        page_revision, request_page,
+    };
+
+    #[test]
+    fn a_star_edit_queued_during_a_save_is_recognised_by_its_edit() {
+        let stars = Request::Edit {
+            revision: "favorites-1".into(),
+            edit: Edit::Favorites {
+                models: vec!["openai/a".into()],
+            },
+        };
+        assert!(is_favorites_edit(&stars));
+        let providers = Request::Edit {
+            revision: "registry-1".into(),
+            edit: Edit::Providers { changes: vec![] },
+        };
+        assert!(!is_favorites_edit(&providers));
+    }
+
+    #[test]
+    fn a_queued_star_save_installs_on_the_favorites_page() {
+        let request = favorites_request("favorites-3".into(), vec!["openai/a".into()]);
+        assert_eq!(request_page(&request, Page::Providers), Page::Favorites);
+
+        let providers = Request::Edit {
+            revision: "registry-1".into(),
+            edit: Edit::Providers { changes: vec![] },
+        };
+        assert_eq!(request_page(&providers, Page::Favorites), Page::Providers);
+    }
+
+    #[test]
+    fn favorites_use_their_own_revision_when_another_page_conflicted() {
+        let revisions = model::Revisions {
+            registry: "registry-1".into(),
+            favorites: "favorites-1".into(),
+            legacy: String::new(),
+            keys: String::new(),
+        };
+        let providers_conflict = (Page::Providers, "registry-2".to_owned());
+        assert_eq!(
+            page_revision(Page::Favorites, Some(&providers_conflict), &revisions, ""),
+            "favorites-1"
+        );
+        let favorites_conflict = (Page::Favorites, "favorites-2".to_owned());
+        assert_eq!(
+            page_revision(Page::Favorites, Some(&favorites_conflict), &revisions, ""),
+            "favorites-2"
+        );
+    }
+
+    #[test]
+    fn a_favorites_success_keeps_a_provider_conflict_and_its_revision() {
+        let mut conflict = Some((Page::Providers, "registry-2".to_owned()));
+        clear_conflict_for(&mut conflict, Page::Favorites);
+        assert_eq!(
+            conflict,
+            Some((Page::Providers, "registry-2".to_owned())),
+            "the provider draft still needs its conflict revision"
+        );
+        clear_conflict_for(&mut conflict, Page::Providers);
+        assert_eq!(conflict, None);
+    }
+
+    #[test]
+    fn favorites_follow_up_is_a_favorites_edit_with_the_favorites_revision() {
+        let request = favorites_request(
+            "favorites-3".into(),
+            vec!["openai/a".into(), "openai/b".into()],
+        );
+        assert!(is_favorites_edit(&request));
+        match request {
+            Request::Edit {
+                revision,
+                edit: Edit::Favorites { models },
+            } => {
+                assert_eq!(revision, "favorites-3");
+                assert_eq!(models, ["openai/a", "openai/b"]);
+            }
+            _ => panic!("favorites_request must build a favorites edit"),
+        }
     }
 }

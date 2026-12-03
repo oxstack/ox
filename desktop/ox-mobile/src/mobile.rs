@@ -8383,7 +8383,7 @@ impl Mobile {
         // Keep each section a flat child of the scroll container so iOS stays
         // well within the main-thread stack budget while scrolling. Rows are
         // direct children, never nested inside a second card.
-        let view = scroll("host-settings")
+        scroll("host-settings")
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
             .child(host_details_row)
@@ -8418,9 +8418,8 @@ impl Mobile {
             .child(app_card)
             .children(android_alert_controls)
             .children(notification_controls)
-            .child(arcade::section_rule(palette, "SECURITY & DEVICE", cx))
-            .child(security_controls);
-        view.child(arcade::section_rule(palette, "ADVANCED", cx))
+            .child(arcade::section_rule(palette, "ADVANCED", cx))
+            .child(security_controls)
             .child(advanced)
             .child(confirm_removal_row)
             .child(danger_card)
