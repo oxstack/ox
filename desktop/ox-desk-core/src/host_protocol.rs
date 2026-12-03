@@ -173,6 +173,12 @@ pub enum Client {
         caller: crate::origin::ExternalCaller,
         start: crate::origin::WorkerStart,
     },
+    /// Queue a message from the host owner on the local CLI. Answers WorkerReply.
+    MessageSession {
+        id: String,
+        thread: String,
+        text: String,
+    },
     /// Ask for the live processes the host runs. Answered by `Server::Processes`.
     /// Only clients that send this receive that frame, so older clients are unaffected.
     ListProcesses {

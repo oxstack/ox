@@ -1081,6 +1081,14 @@ mod tests {
         // The process listing needs no subscription, and an empty id is refused.
         assert!(a.permit(&app, &list()));
         assert!(!a.permit(&app, &Client::ListProcesses { id: String::new() }));
+        assert!(!a.permit(
+            &app,
+            &Client::MessageSession {
+                id: "message".into(),
+                thread: "thread".into(),
+                text: "hello".into(),
+            }
+        ));
 
         // Ending needs the subscribed scope and no approval, as Stop does.
         assert!(!a.permit(
